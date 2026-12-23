@@ -17,12 +17,15 @@ Subfolders inside this directory are separate, independent git clones (never git
 Blood (`https://github.com/anomalyco/blood`) is early pre-alpha with no backward compatibility before 1.0.
 
 ```sh
+# Install or update Blood (~/.blood) and symlink binaries into ~/.local/bin
+./eng/update-blood.vts
+# or via VaelJS tasks:
+vjs update:blood
+vjs check:blood
+
 # Check installed version and built-in guide
 blood --version
 blood guide
-
-# Update to the latest release
-blood update
 ```
 
 Inner loop inside a child Blood repository:
