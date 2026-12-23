@@ -1,0 +1,517 @@
+namespace neotales.vaults
+
+/// Where AWS credentials come from: a static key pair (tests and
+/// local emulators) or the `neotales.aws.auth` default credential
+/// chain (environment, shared files, web identity, ECS, IMDS).
+pub enum AwsCredentialsSource {
+    /// Static credentials held directly.
+    Static(neotales.aws.auth.AwsCredentials),
+    /// The default AWS credential chain.
+    Chain(neotales.aws.auth.DefaultAwsCredentialChain),
+}
+
+/// Resolves credentials from `source`, mapping failures onto the
+/// unified taxonomy (messages dropped).
+priv fn aws_resolve_credentials(source: AwsCredentialsSource) -> neotales.aws.auth.AwsCredentials needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { VaultError } {
+    match source {
+        .Static(creds) => creds.clone(),
+        .Chain(chain) => {
+            try { chain.credentials()? } catch { e => fail from_aws_auth_error(e) }
+        },
+    }
+}
+
+/// The unified-taxonomy error for a non-2xx AWS JSON response:
+/// provider error type text wins over the HTTP status.
+priv fn aws_error_for_response(resp: HttpResponse) -> VaultError {
+    let text: str = resp.body_text().clone()
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(root) => {
+            let hay: str = ""
+            for key in ["__type", "code", "Code", "message", "Message"] {
+                match json_str_field(root, key) {
+                    .Some(s) => hay = "${hay} ${s}",
+                    .None => (),
+                }
+            }
+            let lower = lower_ascii(hay)
+            if lower.contains("notfound") || lower.contains("not found") {
+                .NotFound
+            } else if lower.contains("alreadyexists") {
+                .AlreadyExists
+            } else if lower.contains("accessdenied") || lower.contains("access denied") {
+                .PermissionDenied
+            } else if lower.contains("validationexception") || lower.contains("validation exception") {
+                .InvalidInput
+            } else {
+                vault_error_for_status(resp.status)
+            }
+        }
+        .None => vault_error_for_status(resp.status),
+    }
+}
+
+/// Runs one SigV4-signed AWS JSON API call: `POST /` with
+/// `Content-Type: application/x-amz-json-1.1` and
+/// `X-Amz-Target: <target>`, signed via `sign_request_now`.
+/// HTTPS endpoints fail closed before signing or dialling.
+priv fn aws_invoke(endpoint: str, aws_region: str, source: AwsCredentialsSource, service: str, target: str, body: str) -> HttpResponse needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { VaultError } {
+    require_plain_http_endpoint(endpoint)?
+    let creds = aws_resolve_credentials(source)?
+    let ep = parse_http_endpoint(endpoint)?
+    let sig_req = neotales.aws.auth.SigV4Request.post("/")
+        .with_host(ep.host_header())
+        .with_header("Content-Type", "application/x-amz-json-1.1")
+        .with_header("X-Amz-Target", target)
+        .with_text_body(body)
+    let signed = try { neotales.aws.auth.sign_request_now(creds, aws_region, service, sig_req)? } catch { e => fail from_aws_auth_error(e) }
+    let req = HttpRequest.post("/").with_text_body(body)
+    for header in signed.headers.clone() {
+        if lower_ascii(header.0) != "host" {
+            req = req.with_header(header.0, header.1)
+        }
+    }
+    let resp = http_exchange(endpoint, req)?
+    if !http_status_ok(resp.status) {
+        fail aws_error_for_response(resp)
+    }
+    resp
+}
+
+/// The effective region: `region`, or `us-east-1` when empty.
+priv fn aws_region_or_default(aws_region: str) -> str {
+    if aws_region.is_empty() { "us-east-1" } else { aws_region.clone() }
+}
+
+/// The AWS Secrets Manager vault: every operation is a SigV4-signed
+/// JSON API call (`secretsmanager.*`) to a configurable endpoint.
+/// The default endpoint is HTTPS, which fails closed with
+/// `TlsNotSupported` until Blood has a TLS transport; point
+/// `endpoint` at a plain-HTTP emulator (e.g.
+/// `http://127.0.0.1:4566`) for local use.
+pub struct AwsSecretsManagerVault {
+    /// Provider endpoint origin (no trailing slash).
+    priv endpoint_field: str = "",
+    /// AWS region used for SigV4 signing.
+    priv region_field: str = "us-east-1",
+    /// Credential source (never described).
+    priv source_field: AwsCredentialsSource,
+}
+
+/// Creates a vault with static credentials (tests/emulators).
+/// An empty `endpoint` selects the default HTTPS Secrets Manager
+/// endpoint for `region`.
+pub fn AwsSecretsManagerVault.new(endpoint: str, aws_region: str, creds: neotales.aws.auth.AwsCredentials) -> AwsSecretsManagerVault {
+    let effective_region = aws_region_or_default(aws_region)
+    let effective_endpoint: str = if endpoint.is_empty() {
+        "https://secretsmanager.${effective_region}.amazonaws.com"
+    } else {
+        endpoint.clone()
+    }
+    AwsSecretsManagerVault { endpoint_field: effective_endpoint, region_field: effective_region, source_field: .Static(creds.clone()) }
+}
+
+/// Creates a vault over an explicit `DefaultAwsCredentialChain`.
+pub fn AwsSecretsManagerVault.new_with_chain(endpoint: str, aws_region: str, move chain: neotales.aws.auth.DefaultAwsCredentialChain) -> AwsSecretsManagerVault {
+    let effective_region = aws_region_or_default(aws_region)
+    let effective_endpoint: str = if endpoint.is_empty() {
+        "https://secretsmanager.${effective_region}.amazonaws.com"
+    } else {
+        endpoint.clone()
+    }
+    AwsSecretsManagerVault { endpoint_field: effective_endpoint, region_field: effective_region, source_field: .Chain(chain) }
+}
+
+/// Creates a vault over the standard default credential chain.
+pub fn AwsSecretsManagerVault.new_default_chain(endpoint: str, aws_region: str) -> AwsSecretsManagerVault {
+    AwsSecretsManagerVault.new_with_chain(endpoint, aws_region, neotales.aws.auth.DefaultAwsCredentialChain.standard())
+}
+
+/// The provider endpoint.
+pub fn AwsSecretsManagerVault.endpoint(v: AwsSecretsManagerVault) -> str {
+    v.endpoint_field.clone()
+}
+
+/// The signing region.
+pub fn AwsSecretsManagerVault.region(v: AwsSecretsManagerVault) -> str {
+    v.region_field.clone()
+}
+
+/// Redacted description: endpoint and region only, never credentials.
+pub fn AwsSecretsManagerVault.describe(v: AwsSecretsManagerVault) -> str {
+    "AwsSecretsManagerVault endpoint=${v.endpoint_field} region=${v.region_field}"
+}
+
+/// Consumes the vault, releasing its credential chain when it
+/// holds one (a chain cache handle is linear and must be released
+/// exactly once). Static-credential vaults simply drop.
+pub fn AwsSecretsManagerVault.close(move v: AwsSecretsManagerVault) {
+    let source: AwsCredentialsSource = v.source_field
+    match source {
+        .Static(_) => (),
+        .Chain(chain) => neotales.aws.auth.DefaultAwsCredentialChain.close(move chain),
+    }
+}
+
+/// Secrets Manager `GetSecretValue` for `key`.
+pub fn AwsSecretsManagerVault.get(v: AwsSecretsManagerVault, key: str) -> SecretRecord needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { VaultError } {
+    validate_key(key)?
+    let body = "{\"SecretId\":\"${json_escape(key)}\"}"
+    let resp = aws_invoke(v.endpoint_field, v.region_field, v.source_field, "secretsmanager", "secretsmanager.GetSecretValue", body)?
+    let root = json_body(resp)?
+    match json_str_field(root, "SecretString") {
+        .Some(text) => SecretRecord.plain(key, SecretValue.from_text(text)),
+        .None => match json_str_field(root, "SecretBinary") {
+            .Some(encoded) => SecretRecord.plain(key, SecretValue.new(b64_decode(encoded)?)),
+            .None => fail .Provider,
+        },
+    }
+}
+
+/// `PutSecretValue` for `key`; `CreateSecret` when the secret does
+/// not exist yet (one retry through `PutSecretValue` on a create
+/// race). Values travel as `SecretBinary` (standard base64).
+pub fn AwsSecretsManagerVault.set(v: AwsSecretsManagerVault, key: str, value: SecretValue) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { VaultError } {
+    validate_key(key)?
+    let encoded = b64_encode(value.as_bytes())
+    let put_body = "{\"SecretId\":\"${json_escape(key)}\",\"SecretBinary\":\"${encoded}\"}"
+    let first: str = try {
+        aws_invoke(v.endpoint_field, v.region_field, v.source_field, "secretsmanager", "secretsmanager.PutSecretValue", put_body)?
+        "ok"
+    } catch {
+        VaultError.NotFound => "missing",
+        e => fail e,
+    }
+    if first == "ok" {
+        return ()
+    }
+    let create_body = "{\"Name\":\"${json_escape(key)}\",\"SecretBinary\":\"${encoded}\"}"
+    let created: str = try {
+        aws_invoke(v.endpoint_field, v.region_field, v.source_field, "secretsmanager", "secretsmanager.CreateSecret", create_body)?
+        "created"
+    } catch {
+        VaultError.AlreadyExists => "raced",
+        e => fail e,
+    }
+    if created == "raced" {
+        aws_invoke(v.endpoint_field, v.region_field, v.source_field, "secretsmanager", "secretsmanager.PutSecretValue", put_body)?
+        return ()
+    }
+    ()
+}
+
+/// Returns the current secret, creating it when absent.
+pub fn AwsSecretsManagerVault.ensure(v: AwsSecretsManagerVault, key: str, value: SecretValue) -> SecretRecord needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { VaultError } {
+    validate_key(key)?
+    let existing: str = try {
+        AwsSecretsManagerVault.get(v, key)?
+        "found"
+    } catch {
+        VaultError.NotFound => "missing",
+        e => fail e,
+    }
+    if existing == "found" {
+        return AwsSecretsManagerVault.get(v, key)?
+    }
+    AwsSecretsManagerVault.set(v, key, value)?
+    SecretRecord.plain(key, value)
+}
+
+/// `DeleteSecret` with forced (no recovery window) removal.
+pub fn AwsSecretsManagerVault.delete(v: AwsSecretsManagerVault, key: str) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { VaultError } {
+    validate_key(key)?
+    let body = "{\"SecretId\":\"${json_escape(key)}\",\"ForceDeleteWithoutRecovery\":true}"
+    aws_invoke(v.endpoint_field, v.region_field, v.source_field, "secretsmanager", "secretsmanager.DeleteSecret", body)?
+    ()
+}
+
+/// `ListSecrets` across all pages, filtered client-side by `prefix`.
+pub fn AwsSecretsManagerVault.list(v: AwsSecretsManagerVault, prefix: str) -> Vec<ListEntry> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { VaultError } {
+    let out: Vec<ListEntry> = []
+    let token: str = ""
+    let pages: u64 = 0u64
+    while pages < 1000u64 {
+        pages = pages + 1u64
+        let body: str = if token.is_empty() { "{}" } else { "{\"NextToken\":\"${json_escape(token)}\"}" }
+        let resp = aws_invoke(v.endpoint_field, v.region_field, v.source_field, "secretsmanager", "secretsmanager.ListSecrets", body)?
+        let root = json_body(resp)?
+        match json_field(root, "SecretList") {
+            .Some(items) => {
+                for item in json_items(items) {
+                    match json_str_field(item, "Name") {
+                        .Some(name) => {
+                            if key_has_prefix(name, prefix) {
+                                out.push(ListEntry.new(name))
+                            }
+                        }
+                        .None => (),
+                    }
+                }
+            }
+            .None => (),
+        }
+        let next: str = json_str_field(root, "NextToken") ?? ""
+        if next.is_empty() || next == token {
+            return out
+        }
+        token = next.clone()
+    }
+    out
+}
+
+/// Whether `key` exists (a `GetSecretValue` probe).
+pub fn AwsSecretsManagerVault.exists(v: AwsSecretsManagerVault, key: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { VaultError } {
+    validate_key(key)?
+    let found: bool = try {
+        AwsSecretsManagerVault.get(v, key)?
+        true
+    } catch {
+        VaultError.NotFound => false,
+        e => fail e,
+    }
+    found
+}
+
+/// The capabilities this driver declares.
+pub fn AwsSecretsManagerVault.capabilities(v: AwsSecretsManagerVault) -> VaultCapabilities {
+    VaultCapabilities.new([
+        .GetSecret, .SetSecret, .EnsureSecret, .ListSecrets, .RemoveSecret,
+    ])
+}
+
+/// The `Vault` service layer over an `AwsSecretsManagerVault`.
+pub layer AwsSecretsManagerVaultLayer(vault: AwsSecretsManagerVault): Vault needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    fn get(key: str) -> SecretRecord fails { VaultError } {
+        AwsSecretsManagerVault.get(vault, key)?
+    }
+    fn set(key: str, value: SecretValue) fails { VaultError } {
+        AwsSecretsManagerVault.set(vault, key, value)?
+    }
+    fn ensure(key: str, value: SecretValue) -> SecretRecord fails { VaultError } {
+        AwsSecretsManagerVault.ensure(vault, key, value)?
+    }
+    fn delete(key: str) fails { VaultError } {
+        AwsSecretsManagerVault.delete(vault, key)?
+    }
+    fn list(prefix: str) -> Vec<ListEntry> fails { VaultError } {
+        AwsSecretsManagerVault.list(vault, prefix)?
+    }
+    fn exists(key: str) -> bool fails { VaultError } {
+        AwsSecretsManagerVault.exists(vault, key)?
+    }
+    fn capabilities() -> VaultCapabilities fails { VaultError } {
+        AwsSecretsManagerVault.capabilities(vault)
+    }
+}
+
+/// The AWS SSM Parameter Store vault: `AmazonSSM.*` JSON API calls
+/// signed the same way, with values stored as `SecureString`
+/// parameters. Same endpoint/credential rules as Secrets Manager.
+pub struct AwsSsmVault {
+    /// Provider endpoint origin (no trailing slash).
+    priv endpoint_field: str = "",
+    /// AWS region used for SigV4 signing.
+    priv region_field: str = "us-east-1",
+    /// Credential source (never described).
+    priv source_field: AwsCredentialsSource,
+}
+
+/// Creates a vault with static credentials (tests/emulators).
+/// An empty `endpoint` selects the default HTTPS SSM endpoint.
+pub fn AwsSsmVault.new(endpoint: str, aws_region: str, creds: neotales.aws.auth.AwsCredentials) -> AwsSsmVault {
+    let effective_region = aws_region_or_default(aws_region)
+    let effective_endpoint: str = if endpoint.is_empty() {
+        "https://ssm.${effective_region}.amazonaws.com"
+    } else {
+        endpoint.clone()
+    }
+    AwsSsmVault { endpoint_field: effective_endpoint, region_field: effective_region, source_field: .Static(creds.clone()) }
+}
+
+/// Creates a vault over an explicit `DefaultAwsCredentialChain`.
+pub fn AwsSsmVault.new_with_chain(endpoint: str, aws_region: str, move chain: neotales.aws.auth.DefaultAwsCredentialChain) -> AwsSsmVault {
+    let effective_region = aws_region_or_default(aws_region)
+    let effective_endpoint: str = if endpoint.is_empty() {
+        "https://ssm.${effective_region}.amazonaws.com"
+    } else {
+        endpoint.clone()
+    }
+    AwsSsmVault { endpoint_field: effective_endpoint, region_field: effective_region, source_field: .Chain(chain) }
+}
+
+/// Creates a vault over the standard default credential chain.
+pub fn AwsSsmVault.new_default_chain(endpoint: str, aws_region: str) -> AwsSsmVault {
+    AwsSsmVault.new_with_chain(endpoint, aws_region, neotales.aws.auth.DefaultAwsCredentialChain.standard())
+}
+
+/// The provider endpoint.
+pub fn AwsSsmVault.endpoint(v: AwsSsmVault) -> str {
+    v.endpoint_field.clone()
+}
+
+/// The signing region.
+pub fn AwsSsmVault.region(v: AwsSsmVault) -> str {
+    v.region_field.clone()
+}
+
+/// Redacted description: endpoint and region only, never credentials.
+pub fn AwsSsmVault.describe(v: AwsSsmVault) -> str {
+    "AwsSsmVault endpoint=${v.endpoint_field} region=${v.region_field}"
+}
+
+/// Consumes the vault, releasing its credential chain when it
+/// holds one (see `AwsSecretsManagerVault.close`).
+pub fn AwsSsmVault.close(move v: AwsSsmVault) {
+    let source: AwsCredentialsSource = v.source_field
+    match source {
+        .Static(_) => (),
+        .Chain(chain) => neotales.aws.auth.DefaultAwsCredentialChain.close(move chain),
+    }
+}
+
+/// SSM `GetParameter` with decryption for `key`.
+pub fn AwsSsmVault.get(v: AwsSsmVault, key: str) -> SecretRecord needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { VaultError } {
+    validate_key(key)?
+    let body = "{\"Name\":\"${json_escape(key)}\",\"WithDecryption\":true}"
+    let resp = aws_invoke(v.endpoint_field, v.region_field, v.source_field, "ssm", "AmazonSSM.GetParameter", body)?
+    let root = json_body(resp)?
+    match json_field(root, "Parameter") {
+        .Some(param) => match json_str_field(param, "Value") {
+            .Some(text) => SecretRecord.plain(key, SecretValue.from_text(text)),
+            .None => fail .Provider,
+        },
+        .None => fail .Provider,
+    }
+}
+
+/// `PutParameter` as a `SecureString`; `overwrite` false makes the
+/// write fail with `Conflict` when the parameter already exists.
+priv fn aws_ssm_put(v: AwsSsmVault, key: str, text: str, overwrite: bool) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { VaultError } {
+    let flag: str = if overwrite { "true" } else { "false" }
+    let body = "{\"Name\":\"${json_escape(key)}\",\"Value\":\"${json_escape(text)}\",\"Type\":\"SecureString\",\"Overwrite\":${flag}}"
+    aws_invoke(v.endpoint_field, v.region_field, v.source_field, "ssm", "AmazonSSM.PutParameter", body)?
+    ()
+}
+
+/// Stores `value` (UTF-8 text) as a `SecureString` parameter,
+/// overwriting any previous value.
+pub fn AwsSsmVault.set(v: AwsSsmVault, key: str, value: SecretValue) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { VaultError } {
+    validate_key(key)?
+    aws_ssm_put(v, key, secret_text(value)?, true)?
+}
+
+/// Returns the current parameter, creating it (`Overwrite: false`)
+/// when absent.
+pub fn AwsSsmVault.ensure(v: AwsSsmVault, key: str, value: SecretValue) -> SecretRecord needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { VaultError } {
+    validate_key(key)?
+    let text = secret_text(value)?
+    let existing: str = try {
+        AwsSsmVault.get(v, key)?
+        "found"
+    } catch {
+        VaultError.NotFound => "missing",
+        e => fail e,
+    }
+    if existing == "found" {
+        return AwsSsmVault.get(v, key)?
+    }
+    let created: str = try {
+        aws_ssm_put(v, key, text, false)?
+        "created"
+    } catch {
+        VaultError.Conflict | VaultError.AlreadyExists => "raced",
+        e => fail e,
+    }
+    if created == "raced" {
+        return AwsSsmVault.get(v, key)?
+    }
+    SecretRecord.plain(key, value)
+}
+
+/// SSM `DeleteParameter` for `key`.
+pub fn AwsSsmVault.delete(v: AwsSsmVault, key: str) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { VaultError } {
+    validate_key(key)?
+    let body = "{\"Name\":\"${json_escape(key)}\"}"
+    aws_invoke(v.endpoint_field, v.region_field, v.source_field, "ssm", "AmazonSSM.DeleteParameter", body)?
+    ()
+}
+
+/// SSM `DescribeParameters` across all pages, filtered by `prefix`.
+pub fn AwsSsmVault.list(v: AwsSsmVault, prefix: str) -> Vec<ListEntry> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { VaultError } {
+    let out: Vec<ListEntry> = []
+    let token: str = ""
+    let pages: u64 = 0u64
+    while pages < 1000u64 {
+        pages = pages + 1u64
+        let body: str = if token.is_empty() { "{}" } else { "{\"NextToken\":\"${json_escape(token)}\"}" }
+        let resp = aws_invoke(v.endpoint_field, v.region_field, v.source_field, "ssm", "AmazonSSM.DescribeParameters", body)?
+        let root = json_body(resp)?
+        match json_field(root, "Parameters") {
+            .Some(items) => {
+                for item in json_items(items) {
+                    match json_str_field(item, "Name") {
+                        .Some(name) => {
+                            if key_has_prefix(name, prefix) {
+                                out.push(ListEntry.new(name))
+                            }
+                        }
+                        .None => (),
+                    }
+                }
+            }
+            .None => (),
+        }
+        let next: str = json_str_field(root, "NextToken") ?? ""
+        if next.is_empty() || next == token {
+            return out
+        }
+        token = next.clone()
+    }
+    out
+}
+
+/// Whether parameter `key` exists (a `GetParameter` probe).
+pub fn AwsSsmVault.exists(v: AwsSsmVault, key: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { VaultError } {
+    validate_key(key)?
+    let found: bool = try {
+        AwsSsmVault.get(v, key)?
+        true
+    } catch {
+        VaultError.NotFound => false,
+        e => fail e,
+    }
+    found
+}
+
+/// The capabilities this driver declares.
+pub fn AwsSsmVault.capabilities(v: AwsSsmVault) -> VaultCapabilities {
+    VaultCapabilities.new([
+        .GetSecret, .SetSecret, .EnsureSecret, .ListSecrets, .RemoveSecret,
+    ])
+}
+
+/// The `Vault` service layer over an `AwsSsmVault`.
+pub layer AwsSsmVaultLayer(vault: AwsSsmVault): Vault needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    fn get(key: str) -> SecretRecord fails { VaultError } {
+        AwsSsmVault.get(vault, key)?
+    }
+    fn set(key: str, value: SecretValue) fails { VaultError } {
+        AwsSsmVault.set(vault, key, value)?
+    }
+    fn ensure(key: str, value: SecretValue) -> SecretRecord fails { VaultError } {
+        AwsSsmVault.ensure(vault, key, value)?
+    }
+    fn delete(key: str) fails { VaultError } {
+        AwsSsmVault.delete(vault, key)?
+    }
+    fn list(prefix: str) -> Vec<ListEntry> fails { VaultError } {
+        AwsSsmVault.list(vault, prefix)?
+    }
+    fn exists(key: str) -> bool fails { VaultError } {
+        AwsSsmVault.exists(vault, key)?
+    }
+    fn capabilities() -> VaultCapabilities fails { VaultError } {
+        AwsSsmVault.capabilities(vault)
+    }
+}

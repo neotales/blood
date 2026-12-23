@@ -1,0 +1,193 @@
+namespace neotales.vaults
+
+/// An age-encrypted SQLite vault: each secret value is encrypted to
+/// the configured age recipients (its own age payload) and stored as
+/// a blob in a `vault_secrets` table keyed by name. Metadata columns
+/// (expiry, enabled) stay in plaintext, like the RS driver.
+pub struct AgeSqliteVault {
+    /// Path of the SQLite database file.
+    priv path_field: str = "",
+    /// Age recipients used for encryption.
+    priv recipients_field: Vec<neotales.age.Recipient> = [],
+    /// Age identities used for decryption.
+    priv identities_field: Vec<neotales.age.Identity> = [],
+}
+
+/// Creates a vault at `path` encrypting to `recipients` and
+/// decrypting with `identities` (both must be non-empty). Does not
+/// touch the filesystem until first use.
+pub fn AgeSqliteVault.new(path: str, recipients: Vec<neotales.age.Recipient>, identities: Vec<neotales.age.Identity>) -> AgeSqliteVault fails { VaultError } {
+    if path.is_empty() || recipients.is_empty() || identities.is_empty() {
+        fail .InvalidInput
+    }
+    AgeSqliteVault { path_field: path.clone(), recipients_field: recipients.clone(), identities_field: identities.clone() }
+}
+
+/// Creates a passphrase vault at the default scrypt work factor.
+pub fn AgeSqliteVault.from_passphrase(path: str, passphrase: str) -> AgeSqliteVault fails { VaultError } {
+    let recipient = try { neotales.age.Recipient.from_passphrase(passphrase, neotales.age.DEFAULT_SCRYPT_WORK_FACTOR)? } catch { e => fail from_age_error(e) }
+    let identity = try { neotales.age.Identity.from_passphrase(passphrase)? } catch { e => fail from_age_error(e) }
+    AgeSqliteVault.new(path, [recipient], [identity])?
+}
+
+/// Creates a passphrase vault at an explicit scrypt work factor
+/// (log2 N). Lower factors are for tests and fixtures only.
+pub fn AgeSqliteVault.from_passphrase_work_factor(path: str, passphrase: str, work_factor: u64) -> AgeSqliteVault fails { VaultError } {
+    let recipient = try { neotales.age.Recipient.from_passphrase(passphrase, work_factor)? } catch { e => fail from_age_error(e) }
+    let identity = try { neotales.age.Identity.from_passphrase(passphrase)? } catch { e => fail from_age_error(e) }
+    AgeSqliteVault.new(path, [recipient], [identity])?
+}
+
+/// Creates a vault for one X25519 identity (the encryption recipient
+/// is its public half).
+pub fn AgeSqliteVault.new_x25519(path: str, identity: neotales.age.X25519Identity) -> AgeSqliteVault fails { VaultError } {
+    AgeSqliteVault.new(path, [.X25519(identity.to_public())], [.X25519(identity)])?
+}
+
+/// The database file path.
+pub fn AgeSqliteVault.path(v: AgeSqliteVault) -> str {
+    v.path_field.clone()
+}
+
+/// Redacted description: path and recipient/identity counts only.
+pub fn AgeSqliteVault.describe(v: AgeSqliteVault) -> str {
+    "AgeSqliteVault ${v.path_field} recipients=${v.recipients_field.len()} identities=${v.identities_field.len()}"
+}
+
+/// Opens the database file (creating it and parent directories).
+priv fn age_sqlite_open(v: AgeSqliteVault) -> neotales.db.sqlite.SqliteConnection needs { std.sys.Fs, std.sys.Clock } fails { VaultError } {
+    try { neotales.db.sqlite.SqliteConnection.open_file(v.path_field)? } catch { e => fail from_db_error(e) }
+}
+
+/// Creates the secrets table when absent.
+priv fn age_sqlite_ensure_schema(mut conn: neotales.db.sqlite.SqliteConnection) -> () needs { std.sys.Fs, std.sys.Clock } fails { VaultError } {
+    let _ = try { conn.execute("CREATE TABLE IF NOT EXISTS \"vault_secrets\" (\"key\" TEXT PRIMARY KEY, \"value\" BLOB NOT NULL, \"expires_at\" TEXT NOT NULL, \"enabled\" INTEGER NOT NULL)")? } catch { e => fail from_db_error(e) }
+}
+
+/// Metadata for one secrets row.
+priv fn age_sqlite_metadata(row: neotales.db.Row) -> SecretMetadata fails { VaultError } {
+    let expires_at = try { row.get_str("expires_at")? } catch { e => fail from_db_error(e) }
+    let enabled_int = try { row.get_i64("enabled")? } catch { e => fail from_db_error(e) }
+    SecretMetadata { expires_at: expires_at, tags: [], enabled: enabled_int == 1i64, deleted: false }
+}
+
+/// Reads the secret stored under `key`.
+pub fn AgeSqliteVault.get(v: AgeSqliteVault, key: str) -> SecretRecord needs { std.sys.Fs, std.sys.Clock } fails { VaultError } {
+    validate_key(key)?
+    let conn = age_sqlite_open(v)?
+    defer neotales.db.sqlite.SqliteConnection.close(move conn)
+    age_sqlite_ensure_schema(mut conn)?
+    let rows = try { conn.query_params("SELECT \"key\", \"value\", \"expires_at\", \"enabled\" FROM \"vault_secrets\" WHERE \"key\" = ?", [neotales.db.Value.text(key)])? } catch { e => fail from_db_error(e) }
+    if rows.is_empty() {
+        fail .NotFound
+    }
+    let row = rows[0].clone()
+    let metadata = age_sqlite_metadata(row)?
+    if !metadata.enabled {
+        fail .NotFound
+    }
+    let encrypted = try { row.get_blob("value")? } catch { e => fail from_db_error(e) }
+    let plain = try { neotales.age.decrypt(v.identities_field, encrypted)? } catch { e => fail from_age_error(e) }
+    SecretRecord.new(key, SecretValue.new(plain), metadata)
+}
+
+/// Stores `value` under `key`, replacing any previous version.
+pub fn AgeSqliteVault.set(v: AgeSqliteVault, key: str, value: SecretValue) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { VaultError } {
+    validate_key(key)?
+    let encrypted = try { neotales.age.encrypt(v.recipients_field, value.as_bytes())? } catch { e => fail from_age_error(e) }
+    let conn = age_sqlite_open(v)?
+    defer neotales.db.sqlite.SqliteConnection.close(move conn)
+    age_sqlite_ensure_schema(mut conn)?
+    let _ = try { conn.execute_params("INSERT OR REPLACE INTO \"vault_secrets\" (\"key\", \"value\", \"expires_at\", \"enabled\") VALUES (?, ?, '', 1)", [neotales.db.Value.text(key), neotales.db.Value.blob(encrypted)])? } catch { e => fail from_db_error(e) }
+}
+
+/// Returns the current secret, creating it from `value` when absent.
+pub fn AgeSqliteVault.ensure(v: AgeSqliteVault, key: str, value: SecretValue) -> SecretRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { VaultError } {
+    validate_key(key)?
+    match AgeSqliteVault.exists(v, key)? {
+        true => AgeSqliteVault.get(v, key)?,
+        false => {
+            AgeSqliteVault.set(v, key, value)?
+            SecretRecord.plain(key, value)
+        },
+    }
+}
+
+/// Removes the secret stored under `key`.
+pub fn AgeSqliteVault.delete(v: AgeSqliteVault, key: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { VaultError } {
+    validate_key(key)?
+    let conn = age_sqlite_open(v)?
+    defer neotales.db.sqlite.SqliteConnection.close(move conn)
+    age_sqlite_ensure_schema(mut conn)?
+    let affected = try { conn.execute_params("DELETE FROM \"vault_secrets\" WHERE \"key\" = ?", [neotales.db.Value.text(key)])? } catch { e => fail from_db_error(e) }
+    if affected == 0u64 {
+        fail .NotFound
+    }
+}
+
+/// Lists entries whose key starts with `prefix` (empty lists all),
+/// in key order.
+pub fn AgeSqliteVault.list(v: AgeSqliteVault, prefix: str) -> Vec<ListEntry> needs { std.sys.Fs, std.sys.Clock } fails { VaultError } {
+    let conn = age_sqlite_open(v)?
+    defer neotales.db.sqlite.SqliteConnection.close(move conn)
+    age_sqlite_ensure_schema(mut conn)?
+    let rows = try { conn.query("SELECT \"key\", \"expires_at\", \"enabled\" FROM \"vault_secrets\" ORDER BY \"key\" ASC")? } catch { e => fail from_db_error(e) }
+    let out: Vec<ListEntry> = []
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let row = rows[i].clone()
+        let key = try { row.get_str("key")? } catch { e => fail from_db_error(e) }
+        if key_has_prefix(key, prefix) {
+            let metadata = age_sqlite_metadata(row)?
+            out.push(ListEntry.with_metadata(key, metadata))
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Whether a secret exists under `key`.
+pub fn AgeSqliteVault.exists(v: AgeSqliteVault, key: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { VaultError } {
+    validate_key(key)?
+    let conn = age_sqlite_open(v)?
+    defer neotales.db.sqlite.SqliteConnection.close(move conn)
+    age_sqlite_ensure_schema(mut conn)?
+    let rows = try { conn.query_params("SELECT \"key\", \"enabled\" FROM \"vault_secrets\" WHERE \"key\" = ?", [neotales.db.Value.text(key)])? } catch { e => fail from_db_error(e) }
+    if rows.is_empty() {
+        return false
+    }
+    let enabled_int = try { rows[0].clone().get_i64("enabled")? } catch { e => fail from_db_error(e) }
+    enabled_int == 1i64
+}
+
+/// The capabilities this driver declares (no filesystem access).
+pub fn AgeSqliteVault.capabilities(v: AgeSqliteVault) -> VaultCapabilities {
+    VaultCapabilities.new([
+        .GetSecret, .SetSecret, .EnsureSecret, .ListSecrets, .RemoveSecret,
+    ])
+}
+
+/// The `Vault` service layer over an `AgeSqliteVault` config.
+pub layer AgeSqliteVaultLayer(vault: AgeSqliteVault): Vault needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn get(key: str) -> SecretRecord fails { VaultError } {
+        AgeSqliteVault.get(vault, key)?
+    }
+    fn set(key: str, value: SecretValue) fails { VaultError } {
+        AgeSqliteVault.set(vault, key, value)?
+    }
+    fn ensure(key: str, value: SecretValue) -> SecretRecord fails { VaultError } {
+        AgeSqliteVault.ensure(vault, key, value)?
+    }
+    fn delete(key: str) fails { VaultError } {
+        AgeSqliteVault.delete(vault, key)?
+    }
+    fn list(prefix: str) -> Vec<ListEntry> fails { VaultError } {
+        AgeSqliteVault.list(vault, prefix)?
+    }
+    fn exists(key: str) -> bool fails { VaultError } {
+        AgeSqliteVault.exists(vault, key)?
+    }
+    fn capabilities() -> VaultCapabilities fails { VaultError } {
+        AgeSqliteVault.capabilities(vault)
+    }
+}
