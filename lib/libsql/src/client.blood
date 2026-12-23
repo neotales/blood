@@ -1,0 +1,264 @@
+namespace neotales.libsql
+
+/// A client for a remote libSQL/Turso server over the Hrana HTTP
+/// pipeline.
+///
+/// The client is stateless (it holds only its config): every
+/// operation is one short-lived HTTP/1.1 connection carrying one
+/// pipeline request, matching the `Connection: close` framing.
+/// Create one with `LibsqlClient.new`, which validates the config
+/// and fails closed with `Connection` for TLS endpoints (this
+/// package has no TLS termination yet — `tls.io` is not wired, the
+/// same fail-closed stance as other providers), so a TLS endpoint is
+/// never silently downgraded to plaintext.
+pub struct LibsqlClient {
+    priv config_state: LibsqlConfig,
+}
+
+/// Builds a client for `config`. Fails with `InvalidConfig` when the
+/// config is invalid and with `Connection` when it requires TLS.
+/// Never dials.
+pub fn LibsqlClient.new(config: LibsqlConfig) -> LibsqlClient fails { LibsqlError } {
+    config.validate()?
+    if config.use_tls {
+        fail LibsqlError.Connection { message: "TLS requires tls.io; use a plaintext http endpoint" }
+    }
+    LibsqlClient { config_state: config.clone() }
+}
+
+/// The configuration this client was built with (the auth token is
+/// redacted by `describe`, never shown here).
+pub fn LibsqlClient.config(c: LibsqlClient) -> LibsqlConfig {
+    c.config_state.clone()
+}
+
+/// Runs a statement that does not need its rows back: one Hrana
+/// `execute` request with `want_rows: false`, then `close`.
+pub fn LibsqlClient.execute(c: LibsqlClient, sql: str, params: Vec<HranaValue>) -> HranaResult needs { std.sys.Net } fails { LibsqlError } {
+    let stmt = Stmt.with_args(sql, params, false)
+    let req = PipelineRequest.new([.Execute(stmt), .Close])
+    let resp = run_pipeline(c.config_state, req)?
+    resp.first_execute()?.to_hrana_result()
+}
+
+/// Runs a statement and returns its rows: one Hrana `execute`
+/// request with `want_rows: true`, then `close`. A write with
+/// `RETURNING` returns its rows here.
+pub fn LibsqlClient.query(c: LibsqlClient, sql: str, params: Vec<HranaValue>) -> HranaResult needs { std.sys.Net } fails { LibsqlError } {
+    let stmt = Stmt.with_args(sql, params, true)
+    let req = PipelineRequest.new([.Execute(stmt), .Close])
+    let resp = run_pipeline(c.config_state, req)?
+    resp.first_execute()?.to_hrana_result()
+}
+
+/// Runs `statements` as one atomic server-side Hrana `batch` (each
+/// step conditioned on the previous one succeeding), then `close`.
+/// Returns one `HranaResult` per statement, in order.
+pub fn LibsqlClient.batch(c: LibsqlClient, statements: Vec<HranaStatement>) -> Vec<HranaResult> needs { std.sys.Net } fails { LibsqlError } {
+    let count = statements.len()
+    let stmts: Vec<Stmt> = []
+    for statement in statements {
+        stmts.push(Stmt { sql: statement.sql.clone(), args: statement.args.clone(), want_rows: true })
+    }
+    let batch = Batch.transactional(stmts)
+    // The transactional batch wraps the caller's steps in
+    // BEGIN/COMMIT/ROLLBACK bookkeeping; the caller-visible results
+    // are the inner steps.
+    let req = PipelineRequest.new([.Batch(batch), .Close])
+    let resp = run_pipeline(c.config_state, req)?
+    let inner = resp.first_batch()?
+    batch_results_for(count, inner)
+}
+
+/// Extracts the caller-visible results from a transactional batch
+/// result (dropping the leading `BEGIN` and trailing
+/// `COMMIT`/`ROLLBACK` steps).
+priv fn batch_results_for(count: u64, result: BatchResult) -> Vec<HranaResult> {
+    let all = result.to_hrana_results()
+    let out: Vec<HranaResult> = []
+    let i = 0u64
+    while i < count && i + 1u64 < all.len() {
+        out.push(all[i + 1u64].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+/// Runs a `;`-separated script with no result back: one Hrana
+/// `sequence` request, then `close`.
+pub fn LibsqlClient.sequence(c: LibsqlClient, sql: str) -> () needs { std.sys.Net } fails { LibsqlError } {
+    let req = PipelineRequest.new([.Sequence(sql.clone()), .Close])
+    let resp = run_pipeline(c.config_state, req)?
+    resp.check_ok()?
+}
+
+/// Opens an interactive transaction on a Hrana baton session:
+/// sends `BEGIN` without `close` and keeps the returned baton (and
+/// advertised `base_url`) for the transaction's later requests.
+pub fn LibsqlClient.begin(c: LibsqlClient) -> LibsqlTransaction needs { std.sys.Net } fails { LibsqlError } {
+    let req = PipelineRequest.new([.Execute(Stmt.new("BEGIN"))])
+    let resp = run_pipeline(c.config_state, req)?
+    let _ = resp.first_execute()?
+    LibsqlTransaction {
+        config_state: config_for_baton(c.config_state, resp.base_url)?,
+        baton: resp.baton.clone(),
+        base_url: resp.base_url.clone(),
+        closed_flag: false,
+    }
+}
+
+/// The config to continue a baton session with: when the server
+/// advertises a plaintext `base_url`, its host/port/base path are
+/// adopted (auth token, timeout, and Hrana version carry over);
+/// otherwise the client's config is kept.
+priv fn config_for_baton(config: LibsqlConfig, base_url: Option<str>) -> LibsqlConfig fails { LibsqlError } {
+    match base_url {
+        .Some(url) => {
+            let parsed: Option<LibsqlUrl> = try { .Some(LibsqlUrl.parse(url)?) } catch {
+                LibsqlError.InvalidConfig { .. } => .None,
+                _ => ?,
+            }
+            match parsed {
+                .Some(u) => {
+                    if u.use_tls {
+                        config
+                    } else {
+                        LibsqlConfig { host: u.host.clone(), port: u.port, use_tls: false, base_path: u.base_path.clone(), auth_token: config.auth_token.clone(), timeout_ms: config.timeout_ms, hrana_version: config.hrana_version }
+                    }
+                }
+                .None => config,
+            }
+        }
+        .None => config,
+    }
+}
+
+/// An interactive transaction on a Hrana baton session, created by
+/// `LibsqlClient.begin`.
+///
+/// Every statement continues the session with the stored baton and
+/// refreshes it from the response. `commit`/`rollback` send the
+/// closing statement plus `close` and mark the transaction closed;
+/// any later use fails cleanly with `Connection`.
+pub struct LibsqlTransaction {
+    priv config_state: LibsqlConfig,
+    priv baton: Option<str>,
+    priv base_url: Option<str>,
+    priv closed_flag: bool,
+}
+
+/// The server-advertised base URL this session was redirected to,
+/// if any.
+pub fn LibsqlTransaction.base_url(tx: LibsqlTransaction) -> Option<str> {
+    tx.base_url.clone()
+}
+
+/// The current session baton, if the server issued one.
+pub fn LibsqlTransaction.baton(tx: LibsqlTransaction) -> Option<str> {
+    tx.baton.clone()
+}
+
+/// Whether `commit`/`rollback` has closed this transaction.
+pub fn LibsqlTransaction.is_closed(tx: LibsqlTransaction) -> bool {
+    tx.closed_flag
+}
+
+/// Runs a statement inside the transaction without returning its
+/// rows (`want_rows: false`), continuing the baton session.
+pub fn LibsqlTransaction.execute(mut tx: LibsqlTransaction, sql: str, params: Vec<HranaValue>) -> HranaResult needs { std.sys.Net } fails { LibsqlError } {
+    let stmt = Stmt.with_args(sql, params, false)
+    tx_run_single(mut tx, stmt)?.to_hrana_result()
+}
+
+/// Runs a statement inside the transaction and returns its rows
+/// (`want_rows: true`), continuing the baton session.
+pub fn LibsqlTransaction.query(mut tx: LibsqlTransaction, sql: str, params: Vec<HranaValue>) -> HranaResult needs { std.sys.Net } fails { LibsqlError } {
+    let stmt = Stmt.with_args(sql, params, true)
+    tx_run_single(mut tx, stmt)?.to_hrana_result()
+}
+
+/// Runs one statement on the transaction's baton (no `close`),
+/// refreshes the stored baton from the response, and returns the
+/// statement result.
+priv fn tx_run_single(mut tx: LibsqlTransaction, move stmt: Stmt) -> StmtResult needs { std.sys.Net } fails { LibsqlError } {
+    if tx.closed_flag {
+        fail LibsqlError.Connection { message: "libsql transaction is closed" }
+    }
+    let req = tx_request(tx.baton, [.Execute(stmt)])
+    let resp = run_pipeline(tx.config_state, req)?
+    tx.baton = resp.baton.clone()
+    resp.first_execute()?
+}
+
+/// Commits the transaction (`COMMIT` + `close` on the baton) and
+/// marks it closed.
+pub fn LibsqlTransaction.commit(mut tx: LibsqlTransaction) -> () needs { std.sys.Net } fails { LibsqlError } {
+    tx_finish(mut tx, "COMMIT")?
+}
+
+/// Rolls back the transaction (`ROLLBACK` + `close` on the baton)
+/// and marks it closed.
+pub fn LibsqlTransaction.rollback(mut tx: LibsqlTransaction) -> () needs { std.sys.Net } fails { LibsqlError } {
+    tx_finish(mut tx, "ROLLBACK")?
+}
+
+/// Sends the finishing statement plus `close`, marking the
+/// transaction closed first so a failed finish still closes it.
+priv fn tx_finish(mut tx: LibsqlTransaction, sql: str) -> () needs { std.sys.Net } fails { LibsqlError } {
+    if tx.closed_flag {
+        fail LibsqlError.Connection { message: "libsql transaction is closed" }
+    }
+    tx.closed_flag = true
+    let req = tx_request(tx.baton, [.Execute(Stmt.new(sql)), .Close])
+    let resp = run_pipeline(tx.config_state, req)?
+    let _ = resp.first_execute()?
+}
+
+/// A pipeline request continuing session `baton`.
+priv fn tx_request(baton: Option<str>, requests: Vec<StreamRequest>) -> PipelineRequest {
+    match baton {
+        .Some(b) => PipelineRequest.with_baton(b, requests),
+        .None => PipelineRequest.new(requests),
+    }
+}
+
+/// Sends one pipeline request over a fresh HTTP/1.1 connection and
+/// decodes the pipeline response. Non-2xx statuses map through
+/// `http_status_error` without echoing the body or the token.
+priv fn run_pipeline(config: LibsqlConfig, req: PipelineRequest) -> PipelineResponse needs { std.sys.Net } fails { LibsqlError } {
+    let body = req.to_json()
+    let wire = build_http_request(config.pipeline_path(), config.host_header(), body, config.auth_token)
+    let resp = http_round_trip(config, wire)?
+    if !resp.is_success() {
+        fail http_status_error(resp.status)
+    }
+    parse_pipeline_response(std.text.from_utf8_lossy(resp.body.clone()))?
+}
+
+/// Dials `config`'s endpoint, sends `wire`, reads until the peer
+/// closes (the request asks for `Connection: close`), and parses
+/// one HTTP/1.1 response.
+priv fn http_round_trip(config: LibsqlConfig, wire: Vec<u8>) -> HttpResponse needs { std.sys.Net } fails { LibsqlError } {
+    let address = config.host_header()
+    let addr = try { std.sys.SocketAddr.parse(address)? } catch {
+        std.Malformed { .. } => fail LibsqlError.Connection { message: "invalid libsql address" },
+    }
+    let fd = try { std.sys.Net.connect(addr, .None)? } catch {
+        std.sys.IoError { .. } => fail LibsqlError.Connection { message: "could not connect to libsql server" },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    try { std.sys.Net.send(fd, wire)? } catch {
+        std.sys.IoError { .. } => fail LibsqlError.Connection { message: "could not send libsql request" },
+    }
+    let buf = std.bytes.Bytes.new()
+    loop (total: u64 = 0u64) {
+        let got = try { std.sys.Net.recv_upto(fd, mut buf, 65536u64)? } catch {
+            std.sys.IoError { .. } => fail LibsqlError.Connection { message: "could not read libsql response" },
+        }
+        if got == 0u64 {
+            break total
+        }
+        continue(total + got)
+    }
+    parse_http_response(buf.view_of())?
+}
