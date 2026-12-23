@@ -41,6 +41,10 @@ packages nested under their platform group:
 | `lib/args/` | `neotales.args` |
 | `lib/asn1/` | `neotales.asn1` |
 | `lib/age/` | `neotales.age` |
+| `lib/audit/` | `neotales.audit` |
+| `lib/auth/` | `neotales.auth` |
+| `lib/auth/oidc/` | `neotales.auth.oidc` |
+| `lib/auth/web/` | `neotales.auth.web` |
 | `lib/aws/auth/` | `neotales.aws.auth` |
 | `lib/aws/s3/` | `neotales.aws.s3` |
 | `lib/azure/auth/` | `neotales.azure.auth` |
@@ -69,11 +73,13 @@ packages nested under their platform group:
 | `lib/libsql/` | `neotales.libsql` |
 | `lib/mssql/` | `neotales.mssql` |
 | `lib/mysql/` | `neotales.mysql` |
+| `lib/notifications/` | `neotales.notifications` |
 | `lib/run_script/` | `neotales.run_script` |
 | `lib/sprig/` | `neotales.sprig` |
 | `lib/ssh/` | `neotales.ssh` |
 | `lib/test_containers_lite/` | `neotales.test_containers_lite` |
 | `lib/vaults/` | `neotales.vaults` |
+| `lib/web/` | `neotales.web` |
 | `lib/x509/` | `neotales.x509` |
 | `lib/os/elevated/` | `neotales.os` |
 | `lib/os/env/` | `neotales.os.env` |

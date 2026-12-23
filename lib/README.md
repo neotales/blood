@@ -12,6 +12,10 @@ declares a `neotales.*` name in `package.blood` and the matching dotted
 | `neotales.args` | [`lib/args`](args/README.md) | none | CLI argument parsing and editing |
 | `neotales.asn1` | [`lib/asn1`](asn1/README.md) | none | Strict DER and PEM |
 | `neotales.age` | [`lib/age`](age/README.md) | neotales.crypto | age-encryption v1 file format with X25519, scrypt, and SSH recipients |
+| `neotales.audit` | [`lib/audit`](audit/README.md) | neotales.db, neotales.uuid, neotales.retry | Tamper-evident SHA-256 hash-chained audit pipeline, privacy redaction, and multi-dialect DB sink |
+| `neotales.auth` | [`lib/auth`](auth/README.md) | neotales.db, neotales.crypto, neotales.uuid, jwt | Tenant-scoped auth (Argon2id/PBKDF2, BLAKE3 tokens/API keys, TOTP/HOTP MFA, RBAC, offline JWT/JWKS, multi-dialect DB store) |
+| `neotales.auth.oidc` | [`lib/auth/oidc`](auth/oidc/README.md) | neotales.auth, neotales.crypto, neotales.uuid, jwt, http, cache | OIDC/OAuth2 IdP (PKCE S256, PAR, refresh rotation, device grant, DCR) and RP/social client with JWK/JWKS rotation |
+| `neotales.auth.web` | [`lib/auth/web`](auth/web/README.md) | neotales.auth, neotales.web, neotales.audit, neotales.uuid, http | HTTP auth guards, cookie CSRF, RBAC middleware, `VaelxAuditHook` bridge, and relocatable auth/admin routes |
 | `neotales.aws.auth` | [`lib/aws/auth`](aws/auth/README.md) | neotales.crypto, neotales.os.env | AWS SigV4 signing, HTTP client, and credential providers and chain |
 | `neotales.aws.s3` | [`lib/aws/s3`](aws/s3/README.md) | neotales.aws.auth, neotales.crypto | S3 buckets and objects, multipart upload, copy, batch delete, and presigned URLs |
 | `neotales.azure.auth` | [`lib/azure/auth`](azure/auth/README.md) | neotales.crypto, neotales.os.env, neotales.exec | Azure Entra ID token acquisition (client secret/certificate, workload and managed identity, Azure CLI) with caching |
@@ -29,6 +33,7 @@ declares a `neotales.*` name in `package.blood` and the matching dotted
 | `neotales.libsql` | [`lib/libsql`](libsql/README.md) | none | Standalone libSQL/Turso Hrana v2/v3 HTTP client and codec |
 | `neotales.mssql` | [`lib/mssql`](mssql/README.md) | neotales.crypto | Standalone SQL Server TDS 7.4 client, codec, and connection pool |
 | `neotales.mysql` | [`lib/mysql`](mysql/README.md) | neotales.crypto | Standalone MySQL 8+ wire-protocol client and connection pool |
+| `neotales.notifications` | [`lib/notifications`](notifications/README.md) | http, log, neotales.retry, neotales.resilience, neotales.uuid | Multi-sink alerting router (Webhook/HMAC, Slack, Discord, Teams, Gotify, ntfy, SMS, Email seam) with SSRF policy and dedupe |
 | `neotales.docker` | [`lib/docker/engine`](docker/engine/README.md) | none (FFI) | Docker Engine API models and mockable service |
 | `neotales.docker.bake` | [`lib/docker/bake`](docker/bake/README.md) | none | Docker Bake parsing and build plans |
 | `neotales.docker.buildkit` | [`lib/docker/buildkit`](docker/buildkit/README.md) | none | BuildKit solve contract and fixture |
@@ -56,6 +61,7 @@ declares a `neotales.*` name in `package.blood` and the matching dotted
 | `neotales.ssh` | [`lib/ssh`](ssh/README.md) | neotales.crypto, neotales.asn1 | SSH-2, channels, SFTP, and SCP |
 | `neotales.test_containers_lite` | [`lib/test_containers_lite`](test_containers_lite/README.md) | neotales.exec | Lightweight Docker CLI integration-test containers |
 | `neotales.vaults` | [`lib/vaults`](vaults/README.md) | neotales.crypto, neotales.age, neotales.keepass, neotales.os.keyring, neotales.db, neotales.db.sqlite, neotales.aws.auth, neotales.azure.auth, neotales.gcp.auth, neotales.os.env | Unified secrets API over twelve backends (age/KeePass/local files, OS keyring, and AWS/Azure/GCP/Vault managers) |
+| `neotales.web` | [`lib/web`](web/README.md) | http, ratelimit, cache, log, otel, metrics, schedule, neotales.retry, neotales.resilience, neotales.uuid | Blood-idiomatic web framework over `http.Exchange` with middleware, sessions/CSRF, static/SPA, health/metrics, and Inertia.js v1/v2 |
 | `neotales.x509` | [`lib/x509`](x509/README.md) | neotales.asn1, neotales.crypto | Certificates, CSRs, CRLs, and key containers |
 | `neotales.darwin.keychain` | [`lib/darwin/keychain`](darwin/keychain/README.md) | none (FFI) | macOS Keychain access |
 | `neotales.linux.libsecret` | [`lib/linux/libsecret`](linux/libsecret/README.md) | none (FFI) | Linux Secret Service access |
