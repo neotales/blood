@@ -1,0 +1,894 @@
+namespace neotales.docker.oci
+
+/// The registry used when an image reference does not name one explicitly.
+///
+/// This is Docker Hub's registry-facing hostname, so a bare `alpine`
+/// reference normalizes to `registry-1.docker.io/library/alpine:latest`.
+pub const DEFAULT_REGISTRY: str = "registry-1.docker.io"
+
+/// Docker Hub's registry-facing hostname. Alias of `DEFAULT_REGISTRY`.
+pub const DOCKER_HUB_REGISTRY: str = "registry-1.docker.io"
+
+/// Maximum accepted length of a raw endpoint or reference.
+pub const MAX_ENDPOINT_TEXT_LEN: u64 = 2048
+
+/// Maximum accepted length of a normalized repository path.
+pub const MAX_REPOSITORY_LEN: u64 = 255
+
+/// Maximum accepted length of a tag.
+pub const MAX_TAG_LEN: u64 = 128
+
+/// The transport scheme used to contact a registry.
+@derive(Copy, Eq)
+pub enum RegistryScheme {
+    /// Plain HTTP, intended for local disposable registries.
+    Http,
+    /// HTTPS, the default for remote registries.
+    Https,
+}
+
+/// Returns the URL scheme name (`http` or `https`).
+pub fn RegistryScheme.as_str(scheme: RegistryScheme) -> str {
+    match scheme {
+        .Http => "http",
+        .Https => "https",
+    }
+}
+
+/// Returns the scheme's default port.
+priv fn scheme_default_port(scheme: RegistryScheme) -> u64 {
+    match scheme {
+        .Http => 80,
+        .Https => 443,
+    }
+}
+
+/// Errors returned while normalizing registry references and endpoints.
+@derive(Eq)
+pub enum ReferenceError {
+    /// An endpoint was empty.
+    EmptyEndpoint,
+    /// An image reference was empty.
+    EmptyReference,
+    /// An endpoint could not be parsed or contained an invalid host.
+    InvalidEndpoint,
+    /// Only HTTP and HTTPS registry endpoints are supported.
+    UnsupportedScheme(str),
+    /// URLs containing user information are forbidden.
+    CredentialsInUrl,
+    /// Registry endpoint query strings and fragments are forbidden.
+    EndpointHasQueryOrFragment,
+    /// A repository path is not a canonical OCI repository name.
+    InvalidRepository,
+    /// A tag is not a valid OCI tag.
+    InvalidTag,
+    /// A reference must explicitly include a tag or digest.
+    MissingReference,
+    /// A digest was malformed.
+    InvalidDigest(DigestError),
+    /// An upload location was empty, malformed, or contained a fragment.
+    InvalidLocation,
+    /// An upload location pointed at a different origin.
+    ForeignOrigin,
+}
+
+/// Returns a diagnostic message for this reference error.
+pub fn ReferenceError.message(error: ReferenceError) -> str {
+    match error {
+        .EmptyEndpoint => "registry endpoint is empty",
+        .EmptyReference => "registry reference is empty",
+        .InvalidEndpoint => "registry endpoint is invalid",
+        .UnsupportedScheme(scheme) => "unsupported registry scheme: ${scheme}",
+        .CredentialsInUrl => "registry URL user information is forbidden",
+        .EndpointHasQueryOrFragment => "registry URL query and fragment are forbidden",
+        .InvalidRepository => "registry repository name is invalid",
+        .InvalidTag => "registry tag is invalid",
+        .MissingReference => "registry reference must include a tag or digest",
+        .InvalidDigest(inner) => "registry reference digest is invalid: ${inner.message()}",
+        .InvalidLocation => "registry upload location is invalid",
+        .ForeignOrigin => "registry upload location is outside the configured origin",
+    }
+}
+
+/// Whether `host` (already lowercased, brackets kept for IPv6) is a plausible
+/// registry host: dotted labels of letters, digits, `-` and `_`, or a
+/// bracketed literal without controls or brackets inside.
+priv fn is_valid_host(host: str) -> bool {
+    if host.is_empty() {
+        return false
+    }
+    if host.starts_with("[") {
+        if !host.ends_with("]") || host.len() < 3u64 {
+            return false
+        }
+        let inner: view str = host[1u64..host.len() - 1u64]
+        let i = 0u64
+        while i < inner.len() {
+            let byte = inner.byte(i)
+            let ok = is_alphanumeric_byte(byte) || byte == 0x3au8 || byte == 0x2eu8 || byte == 0x25u8
+            if !ok {
+                return false
+            }
+            i = i + 1u64
+        }
+        return true
+    }
+    let labels = host.split(".")
+    let li = 0u64
+    while li < labels.len() {
+        let label = labels[li].clone()
+        if label.is_empty() {
+            return false
+        }
+        let i = 0u64
+        while i < label.len() {
+            let byte = label.byte(i)
+            if !(is_alphanumeric_byte(byte) || byte == 0x2du8 || byte == 0x5fu8) {
+                return false
+            }
+            i = i + 1u64
+        }
+        li = li + 1u64
+    }
+    true
+}
+
+/// Normalizes a parsed host: lowercase, trailing dots stripped, Docker Hub
+/// aliases folded onto `registry-1.docker.io`.
+priv fn normalize_host_value(host: str) -> str {
+    let value = lower_ascii(host)
+    while value.ends_with(".") && value.len() > 1u64 {
+        let cut: view str = value[0u64..value.len() - 1u64]
+        value = cut.to_owned()
+    }
+    match value {
+        "docker.io" => DEFAULT_REGISTRY.clone(),
+        "index.docker.io" => DEFAULT_REGISTRY.clone(),
+        _ => value,
+    }
+}
+
+/// Splits a registry authority into a normalized host and an optional port.
+///
+/// Fails with `InvalidEndpoint` for a malformed authority or port.
+priv fn parse_authority(authority: str) -> (str, Option<u64>) fails { ReferenceError } {
+    if authority.is_empty() || authority.contains("@") {
+        fail ReferenceError.InvalidEndpoint
+    }
+    let host_text = ""
+    let port_text: Option<str> = .None
+    if authority.starts_with("[") {
+        let close = match find_from(authority, "]", 0u64) {
+            .Some(index) => index,
+            .None => fail ReferenceError.InvalidEndpoint,
+        }
+        host_text = authority[0u64..close + 1u64].clone()
+        let rest: view str = authority[close + 1u64..authority.len()]
+        if rest.is_empty() {
+            port_text = .None
+        } else if rest.starts_with(":") {
+            port_text = .Some(rest[1u64..rest.len()].clone())
+        } else {
+            fail ReferenceError.InvalidEndpoint
+        }
+    } else {
+        match split_once_byte(authority, 0x3au8) {
+            .Some(pair) => {
+                host_text = pair.0
+                port_text = .Some(pair.1)
+            }
+            .None => {
+                host_text = authority.clone()
+                port_text = .None
+            }
+        }
+    }
+    if host_text.is_empty() || !is_valid_host(host_text) {
+        fail ReferenceError.InvalidEndpoint
+    }
+    let host = normalize_host_value(host_text)
+    let port: Option<u64> = match port_text {
+        .Some(text) => {
+            if text.is_empty() {
+                fail ReferenceError.InvalidEndpoint
+            }
+            let i = 0u64
+            while i < text.len() {
+                let byte = text.byte(i)
+                if byte < 0x30u8 || byte > 0x39u8 {
+                    fail ReferenceError.InvalidEndpoint
+                }
+                i = i + 1u64
+            }
+            let parsed: Option<u64> = try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { ..  } => .None, std.Overflow { .. } => .None }
+            match parsed {
+                .Some(number) => {
+                    if number > 65535u64 {
+                        fail ReferenceError.InvalidEndpoint
+                    }
+                    .Some(number)
+                }
+                .None => fail ReferenceError.InvalidEndpoint,
+            }
+        }
+        .None => .None,
+    }
+    (host, port)
+}
+
+/// Drops a scheme's default port.
+priv fn drop_default_port(scheme: RegistryScheme, port: Option<u64>) -> Option<u64> {
+    match port {
+        .Some(value) => {
+            if value == scheme_default_port(scheme) {
+                .None
+            } else {
+                .Some(value)
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Normalizes an endpoint path prefix: no leading or trailing slashes, no
+/// empty, `.` or `..` segments, URL-safe segment alphabet only.
+priv fn normalize_path_prefix(path: str) -> str fails { ReferenceError } {
+    if path.contains("\\") || path.contains("%") || path.contains("?") || path.contains("#") || contains_control(path) || contains_whitespace(path) {
+        fail ReferenceError.InvalidEndpoint
+    }
+    let trimmed = path.trim_matches("/")
+    if trimmed.is_empty() {
+        return ""
+    }
+    if trimmed.len() > MAX_ENDPOINT_TEXT_LEN {
+        fail ReferenceError.InvalidEndpoint
+    }
+    let segments = trimmed.split("/")
+    let i = 0u64
+    while i < segments.len() {
+        let segment = segments[i].clone()
+        if segment.is_empty() || segment == "." || segment == ".." {
+            fail ReferenceError.InvalidEndpoint
+        }
+        let j = 0u64
+        while j < segment.len() {
+            let byte = segment.byte(j)
+            if !(is_alphanumeric_byte(byte) || byte == 0x2eu8 || byte == 0x2du8 || byte == 0x5fu8 || byte == 0x7eu8) {
+                fail ReferenceError.InvalidEndpoint
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    trimmed.clone()
+}
+
+/// Splits raw endpoint text (after any scheme) into authority and path,
+/// rejecting user information, queries, fragments, and escapes up front.
+priv fn split_raw_authority_and_path(rest: str) -> (str, str) fails { ReferenceError } {
+    if rest.is_empty() || contains_control(rest) || contains_whitespace(rest) || rest.contains("\\") || rest.contains("%") {
+        fail ReferenceError.InvalidEndpoint
+    }
+    if rest.contains("?") || rest.contains("#") {
+        fail ReferenceError.EndpointHasQueryOrFragment
+    }
+    let pair = match find_from(rest, "/", 0u64) {
+        .Some(index) => (rest[0u64..index].clone(), rest[index..rest.len()].clone()),
+        .None => (rest.clone(), ""),
+    }
+    if pair.0.contains("@") {
+        fail ReferenceError.CredentialsInUrl
+    }
+    pair
+}
+
+/// A validated, credential-free registry endpoint.
+@derive(Eq)
+pub struct RegistryEndpoint {
+    priv scheme_value: RegistryScheme,
+    priv host_value: str,
+    priv port_value: Option<u64>,
+    priv base_path_value: str,
+}
+
+/// Parses and normalizes an HTTP(S) registry URL.
+///
+/// A missing scheme defaults to HTTPS. User information, query strings,
+/// fragments, percent escapes, backslashes, and path traversal are rejected
+/// instead of being normalized away.
+pub fn RegistryEndpoint.parse(value: str) -> RegistryEndpoint fails { ReferenceError } {
+    let text = trim_ascii(value)
+    if text.is_empty() {
+        fail ReferenceError.EmptyEndpoint
+    }
+    if text.len() > MAX_ENDPOINT_TEXT_LEN {
+        fail ReferenceError.InvalidEndpoint
+    }
+    if contains_control(text) || contains_whitespace(text) || text.contains("\\") {
+        fail ReferenceError.InvalidEndpoint
+    }
+    let scheme: RegistryScheme = .Https
+    let rest = ""
+    match split_once_byte(text, 0x3au8) {
+        .Some(pair) if pair.1.starts_with("//") => {
+            let lowered = lower_ascii(pair.0)
+            let after: view str = pair.1[2u64..pair.1.len()]
+            if lowered == "http" {
+                scheme = .Http
+            } else if lowered == "https" {
+                scheme = .Https
+            } else {
+                fail ReferenceError.UnsupportedScheme(pair.0.clone())
+            }
+            rest = after.to_owned()
+        }
+        _ => {
+            scheme = .Https
+            rest = text.clone()
+        }
+    }
+    let parts = split_raw_authority_and_path(rest)?
+    let parsed = parse_authority(parts.0)?
+    let base_path = normalize_path_prefix(parts.1)?
+    RegistryEndpoint {
+        scheme_value: scheme,
+        host_value: parsed.0,
+        port_value: drop_default_port(scheme, parsed.1),
+        base_path_value: base_path,
+    }
+}
+
+/// Constructs an endpoint from already separated URL components.
+///
+/// The host is validated as a bare host, so authority confusion such as an
+/// embedded `/`, `?`, `#`, or `:port` is rejected.
+pub fn RegistryEndpoint.from_parts(scheme: RegistryScheme, host: str, port: Option<u64>, base_path: str) -> RegistryEndpoint fails { ReferenceError } {
+    if host.is_empty() || host.len() > MAX_ENDPOINT_TEXT_LEN || contains_control(host) || contains_whitespace(host) || host.contains("@") || host.contains("/") || host.contains("?") || host.contains("#") || host.contains(":") && !host.starts_with("[") {
+        fail ReferenceError.InvalidEndpoint
+    }
+    if port is .Some(value) {
+        let .Some(value) = port else { fail ReferenceError.InvalidEndpoint }
+        if value > 65535u64 {
+            fail ReferenceError.InvalidEndpoint
+        }
+    }
+    if !is_valid_host(host) {
+        fail ReferenceError.InvalidEndpoint
+    }
+    RegistryEndpoint {
+        scheme_value: scheme,
+        host_value: normalize_host_value(host),
+        port_value: drop_default_port(scheme, port),
+        base_path_value: normalize_path_prefix(base_path)?,
+    }
+}
+
+/// Returns the endpoint scheme.
+pub fn RegistryEndpoint.scheme(endpoint: RegistryEndpoint) -> RegistryScheme {
+    endpoint.scheme_value
+}
+
+/// Returns the normalized host, including brackets for IPv6 literals.
+pub fn RegistryEndpoint.host(endpoint: RegistryEndpoint) -> str {
+    endpoint.host_value.clone()
+}
+
+/// Returns the explicitly configured non-default port, when present.
+pub fn RegistryEndpoint.port(endpoint: RegistryEndpoint) -> Option<u64> {
+    endpoint.port_value
+}
+
+/// Returns the normalized path prefix without leading or trailing slashes.
+pub fn RegistryEndpoint.base_path(endpoint: RegistryEndpoint) -> str {
+    endpoint.base_path_value.clone()
+}
+
+/// Returns the host and optional port used as a registry key.
+pub fn RegistryEndpoint.authority(endpoint: RegistryEndpoint) -> str {
+    match endpoint.port_value {
+        .Some(port) => "${endpoint.host_value}:${port}",
+        .None => endpoint.host_value.clone(),
+    }
+}
+
+/// Returns a canonical absolute URL with one trailing slash.
+pub fn RegistryEndpoint.url(endpoint: RegistryEndpoint) -> str {
+    if endpoint.base_path_value.is_empty() {
+        "${endpoint.scheme_value.as_str()}://${endpoint.authority()}/"
+    } else {
+        "${endpoint.scheme_value.as_str()}://${endpoint.authority()}/${endpoint.base_path_value}/"
+    }
+}
+
+/// Returns a canonical absolute URL. Alias for `url`.
+pub fn RegistryEndpoint.as_url(endpoint: RegistryEndpoint) -> str {
+    endpoint.url()
+}
+
+/// Builds a request path below the endpoint's normalized base path.
+pub fn RegistryEndpoint.request_path(endpoint: RegistryEndpoint, suffix: str) -> str {
+    let clean = suffix.trim_matches("/")
+    if endpoint.base_path_value.is_empty() {
+        "/${clean}"
+    } else {
+        "/${endpoint.base_path_value}/${clean}"
+    }
+}
+
+/// Returns the effective port (the explicit port or the scheme default).
+priv fn effective_port(scheme: RegistryScheme, port: Option<u64>) -> u64 {
+    match port {
+        .Some(value) => value,
+        .None => scheme_default_port(scheme),
+    }
+}
+
+/// Returns whether two endpoints have the same effective origin.
+pub fn RegistryEndpoint.same_origin(endpoint: RegistryEndpoint, other: RegistryEndpoint) -> bool {
+    endpoint.scheme_value == other.scheme_value && lower_ascii(endpoint.host_value) == lower_ascii(other.host_value) && effective_port(endpoint.scheme_value, endpoint.port_value) == effective_port(other.scheme_value, other.port_value)
+}
+
+/// Resolves a registry upload location and rejects cross-origin results.
+///
+/// Relative locations resolve against this endpoint's origin. Absolute
+/// locations must share scheme, host, and effective port. Query parameters
+/// are retained (the Distribution upload protocol uses them for the final
+/// digest); fragments and user information are rejected.
+pub fn RegistryEndpoint.resolve_location(endpoint: RegistryEndpoint, location: str) -> str fails { ReferenceError } {
+    let text = trim_ascii(location)
+    if text.is_empty() || contains_control(text) || contains_whitespace(text) || text.contains("\\") || text.contains("#") {
+        fail ReferenceError.InvalidLocation
+    }
+    if text.contains("@") {
+        // User information anywhere before the path is a foreign origin; an
+        // `@` inside a query value is left alone by only rejecting the
+        // authority position below, so this guard applies only when the
+        // authority position carries it.
+        let authority_end = match find_from(text, "/", 0u64) {
+            .Some(index) => index,
+            .None => text.len(),
+        }
+        if text[0u64..authority_end].contains("@") {
+            fail ReferenceError.ForeignOrigin
+        }
+    }
+    match split_once_byte(text, 0x3au8) {
+        .Some(pair) if pair.1.starts_with("//") => {
+            let lowered = lower_ascii(pair.0)
+            let scheme: RegistryScheme = match lowered {
+                "http" => .Http,
+                "https" => .Https,
+                _ => fail ReferenceError.ForeignOrigin,
+            }
+            let after: view str = pair.1[2u64..pair.1.len()]
+            let slash = match find_from(after.clone(), "/", 0u64) {
+                .Some(index) => index,
+                .None => after.len(),
+            }
+            let authority_text: view str = after[0u64..slash]
+            let parsed = try { parse_authority(authority_text.to_owned())? } catch { _ => fail ReferenceError.ForeignOrigin  }
+            let path: view str = after[slash..after.len()]
+            if scheme != endpoint.scheme_value || parsed.0 != endpoint.host_value || effective_port(scheme, drop_default_port(scheme, parsed.1)) != effective_port(endpoint.scheme_value, endpoint.port_value) {
+                fail ReferenceError.ForeignOrigin
+            }
+            "${scheme.as_str()}://${authority_text}${path}"
+        }
+        _ => {
+            if text.starts_with("/") {
+                "${endpoint.scheme_value.as_str()}://${endpoint.authority()}${text}"
+            } else {
+                "${endpoint.scheme_value.as_str()}://${endpoint.authority()}/${text}"
+            }
+        }
+    }
+}
+
+/// Validates one repository path segment (already lowercased).
+priv fn valid_repository_segment(segment: str) -> bool {
+    if segment.is_empty() || segment == "." || segment == ".." {
+        return false
+    }
+    let i = 0u64
+    while i < segment.len() {
+        let byte = segment.byte(i)
+        if !(is_lower_alphanumeric_byte(byte) || byte == 0x2eu8 || byte == 0x5fu8 || byte == 0x2du8) {
+            return false
+        }
+        i = i + 1u64
+    }
+    if !is_lower_alphanumeric_byte(segment.byte(0u64)) {
+        return false
+    }
+    // Separator runs: `-` may repeat, `_` at most twice, `.` once, and every
+    // run must be followed by an alphanumeric.
+    let index = 0u64
+    while index < segment.len() {
+        let run_start = index
+        while index < segment.len() && is_lower_alphanumeric_byte(segment.byte(index)) {
+            index = index + 1u64
+        }
+        if run_start == index {
+            return false
+        }
+        if index == segment.len() {
+            return true
+        }
+        let byte = segment.byte(index)
+        if byte == 0x2du8 {
+            while index < segment.len() && segment.byte(index) == 0x2du8 {
+                index = index + 1u64
+            }
+        } else if byte == 0x5fu8 {
+            index = index + 1u64
+            if index < segment.len() && segment.byte(index) == 0x5fu8 {
+                index = index + 1u64
+                if index < segment.len() && segment.byte(index) == 0x5fu8 {
+                    return false
+                }
+            }
+        } else if byte == 0x2eu8 {
+            index = index + 1u64
+        } else {
+            return false
+        }
+        if index >= segment.len() || !is_lower_alphanumeric_byte(segment.byte(index)) {
+            return false
+        }
+    }
+    false
+}
+
+/// Validates a tag: 1 to 128 characters of `[A-Za-z0-9._-]`, starting with an
+/// alphanumeric or `_`.
+priv fn validate_tag(tag: str) -> () fails { ReferenceError } {
+    if tag.is_empty() || tag.len() > MAX_TAG_LEN {
+        fail ReferenceError.InvalidTag
+    }
+    let i = 0u64
+    while i < tag.len() {
+        let byte = tag.byte(i)
+        if !(is_alphanumeric_byte(byte) || byte == 0x2eu8 || byte == 0x5fu8 || byte == 0x2du8) {
+            fail ReferenceError.InvalidTag
+        }
+        i = i + 1u64
+    }
+    let first = tag.byte(0u64)
+    if !(is_alphanumeric_byte(first) || first == 0x5fu8) {
+        fail ReferenceError.InvalidTag
+    }
+    ()
+}
+
+/// Whether a normalized registry authority is Docker Hub.
+priv fn is_docker_hub_authority(authority: str) -> bool {
+    authority == DEFAULT_REGISTRY || authority == "docker.io" || authority == "index.docker.io"
+}
+
+/// Normalizes a repository for an endpoint: lowercase, strict segment
+/// validation, and the `library/` prefix for single-component Docker Hub
+/// repositories.
+priv fn normalize_repository_for(authority: str, value: str) -> str fails { ReferenceError } {
+    let lowered = lower_ascii(value)
+    if lowered.is_empty() || lowered.len() > MAX_REPOSITORY_LEN || lowered.starts_with("/") || lowered.ends_with("/") || lowered.contains("//") {
+        fail ReferenceError.InvalidRepository
+    }
+    let segments = lowered.split("/")
+    let i = 0u64
+    while i < segments.len() {
+        if !valid_repository_segment(segments[i]) {
+            fail ReferenceError.InvalidRepository
+        }
+        i = i + 1u64
+    }
+    if is_docker_hub_authority(authority) && !lowered.contains("/") {
+        return "library/${lowered}"
+    }
+    lowered
+}
+
+/// Parses and normalizes a registry endpoint, returning its authority.
+pub fn normalize_registry(value: str) -> str fails { ReferenceError } {
+    RegistryEndpoint.parse(value)?.authority()
+}
+
+/// Parses and normalizes a repository name against the default registry.
+pub fn normalize_repository(value: str) -> str fails { ReferenceError } {
+    normalize_repository_for(DEFAULT_REGISTRY, value)?
+}
+
+/// The immutable or mutable part of a registry reference.
+@derive(Eq)
+pub enum ReferenceKind {
+    /// A mutable tag.
+    Tag(str),
+    /// An immutable content digest.
+    DigestKind(Digest),
+}
+
+/// Returns the tag, when this kind is a tag.
+pub fn ReferenceKind.tag(kind: ReferenceKind) -> Option<str> {
+    match kind {
+        .Tag(tag) => .Some(tag.clone()),
+        .DigestKind(_) => .None,
+    }
+}
+
+/// Returns the digest, when this kind is a digest.
+pub fn ReferenceKind.digest(kind: ReferenceKind) -> Option<Digest> {
+    match kind {
+        .Tag(_) => .None,
+        .DigestKind(digest) => .Some(digest.clone()),
+    }
+}
+
+/// Returns whether this kind is digest-addressed.
+pub fn ReferenceKind.is_digest(kind: ReferenceKind) -> bool {
+    match kind {
+        .DigestKind(_) => true,
+        .Tag(_) => false,
+    }
+}
+
+/// Returns the reference spelling without a repository or registry.
+pub fn ReferenceKind.as_str(kind: ReferenceKind) -> str {
+    match kind {
+        .Tag(tag) => tag.clone(),
+        .DigestKind(digest) => digest.as_str(),
+    }
+}
+
+/// Builds a reference kind from supplied text: a `sha256:`/`sha512:` prefix
+/// means a digest, anything else must be a valid tag.
+priv fn reference_kind_from_text(text: str) -> ReferenceKind fails { ReferenceError } {
+    if text.is_empty() {
+        fail ReferenceError.MissingReference
+    }
+    if text.starts_with("sha256:") || text.starts_with("sha512:") {
+        let digest = try { Digest.parse(text)? } catch { _ => fail ReferenceError.InvalidDigest(DigestError.Malformed)  }
+        // Preserve the typed cause when the algorithm itself is unsupported
+        // is not possible here because the prefix already matched; a wrong
+        // length or non-hex body is malformed.
+        return .DigestKind(digest)
+    }
+    validate_tag(text)?
+    .Tag(text.clone())
+}
+
+/// Splits a repository and its optional `@digest` or `:tag` suffix.
+///
+/// An `@` suffix must be a canonical digest: `app@latest` is rejected rather
+/// than reinterpreted as the mutable tag `latest`.
+priv fn split_reference_component(value: str) -> (str, Option<ReferenceKind>) fails { ReferenceError } {
+    match rfind(value, "@") {
+        .Some(at) => {
+            let head: view str = value[0u64..at]
+            if head.contains("@") || at == 0u64 {
+                fail ReferenceError.InvalidRepository
+            }
+            let reference: view str = value[at + 1u64..value.len()]
+            if reference.is_empty() {
+                fail ReferenceError.InvalidDigest(DigestError.Malformed)
+            }
+            let digest = try { Digest.parse(reference.clone())? } catch { DigestError.Malformed => fail ReferenceError.InvalidDigest(DigestError.Malformed), DigestError.UnsupportedAlgorithm(name) => fail ReferenceError.InvalidDigest(DigestError.UnsupportedAlgorithm(name.clone()))  }
+            return (head.to_owned(), .Some(.DigestKind(digest)))
+        }
+        .None => {}
+    }
+    let slashStart = match rfind(value, "/") {
+        .Some(index) => index + 1u64,
+        .None => 0u64,
+    }
+    let tail: view str = value[slashStart..value.len()]
+    match find_from(tail.clone(), ":", 0u64) {
+        .Some(colon) => {
+            let separator = slashStart + colon
+            if separator == 0u64 || separator + 1u64 >= value.len() {
+                fail ReferenceError.InvalidTag
+            }
+            let reference = value[separator + 1u64..value.len()].clone()
+            (value[0u64..separator].clone(), .Some(reference_kind_from_text(reference)?))
+        }
+        .None => (value.clone(), .None),
+    }
+}
+
+/// A normalized registry/repository/reference tuple.
+///
+/// `registry` is the normalized authority (host and non-default port) and
+/// defaults to `registry-1.docker.io`. A single-component repository on
+/// Docker Hub gains the `library/` prefix. Exactly one of `tag` and `digest`
+/// is present after parsing.
+@derive(Eq)
+pub struct ImageRef {
+    priv endpoint_value: RegistryEndpoint,
+    priv registry_name: str,
+    priv repository_name: str,
+    priv kind_value: ReferenceKind,
+}
+
+/// Splits a reference value into endpoint and repository text.
+priv fn split_endpoint_and_repository(value: str) -> (RegistryEndpoint, str) fails { ReferenceError } {
+    match split_once_byte(value, 0x3au8) {
+        .Some(pair) if pair.1.starts_with("//") => {
+            let lowered = lower_ascii(pair.0)
+            let scheme_text: str = match lowered {
+                "http" => "http",
+                "https" => "https",
+                "oci" => "https",
+                "docker" => "https",
+                _ => fail ReferenceError.UnsupportedScheme(pair.0.clone()),
+            }
+            let after: view str = pair.1[2u64..pair.1.len()]
+            let parts = split_raw_authority_and_path(after.to_owned())?
+            let endpoint = RegistryEndpoint.parse("${scheme_text}://${parts.0}")?
+            if parts.1.contains("//") {
+                fail ReferenceError.InvalidRepository
+            }
+            let repository: view str = parts.1.trim_matches("/")
+            if repository.is_empty() {
+                fail ReferenceError.EmptyReference
+            }
+            return (endpoint, repository.to_owned())
+        }
+        _ => {}
+    }
+    let first = match find_from(value, "/", 0u64) {
+        .Some(index) => value[0u64..index].clone(),
+        .None => value.clone(),
+    }
+    let has_explicit_registry = value.contains("/") && (eq_ignore_ascii_case(first, "localhost") || first.contains(".") || first.contains(":") || first.starts_with("["))
+    if has_explicit_registry {
+        let slash = match find_from(value, "/", 0u64) {
+            .Some(index) => index,
+            .None => fail ReferenceError.InvalidEndpoint,
+        }
+        let authority: view str = value[0u64..slash]
+        let repository: view str = value[slash + 1u64..value.len()]
+        let endpoint = RegistryEndpoint.parse(authority.clone())?
+        if repository.is_empty() {
+            fail ReferenceError.EmptyReference
+        }
+        return (endpoint, repository.to_owned())
+    }
+    (RegistryEndpoint.parse(DEFAULT_REGISTRY)?, value.clone())
+}
+
+/// Assembles an image reference from normalized parts.
+priv fn assemble_ref(endpoint: RegistryEndpoint, repository: str, kind: ReferenceKind) -> ImageRef {
+    let authority = endpoint.authority()
+    ImageRef { endpoint_value: endpoint.clone(), registry_name: authority, repository_name: repository.clone(), kind_value: kind.clone() }
+}
+
+/// Parses an image reference.
+///
+/// A bare repository is normalized to Docker Hub's `library` namespace and
+/// the conventional `latest` tag. Registry/userinfo/query/fragment tricks,
+/// path traversal, and non-canonical repositories, tags, and digests are
+/// rejected.
+pub fn ImageRef.parse(value: str) -> ImageRef fails { ReferenceError } {
+    parse_image_ref(value, false)?
+}
+
+/// Parses a reference and rejects an omitted tag or digest.
+pub fn ImageRef.parse_explicit(value: str) -> ImageRef fails { ReferenceError } {
+    parse_image_ref(value, true)?
+}
+
+/// Parses with the default `latest` tag. Alias for `parse`.
+pub fn ImageRef.parse_with_default_tag(value: str) -> ImageRef fails { ReferenceError } {
+    ImageRef.parse(value)?
+}
+
+priv fn parse_image_ref(value: str, explicit: bool) -> ImageRef fails { ReferenceError } {
+    let text = trim_ascii(value)
+    if text.is_empty() || contains_control(text) {
+        fail ReferenceError.EmptyReference
+    }
+    if text.contains("?") || text.contains("#") {
+        fail ReferenceError.EndpointHasQueryOrFragment
+    }
+    let parts = split_endpoint_and_repository(text)?
+    let split_kind = split_reference_component(parts.1)?
+    let repository_raw = split_kind.0
+    if repository_raw.is_empty() || repository_raw.starts_with("/") || repository_raw.ends_with("/") {
+        fail ReferenceError.InvalidRepository
+    }
+    let kind: ReferenceKind = match split_kind.1 {
+        .Some(kind) => kind,
+        .None => {
+            if explicit {
+                fail ReferenceError.MissingReference
+            }
+            .Tag("latest")
+        }
+    }
+    let authority = parts.0.authority()
+    let repository = normalize_repository_for(authority, repository_raw)?
+    assemble_ref(parts.0, repository, kind)
+}
+
+/// Constructs a reference from separately supplied components.
+pub fn ImageRef.from_parts(registry: str, repository: str, reference: str) -> ImageRef fails { ReferenceError } {
+    let endpoint = RegistryEndpoint.parse(registry)?
+    if repository.is_empty() || repository.starts_with("/") || repository.ends_with("/") {
+        fail ReferenceError.InvalidRepository
+    }
+    let kind = reference_kind_from_text(reference)?
+    let normalized = normalize_repository_for(endpoint.authority(), repository)?
+    assemble_ref(endpoint, normalized, kind)
+}
+
+/// Constructs a tag reference.
+pub fn ImageRef.from_tag(registry: str, repository: str, tag: str) -> ImageRef fails { ReferenceError } {
+    validate_tag(tag)?
+    ImageRef.from_parts(registry, repository, tag)?
+}
+
+/// Constructs a digest reference.
+pub fn ImageRef.from_digest(registry: str, repository: str, digest: Digest) -> ImageRef fails { ReferenceError } {
+    ImageRef.from_parts(registry, repository, digest.as_str())?
+}
+
+/// Returns the normalized registry host and optional port.
+pub fn ImageRef.registry(reference: ImageRef) -> str {
+    reference.registry_name.clone()
+}
+
+/// Returns the validated repository name.
+pub fn ImageRef.repository(reference: ImageRef) -> str {
+    reference.repository_name.clone()
+}
+
+/// Returns the tag component, if this is a tag reference.
+pub fn ImageRef.tag(reference: ImageRef) -> Option<str> {
+    reference.kind_value.tag()
+}
+
+/// Returns the digest component, if this is a digest reference.
+pub fn ImageRef.digest(reference: ImageRef) -> Option<Digest> {
+    reference.kind_value.digest()
+}
+
+/// Returns whether this reference is digest-addressed.
+pub fn ImageRef.is_digest(reference: ImageRef) -> bool {
+    reference.kind_value.is_digest()
+}
+
+/// Returns the tag or digest component as a `ReferenceKind`.
+pub fn ImageRef.kind(reference: ImageRef) -> ReferenceKind {
+    reference.kind_value.clone()
+}
+
+/// Returns the normalized endpoint used to contact the registry.
+pub fn ImageRef.endpoint(reference: ImageRef) -> RegistryEndpoint {
+    reference.endpoint_value.clone()
+}
+
+/// Returns the canonical reference spelling (`registry/repository:tag` or
+/// `registry/repository@digest`).
+pub fn ImageRef.as_str(reference: ImageRef) -> str {
+    let separator = if reference.kind_value.is_digest() { "@" } else { ":" }
+    "${reference.registry_name}/${reference.repository_name}${separator}${reference.kind_value.as_str()}"
+}
+
+/// Returns the canonical reference spelling. Alias for `as_str`.
+pub fn ImageRef.to_canonical(reference: ImageRef) -> str {
+    reference.as_str()
+}
+
+/// Returns a URL-style spelling including the endpoint scheme and prefix.
+pub fn ImageRef.as_url(reference: ImageRef) -> str {
+    let separator = if reference.kind_value.is_digest() { "@" } else { ":" }
+    "${reference.endpoint_value.url()}${reference.repository_name}${separator}${reference.kind_value.as_str()}"
+}
+
+/// Returns the API path for this reference's manifest.
+pub fn ImageRef.manifest_path(reference: ImageRef) -> str {
+    reference.endpoint_value.request_path("v2/${reference.repository_name}/manifests/${reference.kind_value.as_str()}")
+}
+
+/// Returns the API path for a blob digest in this repository.
+pub fn ImageRef.blob_path(reference: ImageRef, digest: Digest) -> str {
+    reference.endpoint_value.request_path("v2/${reference.repository_name}/blobs/${digest.as_str()}")
+}
+
