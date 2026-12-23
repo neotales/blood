@@ -1,12 +1,15 @@
 # neotales.sprig
 
-Sprig-compatible template helpers for Blood's `neotales.gotmpl` engine: the
-deterministic, side-effect-free subset of Masterminds Sprig — strings,
-defaults, integer math, lists, dicts, base64 and SHA-2 digests, JSON, and
-lexical paths — modelled on the Rust `neotales-sprig` crate and registered
-through the `neotales-gotmpl-sprig` bridge shape. Zero dependencies beyond
-`neotales.gotmpl` and Blood `std` (`std.enc`, `std.crypto`, `std.json`, `std.text`);
-no clock, environment, filesystem, network, or randomness is ever read.
+Sprig-compatible template helpers for Blood's `neotales.gotmpl` engine: full
+parity with the Rust `neotales-sprig` crate's 191 registered helpers —
+strings, defaults, integer and float math, lists, dicts, base64/base32 and
+SHA digests, JSON, lexical paths, regex, URLs, dates and durations, semver,
+type reflection, and the `must*` family. Dependencies are `neotales.gotmpl`
+plus Blood's first-party `semver` and `regex` packages (both `source: .Blood`,
+pure Blood) and Blood `std` (`std.enc`, `std.crypto`, `std.json`, `std.text`).
+No clock, environment, filesystem, network, or randomness is ever read
+implicitly: the environment and the clock arrive only through an explicit
+[`SprigContext`](#environment-and-clock-sprigcontext).
 
 ## Install
 
@@ -17,6 +20,8 @@ Package {
     name: "neotales.sprig"
     deps: [
         Dep { name: "neotales.gotmpl" }
+        Dep { name: "semver", source: .Blood }
+        Dep { name: "regex", source: .Blood }
     ]
 }
 ```
@@ -67,7 +72,8 @@ assert replicas.equals(neotales.gotmpl.Value.Int(3i64))
 ```blood
 pub fn call(name: str, args: Vec<neotales.gotmpl.Value>) -> Result<neotales.gotmpl.Value, neotales.gotmpl.GotmplError>
 pub fn call_selected(name: str, names: Vec<str>, args: Vec<neotales.gotmpl.Value>) -> Result<neotales.gotmpl.Value, neotales.gotmpl.GotmplError>
-pub fn helper_names() -> Vec<str>   // all 95 names, sorted
+pub fn call_with_context(ctx: SprigContext, name: str, args: Vec<neotales.gotmpl.Value>) -> Result<neotales.gotmpl.Value, neotales.gotmpl.GotmplError>
+pub fn helper_names() -> Vec<str>   // all 191 names, sorted
 pub fn is_helper(name: str) -> bool
 ```
 
@@ -96,7 +102,7 @@ assert template.render_with_funcs(data, opts, funcs, { (n: str, a: Vec<neotales.
 
 | Entry point | Returns | Effect |
 | --- | --- | --- |
-| `neotales.sprig.func_map()` | `neotales.gotmpl.FuncMap` | fresh registry with all 95 names |
+| `neotales.sprig.func_map()` | `neotales.gotmpl.FuncMap` | fresh registry with all 191 names |
 | `neotales.sprig.register_all(tmpl)` | `neotales.gotmpl.Template` | attaches every name to `tmpl` |
 | `neotales.sprig.with_sprig(tmpl)` | `neotales.gotmpl.Template` | alias of `register_all` |
 | `neotales.sprig.register_selected(tmpl, names)` | `neotales.gotmpl.Template` | attaches only the named helpers (unknown names ignored) |
@@ -119,7 +125,8 @@ not a Sprig helper here and stays the built-in.
 
 ## Function catalog
 
-All 95 helpers. "Subject" is the value a pipeline feeds in last.
+All 191 helpers, matching the Rust reference's registered set exactly.
+"Subject" is the value a pipeline feeds in last.
 
 ### Strings
 
@@ -151,6 +158,10 @@ All 95 helpers. "Subject" is the value a pipeline feeds in last.
 | `swapcase` | `swapcase s` | per-character case swap |
 | `wrap` | `wrap width s` | greedy word wrap with `\n`; width < 1 leaves text whole, long words never broken |
 | `plural` | `plural one many count` | `one` exactly when count is 1 |
+| `abbrevboth` | `abbrevboth left size s` | middle kept, ellipsised both ends (`...el...` for `abbrevboth 1 8 "hello world"`); a negative `left` is refused |
+| `initials` | `initials s` | first character of each word (`initials "John Doe"` → `"JD"`) |
+| `split` / `splitn` | `split sep s` | pieces as a map labelled `_0`, `_1`, … instead of a list; `splitn sep count s` caps the pieces (count 0 → empty map, negative refused) |
+| `wrapWith` | `wrapWith width sep s` | `wrap`, joining lines with `sep` instead of a newline |
 
 Word splitting for the case helpers: anything not a letter or digit ends
 a word, and an upper-case letter with a lower-case neighbour starts a
@@ -189,6 +200,14 @@ overflow is an error rather than a trap.
 | `atoi` / `int` / `int64` | `int v` | one coercion under three names |
 | `toString` | `toString v` | rendered text |
 | `toStrings` | `toStrings list` | rendered texts; null elements dropped, null → `[]`, scalar → one element |
+| `addf` / `subf` / `mulf` / `divf` | `addf n…` | float arithmetic (`subf`/`divf` fold from the first argument; a zero divisor is refused). The result is a float when any operand was written as one, else an integer when it lands whole (`mulf 1.5 2` → `3.0`, `addf 1 2` → `3`) |
+| `add1f` | `add1f n` | n + 1 as a float computation |
+| `maxf` / `minf` | `maxf n…` | largest / smallest argument, returned as written (`maxf 1.4 2 3` → `3`) |
+| `float64` | `float64 v` | the argument through the same float computation (`float64 true` → `1`, `float64 "1.5"` → `1.5`) |
+| `floor` / `ceil` | `floor v` | whole bound; an integer argument passes through unchanged |
+| `round` | `round v places threshold?` | round at `places` decimals (-28..=28) when the scaled fraction reaches the threshold (default 0.5); a whole result is an integer |
+| `toDecimal` | `toDecimal v` | the argument's decimal digits re-read in base eight (`toDecimal "0755"` → `493`); non-decimal text is 0, a digit past 7 is refused |
+| `biggest` | `biggest n…` | alias of `max` |
 
 ### Lists
 
@@ -209,6 +228,9 @@ so `append "a" "b"` and `append (list "a") "b"` spell the same `[a b]`.
 | `compact` | `compact list` | empty elements removed |
 | `slice` | `slice list start? end?` | clamped sub-range (out-of-range bounds clamp instead of failing) |
 | `chunk` | `chunk size list` | groups of `size`; size < 1 refused |
+| `push` / `tuple` | `push list v` | second names for `append` and `list` |
+| `seq` | `seq end?` / `seq start end` / `seq start step end` | inclusive numbers as a space-separated **string**; a bad count, zero step, or step away from the end answers `""` |
+| `until` / `untilStep` | `until stop` | `[0 … stop)` as a list (descending for a negative stop); `untilStep start stop step` generalises it, a zero step is `[]`; both bounded at a million entries |
 
 ### Dicts
 
@@ -226,6 +248,8 @@ text; a duplicated key keeps its first position and last value.
 | `values` | `values dict` | values in sorted-key order, lining up with `keys` |
 | `pick` / `omit` | `pick dict key…` | new map with only / without the named keys; the map may sit anywhere |
 | `merge` | `merge dst src…` | deep merge; the destination (first argument) wins every conflict, sources fill in the rest |
+| `mergeOverwrite` | `mergeOverwrite dst src…` | deep merge; sources win every conflict the destination does not merge into |
+| `pluck` | `pluck key dict…` | the value at `key` from every map that holds it, in order |
 | `dig` | `dig k1 k2… default dict` | nested lookup; default on a miss (see Deviations) |
 
 ```blood
@@ -240,10 +264,13 @@ let found = neotales.sprig.call("dig", [neotales.gotmpl.Value.Str("a"), neotales
 | Helper | Call shape | Behaviour |
 | --- | --- | --- |
 | `b64enc` / `b64dec` | `b64enc s` | padded standard base64 (`std.enc`); decoded bytes read as lossy UTF-8 |
+| `b32enc` / `b32dec` | `b32enc s` | padded standard base32 (`std.enc`); `b32dec` answers Go's error text for unreadable input, like `b64dec` |
+| `sha1sum` | `sha1sum s` | lower-case hex SHA-1 digest |
 | `sha256sum` / `sha512sum` | `sha256sum s` | lower-case hex digest of the rendered argument |
 | `adler32sum` | `adler32sum s` | decimal Adler-32 (`adler32sum "abc"` → `"38600999"`) |
 | `toJson` | `toJson v` | compact JSON (`std.json`), map keys sorted |
 | `toPrettyJson` | `toPrettyJson v` | two-space indented JSON |
+| `toRawJson` | `toRawJson v` | compact JSON without HTML escaping (see Deviations) |
 | `fromJson` | `fromJson s` | parsed JSON value; unreadable input → `""` |
 
 `b64dec` never fails a render: unreadable input answers Go's error text
@@ -272,15 +299,148 @@ characters are refused.
 | `osExt` | `osExt p` | extension, except all-dots names and a trailing dot answer `""` |
 | `osClean` / `osIsAbs` | `osClean p` | the `filepath` spellings; identical to `clean`/`isAbs` on this platform |
 
+
+### Regex
+
+Patterns and subjects run on Blood's first-party `regex` package
+(`regex.Matcher`). A pattern it refuses is an error for every helper
+except plain `regexMatch`, which answers `false` for it. The `must*`
+spellings (see below) additionally refuse when nothing matches.
+
+| Helper | Call shape | Behaviour |
+| --- | --- | --- |
+| `regexMatch` | `regexMatch pattern s` | bool; an uncompilable pattern answers `false` |
+| `regexFind` | `regexFind pattern s` | leftmost match, or `""` |
+| `regexFindAll` | `regexFindAll pattern s count` | every match, or the first `count` (`-1` is all, `0` is none) |
+| `regexReplaceAll` | `regexReplaceAll pattern replacement s` | Go `$` expansion: `$1`, `${name}`, `$$` for a literal dollar |
+| `regexReplaceAllLiteral` | `regexReplaceAllLiteral pattern replacement s` | replacement inserted verbatim |
+| `regexSplit` | `regexSplit pattern s count` | pieces; count 0 is `[]`, negative is all, positive keeps the remainder in the last piece |
+| `regexQuoteMeta` | `regexQuoteMeta s` | every metacharacter backslash-escaped |
+
+### URLs
+
+Pure lexical splitting, following the reference (which follows .NET
+`Uri`): a relative reference's whole text is its path, `scheme:` plus a
+non-slash is opaque, `scheme://` introduces an authority, the path is
+percent-decoded (query, fragment, and userinfo are not), scheme and host
+are lower-cased. Control characters and malformed ports are refused.
+These transformations are not validation or authorization.
+
+| Helper | Call shape | Behaviour |
+| --- | --- | --- |
+| `urlParse` | `urlParse s` | map with `scheme`, `host`, `hostname`, `port`, `path`, `query`, `opaque`, `fragment`, `userinfo` |
+| `urlJoin` | `urlJoin map` | rebuilds the URL; a missing key is `""`, an opaque value wins over the authority, and a separate `port` joins a host that does not already carry one |
+
+### Semver
+
+Full versions parse through Blood's `semver.Version` (strict SemVer
+2.0.0) after stripping one optional leading `v`/`V`, as Sprig does.
+Constraints follow Masterminds' dialect, implemented on top of that
+parser (Blood's `semver.VersionReq` is the Cargo dialect and cannot
+express it — see Deviations).
+
+| Helper | Call shape | Behaviour |
+| --- | --- | --- |
+| `semver` | `semver s` | map with `Major`, `Minor`, `Patch`, `Prerelease`, `Metadata`, and the as-written `Original` |
+| `semverCompare` | `semverCompare constraint version` | bool. `||` disjunctions, comma/space conjunctions, `=`/`==`, `!=`, `>`, `>=`, `<`, `<=`, `~`, `^`, `*`/`x` wildcards, partial versions (`1`, `1.2`), and hyphen ranges (`1.0.0 - 2.0.0`). A prerelease version is refused unless a comparator names the same three numbers with a prerelease |
+| `semver.Compare` | `call("semver.Compare", [a, b])` | -1/0/1 by SemVer precedence, build metadata ignored (the receiver form the Rust reference's `Compare` method dispatches to) |
+
+```blood
+assert neotales.sprig.call("semverCompare", [neotales.gotmpl.Value.Str("^1.2.3"), neotales.gotmpl.Value.Str("1.9.0")])?.equals(neotales.gotmpl.Value.Bool(true))
+```
+
+### Dates and durations
+
+A date value is text: an ISO 8601 timestamp (date, optional time and
+fraction, optional offset; no offset means UTC, and the invariant
+`M/d/yyyy` date shape is accepted) or bare epoch seconds. Formatting
+uses Go's reference-time layout. Two reference quirks are kept: the
+`-0700` and `MST` layout elements render the offset with a colon
+(`+00:00`), and a two-digit year in a parsed layout reads literally
+(`06` is the year 19). Zones are fixed offsets — `UTC` spellings are
+zero, a numeric offset such as `+05:30` is itself, and any other name
+falls back to UTC for want of a zone database.
+
+| Helper | Call shape | Behaviour |
+| --- | --- | --- |
+| `date` | `date layout time` / `date time` | formats with a Go layout; one argument uses the reference layout `2006-01-02 15:04:05 -0700 MST` |
+| `dateInZone` / `date_in_zone` | `dateInZone layout time zone` | formats in a fixed-offset zone |
+| `htmlDate` / `htmlDateInZone` | `htmlDate time` | the `2006-01-02` date part, in the written (or given) offset |
+| `dateModify` / `date_modify` | `dateModify duration time` | adds a Go duration (`"1h30m"`, `"1.5h"`); an unreadable duration leaves the time unchanged in the plain form |
+| `toDate` | `toDate layout value` | parses exactly against a layout; an unmatched value answers `0001-01-01T00:00:00.0000000+00:00` in the plain form |
+| `duration` | `duration seconds` | seconds rendered Go-style (`125` → `"2m5s"`); unreadable arguments read as 0 |
+| `durationRound` | `durationRound duration` | largest whole unit, strictly greater comparisons (`"1h"` → `"60m"`, a nanosecond count `10000000000` → `"10s"`); unreadable text is `"0s"` |
+| `unixEpoch` | `unixEpoch time` | whole seconds since the epoch, as a string |
+| `now` / `ago` | `now` / `ago time` | the `SprigContext` clock (round-trip spelling) / how long before it the time was, rounded to the second; both refuse without a configured clock |
+
+Round-trip spelling is the reference's: seven fractional digits and a
+colon offset, e.g. `2019-06-13T20:39:39.0000000+00:00`.
+
+### Environment and clock (SprigContext)
+
+`env`, `expandenv`, `now`, and `ago` consult a [`SprigContext`](#the-call-dispatch)
+carrying an explicit environment and an optional fixed clock — never
+process state. A default context has an empty environment and no clock,
+so `env` answers `""` and `now`/`ago` refuse rather than reporting this
+machine's time.
+
+| Helper | Call shape | Behaviour |
+| --- | --- | --- |
+| `env` | `env name` | the context value for `name`, or `""` (a number is a fine name; a collection is refused) |
+| `expandenv` | `expandenv s` | Go `os.Expand` substitution from the context: `${NAME}`, `$NAME`, and one-character names after `$` (`$$`, `$1`); an unterminated `${` and `${}` are dropped, a trailing `$` is literal, unset names are `""` |
+
+```blood
+let ctx = neotales.sprig.SprigContext.new()
+    .with_env([("USER", "dev")])
+    .with_now(1560458379i64)
+let template = neotales.gotmpl.Template.parse("{{ env "USER" }} {{ now }}")?
+assert neotales.sprig.render_with_context(template, neotales.gotmpl.Value.Map([]), ctx)? == "dev 2019-06-13T20:39:39.0000000+00:00"
+```
+
+### Types
+
+| Helper | Call shape | Behaviour |
+| --- | --- | --- |
+| `typeOf` / `kindOf` | `typeOf v` | kind string: `string`, `bool`, `int`, `float64`, `slice`, `map`, `invalid` for null |
+| `kindIs` / `typeIs` / `typeIsLike` | `typeIs "slice" v` | exact kind equality — `typeIsLike "sl" $list` is false, not a prefix match |
+| `len` | `len v` | byte length of a string (`len "☃"` → `3`), element/pair count of a list/map, 0 otherwise |
+| `deepEqual` | `deepEqual a b` | structural equality by kind and contents (`"1"` is not `1`) |
+| `deepCopy` | `deepCopy v` | a copy sharing no structure with the original |
+| `required` | `required msg` | refuses the render with `msg`, like `fail` |
+
+### The `must*` family
+
+Every `must*` name delegates to its plain helper and re-raises a refusal
+under the `must*` name with the plain helper's reason:
+
+`mustAppend`, `mustChunk`, `mustCompact`, `mustDeepCopy`, `mustFirst`,
+`mustFromJson`, `mustHas`, `mustInitial`, `mustLast`, `mustMerge`,
+`mustMergeOverwrite`, `mustPrepend`, `mustPush`, `mustRest`,
+`mustReverse`, `mustSlice`, `mustToDate`, `mustToJson`,
+`mustToPrettyJson`, `mustToRawJson`, `mustUniq`, `mustWithout`,
+`mustRegexFind`, `mustRegexFindAll`, `mustRegexMatch`,
+`mustRegexReplaceAll`, `mustRegexReplaceAllLiteral`, `mustRegexSplit`,
+`mustDateModify`, `must_date_modify`.
+
+Where the plain helper silently falls back, the `must*` form refuses:
+`mustFromJson` on unreadable JSON (`"invalid JSON"`, where `fromJson`
+answers `""`), the `mustRegex*` forms when the pattern is uncompilable
+or does not match (`"pattern does not match"`), `mustDateModify` on an
+unreadable duration (`"a valid duration"`), and `mustToDate` when the
+layout does not match (`"a date matching the layout"`).
+
 ## Deviations and deliberate choices
 
 Documented differences from Masterminds Sprig, inherited from the Rust
 reference or imposed by Blood/gotmpl:
 
-- **Deterministic subset only.** No `now`/`date`/`ago` (clock), `neotales.os.env`/
-  `expandenv` (environment), regex, semver, URL, UUID, crypto-random, or
-  network helpers — the reference's hermetic set minus dates. `is_helper("now")`
-  is false.
+- **Capabilities are explicit, never ambient.** The full 191-name set of the
+  Rust reference is implemented (no UUID, crypto-random, certificate, or
+  network helpers exist there either), but the four capability helpers
+  (`env`, `expandenv`, `now`, `ago`) read only a caller-supplied
+  `SprigContext`. Through plain `call`/`render` the context is empty and
+  clock-less: `env "USER"` answers `""` even on a machine with `USER` set,
+  and `now` refuses with `helper requires a caller-supplied clock`.
 - **Byte measurement.** `substr`, `trunc`, `abbrev`, and `wrap` measure
   bytes like Go's `strings`, widening cut points outwards to a character
   boundary (`trunc 2 "éclair"` → `"é"`). `wrap` breaking uses byte widths.
@@ -318,6 +478,41 @@ reference or imposed by Blood/gotmpl:
   `osExt` answers `""`. The `os*` family uses Unix slash semantics
   unconditionally, matching the reference's single-platform choice —
   a Windows host still gets forward-slash answers.
+- **`len` is a Sprig helper here.** Registered through `call`/`render_custom`
+  it answers before the `gotmpl` built-in: byte length for strings, element
+  counts for lists and maps, and 0 (not an error) for numbers, booleans,
+  and null, as in the Rust reference. Plain `Template.render` still uses
+  the built-in.
+- **Semver is a plain map.** The Rust reference returns an object value
+  whose display is the canonical version and which carries a `Compare`
+  method. Blood's `Value` has neither, so `semver` returns a map (with an
+  added `Original` field), rendering it prints the map, and the compare
+  operation is the registered `semver.Compare` dispatch:
+  `call("semver.Compare", [receiver, other])` → -1/0/1. The constraint
+  engine is Masterminds', implemented over `semver.Version` parses;
+  `semver.VersionReq` is not used because its Cargo dialect differs
+  (no `||`, no `!=`, bare `1.2` means `^1.2` there but `1.2.x` here).
+  `==` is accepted as an equality operator, per the parity brief.
+- **Dates:** zones are fixed offsets with no zone database — an unknown
+  zone name renders as UTC exactly as the reference's lookup failure
+  does. `-0700` and `MST` layouts print the offset with a colon
+  (`+00:00`), and a parsed two-digit year reads literally (`19` is the
+  year 19), both inherited from the reference's .NET translation.
+  Durations beyond `i64` nanoseconds are refused or truncated rather
+  than wrapped.
+- **Regex:** patterns run on Blood's `regex` engine, whose refusals
+  (backreferences, lookaround beyond the supported negative form,
+  over-budget programs) surface as `cannot compile regex pattern` —
+  plain `regexMatch` answers `false` for them, as it does for a syntax
+  error. Replacement expansion follows Go's `$` rules via the engine's
+  template expander.
+- **`urlParse` adds a `port` key** to the reference's eight fields;
+  `urlJoin` accepts it (joining a host that has no port yet) and ignores
+  `hostname`.
+- **`toRawJson` currently matches `toJson`** byte for byte: Blood's
+  `std.json` writer leaves `<`, `>`, and `&` raw already, so the relaxed
+  and compact spellings coincide until `std.json` grows a distinct
+  relaxed mode.
 - **No typed per-helper Blood functions.** As in the Rust crate and
   `neotales.gotmpl`'s own design, helpers are reached through `call` on
   `neotales.gotmpl.Value`s; build values with `neotales.gotmpl.Value` constructors (or
