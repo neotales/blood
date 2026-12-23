@@ -1,0 +1,735 @@
+namespace neotales.test_containers
+
+// Deterministic unit tests over `DockerTransport.Fixture`: every
+// daemon answer is scripted, in order, and `recorded()` proves the
+// wire. Waits that dial (TCP/HTTP) run against real loopback
+// listeners bound by the test itself.
+
+/// Running-inspect JSON with the given `NetworkSettings.Ports` value.
+priv fn fx_inspect_running(ports_json: str) -> str {
+    "{\"Id\":\"cid1\",\"Image\":\"sha256:i\",\"State\":{\"Status\":\"running\",\"Running\":true,\"Paused\":false,\"Restarting\":false,\"ExitCode\":0,\"StartedAt\":\"2024-01-01T00:00:00Z\"},\"NetworkSettings\":{\"Ports\":${ports_json}}}"
+}
+
+/// Running-inspect JSON with a health status and no ports.
+priv fn fx_inspect_health(health: str) -> str {
+    "{\"Id\":\"cid1\",\"Image\":\"sha256:i\",\"State\":{\"Status\":\"running\",\"Running\":true,\"ExitCode\":0,\"Health\":{\"Status\":\"${health}\"}},\"NetworkSettings\":{\"Ports\":{}}}"
+}
+
+/// Exited-inspect JSON with the given exit code.
+priv fn fx_inspect_exited(exit_code: i64) -> str {
+    "{\"Id\":\"cid1\",\"Image\":\"sha256:i\",\"State\":{\"Status\":\"exited\",\"Running\":false,\"ExitCode\":${exit_code}},\"NetworkSettings\":{\"Ports\":{}}}"
+}
+
+/// A 200 response whose body is the multiplexed framing of the
+/// given stdout/stderr payloads (also the exec-start wire shape).
+priv fn fx_logs(stdout: str, stderr: str) -> neotales.docker.DockerResponse {
+    let wire = std.bytes.Bytes.new()
+    if !stdout.is_empty() {
+        let frame = neotales.docker.LogFrame { stream: .Stdout, payload: std.bytes.of_str(stdout) }
+        wire.push_bytes(frame.encode())
+    }
+    if !stderr.is_empty() {
+        let frame = neotales.docker.LogFrame { stream: .Stderr, payload: std.bytes.of_str(stderr) }
+        wire.push_bytes(frame.encode())
+    }
+    neotales.docker.DockerResponse { status: 200u64, reason: "", headers: [], body: wire.into_vec() }
+}
+
+priv fn fx_created() -> neotales.docker.DockerResponse {
+    neotales.docker.DockerResponse.json(201, "{\"Id\":\"cid1\",\"Warnings\":[]}")
+}
+
+priv fn fx_inspect_resp(json: str) -> neotales.docker.DockerResponse {
+    neotales.docker.DockerResponse.json(200, json)
+}
+
+/// A loopback HTTP server answering one canned 200 per connection
+/// until the scope is cancelled (for the `WaitFor.Http` success
+/// path). Runs in a forked task beside the test body.
+priv fn fx_http_serve(listener: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let borrowed = listener.borrow()
+    let raw_listener = borrowed.raw_fd()
+    let ready: Option<bool> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .Some(true)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match ready {
+        .None => return 0u64,
+        .Some(_) => (),
+    }
+    let counter = 0u64
+    while !std.tasks.scope_cancelled() {
+        let lfd = std.os.from_raw(raw_listener)
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(lfd)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move lfd)
+        match next {
+            .Some(client_fd) => {
+                let unblocked: Option<bool> = try {
+                    std.sys.Net.set_nonblocking(client_fd, false)?
+                    .Some(true)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                let _ = unblocked
+                // Read the request first: closing with unread data
+                // would RST the connection and lose the response.
+                let req_buf = std.bytes.Bytes.new()
+                let read_req: Option<u64> = try { .Some(std.sys.Net.recv_upto(client_fd, mut req_buf, 65536u64)?) } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                let _ = read_req
+                let wire = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                let sent: bool = try {
+                    std.sys.Net.send(client_fd, wire)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let _ = sent
+                counter = counter + 1u64
+                std.sys.Net.close_quiet(move client_fd)
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(2)),
+        }
+    }
+    counter
+}
+
+test "error describe names every variant" {
+    assert TestcontainersError.Docker { message: "boom" }.describe().contains("boom")
+    assert TestcontainersError.WaitTimeout { strategy: "tcp", timeout_ms: 250u64, logs_tail: "tail-logs" }.describe().contains("tcp")
+    assert TestcontainersError.WaitTimeout { strategy: "tcp", timeout_ms: 250u64, logs_tail: "tail-logs" }.describe().contains("tail-logs")
+    assert TestcontainersError.PortNotMapped { container_port: 5432u16 }.describe().contains("5432")
+    assert TestcontainersError.ContainerExited { exit_code: 7i64, logs_tail: "bye" }.describe().contains("7")
+    assert TestcontainersError.ContainerExited { exit_code: 7i64, logs_tail: "bye" }.describe().contains("bye")
+    assert TestcontainersError.InvalidConfig { message: "bad image" }.describe().contains("bad image")
+    assert TestcontainersError.Unavailable { message: "no daemon" }.describe().contains("no daemon")
+}
+
+test "generic image builds request json" {
+    let img = GenericImage.new("myapp", "1.2")
+        .with_exposed_port(8080u16)
+        .with_env_var("MODE", "test")
+        .with_cmd(["serve"])
+        .with_entrypoint(["/bin/app"])
+    assert img.reference() == "myapp:1.2"
+    assert GenericImage.new("myapp", "").reference() == "myapp"
+    let req = img.into_request()
+    assert req.image() == "myapp:1.2"
+    let json = req.to_create_request().to_json()
+    assert json.contains("\"Image\":\"myapp:1.2\"")
+    assert json.contains("\"ExposedPorts\":{\"8080/tcp\":{}}")
+    assert json.contains("\"PortBindings\":{\"8080/tcp\":[{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"0\"}]}")
+    assert json.contains("\"Env\":[\"MODE=test\"]")
+    assert json.contains("\"Cmd\":[\"serve\"]")
+    assert json.contains("\"Entrypoint\":[\"/bin/app\"]")
+    // from_image is the same conversion.
+    assert ContainerRequest.from_image(img).image() == "myapp:1.2"
+}
+
+test "container request json covers hostconfig fields" {
+    let req = ContainerRequest.new("redis:7.4.2-alpine")
+        .with_container_name("cache-1")
+        .with_env_var("A", "1")
+        .with_cmd(["redis-server", "--save", ""])
+        .with_entrypoint(["redis-server"])
+        .with_label("suite", "tc")
+        .with_label("x", "y")
+        .with_user("redis")
+        .with_exposed_port(6379u16)
+        .with_mapped_port(16379u16, 6380u16)
+        .with_mount(Mount.bind_mount("/host/app", "/app").with_read_only(true))
+        .with_mount(Mount.volume_mount("data", "/data"))
+        .with_mount(Mount.tmpfs_mount("/run").with_options("rw,noexec"))
+        .with_network("appnet")
+        .with_privileged(true)
+        .with_shm_size(134217728i64)
+    let create = req.to_create_request()
+    assert create.name == "cache-1"
+    let json = create.to_json()
+    assert json.contains("\"Image\":\"redis:7.4.2-alpine\"")
+    assert json.contains("\"Cmd\":[\"redis-server\",\"--save\",\"\"]")
+    assert json.contains("\"Entrypoint\":[\"redis-server\"]")
+    assert json.contains("\"Env\":[\"A=1\"]")
+    assert json.contains("\"Labels\":{\"suite\":\"tc\",\"x\":\"y\"}")
+    assert json.contains("\"User\":\"redis\"")
+    assert json.contains("\"ExposedPorts\":{\"6379/tcp\":{},\"6380/tcp\":{}}")
+    assert json.contains("\"6379/tcp\":[{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"0\"}]")
+    assert json.contains("\"6380/tcp\":[{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"16379\"}]")
+    assert json.contains("\"Binds\":[\"/host/app:/app:ro\",\"data:/data\"]")
+    assert json.contains("\"Tmpfs\":{\"/run\":\"rw,noexec\"}")
+    assert json.contains("\"NetworkMode\":\"appnet\"")
+    assert json.contains("\"Privileged\":true")
+    assert json.contains("\"ShmSize\":134217728")
+    // A request with only an image emits no HostConfig at all.
+    assert !ContainerRequest.new("alpine:3.21").to_create_request().to_json().contains("HostConfig")
+}
+
+test "mount and copy helpers" {
+    assert Mount.bind_mount("/h", "/c").to_bind_spec() == "/h:/c"
+    assert Mount.bind_mount("/h", "/c").with_read_only(true).with_options("rslave").to_bind_spec() == "/h:/c:ro:rslave"
+    assert Mount.volume_mount("vol", "/v").source() == "vol"
+    assert Mount.volume_mount("vol", "/v").target() == "/v"
+    assert Mount.tmpfs_mount("/run").is_tmpfs()
+    assert !Mount.bind_mount("/h", "/c").is_tmpfs()
+    let copy = CopyToContainer.data(std.bytes.of_str("hello\n"), "/app/hello.txt")
+    assert copy.mode() == 420u64
+    assert copy.target_path() == "/app/hello.txt"
+    assert copy.bytes() == std.bytes.of_str("hello\n")
+    assert copy.with_mode(493u64).mode() == 493u64
+    // ExecCommand builders.
+    let cmd = ExecCommand.new(["echo", "hi"]).with_user("root").with_working_dir("/app")
+    assert cmd.args() == ["echo", "hi"]
+    let result = ExecResult.new(3i64, std.bytes.of_str("out"), std.bytes.of_str("err"))
+    assert result.exit_code == 3i64
+    assert result.stdout_text() == "out"
+    assert result.stderr_text() == "err"
+    // Startup timeout / pull policy defaults and setters.
+    let req = ContainerRequest.new("alpine:3.21")
+    assert req.pull_policy() == .IfNotPresent
+    assert req.startup_timeout_ms() == 0u64
+    assert req.clone().with_startup_timeout_ms(5000u64).startup_timeout_ms() == 5000u64
+    assert req.with_pull_policy(.Never).pull_policy() == .Never
+}
+
+test "start message wait ports logs exec and cleanup lifecycle" {
+    let ports = "{\"6379/tcp\":[{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"32768\"}],\"8080/tcp\":null}"
+    let scripted: Vec<neotales.docker.DockerResponse> = [
+        fx_created(),
+        neotales.docker.DockerResponse.empty(204),
+        fx_inspect_resp(fx_inspect_running(ports)),
+        fx_inspect_resp(fx_inspect_running(ports)),
+        fx_logs("ready-alpine\n", ""),
+        fx_logs("hello-out\n", "hello-err\n"),
+        fx_logs("hello-out\n", "hello-err\n"),
+        fx_logs("hello-out\n", "hello-err\n"),
+        fx_inspect_resp(fx_inspect_running(ports)),
+        fx_inspect_resp(fx_inspect_running(ports)),
+        neotales.docker.DockerResponse.json(201, "{\"Id\":\"exec1\"}"),
+        fx_logs("from-exec\n", "exec-stderr\n"),
+        neotales.docker.DockerResponse.json(200, "{\"Id\":\"exec1\",\"Running\":false,\"ExitCode\":0}"),
+        neotales.docker.DockerResponse.empty(204),
+        neotales.docker.DockerResponse.empty(204),
+        neotales.docker.DockerResponse.empty(204),
+        neotales.docker.DockerResponse.empty(204),
+    ]
+    provide { std.sys.Host, neotales.docker.DockerTransport.Fixture(scripted) } {
+        let req = ContainerRequest.new("alpine:3.21")
+            .with_container_name("tc-demo")
+            .with_pull_policy(.Never)
+            .with_cmd(["sh", "-c", "echo ready-alpine && sleep 30"])
+            .with_wait_for(.MessageOnStdout { message: "ready-alpine", timeout_ms: 15000u64 })
+        let c = start(req)?
+        assert c.id() == "cid1"
+        assert c.image() == "alpine:3.21"
+        assert c.get_host() == "127.0.0.1"
+        assert c.get_host_port_ipv4(6379u16)? == 32768u16
+        assert c.ports().lookup(6379u16) == .Some(32768u16)
+        // The null (exposed, unpublished) 8080 mapping is not a host port.
+        let unmapped = try { c.get_host_port_ipv4(8080u16)?; "mapped" } catch {
+            TestcontainersError.PortNotMapped { container_port } => "unmapped:${container_port}",
+            _ => ?,
+        }
+        assert unmapped == "unmapped:8080"
+        assert std.text.from_utf8_lossy(c.stdout_to_vec()?) == "hello-out\n"
+        assert std.text.from_utf8_lossy(c.stderr_to_vec()?) == "hello-err\n"
+        assert c.logs_text()? == "hello-out\nhello-err\n"
+        assert c.is_running()?
+        assert c.exit_code()? == .None
+        let result = c.exec(ExecCommand.new(["echo", "from-exec"]))?
+        assert result.exit_code == 0i64
+        assert result.stdout_text() == "from-exec\n"
+        assert result.stderr_text() == "exec-stderr\n"
+        let empty_exec = try { c.exec(ExecCommand.new([]))?; "ran" } catch {
+            TestcontainersError.InvalidConfig { .. } => "invalid",
+            _ => ?,
+        }
+        assert empty_exec == "invalid"
+        c.stop_and_rm()
+        // Idempotent: a second cleanup still issues stop+rm and ignores answers.
+        c.stop_and_rm()
+        let recorded = neotales.docker.DockerTransport.recorded()
+        assert recorded.len() == 17u64
+        assert recorded[0u64].path == "/v1.47/containers/create?name=tc-demo"
+        assert recorded[1u64].path == "/v1.47/containers/cid1/start"
+        assert recorded[2u64].path == "/v1.47/containers/cid1/json"
+        assert recorded[9u64].path == "/v1.47/containers/cid1/json"
+        assert recorded[10u64].method == "POST"
+        assert recorded[10u64].path == "/v1.47/containers/cid1/exec"
+        assert recorded[11u64].path == "/v1.47/exec/exec1/start"
+        assert recorded[12u64].path == "/v1.47/exec/exec1/json"
+        assert recorded[13u64].path == "/v1.47/containers/cid1/stop?t=10"
+        assert recorded[14u64].method == "DELETE"
+        assert recorded[14u64].path == "/v1.47/containers/cid1?force=true&v=true"
+        assert recorded[15u64].path == "/v1.47/containers/cid1/stop?t=10"
+        assert recorded[16u64].path == "/v1.47/containers/cid1?force=true&v=true"
+    }
+}
+
+test "start pull policies drive the wire" {
+    // Always: pull, no existence probe.
+    let always_scripted: Vec<neotales.docker.DockerResponse> = [
+        neotales.docker.DockerResponse.text(200, "{\"status\":\"pulling\"}\n"),
+        fx_created(),
+        neotales.docker.DockerResponse.empty(204),
+        fx_inspect_resp(fx_inspect_running("{}")),
+    ]
+    provide { std.sys.Host, neotales.docker.DockerTransport.Fixture(always_scripted) } {
+        let req = ContainerRequest.new("alpine:3.21").with_pull_policy(.Always)
+        let c = start(req)?
+        assert c.id() == "cid1"
+        let recorded = neotales.docker.DockerTransport.recorded()
+        assert recorded.len() == 4u64
+        assert recorded[0u64].path == "/v1.47/images/create?fromImage=alpine&tag=3.21"
+    }
+    // IfNotPresent with the image present: probe only, no pull.
+    let present_scripted: Vec<neotales.docker.DockerResponse> = [
+        neotales.docker.DockerResponse.json(200, "{\"Id\":\"sha256:i\"}"),
+        fx_created(),
+        neotales.docker.DockerResponse.empty(204),
+        fx_inspect_resp(fx_inspect_running("{}")),
+    ]
+    provide { std.sys.Host, neotales.docker.DockerTransport.Fixture(present_scripted) } {
+        let c = start(ContainerRequest.new("alpine:3.21"))?
+        assert c.id() == "cid1"
+        let recorded = neotales.docker.DockerTransport.recorded()
+        assert recorded.len() == 4u64
+        assert recorded[0u64].method == "GET"
+        assert recorded[0u64].path == "/v1.47/images/alpine:3.21/json"
+        assert recorded[1u64].path == "/v1.47/containers/create"
+    }
+    // IfNotPresent with the image absent: probe, then pull.
+    let absent_scripted: Vec<neotales.docker.DockerResponse> = [
+        neotales.docker.DockerResponse.json(404, "{\"message\":\"No such image\"}"),
+        neotales.docker.DockerResponse.text(200, "{\"status\":\"pulling\"}\n"),
+        fx_created(),
+        neotales.docker.DockerResponse.empty(204),
+        fx_inspect_resp(fx_inspect_running("{}")),
+    ]
+    provide { std.sys.Host, neotales.docker.DockerTransport.Fixture(absent_scripted) } {
+        let c = start_with_host(ContainerRequest.new("alpine:3.21"), "myhost")?
+        assert c.get_host() == "myhost"
+        let recorded = neotales.docker.DockerTransport.recorded()
+        assert recorded.len() == 5u64
+        assert recorded[0u64].path == "/v1.47/images/alpine:3.21/json"
+        assert recorded[1u64].path == "/v1.47/images/create?fromImage=alpine&tag=3.21"
+    }
+    // Never (covered in the lifecycle test) issues neither call; a
+    // failed pull fails Docker before any create.
+    let failing_scripted: Vec<neotales.docker.DockerResponse> = [
+        neotales.docker.DockerResponse.json(500, "{\"message\":\"pull exploded\"}"),
+    ]
+    provide { std.sys.Host, neotales.docker.DockerTransport.Fixture(failing_scripted) } {
+        let req = ContainerRequest.new("alpine:3.21").with_pull_policy(.Always)
+        let outcome = try { start(req)?; "ok" } catch { e => e.describe() }
+        assert outcome.contains("500")
+        assert outcome.contains("pull exploded")
+        assert neotales.docker.DockerTransport.recorded().len() == 1u64
+    }
+}
+
+test "start copies files into the container before start" {
+    let scripted: Vec<neotales.docker.DockerResponse> = [
+        fx_created(),
+        neotales.docker.DockerResponse.empty(200),
+        neotales.docker.DockerResponse.empty(204),
+        fx_inspect_resp(fx_inspect_running("{}")),
+    ]
+    provide { std.sys.Host, neotales.docker.DockerTransport.Fixture(scripted) } {
+        let req = ContainerRequest.new("alpine:3.21")
+            .with_pull_policy(.Never)
+            .with_copy_to(CopyToContainer.data(std.bytes.of_str("cfg-body\n"), "/app/config.txt").with_mode(420u64))
+        let c = start(req)?
+        assert c.id() == "cid1"
+        let recorded = neotales.docker.DockerTransport.recorded()
+        assert recorded.len() == 4u64
+        assert recorded[1u64].method == "PUT"
+        assert recorded[1u64].path == "/v1.47/containers/cid1/archive?path=%2Fapp"
+        assert recorded[1u64].headers.contains(("Content-Type", "application/x-tar"))
+        assert recorded[1u64].body.len() % 512u64 == 0u64
+        let body_text = std.text.from_utf8_lossy(recorded[1u64].body.clone())
+        assert body_text.contains("config.txt")
+        assert body_text.contains("cfg-body\n")
+        // The copy lands between create and start.
+        assert recorded[2u64].path == "/v1.47/containers/cid1/start"
+    }
+    // A failed copy cleans the created container up before failing.
+    let failing: Vec<neotales.docker.DockerResponse> = [
+        fx_created(),
+        neotales.docker.DockerResponse.json(500, "{\"message\":\"archive rejected\"}"),
+        neotales.docker.DockerResponse.empty(204),
+        neotales.docker.DockerResponse.empty(204),
+    ]
+    provide { std.sys.Host, neotales.docker.DockerTransport.Fixture(failing) } {
+        let req = ContainerRequest.new("alpine:3.21")
+            .with_pull_policy(.Never)
+            .with_copy_to(CopyToContainer.data(std.bytes.of_str("x"), "/app/x.txt"))
+        let outcome = try { start(req)?; "ok" } catch { e => e.describe() }
+        assert outcome.contains("archive rejected")
+        let recorded = neotales.docker.DockerTransport.recorded()
+        assert recorded.len() == 4u64
+        assert recorded[2u64].path == "/v1.47/containers/cid1/stop?t=10"
+        assert recorded[3u64].path == "/v1.47/containers/cid1?force=true&v=true"
+    }
+}
+
+test "wait message on stderr and either stream" {
+    let stderr_scripted: Vec<neotales.docker.DockerResponse> = [
+        fx_created(),
+        neotales.docker.DockerResponse.empty(204),
+        fx_inspect_resp(fx_inspect_running("{}")),
+        fx_inspect_resp(fx_inspect_running("{}")),
+        fx_logs("", "ready on stderr\n"),
+    ]
+    provide { std.sys.Host, neotales.docker.DockerTransport.Fixture(stderr_scripted) } {
+        let req = ContainerRequest.new("alpine:3.21")
+            .with_pull_policy(.Never)
+            .with_wait_for(.MessageOnStderr { message: "ready on stderr", timeout_ms: 5000u64 })
+        assert start(req)?.id() == "cid1"
+    }
+    let either_scripted: Vec<neotales.docker.DockerResponse> = [
+        fx_created(),
+        neotales.docker.DockerResponse.empty(204),
+        fx_inspect_resp(fx_inspect_running("{}")),
+        fx_inspect_resp(fx_inspect_running("{}")),
+        fx_logs("", "either-ready\n"),
+    ]
+    provide { std.sys.Host, neotales.docker.DockerTransport.Fixture(either_scripted) } {
+        let req = ContainerRequest.new("alpine:3.21")
+            .with_pull_policy(.Never)
+            .with_wait_for(.MessageOnEitherStd { message: "either-ready", timeout_ms: 5000u64 })
+        assert start(req)?.id() == "cid1"
+    }
+}
+
+test "wait healthcheck and exit strategies" {
+    let health_scripted: Vec<neotales.docker.DockerResponse> = [
+        fx_created(),
+        neotales.docker.DockerResponse.empty(204),
+        fx_inspect_resp(fx_inspect_health("starting")),
+        fx_inspect_resp(fx_inspect_health("starting")),
+        fx_inspect_resp(fx_inspect_health("healthy")),
+    ]
+    provide { std.sys.Host, neotales.docker.DockerTransport.Fixture(health_scripted) } {
+        let req = ContainerRequest.new("alpine:3.21")
+            .with_pull_policy(.Never)
+            .with_wait_for(.Healthcheck { timeout_ms: 15000u64 })
+        assert start(req)?.id() == "cid1"
+    }
+    let exit_scripted: Vec<neotales.docker.DockerResponse> = [
+        fx_created(),
+        neotales.docker.DockerResponse.empty(204),
+        fx_inspect_resp(fx_inspect_running("{}")),
+        fx_inspect_resp(fx_inspect_running("{}")),
+        fx_inspect_resp(fx_inspect_exited(0i64)),
+        fx_inspect_resp(fx_inspect_exited(0i64)),
+        fx_inspect_resp(fx_inspect_exited(0i64)),
+    ]
+    provide { std.sys.Host, neotales.docker.DockerTransport.Fixture(exit_scripted) } {
+        let req = ContainerRequest.new("alpine:3.21")
+            .with_pull_policy(.Never)
+            .with_wait_for(.Exit { expected_code: .Some(0i64), timeout_ms: 15000u64 })
+        let c = start(req)?
+        assert !c.is_running()?
+        assert c.exit_code()? == .Some(0i64)
+    }
+}
+
+test "wait duration and nothing strategies" {
+    let scripted: Vec<neotales.docker.DockerResponse> = [
+        fx_created(),
+        neotales.docker.DockerResponse.empty(204),
+        fx_inspect_resp(fx_inspect_running("{}")),
+    ]
+    provide { std.sys.Host, neotales.docker.DockerTransport.Fixture(scripted) } {
+        let req = ContainerRequest.new("alpine:3.21")
+            .with_pull_policy(.Never)
+            .with_wait_for(.Nothing)
+            .with_wait_for(.Duration { millis: 10u64 })
+        assert start(req)?.id() == "cid1"
+        assert neotales.docker.DockerTransport.recorded().len() == 3u64
+    }
+}
+
+test "wait tcp succeeds against a loopback listener" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert port != 0u16
+        let ports = "{\"6379/tcp\":[{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"${port}\"}]}"
+        let scripted: Vec<neotales.docker.DockerResponse> = [
+            fx_created(),
+            neotales.docker.DockerResponse.empty(204),
+            fx_inspect_resp(fx_inspect_running(ports)),
+            fx_inspect_resp(fx_inspect_running(ports)),
+        ]
+        provide { neotales.docker.DockerTransport.Fixture(scripted) } {
+            let req = ContainerRequest.new("redis:7.4.2-alpine")
+                .with_pull_policy(.Never)
+                .with_wait_for(.Tcp { port: 6379u16, timeout_ms: 5000u64 })
+            let c = start(req)?
+            assert c.get_host_port_ipv4(6379u16)? == port
+        }
+    }
+}
+
+test "wait http succeeds against a loopback server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let ports = "{\"8080/tcp\":[{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"${port}\"}]}"
+        let scripted: Vec<neotales.docker.DockerResponse> = []
+        scripted.push(fx_created())
+        scripted.push(neotales.docker.DockerResponse.empty(204))
+        let k = 0u64
+        while k < 60u64 {
+            scripted.push(fx_inspect_resp(fx_inspect_running(ports)))
+            k = k + 1u64
+        }
+        provide { neotales.docker.DockerTransport.Fixture(scripted) } {
+            scope {
+                let tok = std.tasks.scope_token()
+                let server = fork { fx_http_serve(listener) }
+                let outcome: Result<Container, TestcontainersError> = try {
+                    .Ok(start(ContainerRequest.new("alpine:3.21")
+                        .with_pull_policy(.Never)
+                        .with_wait_for(.Http { port: 8080u16, path: "/healthz", expected_status: 200u16, timeout_ms: 15000u64 }))?)
+                } catch {
+                    e => .Err(e),
+                }
+                tok.cancel()
+                assert server.join().is_ok()
+                match outcome {
+                    .Ok(c) => {
+                        assert c.get_host_port_ipv4(8080u16)? == port
+                    }
+                    .Err(e) => fail e,
+                }
+            }
+        }
+    }
+}
+
+test "wait timeout cleans up and reports the log tail" {
+    let scripted: Vec<neotales.docker.DockerResponse> = []
+    scripted.push(fx_created())
+    scripted.push(neotales.docker.DockerResponse.empty(204))
+    scripted.push(fx_inspect_resp(fx_inspect_running("{}")))
+    let i = 0u64
+    while i < 8u64 {
+        scripted.push(fx_inspect_resp(fx_inspect_running("{}")))
+        scripted.push(fx_logs("still-not-ready\n", ""))
+        i = i + 1u64
+    }
+    scripted.push(neotales.docker.DockerResponse.empty(204))
+    scripted.push(neotales.docker.DockerResponse.empty(204))
+    provide { std.sys.Host, neotales.docker.DockerTransport.Fixture(scripted) } {
+        let req = ContainerRequest.new("alpine:3.21")
+            .with_pull_policy(.Never)
+            .with_wait_for(.MessageOnStdout { message: "never-appears", timeout_ms: 250u64 })
+        let outcome = try { start(req)?; "ok" } catch {
+            TestcontainersError.WaitTimeout { strategy, timeout_ms, logs_tail } => "timeout:${strategy}:${timeout_ms}:${logs_tail}",
+            _ => ?,
+        }
+        assert outcome.contains("timeout:message-stdout:250")
+        assert outcome.contains("still-not-ready")
+        let recorded = neotales.docker.DockerTransport.recorded()
+        assert recorded[recorded.len() - 2u64].path == "/v1.47/containers/cid1/stop?t=10"
+        assert recorded[recorded.len() - 1u64].path == "/v1.47/containers/cid1?force=true&v=true"
+    }
+}
+
+test "wait http timeout and healthcheck timeout report tails" {
+    // HTTP: nothing listens on the mapped port, so every probe is refused.
+    let http_scripted: Vec<neotales.docker.DockerResponse> = []
+    http_scripted.push(fx_created())
+    http_scripted.push(neotales.docker.DockerResponse.empty(204))
+    http_scripted.push(fx_inspect_resp(fx_inspect_running("{\"8080/tcp\":[{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"59999\"}]}")))
+    let i = 0u64
+    while i < 8u64 {
+        http_scripted.push(fx_inspect_resp(fx_inspect_running("{}")))
+        i = i + 1u64
+    }
+    http_scripted.push(fx_logs("http-tail\n", ""))
+    http_scripted.push(neotales.docker.DockerResponse.empty(204))
+    http_scripted.push(neotales.docker.DockerResponse.empty(204))
+    provide { std.sys.Host, neotales.docker.DockerTransport.Fixture(http_scripted) } {
+        let req = ContainerRequest.new("alpine:3.21")
+            .with_pull_policy(.Never)
+            .with_wait_for(.Http { port: 8080u16, path: "/", expected_status: 200u16, timeout_ms: 250u64 })
+        let outcome = try { start(req)?; "ok" } catch {
+            TestcontainersError.WaitTimeout { strategy, .. } => "timeout:${strategy}",
+            _ => ?,
+        }
+        assert outcome == "timeout:http"
+    }
+    // Healthcheck: never healthy within budget.
+    let health_scripted: Vec<neotales.docker.DockerResponse> = []
+    health_scripted.push(fx_created())
+    health_scripted.push(neotales.docker.DockerResponse.empty(204))
+    health_scripted.push(fx_inspect_resp(fx_inspect_health("starting")))
+    let j = 0u64
+    while j < 8u64 {
+        health_scripted.push(fx_inspect_resp(fx_inspect_health("starting")))
+        j = j + 1u64
+    }
+    health_scripted.push(fx_logs("health-tail\n", ""))
+    health_scripted.push(neotales.docker.DockerResponse.empty(204))
+    health_scripted.push(neotales.docker.DockerResponse.empty(204))
+    provide { std.sys.Host, neotales.docker.DockerTransport.Fixture(health_scripted) } {
+        let req = ContainerRequest.new("alpine:3.21")
+            .with_pull_policy(.Never)
+            .with_wait_for(.Healthcheck { timeout_ms: 250u64 })
+        let outcome = try { start(req)?; "ok" } catch {
+            TestcontainersError.WaitTimeout { strategy, timeout_ms, logs_tail } => "timeout:${strategy}:${timeout_ms}:${logs_tail}",
+            _ => ?,
+        }
+        assert outcome.contains("timeout:healthcheck:250")
+    }
+}
+
+test "start failures map to exited portnotmapped invalidconfig and docker" {
+    // ContainerExited: dies during a message wait.
+    let exited_scripted: Vec<neotales.docker.DockerResponse> = [
+        fx_created(),
+        neotales.docker.DockerResponse.empty(204),
+        fx_inspect_resp(fx_inspect_running("{}")),
+        fx_inspect_resp(fx_inspect_exited(5i64)),
+        fx_logs("last words\n", ""),
+        neotales.docker.DockerResponse.empty(204),
+        neotales.docker.DockerResponse.empty(204),
+    ]
+    provide { std.sys.Host, neotales.docker.DockerTransport.Fixture(exited_scripted) } {
+        let req = ContainerRequest.new("alpine:3.21")
+            .with_pull_policy(.Never)
+            .with_wait_for(.MessageOnStdout { message: "ready", timeout_ms: 15000u64 })
+        let outcome = try { start(req)?; "ok" } catch {
+            TestcontainersError.ContainerExited { exit_code, logs_tail } => "exited:${exit_code}:${logs_tail}",
+            _ => ?,
+        }
+        assert outcome.contains("exited:5")
+        assert outcome.contains("last words")
+        let recorded = neotales.docker.DockerTransport.recorded()
+        assert recorded[recorded.len() - 1u64].path == "/v1.47/containers/cid1?force=true&v=true"
+    }
+    // Exit-code mismatch is also ContainerExited.
+    let mismatch_scripted: Vec<neotales.docker.DockerResponse> = [
+        fx_created(),
+        neotales.docker.DockerResponse.empty(204),
+        fx_inspect_resp(fx_inspect_running("{}")),
+        fx_inspect_resp(fx_inspect_exited(7i64)),
+        fx_logs("bye\n", ""),
+        neotales.docker.DockerResponse.empty(204),
+        neotales.docker.DockerResponse.empty(204),
+    ]
+    provide { std.sys.Host, neotales.docker.DockerTransport.Fixture(mismatch_scripted) } {
+        let req = ContainerRequest.new("alpine:3.21")
+            .with_pull_policy(.Never)
+            .with_wait_for(.Exit { expected_code: .Some(0i64), timeout_ms: 15000u64 })
+        let outcome = try { start(req)?; "ok" } catch {
+            TestcontainersError.ContainerExited { exit_code, .. } => "exited:${exit_code}",
+            _ => ?,
+        }
+        assert outcome == "exited:7"
+    }
+    // PortNotMapped: a TCP wait for a port the container does not publish.
+    let unmapped_scripted: Vec<neotales.docker.DockerResponse> = [
+        fx_created(),
+        neotales.docker.DockerResponse.empty(204),
+        fx_inspect_resp(fx_inspect_running("{}")),
+        neotales.docker.DockerResponse.empty(204),
+        neotales.docker.DockerResponse.empty(204),
+    ]
+    provide { std.sys.Host, neotales.docker.DockerTransport.Fixture(unmapped_scripted) } {
+        let req = ContainerRequest.new("alpine:3.21")
+            .with_pull_policy(.Never)
+            .with_wait_for(.Tcp { port: 9999u16, timeout_ms: 5000u64 })
+        let outcome = try { start(req)?; "ok" } catch {
+            TestcontainersError.PortNotMapped { container_port } => "unmapped:${container_port}",
+            _ => ?,
+        }
+        assert outcome == "unmapped:9999"
+        assert neotales.docker.DockerTransport.recorded().len() == 5u64
+    }
+    // InvalidConfig: empty image, no wire traffic at all.
+    let empty_scripted: Vec<neotales.docker.DockerResponse> = []
+    provide { std.sys.Host, neotales.docker.DockerTransport.Fixture(empty_scripted) } {
+        let outcome = try { start(ContainerRequest.new(""))?; "ok" } catch {
+            TestcontainersError.InvalidConfig { message } => "invalid:${message}",
+            _ => ?,
+        }
+        assert outcome.contains("invalid:")
+        assert outcome.contains("image")
+        assert neotales.docker.DockerTransport.recorded().is_empty()
+    }
+    // Docker: a 500 on create surfaces as Docker, with no cleanup (no id).
+    let create_fail: Vec<neotales.docker.DockerResponse> = [
+        neotales.docker.DockerResponse.json(500, "{\"message\":\"create exploded\"}"),
+    ]
+    provide { std.sys.Host, neotales.docker.DockerTransport.Fixture(create_fail) } {
+        let outcome = try { start(ContainerRequest.new("alpine:3.21").with_pull_policy(.Never))?; "ok" } catch { e => e.describe() }
+        assert outcome.contains("create exploded")
+        assert neotales.docker.DockerTransport.recorded().len() == 1u64
+    }
+}
+
+test "module recipes build the expected requests" {
+    let pg = postgres("alice", "secret", "appdb").to_create_request().to_json()
+    assert pg.contains("\"Image\":\"postgres:17-alpine\"")
+    assert pg.contains("\"Env\":[\"POSTGRES_USER=alice\",\"POSTGRES_PASSWORD=secret\",\"POSTGRES_DB=appdb\"]")
+    assert pg.contains("\"5432/tcp\"")
+
+    let my = mysql("rootpw", "alice", "secret", "appdb").to_create_request().to_json()
+    assert my.contains("\"Image\":\"mysql:8.4\"")
+    assert my.contains("MYSQL_ROOT_PASSWORD=rootpw")
+    assert my.contains("MYSQL_USER=alice")
+    assert my.contains("MYSQL_PASSWORD=secret")
+    assert my.contains("MYSQL_DATABASE=appdb")
+    assert my.contains("\"3306/tcp\"")
+
+    let ms = mssql("S3cret!Passw0rd").to_create_request().to_json()
+    assert ms.contains("\"Image\":\"mcr.microsoft.com/mssql/server:2022-latest\"")
+    assert ms.contains("ACCEPT_EULA=Y")
+    assert ms.contains("MSSQL_SA_PASSWORD=S3cret!Passw0rd")
+    assert ms.contains("MSSQL_PID=Express")
+    assert ms.contains("\"1433/tcp\"")
+
+    let redis_req = redis()
+    assert redis_req.image() == "redis:7.4.2-alpine"
+    assert redis_req.to_create_request().to_json().contains("\"6379/tcp\"")
+
+    let nats_req = nats()
+    assert nats_req.image() == "nats:2-alpine"
+    assert nats_req.to_create_request().to_json().contains("\"Cmd\":[\"-js\"]")
+    assert nats_req.to_create_request().to_json().contains("\"4222/tcp\"")
+
+    let rabbit_req = rabbitmq()
+    assert rabbit_req.image() == "rabbitmq:4-alpine"
+    assert rabbit_req.to_create_request().to_json().contains("\"5672/tcp\"")
+
+    let libsql_req = libsql()
+    assert libsql_req.image() == "ghcr.io/tursodatabase/libsql-server:latest"
+    assert libsql_req.to_create_request().to_json().contains("\"8080/tcp\"")
+
+    let floci_req = floci()
+    assert floci_req.image() == "floci/floci:latest"
+    assert floci_req.to_create_request().to_json().contains("\"4566/tcp\"")
+
+    let dind_req = dind()
+    assert dind_req.image() == "docker:27-dind"
+    let dind_json = dind_req.to_create_request().to_json()
+    assert dind_json.contains("\"Privileged\":true")
+    assert dind_json.contains("DOCKER_TLS_CERTDIR=")
+    assert dind_json.contains("\"2375/tcp\"")
+
+    let alpine_req = alpine(["echo", "hi"])
+    assert alpine_req.image() == "alpine:3.21"
+    assert alpine_req.to_create_request().to_json().contains("\"Cmd\":[\"echo\",\"hi\"]")
+}
+

@@ -1,0 +1,697 @@
+namespace neotales.test_containers
+
+/// A container started by `start`.
+///
+/// Cleanup is manual and idempotent: `stop`, `rm`, and
+/// `stop_and_rm` ignore every failure, so `defer c.stop_and_rm()`
+/// right after `start` is safe even after an explicit cleanup.
+/// Mapped ports are captured (from inspect) at start; a container
+/// that publishes a new port later is not re-inspected here.
+pub struct Container {
+    priv container_id: str,
+    priv image_value: str,
+    priv host_value: str,
+    priv mapped_ports: Map<u16, u16>,
+}
+
+/// Starts the container described by `req` on `127.0.0.1` (see
+/// `start_with_host`).
+///
+/// Lifecycle: validate → pull per policy → create → copy each
+/// `CopyToContainer` in → start → inspect (capturing mapped ports)
+/// → run each `WaitFor` in order. Any failure after create removes
+/// the container (`stop_and_rm`) before failing, so a failed start
+/// never leaks one.
+pub fn start(req: ContainerRequest) -> Container needs { neotales.docker.DockerTransport, std.sys.Net, std.sys.Clock } fails { TestcontainersError } {
+    start_with_host(move req.clone(), "127.0.0.1")?
+}
+
+/// Starts the container described by `req`, reachable on `host`
+/// (the mapped ports are bound to loopback by `to_create_request`;
+/// `host` is where waits and callers dial).
+pub fn start_with_host(move req: ContainerRequest, host: str) -> Container needs { neotales.docker.DockerTransport, std.sys.Net, std.sys.Clock } fails { TestcontainersError } {
+    if req.image_value.trim().is_empty() {
+        fail TestcontainersError.InvalidConfig { message: "image must not be empty" }
+    }
+    for port in req.ephemeral_ports.clone() {
+        if port == 0u16 {
+            fail TestcontainersError.InvalidConfig { message: "exposed container port must not be 0" }
+        }
+    }
+    for pair in req.fixed_ports.clone() {
+        if pair.0 == 0u16 || pair.1 == 0u16 {
+            fail TestcontainersError.InvalidConfig { message: "host and container ports must not be 0" }
+        }
+    }
+    let client = neotales.docker.DockerClient.new()
+    match req.pull_policy_value {
+        .Always => {
+            pull_or_fail(client, req.image_value)?
+        }
+        .IfNotPresent => {
+            if !image_exists_or_fail(client, req.image_value)? {
+                pull_or_fail(client, req.image_value)?
+            }
+        }
+        .Never => (),
+    }
+    let container_id = create_or_fail(client, req.to_create_request())?
+    // From here on a failure must not leak the container.
+    for copy in req.copies.clone() {
+        let step: Result<(), TestcontainersError> = try {
+            .Ok(copy_into(client, container_id, copy)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(()) => (),
+            .Err(e) => {
+                cleanup_container(container_id)
+                fail e
+            }
+        }
+    }
+    let started: Result<(), TestcontainersError> = try {
+        .Ok(client.start_container(container_id)?)
+    } catch {
+        e => .Err(from_docker(e)),
+    }
+    match started {
+        .Ok(()) => (),
+        .Err(e) => {
+            cleanup_container(container_id)
+            fail e
+        }
+    }
+    let inspected: Result<neotales.docker.ContainerInspect, TestcontainersError> = try {
+        .Ok(client.inspect_container(container_id)?)
+    } catch {
+        e => .Err(from_docker(e)),
+    }
+    let inspect = match inspected {
+        .Ok(value) => value,
+        .Err(e) => {
+            cleanup_container(container_id)
+            fail e
+        }
+    }
+    let container = Container {
+        container_id: container_id.clone(),
+        image_value: req.image_value.clone(),
+        host_value: host.clone(),
+        mapped_ports: ports_map(inspect.ports),
+    }
+    for wait in req.waits.clone() {
+        let outcome: Result<(), TestcontainersError> = try {
+            .Ok(container.wait_one(wait, host)?)
+        } catch {
+            e => .Err(e),
+        }
+        match outcome {
+            .Ok(()) => (),
+            .Err(e) => {
+                container.stop_and_rm()
+                fail e
+            }
+        }
+    }
+    container
+}
+
+/// Builds the container→host port map from an inspect answer
+/// (entries with no host binding are not mapped).
+priv fn ports_map(ports: Vec<neotales.docker.ContainerPort>) -> Map<u16, u16> {
+    let map: Map<u16, u16> = Map.new<u16, u16>()
+    for port in ports {
+        if port.public_port != 0u64 && port.public_port <= 65535u64 {
+            map.insert(port.private_port.to_u16(), port.public_port.to_u16())
+        }
+    }
+    map
+}
+
+/// Pulls `image`, mapping a docker failure to `Docker`.
+priv fn pull_or_fail(client: neotales.docker.DockerClient, image: str) -> () needs { neotales.docker.DockerTransport } fails { TestcontainersError } {
+    let outcome: Result<(), TestcontainersError> = try {
+        .Ok(client.pull_image(image)?)
+    } catch {
+        e => .Err(from_docker(e)),
+    }
+    match outcome {
+        .Ok(()) => (),
+        .Err(e) => fail e,
+    }
+}
+
+/// `image_exists`, mapping a docker failure to `Docker`.
+priv fn image_exists_or_fail(client: neotales.docker.DockerClient, image: str) -> bool needs { neotales.docker.DockerTransport } fails { TestcontainersError } {
+    let outcome: Result<bool, TestcontainersError> = try {
+        .Ok(client.image_exists(image)?)
+    } catch {
+        e => .Err(from_docker(e)),
+    }
+    match outcome {
+        .Ok(value) => value,
+        .Err(e) => fail e,
+    }
+}
+
+/// Creates a container, mapping a docker failure to `Docker`/`InvalidConfig`.
+priv fn create_or_fail(client: neotales.docker.DockerClient, create: neotales.docker.CreateContainerRequest) -> str needs { neotales.docker.DockerTransport } fails { TestcontainersError } {
+    let outcome: Result<str, TestcontainersError> = try {
+        .Ok(client.create_container(create)?)
+    } catch {
+        neotales.docker.DockerError.Invalid { message } => .Err(TestcontainersError.InvalidConfig { message }),
+        e => .Err(from_docker(e)),
+    }
+    match outcome {
+        .Ok(id) => id,
+        .Err(e) => fail e,
+    }
+}
+
+/// Tars one copy and puts the archive into the container.
+priv fn copy_into(client: neotales.docker.DockerClient, container_id: str, copy: CopyToContainer) -> () needs { neotales.docker.DockerTransport } fails { TestcontainersError } {
+    let built = copy_tar_and_dir(copy)
+    match built {
+        .Ok(parts) => {
+            let outcome: Result<(), TestcontainersError> = try {
+                .Ok(client.put_archive(container_id, parts.0, parts.1)?)
+            } catch {
+                e => .Err(from_docker(e)),
+            }
+            match outcome {
+                .Ok(()) => (),
+                .Err(e) => fail e,
+            }
+        }
+        .Err(e) => fail from_docker(e),
+    }
+}
+
+/// Best-effort stop + force-remove by id (cleanup on failed start).
+priv fn cleanup_container(container_id: str) -> () needs { neotales.docker.DockerTransport } {
+    let probe = Container {
+        container_id: container_id.clone(),
+        image_value: "",
+        host_value: "127.0.0.1",
+        mapped_ports: Map.new<u16, u16>(),
+    }
+    probe.stop_and_rm()
+}
+
+/// Returns the container id.
+pub fn Container.id(c: Container) -> str {
+    c.container_id.clone()
+}
+
+/// Returns the image reference the container was created from.
+pub fn Container.image(c: Container) -> str {
+    c.image_value.clone()
+}
+
+/// Returns the host mapped ports are reachable on.
+pub fn Container.get_host(c: Container) -> str {
+    c.host_value.clone()
+}
+
+/// Returns every captured container→host port mapping.
+pub fn Container.ports(c: Container) -> Map<u16, u16> {
+    c.mapped_ports.clone()
+}
+
+/// Returns the host port mapped to `container_port` (captured at
+/// start). Fails `PortNotMapped` when the container publishes no
+/// host binding for it.
+pub fn Container.get_host_port_ipv4(c: Container, container_port: u16) -> u16 fails { TestcontainersError } {
+    match c.mapped_ports.lookup(container_port) {
+        .Some(host_port) => {
+            if host_port == 0u16 {
+                fail TestcontainersError.PortNotMapped { container_port }
+            } else {
+                host_port
+            }
+        }
+        .None => fail TestcontainersError.PortNotMapped { container_port },
+    }
+}
+
+/// Fetches the container logs demultiplexed into `(stdout, stderr)`.
+priv fn log_parts(c: Container) -> (Vec<u8>, Vec<u8>) needs { neotales.docker.DockerTransport } fails { TestcontainersError } {
+    let client = neotales.docker.DockerClient.new()
+    let options = neotales.docker.ContainerLogsOptions { stdout: true, stderr: true }
+    let outcome: Result<(Vec<u8>, Vec<u8>), TestcontainersError> = try {
+        let frames = client.container_logs(c.container_id, options)?
+        let stdout = std.bytes.Bytes.new()
+        let stderr = std.bytes.Bytes.new()
+        for frame in frames {
+            match frame.stream {
+                .Stdout => stdout.push_bytes(frame.payload.clone()),
+                .Stderr => stderr.push_bytes(frame.payload.clone()),
+                .Stdin => (),
+            }
+        }
+        .Ok((stdout.into_vec(), stderr.into_vec()))
+    } catch {
+        e => .Err(from_docker(e)),
+    }
+    match outcome {
+        .Ok(parts) => parts,
+        .Err(e) => fail e,
+    }
+}
+
+/// Returns everything the container wrote to stdout.
+pub fn Container.stdout_to_vec(c: Container) -> Vec<u8> needs { neotales.docker.DockerTransport } fails { TestcontainersError } {
+    log_parts(c)?.0.clone()
+}
+
+/// Returns everything the container wrote to stderr.
+pub fn Container.stderr_to_vec(c: Container) -> Vec<u8> needs { neotales.docker.DockerTransport } fails { TestcontainersError } {
+    log_parts(c)?.1.clone()
+}
+
+/// Returns the combined log text (stdout, then stderr, as lossy
+/// UTF-8) — the tail callers and waits read readiness lines from.
+pub fn Container.logs_text(c: Container) -> str needs { neotales.docker.DockerTransport } fails { TestcontainersError } {
+    let parts = log_parts(c)?
+    let text = std.text.from_utf8_lossy(parts.0.clone())
+    text.push(std.text.from_utf8_lossy(parts.1.clone()))
+    text
+}
+
+/// The last ~4096 bytes of `text` (for error tails).
+priv fn tail_text(text: str) -> str {
+    if text.len() <= 4096u64 {
+        text.clone()
+    } else {
+        text[text.len() - 4096u64..text.len()].clone()
+    }
+}
+
+/// The combined-log tail for a failed wait.
+priv fn logs_tail(c: Container) -> str needs { neotales.docker.DockerTransport } {
+    let outcome: Result<str, TestcontainersError> = try {
+        .Ok(c.logs_text()?)
+    } catch {
+        e => .Err(e),
+    }
+    match outcome {
+        .Ok(text) => tail_text(text),
+        .Err(_) => "",
+    }
+}
+
+/// Inspects the container, mapping a docker failure to `Docker`.
+priv fn inspect_container(c: Container) -> neotales.docker.ContainerInspect needs { neotales.docker.DockerTransport } fails { TestcontainersError } {
+    let client = neotales.docker.DockerClient.new()
+    let outcome: Result<neotales.docker.ContainerInspect, TestcontainersError> = try {
+        .Ok(client.inspect_container(c.container_id)?)
+    } catch {
+        e => .Err(from_docker(e)),
+    }
+    match outcome {
+        .Ok(value) => value,
+        .Err(e) => fail e,
+    }
+}
+
+/// Whether the container is currently running.
+pub fn Container.is_running(c: Container) -> bool needs { neotales.docker.DockerTransport } fails { TestcontainersError } {
+    inspect_container(c)?.running
+}
+
+/// The container exit code, or `.None` while it is still running.
+pub fn Container.exit_code(c: Container) -> Option<i64> needs { neotales.docker.DockerTransport } fails { TestcontainersError } {
+    let inspected = inspect_container(c)?
+    if inspected.running {
+        .None
+    } else {
+        .Some(inspected.exit_code)
+    }
+}
+
+/// Runs `cmd` inside the container and returns its demultiplexed
+/// output and exit code. A non-zero exit is data, not a failure.
+pub fn Container.exec(c: Container, cmd: ExecCommand) -> ExecResult needs { neotales.docker.DockerTransport } fails { TestcontainersError } {
+    if cmd.cmd_args.is_empty() {
+        fail TestcontainersError.InvalidConfig { message: "exec needs at least one command argument" }
+    }
+    let client = neotales.docker.DockerClient.new()
+    let cfg = neotales.docker.ExecConfig.new(cmd.cmd_args)
+    if !cmd.user_value.is_empty() {
+        cfg.user = cmd.user_value.clone()
+    }
+    if !cmd.working_dir_value.is_empty() {
+        cfg.working_dir = cmd.working_dir_value.clone()
+    }
+    let created: Result<str, TestcontainersError> = try {
+        .Ok(client.exec_create(c.container_id, cfg)?)
+    } catch {
+        e => .Err(from_docker(e)),
+    }
+    let exec_id = match created {
+        .Ok(id) => id,
+        .Err(e) => fail e,
+    }
+    let started: Result<(Vec<u8>, Vec<u8>), TestcontainersError> = try {
+        .Ok(client.exec_start_demuxed(exec_id)?)
+    } catch {
+        e => .Err(from_docker(e)),
+    }
+    let parts = match started {
+        .Ok(value) => value,
+        .Err(e) => fail e,
+    }
+    let inspected: Result<neotales.docker.ExecInspect, TestcontainersError> = try {
+        .Ok(client.exec_inspect(exec_id)?)
+    } catch {
+        e => .Err(from_docker(e)),
+    }
+    let exec_inspect = match inspected {
+        .Ok(value) => value,
+        .Err(e) => fail e,
+    }
+    ExecResult { exit_code: exec_inspect.exit_code, stdout: parts.0.clone(), stderr: parts.1.clone() }
+}
+
+/// Stops the container (10 s grace), ignoring every failure: safe
+/// in `defer` and safe to call twice.
+pub fn Container.stop(c: Container) -> () needs { neotales.docker.DockerTransport } {
+    let client = neotales.docker.DockerClient.new()
+    let done: bool = try {
+        client.stop_container(c.container_id, 10u64)?
+        true
+    } catch {
+        neotales.docker.DockerError.Http { .. } | neotales.docker.DockerError.Transport { .. } | neotales.docker.DockerError.Malformed { .. } | neotales.docker.DockerError.Invalid { .. } => false,
+    }
+    let _ = done
+    ()
+}
+
+/// Removes the container (force, with volumes), ignoring every
+/// failure: safe in `defer` and safe to call twice.
+pub fn Container.rm(c: Container) -> () needs { neotales.docker.DockerTransport } {
+    let client = neotales.docker.DockerClient.new()
+    let options = neotales.docker.RemoveContainerOptions { force: true, remove_volumes: true }
+    let done: bool = try {
+        client.remove_container(c.container_id, options)?
+        true
+    } catch {
+        neotales.docker.DockerError.Http { .. } | neotales.docker.DockerError.Transport { .. } | neotales.docker.DockerError.Malformed { .. } | neotales.docker.DockerError.Invalid { .. } => false,
+    }
+    let _ = done
+    ()
+}
+
+/// Stops and removes the container, ignoring every failure: the
+/// `defer c.stop_and_rm()` cleanup.
+pub fn Container.stop_and_rm(c: Container) -> () needs { neotales.docker.DockerTransport } {
+    c.stop()
+    c.rm()
+}
+
+/// Milliseconds elapsed since `started` on the monotonic clock.
+priv fn elapsed_ms(started: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now <= started {
+        0u64
+    } else {
+        (now - started) / 1000000u64
+    }
+}
+
+/// Pauses one poll interval (100 ms).
+priv fn sleep_poll() -> () needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(100))
+}
+
+/// Fails `ContainerExited` when `inspected` is not running.
+priv fn fail_if_exited(c: Container, inspected: neotales.docker.ContainerInspect) -> () needs { neotales.docker.DockerTransport } fails { TestcontainersError } {
+    if !inspected.running {
+        fail TestcontainersError.ContainerExited { exit_code: inspected.exit_code, logs_tail: logs_tail(c) }
+    }
+    ()
+}
+
+/// Runs one readiness strategy to completion.
+priv fn Container.wait_one(c: Container, wait: WaitFor, host: str) -> () needs { neotales.docker.DockerTransport, std.sys.Net, std.sys.Clock } fails { TestcontainersError } {
+    match wait {
+        .Nothing => (),
+        .Duration { millis } => {
+            if millis > 0u64 {
+                std.sys.Clock.sleep(std.time.millis(millis.to_i64()))
+            }
+        }
+        .MessageOnStdout { message, timeout_ms } => c.wait_message(message, timeout_ms, 0u64)?,
+        .MessageOnStderr { message, timeout_ms } => c.wait_message(message, timeout_ms, 1u64)?,
+        .MessageOnEitherStd { message, timeout_ms } => c.wait_message(message, timeout_ms, 2u64)?,
+        .Healthcheck { timeout_ms } => c.wait_health(timeout_ms)?,
+        .Tcp { port, timeout_ms } => c.wait_tcp(port, timeout_ms, host)?,
+        .Http { port, path, expected_status, timeout_ms } => c.wait_http(port, path, expected_status, timeout_ms, host)?,
+        .Exit { expected_code, timeout_ms } => c.wait_exit(expected_code, timeout_ms)?,
+    }
+}
+
+/// Polls the logs for `message` (`kind`: 0 stdout, 1 stderr,
+/// 2 either); the strategy name follows `kind` for timeouts.
+priv fn Container.wait_message(c: Container, message: str, timeout_ms: u64, kind: u64) -> () needs { neotales.docker.DockerTransport, std.sys.Clock } fails { TestcontainersError } {
+    let strategy = if kind == 0u64 { "message-stdout" } else if kind == 1u64 { "message-stderr" } else { "message-either-std" }
+    let started = std.sys.Clock.now()
+    loop {
+        fail_if_exited(c, inspect_container(c)?)?
+        let parts = log_parts(c)?
+        let stdout_text = std.text.from_utf8_lossy(parts.0.clone())
+        let stderr_text = std.text.from_utf8_lossy(parts.1.clone())
+        let hit = if kind == 0u64 {
+            stdout_text.contains(message)
+        } else if kind == 1u64 {
+            stderr_text.contains(message)
+        } else {
+            stdout_text.contains(message) || stderr_text.contains(message)
+        }
+        if hit {
+            return ()
+        }
+        if elapsed_ms(started) >= timeout_ms {
+            fail TestcontainersError.WaitTimeout { strategy: strategy.clone(), timeout_ms, logs_tail: tail_text("${stdout_text}${stderr_text}") }
+        }
+        sleep_poll()
+    }
+}
+
+/// Polls inspect until the healthcheck reports `healthy`.
+priv fn Container.wait_health(c: Container, timeout_ms: u64) -> () needs { neotales.docker.DockerTransport, std.sys.Clock } fails { TestcontainersError } {
+    let started = std.sys.Clock.now()
+    loop {
+        let inspected = inspect_container(c)?
+        if inspected.health_status == "healthy" {
+            return ()
+        }
+        fail_if_exited(c, inspected)?
+        if elapsed_ms(started) >= timeout_ms {
+            fail TestcontainersError.WaitTimeout { strategy: "healthcheck", timeout_ms, logs_tail: logs_tail(c) }
+        }
+        sleep_poll()
+    }
+}
+
+/// Polls TCP connects to the mapped host port. An unmapped port
+/// fails `PortNotMapped` before the first probe.
+priv fn Container.wait_tcp(c: Container, port: u16, timeout_ms: u64, host: str) -> () needs { neotales.docker.DockerTransport, std.sys.Net, std.sys.Clock } fails { TestcontainersError } {
+    let host_port = c.get_host_port_ipv4(port)?
+    let started = std.sys.Clock.now()
+    loop {
+        fail_if_exited(c, inspect_container(c)?)?
+        if tcp_connectable(host, host_port) {
+            return ()
+        }
+        if elapsed_ms(started) >= timeout_ms {
+            fail TestcontainersError.WaitTimeout { strategy: "tcp", timeout_ms, logs_tail: logs_tail(c) }
+        }
+        sleep_poll()
+    }
+}
+
+/// Polls `GET path` until it answers `expected_status`.
+priv fn Container.wait_http(c: Container, port: u16, path: str, expected_status: u16, timeout_ms: u64, host: str) -> () needs { neotales.docker.DockerTransport, std.sys.Net, std.sys.Clock } fails { TestcontainersError } {
+    let host_port = c.get_host_port_ipv4(port)?
+    let started = std.sys.Clock.now()
+    loop {
+        fail_if_exited(c, inspect_container(c)?)?
+        match http_status_once(host, host_port, path) {
+            .Some(status) => {
+                if status == expected_status.to_u64() {
+                    return ()
+                }
+            }
+            .None => (),
+        }
+        if elapsed_ms(started) >= timeout_ms {
+            fail TestcontainersError.WaitTimeout { strategy: "http", timeout_ms, logs_tail: logs_tail(c) }
+        }
+        sleep_poll()
+    }
+}
+
+/// Polls until the container exits, optionally requiring a code.
+priv fn Container.wait_exit(c: Container, expected_code: Option<i64>, timeout_ms: u64) -> () needs { neotales.docker.DockerTransport, std.sys.Clock } fails { TestcontainersError } {
+    let started = std.sys.Clock.now()
+    loop {
+        let inspected = inspect_container(c)?
+        if !inspected.running {
+            match expected_code {
+                .Some(expected) => {
+                    if inspected.exit_code != expected {
+                        fail TestcontainersError.ContainerExited { exit_code: inspected.exit_code, logs_tail: logs_tail(c) }
+                    }
+                }
+                .None => (),
+            }
+            return ()
+        }
+        if elapsed_ms(started) >= timeout_ms {
+            fail TestcontainersError.WaitTimeout { strategy: "exit", timeout_ms, logs_tail: logs_tail(c) }
+        }
+        sleep_poll()
+    }
+}
+
+/// Resolves `host:port` for a dial (`localhost` shortcut, IP, then
+/// the general address parser).
+priv fn dial_address(host: str, port: u16) -> Option<std.sys.SocketAddr> {
+    if host == "localhost" {
+        return .Some(std.sys.SocketAddr.localhost(port))
+    }
+    let parsed: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse_ip(host, port)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    match parsed {
+        .Some(addr) => .Some(addr),
+        .None => {
+            let parsed_general: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse("${host}:${port}")?) } catch {
+                std.Malformed { .. } => .None,
+            }
+            parsed_general
+        }
+    }
+}
+
+/// Whether a TCP connect to `host:port` succeeds right now.
+priv fn tcp_connectable(host: str, port: u16) -> bool needs { std.sys.Net } {
+    match dial_address(host, port) {
+        .Some(addr) => {
+            let fd: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, .None)?) } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match fd {
+                .Some(socket) => {
+                    std.sys.Net.close_quiet(move socket)
+                    true
+                }
+                .None => false,
+            }
+        }
+        .None => false,
+    }
+}
+
+/// One plain-HTTP `GET`, returning the status code or `.None` on
+/// any dial/parse failure (a not-yet-ready server is expected
+/// while polling).
+priv fn http_status_once(host: str, port: u16, path: str) -> Option<u64> needs { std.sys.Net } {
+    let addr = match dial_address(host, port) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let fd: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, .None)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let socket = match fd {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    defer std.sys.Net.close_quiet(move socket)
+    let request_path = if path.is_empty() { "/" } else { path.clone() }
+    let wire = "GET ${request_path} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n"
+    let sent: Option<()> = try { std.sys.Net.send(socket, std.bytes.of_str(wire))?; .Some(()) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match sent {
+        .Some(_) => (),
+        .None => return .None,
+    }
+    let buf = std.bytes.Bytes.new()
+    let read: Option<u64> = try {
+        let total = loop (done: u64 = 0u64) {
+            let got = std.sys.Net.recv_upto(socket, mut buf, 65536u64)?
+            if got == 0u64 {
+                break done
+            }
+            continue(done + got)
+        }
+        .Some(total)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match read {
+        .Some(_) => (),
+        .None => return .None,
+    }
+    let parsed: Option<neotales.docker.DockerResponse> = try { .Some(neotales.docker.parse_response(buf.view_of())?) } catch {
+        neotales.docker.DockerError.Http { .. } | neotales.docker.DockerError.Transport { .. } | neotales.docker.DockerError.Malformed { .. } | neotales.docker.DockerError.Invalid { .. } => .None,
+    }
+    match parsed {
+        .Some(resp) => .Some(resp.status),
+        .None => .None,
+    }
+}
+
+/// Whether a Docker daemon answers on this host, without ever
+/// spawning the `docker` CLI.
+///
+/// Resolves `DOCKER_HOST`: `tcp://addr` dials TCP there,
+/// `unix://path` dials that socket (both need the matching
+/// `DockerTransport` provided by this function's own wiring —
+/// `UdsSys` for the Unix layer), and an unset/empty value defaults
+/// to `/var/run/docker.sock`. An unrecognised scheme is simply
+/// unavailable. The daemon must answer `GET /_ping` with `OK`.
+pub fn is_available() -> bool needs { neotales.docker.UdsSys, std.sys.Net, std.sys.Env } {
+    let raw = std.sys.Env.var("DOCKER_HOST") ?? ""
+    if raw.starts_with("tcp://") {
+        let addr = raw[6u64..raw.len()].clone()
+        if addr.is_empty() {
+            return false
+        }
+        provide { neotales.docker.DockerTransport.Tcp(addr) } {
+            ping_ok()
+        }
+    } else if raw.starts_with("unix://") {
+        let path = raw[7u64..raw.len()].clone()
+        if path.is_empty() {
+            return false
+        }
+        provide { neotales.docker.DockerTransport.Unix(path) } {
+            ping_ok()
+        }
+    } else if raw.is_empty() {
+        provide { neotales.docker.DockerTransport.Unix("/var/run/docker.sock") } {
+            ping_ok()
+        }
+    } else {
+        false
+    }
+}
+
+/// Whether the provided transport's daemon answers `_ping` `OK`.
+priv fn ping_ok() -> bool needs { neotales.docker.DockerTransport } {
+    let outcome: Result<str, neotales.docker.DockerError> = try {
+        .Ok(neotales.docker.DockerClient.new().ping()?)
+    } catch {
+        e => .Err(e),
+    }
+    match outcome {
+        .Ok(text) => text == "OK",
+        .Err(_) => false,
+    }
+}
