@@ -8,8 +8,11 @@ priv const TCP_MAX_STEPS: u64 = 100000u64
 
 /// An `SshClient` pumped over a real TCP socket.
 ///
-/// One instance drives a single session channel: run one `exec`, or
-/// an SFTP write/read sequence, then `close` and reconnect for more.
+/// One instance drives many sequential session channels over the
+/// single authenticated TCP connection: `exec`, `sftp_write_file`,
+/// and `sftp_read_file` may be called repeatedly in any order, each
+/// on a fresh channel id with per-channel state reset, and `rekey` /
+/// `send_keepalive` run on the same connection in between.
 /// Host-key verification follows the `SshClientConfig` passed to
 /// `connect_with_config`; the password/pubkey helpers accept the
 /// host key after signature verification unless configured otherwise
@@ -128,14 +131,12 @@ pub fn TcpSshClient.connect_pubkey(host: str, port: u64, username: str, signer: 
     tcp_connect(move cfg, host, port)?
 }
 
-/// Run `command` on the peer and return
-/// `(exit_status, stdout, stderr)`.
-pub fn TcpSshClient.exec(mut c: TcpSshClient, command: str) -> (i32, Vec<u8>, Vec<u8>) needs { std.sys.Random, std.sys.Net } fails { SshError } {
-    if !c.client.authenticated() {
-        fail .ProtocolError
+priv fn tcp_close_open_channel(mut c: TcpSshClient) -> () needs { std.sys.Random, std.sys.Net } fails { SshError } {
+    if !c.client.is_channel_open() {
+        return ()
     }
-    let _opened: bool = c.client.open_session()?
-    c.client.queue_exec(command)?
+    c.sftp_initialized = false
+    let _sent: bool = c.client.close_channel()?
     let iter: u64 = 0u64
     while iter < TCP_MAX_STEPS {
         if c.client.is_channel_closed() {
@@ -147,8 +148,81 @@ pub fn TcpSshClient.exec(mut c: TcpSshClient, command: str) -> (i32, Vec<u8>, Ve
     if !c.client.is_channel_closed() {
         fail .ChannelError
     }
+    ()
+}
+
+/// Run `command` on the peer and return
+/// `(exit_status, stdout, stderr)`.
+///
+/// May be called repeatedly on the same connection; any channel
+/// still open (for example an SFTP channel) is closed first and the
+/// exec runs on the next channel id.
+pub fn TcpSshClient.exec(mut c: TcpSshClient, command: str) -> (i32, Vec<u8>, Vec<u8>) needs { std.sys.Random, std.sys.Net } fails { SshError } {
+    if !c.client.authenticated() {
+        fail .ProtocolError
+    }
+    tcp_close_open_channel(mut c)?
+    let _opened: bool = c.client.open_session()?
+    c.client.queue_exec(command)?
+    let iter: u64 = 0u64
+    while iter < TCP_MAX_STEPS {
+        if c.client.is_channel_closed() {
+            break
+        }
+        tcp_step(mut c)?
+        iter = iter + 1u64
+    }
+    if !c.client.is_channel_closed() || c.client.channel_open_failed() {
+        fail .ChannelError
+    }
     let status: i32 = match c.client.collected_exit_status() { .Some(v) => v.to_i32(), .None => 255i32 }
     (status, c.client.collected_stdout(), c.client.collected_stderr())
+}
+
+/// Send a `keepalive@openssh.com` global request (want-reply) and
+/// wait for the peer's reply. Real OpenSSH `sshd` answers keepalive
+/// requests with `SSH_MSG_REQUEST_FAILURE`, so either reply
+/// (`SUCCESS` or `FAILURE`) proves the peer is alive and this
+/// returns `true` once any reply arrives; the raw reply value stays
+/// available via `SshClient.global_request_result`.
+pub fn TcpSshClient.send_keepalive(mut c: TcpSshClient) -> bool needs { std.sys.Random, std.sys.Net } fails { SshError } {
+    if !c.client.authenticated() {
+        fail .ProtocolError
+    }
+    c.client.send_keepalive()?
+    let iter: u64 = 0u64
+    while iter < TCP_MAX_STEPS {
+        match c.client.global_request_result() {
+            .Some(_) => return true,
+            .None => {}
+        }
+        tcp_step(mut c)?
+        iter = iter + 1u64
+    }
+    fail .ProtocolError
+}
+
+/// Rekey the transport on this connection (RFC 4253 section 9):
+/// sends a fresh KEXINIT, runs the key exchange under the original
+/// session id, and continues encrypted traffic seamlessly. No new
+/// TCP connection or re-authentication is needed.
+pub fn TcpSshClient.rekey(mut c: TcpSshClient) -> () needs { std.sys.Random, std.sys.Net } fails { SshError } {
+    if !c.client.authenticated() {
+        fail .ProtocolError
+    }
+    c.client.initiate_rekey()?
+    let iter: u64 = 0u64
+    while iter < TCP_MAX_STEPS {
+        if !c.client.is_rekeying() {
+            break
+        }
+        tcp_step(mut c)?
+        iter = iter + 1u64
+    }
+    if c.client.is_rekeying() {
+        fail .ProtocolError
+    }
+    ()
 }
 
 priv fn tcp_next_sftp_id(mut c: TcpSshClient) -> u32 {
@@ -173,9 +247,11 @@ priv fn TcpSshClient.sftp_rpc(mut c: TcpSshClient, framed: Vec<u8>) -> Vec<u8> n
 }
 
 priv fn tcp_ensure_sftp(mut c: TcpSshClient) -> () needs { std.sys.Random, std.sys.Net } fails { SshError } {
-    if c.sftp_initialized {
+    if c.sftp_initialized && c.client.is_channel_open() && c.client.current_channel_kind() == 2u64 {
         return ()
     }
+    c.sftp_initialized = false
+    tcp_close_open_channel(mut c)?
     let _opened: bool = c.client.open_session()?
     c.client.queue_sftp()?
     let iter: u64 = 0u64

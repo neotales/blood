@@ -150,10 +150,10 @@ pub struct DirectionKeys {
     pub in_mac: Vec<u8>,
 }
 
-priv fn client_direction_keys(shared_k: [u8], h: Vec<u8>, enc_c2s: str, enc_s2c: str) -> DirectionKeys {
+priv fn client_direction_keys_with_session(shared_k: [u8], h: Vec<u8>, session_id: Vec<u8>, enc_c2s: str, enc_s2c: str) -> DirectionKeys {
     let h_arr = match arr32_from(h.clone()) { .Some(v) => v, .None => [0u8; 32] }
-    let keys_c2s: SessionKeys = derive_session_keys(shared_k, h_arr, h.clone(), enc_c2s)
-    let keys_s2c: SessionKeys = derive_session_keys(shared_k, h_arr, h.clone(), enc_s2c)
+    let keys_c2s: SessionKeys = derive_session_keys(shared_k, h_arr, session_id.clone(), enc_c2s)
+    let keys_s2c: SessionKeys = derive_session_keys(shared_k, h_arr, session_id.clone(), enc_s2c)
     DirectionKeys {
         out_key: keys_c2s.enc_client_to_server.clone(),
         out_iv: keys_c2s.iv_client_to_server.clone(),
@@ -164,10 +164,14 @@ priv fn client_direction_keys(shared_k: [u8], h: Vec<u8>, enc_c2s: str, enc_s2c:
     }
 }
 
-priv fn server_direction_keys(shared_k: [u8], h: Vec<u8>, enc_c2s: str, enc_s2c: str) -> DirectionKeys {
+priv fn client_direction_keys(shared_k: [u8], h: Vec<u8>, enc_c2s: str, enc_s2c: str) -> DirectionKeys {
+    client_direction_keys_with_session(shared_k, h, h, enc_c2s, enc_s2c)
+}
+
+priv fn server_direction_keys_with_session(shared_k: [u8], h: Vec<u8>, session_id: Vec<u8>, enc_c2s: str, enc_s2c: str) -> DirectionKeys {
     let h_arr = match arr32_from(h.clone()) { .Some(v) => v, .None => [0u8; 32] }
-    let keys_c2s: SessionKeys = derive_session_keys(shared_k, h_arr, h.clone(), enc_c2s)
-    let keys_s2c: SessionKeys = derive_session_keys(shared_k, h_arr, h.clone(), enc_s2c)
+    let keys_c2s: SessionKeys = derive_session_keys(shared_k, h_arr, session_id.clone(), enc_c2s)
+    let keys_s2c: SessionKeys = derive_session_keys(shared_k, h_arr, session_id.clone(), enc_s2c)
     DirectionKeys {
         out_key: keys_s2c.enc_server_to_client.clone(),
         out_iv: keys_s2c.iv_server_to_client.clone(),
@@ -176,6 +180,10 @@ priv fn server_direction_keys(shared_k: [u8], h: Vec<u8>, enc_c2s: str, enc_s2c:
         in_iv: keys_c2s.iv_client_to_server.clone(),
         in_mac: keys_c2s.mac_client_to_server.clone(),
     }
+}
+
+priv fn server_direction_keys(shared_k: [u8], h: Vec<u8>, enc_c2s: str, enc_s2c: str) -> DirectionKeys {
+    server_direction_keys_with_session(shared_k, h, h, enc_c2s, enc_s2c)
 }
 
 /// A sans-I/O SSH client endpoint.
@@ -218,6 +226,10 @@ pub struct SshClient {
     priv strict_kex: bool,
     priv server_sig_algs: Vec<str>,
     priv global_result: Option<bool>,
+    priv next_local_channel_id: u32,
+    priv channel_open_failed: bool,
+    priv rekeying: bool,
+    priv rekey_stage: u64,
 }
 
 /// Create a client; queues the version banner and a fresh KEXINIT cookie.
@@ -262,6 +274,10 @@ pub fn SshClient.new(move cfg: SshClientConfig) -> SshClient needs { std.sys.Ran
         strict_kex: false,
         server_sig_algs: [],
         global_result: .None,
+        next_local_channel_id: 0u32,
+        channel_open_failed: false,
+        rekeying: false,
+        rekey_stage: 0u64,
     }
 }
 
@@ -312,10 +328,160 @@ pub fn SshClient.channel_request_result(c: SshClient) -> Option<bool> { c.reques
 /// Result of the last global-request reply, if any.
 pub fn SshClient.global_request_result(c: SshClient) -> Option<bool> { c.global_result }
 
+/// Next local channel id that `open_session` will assign.
+pub fn SshClient.next_local_channel_id(c: SshClient) -> u32 { c.next_local_channel_id }
+
+/// Whether the most recent channel open was refused by the peer.
+pub fn SshClient.channel_open_failed(c: SshClient) -> bool { c.channel_open_failed }
+
+/// Kind of the current channel (0 none opened yet, 1 exec, 2 sftp).
+pub fn SshClient.current_channel_kind(c: SshClient) -> u64 { c.channel_kind }
+
+/// Whether a transport rekey exchange is in progress.
+pub fn SshClient.is_rekeying(c: SshClient) -> bool { c.rekeying }
+
 /// Send a `keepalive@openssh.com` global request (want-reply).
+///
+/// Clears any stale global-request result first so the caller can
+/// wait for the reply to this request specifically.
 pub fn SshClient.send_keepalive(mut c: SshClient) -> () fails { SshError } {
+    c.global_result = .None
     let payload: Vec<u8> = build_keepalive_request()?
     c.transport.send_packet(payload)?
+    ()
+}
+
+/// Start a transport rekey (RFC 4253 section 9) on this authenticated
+/// client: queues a fresh `SSH_MSG_KEXINIT` and drives the exchange
+/// to completion through `poll`. The session identifier stays fixed
+/// to the first exchange hash; only the traffic keys change.
+pub fn SshClient.initiate_rekey(mut c: SshClient) -> () needs { std.sys.Random } fails { SshError } {
+    if !c.authenticated || c.rekeying || c.stage != 5u64 {
+        fail .ProtocolError
+    }
+    c.cookie = gen_cookie(.None)?
+    let lists: KexInit = make_kexinit_lists(c.cfg.kex_algorithms.clone(), c.cfg.hostkey_algorithms.clone(), c.cfg.encryption_algorithms.clone(), c.cfg.mac_algorithms.clone())
+    let payload: Vec<u8> = build_kexinit(c.cookie, lists)?
+    c.my_kexinit = payload.clone()
+    c.transport.send_packet(payload)?
+    c.rekeying = true
+    c.rekey_stage = 1u64
+    ()
+}
+
+priv fn client_make_ephemeral(mut c: SshClient, use_cfg_override: bool) -> () needs { std.sys.Random } fails { SshError } {
+    if c.kex_algo == "curve25519-sha256" {
+        let priv_key: [u8; 32] = gen_x25519_priv(if use_cfg_override { c.cfg.x25519_private } else { .None })?
+        let pub_key: [u8; 32] = std.crypto.x25519_public(priv_key)
+        c.my_eph_priv = priv_key.to_vec()
+        c.my_eph_pub = pub_key.to_vec()
+    } else if c.kex_algo == "ecdh-sha2-nistp256" {
+        let scalar: [u8; 32] = gen_p256_scalar(if use_cfg_override { c.cfg.p256_scalar } else { .None })?
+        let sec_res = try { neotales.crypto.P256SecretKey.from_bytes(scalar)? }
+        let secret: neotales.crypto.P256SecretKey = match sec_res { .Ok(v) => v, .Err(_) => fail .KexFailed }
+        let pub_key: [u8; 65] = secret.public_key().to_sec1_uncompressed()
+        c.my_eph_priv = scalar.to_vec()
+        c.my_eph_pub = pub_key.to_vec()
+    } else {
+        fail .KexFailed
+    }
+    ()
+}
+
+priv fn client_negotiate_rekey(mut c: SshClient, peer: KexInit) -> () fails { SshError } {
+    c.kex_algo = choose_name(c.cfg.kex_algorithms.clone(), peer.kex_algorithms.clone())?
+    c.hk_algo = choose_name(c.cfg.hostkey_algorithms.clone(), peer.hostkey_algorithms.clone())?
+    c.enc_c2s = choose_name(c.cfg.encryption_algorithms.clone(), peer.encryption_client_to_server.clone())?
+    c.enc_s2c = choose_name(c.cfg.encryption_algorithms.clone(), peer.encryption_server_to_client.clone())?
+    c.mac_c2s = choose_name(c.cfg.mac_algorithms.clone(), peer.mac_client_to_server.clone())?
+    c.mac_s2c = choose_name(c.cfg.mac_algorithms.clone(), peer.mac_server_to_client.clone())?
+    // Strict-kex is negotiated only on the initial exchange (its
+    // pseudo-algorithms drop out of later proposals, as in OpenSSH);
+    // the flag from the first negotiation governs every rekey.
+    ()
+}
+
+priv fn client_shared_secret(kex_algo: str, my_eph_priv: [u8], q_s: [u8]) -> Vec<u8> fails { SshError } {
+    if kex_algo == "curve25519-sha256" {
+        let peer_arr = match arr32_from(q_s) { .Some(v) => v, .None => fail .KexFailed }
+        let my_arr = match arr32_from(my_eph_priv) { .Some(v) => v, .None => fail .KexFailed }
+        let shared_res = try { std.crypto.x25519_shared(my_arr, peer_arr)? }
+        match shared_res {
+            .Ok(v) => mpint_unsigned_bytes(v),
+            .Err(_) => fail .KexFailed,
+        }
+    } else {
+        let x_coord: Vec<u8> = p256_ecdh_shared_x(my_eph_priv, q_s)?
+        mpint_unsigned_bytes(x_coord)
+    }
+}
+
+priv fn client_handle_rekey_kexinit(mut c: SshClient, payload: [u8]) -> () needs { std.sys.Random } fails { SshError } {
+    let peer: KexInit = parse_kexinit(payload)?
+    if !c.rekeying {
+        // Peer-initiated rekey: answer with our own fresh KEXINIT first.
+        c.cookie = gen_cookie(.None)?
+        let lists: KexInit = make_kexinit_lists(c.cfg.kex_algorithms.clone(), c.cfg.hostkey_algorithms.clone(), c.cfg.encryption_algorithms.clone(), c.cfg.mac_algorithms.clone())
+        let mine: Vec<u8> = build_kexinit(c.cookie, lists)?
+        c.my_kexinit = mine.clone()
+        c.transport.send_packet(mine)?
+        c.rekeying = true
+    }
+    client_negotiate_rekey(mut c, peer)?
+    c.peer_kexinit = payload.to_vec()
+    client_make_ephemeral(mut c, false)?
+    let w = WireWriter.new()
+    w.write_u8(MSG_KEX_ECDH_INIT)
+    w.write_string(c.my_eph_pub.clone())?
+    c.transport.send_packet(w.into_vec())?
+    c.rekey_stage = 2u64
+    ()
+}
+
+priv fn client_handle_rekey_reply(mut c: SshClient, payload: [u8]) -> () fails { SshError } {
+    let r = WireReader.new(payload)
+    if r.read_u8()? != MSG_KEX_ECDH_REPLY {
+        fail .ProtocolError
+    }
+    let host_blob: Vec<u8> = r.read_string()?
+    let q_s: Vec<u8> = r.read_string()?
+    let sig_blob: Vec<u8> = r.read_string()?
+    let host_key: HostKey = HostKey.from_blob(host_blob.clone())?
+    if host_key.algo != c.hk_algo.clone() {
+        fail .HostKeyUntrusted
+    }
+    let shared_content: Vec<u8> = client_shared_secret(c.kex_algo, c.my_eph_priv.clone(), q_s.clone())?
+    let h: [u8; 32] = exchange_hash(SSH_VERSION, c.transport.peer_banner(), c.my_kexinit.clone(), c.peer_kexinit.clone(), host_blob.clone(), c.my_eph_pub.clone(), q_s.clone(), shared_content.clone())
+    if !host_key.verify(h, sig_blob) {
+        fail .HostKeyUntrusted
+    }
+    match c.cfg.known_hosts.clone() {
+        .Some(kh) => {
+            let status: TrustStatus = kh.verify(c.cfg.host, c.cfg.port, host_key)
+            if status != .Trusted {
+                fail .HostKeyUntrusted
+            }
+        }
+        .None => {}
+    }
+    c.server_host_key = .Some(host_key)
+    // RFC 4253 section 7.2: the session_id never changes after the
+    // first exchange; rekey derives fresh keys from the new H but
+    // keyed by the original session_id.
+    let keys: DirectionKeys = client_direction_keys_with_session(shared_content.clone(), h.to_vec(), c.session_id, c.enc_c2s, c.enc_s2c)
+    c.dir_keys = .Some(keys.clone())
+    let newkeys: [u8; 1] = [MSG_NEWKEYS]
+    c.transport.send_packet(newkeys)?
+    c.transport.activate_outgoing_rekey(c.enc_c2s.clone(), keys.out_key.clone(), keys.out_iv.clone(), keys.out_mac.clone(), c.strict_kex)
+    c.rekey_stage = 3u64
+    ()
+}
+
+priv fn client_handle_rekey_newkeys(mut c: SshClient) -> () fails { SshError } {
+    let keys: DirectionKeys = match c.dir_keys.clone() { .Some(v) => v, .None => fail .ProtocolError }
+    c.transport.activate_incoming_rekey(c.enc_s2c.clone(), keys.in_key.clone(), keys.in_iv.clone(), keys.in_mac.clone(), c.strict_kex)
+    c.rekeying = false
+    c.rekey_stage = 0u64
     ()
 }
 
@@ -361,6 +527,13 @@ priv fn client_start_auth(mut c: SshClient) -> () fails { SshError } {
 
 priv fn client_handle_channel(mut c: SshClient, payload: [u8]) -> bool fails { SshError } {
     let ty: u8 = message_type(payload)?
+    if ty == MSG_CHANNEL_OPEN_FAILURE {
+        c.channel_open_sent = false
+        c.channel_open = false
+        c.channel_open_failed = true
+        c.channel_closed = true
+        return true
+    }
     if ty == MSG_CHANNEL_OPEN_CONFIRMATION {
         let conf = parse_open_confirmation(payload)?
         c.peer_channel = conf.1
@@ -429,6 +602,7 @@ priv fn client_handle_channel(mut c: SshClient, payload: [u8]) -> bool fails { S
     if ty == MSG_CHANNEL_CLOSE {
         c.channel_closed = true
         c.channel_open = false
+        c.channel_open_sent = false
         if !c.close_sent {
             let close_payload: Vec<u8> = build_close(c.peer_channel)
             c.transport.send_packet(close_payload)?
@@ -562,6 +736,18 @@ pub fn SshClient.poll(mut c: SshClient) -> bool needs { std.sys.Random } fails {
     let packet = c.transport.recv_packet()?
     let payload: Vec<u8> = match packet { .Some(v) => v, .None => return false }
     let ty: u8 = message_type(payload.clone())?
+    if ty == MSG_KEXINIT && c.stage == 5u64 {
+        client_handle_rekey_kexinit(mut c, payload.clone())?
+        return true
+    }
+    if c.rekeying && c.rekey_stage == 2u64 && ty == MSG_KEX_ECDH_REPLY {
+        client_handle_rekey_reply(mut c, payload.clone())?
+        return true
+    }
+    if c.rekeying && c.rekey_stage == 3u64 && ty == MSG_NEWKEYS {
+        client_handle_rekey_newkeys(mut c)?
+        return true
+    }
     if ty == MSG_EXT_INFO {
         let info: ExtInfo = parse_ext_info(payload.clone())?
         c.server_sig_algs = info.server_sig_algs.clone()
@@ -643,14 +829,50 @@ pub fn SshClient.poll(mut c: SshClient) -> bool needs { std.sys.Random } fails {
     fail .ProtocolError
 }
 
-/// Open the (single) session channel if not already open.
+/// Open a session channel if none is currently open or opening.
+///
+/// Channels are reusable sequentially: once the previous channel has
+/// closed, this assigns the next local channel id and resets all
+/// per-channel state (output buffers, exit status, EOF/close flags,
+/// and SFTP stream/init state) without touching the transport, so
+/// an authenticated client can run many exec/SFTP channels over one
+/// connection. Returns whether a new open was queued.
 pub fn SshClient.open_session(mut c: SshClient) -> bool fails { SshError } {
     if c.channel_open || c.channel_open_sent {
         return false
     }
-    let payload: Vec<u8> = build_channel_open(0u32, 1048576u32, 32768u32)?
+    c.stdout_buf = []
+    c.stderr_buf = []
+    c.exit_status = .None
+    c.saw_eof = false
+    c.channel_closed = false
+    c.channel_open_failed = false
+    c.close_sent = false
+    c.request_result = .None
+    c.sftp_stream = []
+    c.sftp_initialized = false
+    c.pending_exec = .None
+    c.pending_subsystem = false
+    c.channel_kind = 0u64
+    let sender: u32 = c.next_local_channel_id
+    c.next_local_channel_id = c.next_local_channel_id + 1u32
+    let payload: Vec<u8> = build_channel_open(sender, 1048576u32, 32768u32)?
     c.transport.send_packet(payload)?
     c.channel_open_sent = true
+    true
+}
+
+/// Close the currently open channel, if any. Returns whether a close
+/// was queued. The peer's answering close completes the teardown;
+/// `open_session` may then open the next channel.
+pub fn SshClient.close_channel(mut c: SshClient) -> bool fails { SshError } {
+    if !c.channel_open {
+        return false
+    }
+    let payload: Vec<u8> = build_close(c.peer_channel)
+    c.transport.send_packet(payload)?
+    c.close_sent = true
+    c.channel_open = false
     true
 }
 
@@ -725,6 +947,11 @@ pub struct SshServer {
     priv strict_kex: bool,
     priv peer_ext_info: bool,
     priv last_direct_tcpip: Option<DirectTcpipOpen>,
+    priv server_channel: u32,
+    priv next_server_channel_id: u32,
+    priv channel_close_sent: bool,
+    priv rekeying: bool,
+    priv rekey_stage: u64,
 }
 
 /// Create a server; queues the version banner and a fresh cookie.
@@ -757,6 +984,11 @@ pub fn SshServer.new(move cfg: ServerConfig) -> SshServer needs { std.sys.Random
         strict_kex: false,
         peer_ext_info: false,
         last_direct_tcpip: .None,
+        server_channel: 0u32,
+        next_server_channel_id: 0u32,
+        channel_close_sent: false,
+        rekeying: false,
+        rekey_stage: 0u64,
     }
 }
 
@@ -781,6 +1013,125 @@ pub fn SshServer.seed_sftp_file(mut s: SshServer, path: str, data: [u8]) {
 
 /// Read a file from the server's in-memory SFTP filesystem.
 pub fn SshServer.sftp_file(s: SshServer, path: str) -> Option<Vec<u8>> { s.sftp.get_file(path) }
+
+/// Whether a transport rekey exchange is in progress on this server.
+pub fn SshServer.is_rekeying(s: SshServer) -> bool { s.rekeying }
+
+/// Start a transport rekey (RFC 4253 section 9) on this authenticated
+/// server: queues a fresh `SSH_MSG_KEXINIT` and drives the exchange
+/// to completion through `poll`. The session identifier stays fixed
+/// to the first exchange hash; only the traffic keys change.
+pub fn SshServer.initiate_rekey(mut s: SshServer) -> () needs { std.sys.Random } fails { SshError } {
+    if !s.authenticated || s.rekeying || s.stage != 5u64 {
+        fail .ProtocolError
+    }
+    s.cookie = gen_cookie(.None)?
+    let lists: KexInit = make_kexinit_lists(s.cfg.kex_algorithms.clone(), s.cfg.hostkey_algorithms.clone(), s.cfg.encryption_algorithms.clone(), s.cfg.mac_algorithms.clone())
+    let payload: Vec<u8> = build_kexinit(s.cookie, lists)?
+    s.my_kexinit = payload.clone()
+    s.transport.send_packet(payload)?
+    s.rekeying = true
+    s.rekey_stage = 1u64
+    ()
+}
+
+priv fn server_make_ephemeral(mut s: SshServer, use_cfg_override: bool) -> () needs { std.sys.Random } fails { SshError } {
+    if s.kex_algo == "curve25519-sha256" {
+        let priv_key: [u8; 32] = gen_x25519_priv(if use_cfg_override { s.cfg.x25519_private } else { .None })?
+        let pub_key: [u8; 32] = std.crypto.x25519_public(priv_key)
+        s.my_eph_priv = priv_key.to_vec()
+        s.my_eph_pub = pub_key.to_vec()
+    } else if s.kex_algo == "ecdh-sha2-nistp256" {
+        let scalar: [u8; 32] = gen_p256_scalar(if use_cfg_override { s.cfg.p256_scalar } else { .None })?
+        let sec_res = try { neotales.crypto.P256SecretKey.from_bytes(scalar)? }
+        let secret: neotales.crypto.P256SecretKey = match sec_res { .Ok(v) => v, .Err(_) => fail .KexFailed }
+        let pub_key: [u8; 65] = secret.public_key().to_sec1_uncompressed()
+        s.my_eph_priv = scalar.to_vec()
+        s.my_eph_pub = pub_key.to_vec()
+    } else {
+        fail .KexFailed
+    }
+    ()
+}
+
+priv fn server_negotiate_kexinit(mut s: SshServer, peer: KexInit) -> () fails { SshError } {
+    s.kex_algo = choose_name(peer.kex_algorithms.clone(), s.cfg.kex_algorithms.clone())?
+    s.hk_algo = choose_name(peer.hostkey_algorithms.clone(), s.cfg.hostkey_algorithms.clone())?
+    if s.hk_algo != s.cfg.signer.algorithm_name() {
+        fail .KexFailed
+    }
+    s.enc_c2s = choose_name(peer.encryption_client_to_server.clone(), s.cfg.encryption_algorithms.clone())?
+    s.enc_s2c = choose_name(peer.encryption_server_to_client.clone(), s.cfg.encryption_algorithms.clone())?
+    s.mac_c2s = choose_name(peer.mac_client_to_server.clone(), s.cfg.mac_algorithms.clone())?
+    s.mac_s2c = choose_name(peer.mac_server_to_client.clone(), s.cfg.mac_algorithms.clone())?
+    // Strict-kex persists from the initial negotiation; see the
+    // client-side note in `client_negotiate_rekey`.
+    s.peer_ext_info = name_list_contains(peer.kex_algorithms.clone(), EXT_INFO_C)
+    ()
+}
+
+priv fn server_handle_rekey_kexinit(mut s: SshServer, payload: [u8]) -> () needs { std.sys.Random } fails { SshError } {
+    let peer: KexInit = parse_kexinit(payload)?
+    server_negotiate_kexinit(mut s, peer)?
+    s.peer_kexinit = payload.to_vec()
+    if !s.rekeying {
+        // Peer-initiated rekey: answer with our own fresh KEXINIT first.
+        s.cookie = gen_cookie(.None)?
+        let lists: KexInit = make_kexinit_lists(s.cfg.kex_algorithms.clone(), s.cfg.hostkey_algorithms.clone(), s.cfg.encryption_algorithms.clone(), s.cfg.mac_algorithms.clone())
+        let mine: Vec<u8> = build_kexinit(s.cookie, lists)?
+        s.my_kexinit = mine.clone()
+        s.transport.send_packet(mine)?
+        s.rekeying = true
+    }
+    s.rekey_stage = 2u64
+    ()
+}
+
+priv fn server_handle_rekey_init(mut s: SshServer, payload: [u8]) -> () needs { std.sys.Random } fails { SshError } {
+    let r = WireReader.new(payload)
+    if r.read_u8()? != MSG_KEX_ECDH_INIT {
+        fail .ProtocolError
+    }
+    let q_c: Vec<u8> = r.read_string()?
+    server_make_ephemeral(mut s, false)?
+    let shared_content: Vec<u8> = if s.kex_algo == "curve25519-sha256" {
+        let peer_arr = match arr32_from(q_c.clone()) { .Some(v) => v, .None => fail .KexFailed }
+        let my_arr = match arr32_from(s.my_eph_priv.clone()) { .Some(v) => v, .None => fail .KexFailed }
+        let shared_res = try { std.crypto.x25519_shared(my_arr, peer_arr)? }
+        match shared_res {
+            .Ok(v) => mpint_unsigned_bytes(v),
+            .Err(_) => fail .KexFailed,
+        }
+    } else {
+        let x_coord: Vec<u8> = p256_ecdh_shared_x(s.my_eph_priv.clone(), q_c.clone())?
+        mpint_unsigned_bytes(x_coord)
+    }
+    let host_key: HostKey = s.cfg.signer.public_key()?
+    let h: [u8; 32] = exchange_hash(s.transport.peer_banner(), SSH_VERSION, s.peer_kexinit.clone(), s.my_kexinit.clone(), host_key.blob(), q_c.clone(), s.my_eph_pub.clone(), shared_content.clone())
+    let sig_blob: Vec<u8> = s.cfg.signer.sign(h)?
+    let w = WireWriter.new()
+    w.write_u8(MSG_KEX_ECDH_REPLY)
+    w.write_string(host_key.blob())?
+    w.write_string(s.my_eph_pub.clone())?
+    w.write_string(sig_blob)?
+    s.transport.send_packet(w.into_vec())?
+    // RFC 4253 section 7.2: session_id stays the first exchange hash.
+    let keys: DirectionKeys = server_direction_keys_with_session(shared_content.clone(), h.to_vec(), s.session_id, s.enc_c2s, s.enc_s2c)
+    s.dir_keys = .Some(keys.clone())
+    let newkeys: [u8; 1] = [MSG_NEWKEYS]
+    s.transport.send_packet(newkeys)?
+    s.transport.activate_outgoing_rekey(s.enc_s2c.clone(), keys.out_key.clone(), keys.out_iv.clone(), keys.out_mac.clone(), s.strict_kex)
+    s.rekey_stage = 3u64
+    ()
+}
+
+priv fn server_handle_rekey_newkeys(mut s: SshServer) -> () fails { SshError } {
+    let keys: DirectionKeys = match s.dir_keys.clone() { .Some(v) => v, .None => fail .ProtocolError }
+    s.transport.activate_incoming_rekey(s.enc_c2s.clone(), keys.in_key.clone(), keys.in_iv.clone(), keys.in_mac.clone(), s.strict_kex)
+    s.rekeying = false
+    s.rekey_stage = 0u64
+    ()
+}
 
 priv fn server_auth_methods(cfg: ServerConfig) -> Vec<str> {
     let out: Vec<str> = []
@@ -922,6 +1273,18 @@ pub fn SshServer.poll(mut s: SshServer) -> bool needs { std.sys.Random } fails {
     let packet = s.transport.recv_packet()?
     let payload: Vec<u8> = match packet { .Some(v) => v, .None => return false }
     let ty: u8 = message_type(payload.clone())?
+    if ty == MSG_KEXINIT && s.stage == 5u64 {
+        server_handle_rekey_kexinit(mut s, payload.clone())?
+        return true
+    }
+    if s.rekeying && s.rekey_stage == 2u64 && ty == MSG_KEX_ECDH_INIT {
+        server_handle_rekey_init(mut s, payload.clone())?
+        return true
+    }
+    if s.rekeying && s.rekey_stage == 3u64 && ty == MSG_NEWKEYS {
+        server_handle_rekey_newkeys(mut s)?
+        return true
+    }
     if ty == MSG_SERVICE_REQUEST {
         let svc: str = parse_service_name(payload.clone())?
         if svc == "ssh-userauth" {
@@ -936,8 +1299,16 @@ pub fn SshServer.poll(mut s: SshServer) -> bool needs { std.sys.Random } fails {
     if ty == MSG_GLOBAL_REQUEST {
         let req: GlobalRequest = parse_global_request(payload.clone())?
         if req.want_reply {
-            let failure: Vec<u8> = build_request_failure()
-            s.transport.send_packet(failure)?
+            // This embedded server answers `keepalive@openssh.com`
+            // with success (real OpenSSH answers failure; either
+            // reply proves liveness to `send_keepalive` callers).
+            // Other global requests (e.g. hostkeys) get failure.
+            let reply: Vec<u8> = if req.request_type == "keepalive@openssh.com" {
+                build_request_success()
+            } else {
+                build_request_failure()
+            }
+            s.transport.send_packet(reply)?
         }
         return true
     }
@@ -1003,7 +1374,12 @@ pub fn SshServer.poll(mut s: SshServer) -> bool needs { std.sys.Random } fails {
         }
         s.client_channel = open.sender
         s.channel_open = true
-        let confirmation: Vec<u8> = build_open_confirmation(open.sender, 0u32, 1048576u32, 32768u32)
+        s.sftp_active = false
+        s.sftp_stream = []
+        s.channel_close_sent = false
+        s.server_channel = s.next_server_channel_id
+        s.next_server_channel_id = s.next_server_channel_id + 1u32
+        let confirmation: Vec<u8> = build_open_confirmation(open.sender, s.server_channel, 1048576u32, 32768u32)
         s.transport.send_packet(confirmation)?
         return true
     }
@@ -1030,6 +1406,7 @@ pub fn SshServer.poll(mut s: SshServer) -> bool needs { std.sys.Random } fails {
             s.transport.send_packet(eof_payload)?
             let close_payload: Vec<u8> = build_close(s.client_channel)
             s.transport.send_packet(close_payload)?
+            s.channel_close_sent = true
             s.channel_open = false
             return true
         }
@@ -1077,6 +1454,13 @@ pub fn SshServer.poll(mut s: SshServer) -> bool needs { std.sys.Random } fails {
     if ty == MSG_CHANNEL_CLOSE || ty == MSG_CHANNEL_EOF || ty == MSG_CHANNEL_WINDOW_ADJUST || ty == MSG_CHANNEL_EXTENDED_DATA {
         if ty == MSG_CHANNEL_CLOSE {
             s.channel_open = false
+            s.sftp_active = false
+            s.sftp_stream = []
+            if !s.channel_close_sent {
+                let close_payload: Vec<u8> = build_close(s.client_channel)
+                s.transport.send_packet(close_payload)?
+                s.channel_close_sent = true
+            }
         }
         return true
     }
@@ -1134,9 +1518,79 @@ pub fn MemoryDuplex.connect(mut d: MemoryDuplex) -> () needs { std.sys.Random } 
     fail .ProtocolError
 }
 
+priv fn duplex_close_open_channel(mut d: MemoryDuplex) -> () needs { std.sys.Random } fails { SshError } {
+    if !d.client.channel_open {
+        return ()
+    }
+    d.client.close_channel()?
+    let iter: u64 = 0u64
+    while iter < 10000u64 {
+        duplex_transfer(mut d)?
+        let _cp: bool = d.client.poll()?
+        duplex_transfer(mut d)?
+        let _sp: bool = d.server.poll()?
+        duplex_transfer(mut d)?
+        if d.client.channel_closed {
+            break
+        }
+        iter = iter + 1u64
+    }
+    ()
+}
+
+/// Rekey the duplex transport in place (RFC 4253 section 9); the
+/// connection and authentication stay intact.
+pub fn MemoryDuplex.rekey(mut d: MemoryDuplex) -> () needs { std.sys.Random } fails { SshError } {
+    d.connect()?
+    duplex_close_open_channel(mut d)?
+    d.client.initiate_rekey()?
+    let iter: u64 = 0u64
+    while iter < 10000u64 {
+        duplex_transfer(mut d)?
+        let _cp: bool = d.client.poll()?
+        duplex_transfer(mut d)?
+        let _sp: bool = d.server.poll()?
+        duplex_transfer(mut d)?
+        if !d.client.rekeying && !d.server.rekeying {
+            break
+        }
+        iter = iter + 1u64
+    }
+    if d.client.rekeying {
+        fail .ProtocolError
+    }
+    ()
+}
+
+/// Send `keepalive@openssh.com` over the duplex and wait for any
+/// reply (`SUCCESS` or `FAILURE`); returns `true` once it arrives.
+pub fn MemoryDuplex.send_keepalive(mut d: MemoryDuplex) -> bool needs { std.sys.Random } fails { SshError } {
+    d.connect()?
+    d.client.send_keepalive()?
+    let iter: u64 = 0u64
+    while iter < 10000u64 {
+        duplex_transfer(mut d)?
+        let _cp: bool = d.client.poll()?
+        duplex_transfer(mut d)?
+        let _sp: bool = d.server.poll()?
+        duplex_transfer(mut d)?
+        match d.client.global_result {
+            .Some(_) => return true,
+            .None => {}
+        }
+        iter = iter + 1u64
+    }
+    fail .ProtocolError
+}
+
 /// Run `command` on the server and collect stdout, stderr, and exit status.
+///
+/// Sequential calls reuse the same authenticated connection: any
+/// channel still open is closed first and the next channel gets a
+/// fresh local id with reset per-channel buffers.
 pub fn MemoryDuplex.exec(mut d: MemoryDuplex, command: str) -> ExecResult needs { std.sys.Random } fails { SshError } {
     d.connect()?
+    duplex_close_open_channel(mut d)?
     d.client.open_session()?
     d.client.queue_exec(command)?
     let iter: u64 = 0u64
@@ -1151,7 +1605,7 @@ pub fn MemoryDuplex.exec(mut d: MemoryDuplex, command: str) -> ExecResult needs 
         }
         iter = iter + 1u64
     }
-    if !d.client.channel_closed {
+    if !d.client.channel_closed || d.client.channel_open_failed {
         fail .ChannelError
     }
     let status: u32 = match d.client.exit_status { .Some(v) => v, .None => 255u32 }
@@ -1191,6 +1645,7 @@ priv fn duplex_open_sftp(mut d: MemoryDuplex) -> () needs { std.sys.Random } fai
     if d.client.channel_open && d.client.channel_kind == 2u64 {
         return ()
     }
+    duplex_close_open_channel(mut d)?
     d.client.open_session()?
     d.client.queue_sftp()?
     let iter: u64 = 0u64
