@@ -1,16 +1,14 @@
 # neotales/blood
 
-Workspace root, shared standards, and cross-repository tracking for Neotales Blood (`neotales/blood-*`) repositories.
+Blood workspace monorepo for Neotales libraries under [`lib/`](lib/README.md).
 
 ## Repository layout
 
-Subfolders inside this directory are separate, independent git clones (never git submodules) and are ignored by default in [`.gitignore`](.gitignore). Only shared root files, `docs/`, and `eng/` are tracked here.
-
-## Documentation and standards
-
-- [Repository conventions and workflow (`AGENTS.md`)](AGENTS.md)
-- [Repository inventory (`REPOS.md`)](REPOS.md)
-- [License (`LICENSE.md`)](LICENSE.md)
+- [`workspace.blood`](workspace.blood): root Blood workspace (`members: ["lib/*"]`).
+- [`lib/`](lib/README.md): Blood library packages (`lib/<name>/package.blood`).
+- [`eng/`](eng/update-blood.vts): workspace automation scripts (VaelJS `.vts`/`.ts`).
+- [`AGENTS.md`](AGENTS.md): repository conventions and Blood agent workflow.
+- [`LICENSE.md`](LICENSE.md): MIT license.
 
 ## Blood toolchain
 
@@ -28,9 +26,23 @@ blood --version
 blood guide
 ```
 
-Inner loop inside a child Blood repository:
+## Working in the workspace
 
 ```sh
+# Create a new library package under lib/
+blood new lib/<name> --lib
+
+# Inner loop
 blood test
+
+# Finish gate
 blood check && blood lint
+```
+
+## Consuming a library from another project
+
+Blood has no central registry; libraries are consumed directly from Git tags via `--path`:
+
+```sh
+blood pkg add github:neotales/blood@v0.1.0 --path lib/<name>
 ```
