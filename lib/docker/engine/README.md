@@ -6,7 +6,7 @@ service — in pure Blood over `std.json`, `std.bytes.Bytes`,
 `std.enc`, and `std.sys.Net`. It is a bounded slice of
 [`neotales-docker`](https://github.com/neotales/rs-docker): the models
 and routes listed below, not the full Engine surface (no Swarm,
-plugins, BuildKit sessions, SSH, TLS, or Unix-socket transport).
+plugins, BuildKit sessions, SSH, or TLS).
 
 ## Install
 
@@ -20,7 +20,7 @@ blood pkg add github:neotales/blood@v0.1.0 --path lib/docker/engine
 
 All symbols live in the `neotales.docker` namespace.
 
-## Transport: fixture or TCP
+## Transport: fixture, TCP, or Unix socket
 
 `DockerClient` never dials anything itself; it calls the provided
 `DockerTransport` service, so tests are deterministic and the wire
@@ -42,6 +42,13 @@ pub service DockerTransport {
   connection per request to an address such as `"127.0.0.1:2375"`
   (`needs { std.sys.Net }`). The request encoder emits
   `Connection: close`, and the response is read to EOF and parsed.
+- `DockerTransport.Unix(socket_path)` — the same one-connection-per-
+  request shape over an `AF_UNIX` stream socket such as
+  `"/var/run/docker.sock"`, carried by a small per-OS C shim
+  (`c/uds_unix.c` on Linux/macOS, an unsupported stub on Windows).
+  Wire the native service beside it at an authorized root;
+  `is_uds_supported()` probes the platform first. External consumers
+  need `Dep { name: "neotales.docker", allow_ffi: true }`.
 
 ```blood
 test "ping against a fixture" {
@@ -49,6 +56,17 @@ test "ping against a fixture" {
     provide { DockerTransport.Fixture(scripted) } {
         assert DockerClient.new().ping()? == "OK"
         assert DockerTransport.recorded()[0].path == "/_ping"
+    }
+}
+```
+
+Against a local daemon over the Unix socket:
+
+```blood
+provide { neotales.docker.UdsSys } {
+    assert neotales.docker.is_uds_supported()
+    provide { neotales.docker.DockerTransport.Unix("/var/run/docker.sock") } {
+        assert DockerClient.new().ping()? == "OK"
     }
 }
 ```
@@ -86,6 +104,8 @@ redacted body text.
 | `exec_create(id, cfg)` | `POST /containers/{id}/exec` | exec id |
 | `exec_start(id)` / `exec_start_demuxed(id)` | `POST /exec/{id}/start` | frames / `(stdout, stderr)` |
 | `exec_inspect(id)` | `GET /exec/{id}/json` | `ExecInspect` |
+| `events(since, until)` | `GET /events?since=…&until=…` | `Vec<DockerEvent>` (bounded window) |
+| `attach_container_logs(id)` | `POST /containers/{id}/attach?logs=1&stdout=1&stderr=1` | `(stdout, stderr)` demultiplexed |
 
 Boolean-flag parameters are grouped into option structs:
 `RemoveContainerOptions { force, remove_volumes }` and
@@ -110,7 +130,8 @@ omitted members decode to zero values, so a newer daemon's extra
 fields never break decoding. Numbers sent as strings or integers both
 decode.
 
-- `SystemVersion`, `SystemInfo`, `ContainerSummary` (with
+- `DockerEvent` (`event_type`, `action`, `actor_id`, `time`, and the
+  verbatim `raw_json` line), `SystemVersion`, `SystemInfo`, `ContainerSummary` (with
   `ContainerPort`), `ContainerInspect`, `CreateContainerRequest`
   (`to_json()` emits the create body, omitting empty members),
   `CreateContainerResult`, `ImageSummary`, `VolumeInfo`,
@@ -170,6 +191,29 @@ multiplexed body into `(stdout, stderr)` payloads (stdin frames are
 dropped), and `demux_docker_stream_text(raw)` returns both streams'
 lossy text concatenated — the form most assertions want.
 
+## Events and attach
+
+`client.events(since, until)` takes a bounded Unix-timestamp window
+and parses the NDJSON stream with `parse_docker_events_ndjson(body)` —
+blank and malformed lines are skipped, so a truncated tail never
+discards events already read. The bound matters: an `until` in the
+future makes the daemon hold the connection open streaming, which
+never returns over a read-to-EOF transport. Query a window that has
+already elapsed (the daemon compares event `timeNano` against the
+whole-second bound, so allow a second past the actions of interest):
+
+```blood
+let events = client.events(since, until)?
+for event in events {
+    // event.event_type, event.action, event.actor_id, event.time
+}
+```
+
+`client.attach_container_logs(id)` replays a container's logs via
+`POST /containers/{id}/attach?logs=1&stdout=1&stderr=1` and returns
+them demultiplexed into `(stdout, stderr)` bytes; on an exited
+container the daemon replays and closes the stream.
+
 ## Tar build contexts
 
 `TarBuilder` writes classic POSIX USTAR archives in memory for
@@ -200,14 +244,15 @@ problems such as an empty container id). `describe()` is safe to log;
 
 ## Limits
 
-API version `v1.47` paths only; the TCP layer is plain HTTP (no TLS,
-no Unix socket, no SSH); one request per connection; container/image
-ids are interpolated into paths as supplied (pass daemon ids, not
-untrusted text, or percent-encode them first). Streaming endpoints
-(events, stats follow, attach) and image push/build transfer are
-outside this slice — responses are whole bodies (`pull_image`
-consumes the whole chunked progress stream and surfaces in-stream
-errors as `Http`).
+API version `v1.47` paths only; the TCP and Unix layers are plain
+HTTP (no TLS, no SSH); the Unix layer is unsupported on Windows
+(probe with `is_uds_supported()`); one request per connection;
+container/image ids are interpolated into paths as supplied (pass
+daemon ids, not untrusted text, or percent-encode them first).
+Open-ended streaming (events without a bounded `until`, stats
+follow, live attach) and image push/build transfer are outside this
+slice — responses are whole bodies (`pull_image` consumes the whole
+chunked progress stream and surfaces in-stream errors as `Http`).
 
 ## Test
 
@@ -218,18 +263,23 @@ blood lint lib/docker/engine
 ```
 
 The fixture suite covers the wire codec, redaction, log framing and
-demux, and every client method's route and decoding. `package.blood`
+demux, events NDJSON parsing, and every client method's route and
+decoding (including `events()` and `attach_container_logs()` over the
+fixture transport), plus an `is_uds_supported()` probe and a live
+Unix-socket test that pings and versions `/var/run/docker.sock` when
+the socket exists and a Docker daemon answers. `package.blood`
 declares `neotales.test_containers_lite` under `test_deps`, and
 `src/dind_live_tests.blood` adds one live test gated on
 `neotales.test_containers_lite.is_available()`: it starts a
 `docker:27-dind` daemon (via `dind_request()`, running `dockerd`
 directly — the image entrypoint wrapper's ~15 s start-up delay on
 this host would blow the per-case test timeout), waits for `_ping`,
-then exercises ping/version/info, network and volume lifecycles,
-an `alpine:3.21` pull, a create/start/wait/logs/remove container
-cycle, and an exec cycle — all over `DockerTransport.Tcp` — and
-removes everything it created. On a Docker-less host the live body
-skips cleanly.
+then exercises ping/version/info, a bounded `events()` window over
+the network lifecycle, network and volume lifecycles,
+an `alpine:3.21` pull, a create/start/wait/logs/attach/remove
+container cycle, and an exec cycle — all over `DockerTransport.Tcp` —
+and removes everything it created. On a Docker-less host the live
+bodies skip cleanly.
 
 ## Licence
 
