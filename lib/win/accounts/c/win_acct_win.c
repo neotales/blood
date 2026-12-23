@@ -65,9 +65,6 @@
 #ifndef NERR_PasswordTooShort
 #define NERR_PasswordTooShort 2225
 #endif
-#ifndef ERROR_PASSWORD_POLICY_VIOLATION
-#define ERROR_PASSWORD_POLICY_VIOLATION 2245L
-#endif
 #ifndef ERROR_NO_SUCH_MEMBER
 #define ERROR_NO_SUCH_MEMBER 1388L
 #endif
@@ -94,7 +91,6 @@ static int32_t map_error(DWORD err) {
     case ERROR_BAD_ARGUMENTS:
         return ST_INVALID_NAME;
     case (DWORD)NERR_PasswordTooShort:
-    case (DWORD)ERROR_PASSWORD_POLICY_VIOLATION:
         return ST_PASSWORD_POLICY;
     case ERROR_NOT_SUPPORTED:
         return ST_UNSUPPORTED;
@@ -300,10 +296,10 @@ int32_t blood_win_acct_list_users(uint8_t *out, size_t out_cap) {
         }
         users = (USER_INFO_2 *)raw;
         for (i = 0; i < entries_read; i++) {
-            wr_field_wide(&w, users[i].us_name);
-            wr_field_wide(&w, users[i].us_full_name);
-            wr_field_wide(&w, users[i].us_comment);
-            wr_u32(&w, (users[i].us_flags & UF_ACCOUNTDISABLE) != 0 ? 1u : 0u);
+            wr_field_wide(&w, users[i].usri2_name);
+            wr_field_wide(&w, users[i].usri2_full_name);
+            wr_field_wide(&w, users[i].usri2_comment);
+            wr_u32(&w, (users[i].usri2_flags & UF_ACCOUNTDISABLE) != 0 ? 1u : 0u);
             wr_bump_count(&w);
         }
         if (raw != NULL) {
@@ -327,7 +323,6 @@ int32_t blood_win_acct_create_user(const uint8_t *name, size_t name_len,
     wchar_t *wpassword = NULL;
     wchar_t *wfull = NULL;
     wchar_t *wcomment = NULL;
-    uint8_t *units = NULL;
     USER_INFO_2 info;
     DWORD parm_err = 0;
     DWORD rc;
@@ -343,13 +338,11 @@ int32_t blood_win_acct_create_user(const uint8_t *name, size_t name_len,
     wcomment = utf8_to_wide(comment, comment_len);
     wfull = utf8_to_wide(full_name, full_name_len);
     wpassword = password_len > 0 ? utf8_to_wide(password, password_len) : NULL;
-    units = (uint8_t *)calloc(20, 1);
-    if (wname == NULL || wcomment == NULL || wfull == NULL || units == NULL ||
+    if (wname == NULL || wcomment == NULL || wfull == NULL ||
         (password_len > 0 && wpassword == NULL)) {
         free(wname);
         free(wcomment);
         free(wfull);
-        free(units);
         if (wpassword != NULL) {
             SecureZeroMemory(wpassword, wcslen(wpassword) * sizeof(wchar_t));
             free(wpassword);
@@ -358,20 +351,20 @@ int32_t blood_win_acct_create_user(const uint8_t *name, size_t name_len,
     }
 
     memset(&info, 0, sizeof(info));
-    info.us_name = wname;
-    info.us_password = wpassword;
-    info.us_priv = USER_PRIV_USER;
-    info.us_home_dir = L"";
-    info.us_comment = wcomment;
-    info.us_flags = UF_SCRIPT | (disabled != 0 ? UF_ACCOUNTDISABLE : 0u);
-    info.us_script_path = L"";
-    info.us_full_name = wfull;
-    info.us_usr_comment = L"";
-    info.us_parms = L"";
-    info.us_workstations = L"";
-    info.us_acct_expires = (DWORD)-1;
-    info.us_max_storage = (DWORD)-1;
-    info.us_units_per_week = units;
+    info.usri2_name = wname;
+    info.usri2_password = wpassword;
+    info.usri2_priv = USER_PRIV_USER;
+    info.usri2_home_dir = L"";
+    info.usri2_comment = wcomment;
+    info.usri2_flags = UF_SCRIPT | (disabled != 0 ? UF_ACCOUNTDISABLE : 0u);
+    info.usri2_script_path = L"";
+    info.usri2_full_name = wfull;
+    info.usri2_usr_comment = L"";
+    info.usri2_parms = L"";
+    info.usri2_workstations = L"";
+    info.usri2_acct_expires = (DWORD)-1;
+    info.usri2_max_storage = (DWORD)-1;
+    info.usri2_units_per_week = UNITS_PER_WEEK;
 
     (void)parm_err;
     rc = NetUserAdd(NULL, 2, (LPBYTE)&info, &parm_err);
@@ -385,7 +378,6 @@ int32_t blood_win_acct_create_user(const uint8_t *name, size_t name_len,
     free(wpassword);
     free(wfull);
     free(wcomment);
-    free(units);
     return status;
 }
 
@@ -409,7 +401,7 @@ int32_t blood_win_acct_delete_user(const uint8_t *name, size_t name_len) {
 
 int32_t blood_win_acct_list_groups(uint8_t *out, size_t out_cap) {
     writer_t w;
-    DWORD resume = 0;
+    DWORD_PTR resume = 0;
     w.buf = out;
     w.cap = out_cap;
     w.pos = 0;
@@ -554,7 +546,7 @@ int32_t blood_win_acct_list_group_members(const uint8_t *group,
                                           size_t out_cap) {
     wchar_t *wgroup;
     writer_t w;
-    DWORD resume = 0;
+    DWORD_PTR resume = 0;
     DWORD rc;
 
     if (bad_name_arg(group, group_len)) {
