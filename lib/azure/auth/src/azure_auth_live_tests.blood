@@ -1,0 +1,431 @@
+namespace neotales.azure.auth
+
+// Live tests over real loopback TCP (`std.sys.Net`): a mock
+// Entra/IMDS/App Service/Arc server on an ephemeral `127.0.0.1`
+// port serving the exact wire shapes the providers expect, driven
+// by the real providers. The client-secret route rotates its token
+// per fetch (`counter`), which makes chain caching and early
+// refresh observable from the client side.
+
+/// Reads one complete HTTP request from `fd`, or `.None` on
+/// EOF/I/O failure.
+priv fn mock_read_request(fd: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let rounds: u64 = 0u64
+    while rounds < 1000u64 {
+        rounds += 1u64
+        if request_complete(buf.view_of()) {
+            break
+        }
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut buf, 65536u64)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match got {
+            .None => break,
+            .Some(0u64) => break,
+            .Some(_) => (),
+        }
+    }
+    if buf.view_of().is_empty() {
+        .None
+    } else {
+        .Some(buf.view_of().to_vec())
+    }
+}
+
+/// A text response with a content type.
+priv fn mock_text(status: u64, content_type: str, body: str) -> AzureHttpResponse {
+    let resp = AzureHttpResponse.text(status, body)
+    resp.headers.push(("Content-Type", content_type.clone()))
+    resp
+}
+
+/// The first byte index of `needle` in `text`, if any.
+priv fn find_substr_live(text: str, needle: str) -> Option<u64> {
+    let hay = std.bytes.of_str(text)
+    let ned = std.bytes.of_str(needle)
+    if ned.is_empty() || ned.len() > hay.len() {
+        return .None
+    }
+    let i = 0u64
+    while i + ned.len() <= hay.len() {
+        let matched = true
+        let j = 0u64
+        while j < ned.len() {
+            if hay[i + j] != ned[j] {
+                matched = false
+            }
+            j = j + 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// The `client_assertion` form value from a token request body.
+priv fn assertion_value(body: str) -> str {
+    match find_substr_live(body.clone(), "client_assertion=") {
+        .Some(at) => {
+            let rest: str = body[at + 17u64..].clone()
+            match find_substr_live(rest.clone(), "&") {
+                .Some(end) => rest[0u64..end].clone(),
+                .None => rest.clone(),
+            }
+        }
+        .None => "",
+    }
+}
+
+/// Whether `assertion` is a three-segment RS256 JWT with `x5t`.
+priv fn assertion_looks_valid(assertion: str) -> bool {
+    let parts = assertion.split(".")
+    if parts.len() != 3u64 {
+        return false
+    }
+    let decoded: Option<Vec<u8>> = try { .Some(base64url_decode(parts[0u64].clone())?) } catch {
+        AzureAuthError.MissingCredentials { .. } | AzureAuthError.InvalidConfig { .. } | AzureAuthError.Http { .. } | AzureAuthError.Protocol { .. } | AzureAuthError.Io { .. } | AzureAuthError.Signing { .. } | AzureAuthError.Cli { .. } | AzureAuthError.UnsupportedTls { .. } => .None,
+    }
+    match decoded {
+        .Some(bytes) => {
+            let header = std.text.from_utf8_lossy(bytes)
+            header.contains("\"RS256\"") && header.contains("\"x5t\"") && header.contains("\"x5t#S256\"")
+        }
+        .None => false,
+    }
+}
+
+/// Routes one mock request. Returns the response and new counter.
+priv fn mock_handle(req: AzureHttpRequest, counter: u64, challenge_path: str) -> (AzureHttpResponse, u64) {
+    if req.method == "POST" && req.path.contains("/oauth2/v2.0/token") {
+        let body = req.body_text()
+        if !req.header("Content-Type").contains("application/x-www-form-urlencoded") {
+            return (mock_text(400u64, "text/plain", "bad content type"), counter)
+        }
+        if body.contains("client_secret=super-secret") {
+            let next = counter + 1u64
+            let json = "{\"access_token\":\"secret-token-${next}\",\"expires_in\":3600}"
+            return (mock_text(200u64, "application/json", json), next)
+        }
+        if body.contains("client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer") {
+            let assertion = assertion_value(body.clone())
+            if assertion == "federated-token-123" {
+                return (mock_text(200u64, "application/json", "{\"access_token\":\"workload-token\",\"expires_in\":3600}"), counter)
+            }
+            if assertion_looks_valid(assertion.clone()) {
+                return (mock_text(200u64, "application/json", "{\"access_token\":\"cert-token\",\"expires_in\":3600}"), counter)
+            }
+            return (mock_text(400u64, "text/plain", "bad assertion"), counter)
+        }
+        return (mock_text(400u64, "text/plain", "bad token form"), counter)
+    }
+    if req.method == "GET" && req.path.starts_with("/metadata/identity/oauth2/token") {
+        if req.header("Metadata") != "true" {
+            return (mock_text(401u64, "text/plain", "missing metadata header"), counter)
+        }
+        if !req.path.contains("api-version=2018-02-01") || !req.path.contains("client_id=mi-client-1") {
+            return (mock_text(400u64, "text/plain", "bad imds request"), counter)
+        }
+        return (mock_text(200u64, "application/json", "{\"access_token\":\"imds-token\",\"expires_in\":3600}"), counter)
+    }
+    if req.method == "GET" && req.path.starts_with("/appservice/token") {
+        if req.header("X-IDENTITY-HEADER") != "app-secret-header" || !req.path.contains("api-version=2019-08-01") {
+            return (mock_text(400u64, "text/plain", "bad app service request"), counter)
+        }
+        return (mock_text(200u64, "application/json", "{\"access_token\":\"app-token\",\"expires_in\":3600}"), counter)
+    }
+    if req.method == "GET" && req.path.starts_with("/arc/token") {
+        if req.header("Metadata") != "true" {
+            return (mock_text(400u64, "text/plain", "missing metadata header"), counter)
+        }
+        if req.header("Authorization") == "Basic arc-challenge-secret" {
+            return (mock_text(200u64, "application/json", "{\"access_token\":\"arc-token\",\"expires_in\":3600}"), counter)
+        }
+        let resp = mock_text(401u64, "text/plain", "challenge")
+        resp.headers.push(("Www-Authenticate", "Basic realm=${challenge_path}"))
+        return (resp, counter)
+    }
+    (mock_text(404u64, "text/plain", "not found"), counter)
+}
+
+/// Accepts and answers mock connections until the scope cancels.
+priv fn mock_serve_with_counter(raw_listener: i32, challenge_path: str) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let counter: u64 = 0u64
+    while !std.tasks.scope_cancelled() {
+        let lfd = std.os.from_raw(raw_listener)
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(lfd)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move lfd)
+        match next {
+            .Some(client_fd) => {
+                match mock_read_request(client_fd) {
+                    .Some(bytes) => {
+                        let parsed: Option<AzureHttpRequest> = try { .Some(parse_request(bytes)?) } catch {
+                            AzureAuthError.MissingCredentials { .. } | AzureAuthError.InvalidConfig { .. } | AzureAuthError.Http { .. } | AzureAuthError.Protocol { .. } | AzureAuthError.Io { .. } | AzureAuthError.Signing { .. } | AzureAuthError.Cli { .. } | AzureAuthError.UnsupportedTls { .. } => .None,
+                        }
+                        let handled = match parsed {
+                            .Some(req) => mock_handle(req, counter, challenge_path),
+                            .None => (mock_text(400u64, "text/plain", "malformed request"), counter),
+                        }
+                        counter = handled.1
+                        let sent_ok: bool = try {
+                            std.sys.Net.send(client_fd, handled.0.to_bytes())?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        let _ = sent_ok
+                    }
+                    .None => (),
+                }
+                std.sys.Net.close_quiet(move client_fd)
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(2)),
+        }
+    }
+    counter
+}
+
+/// Server entry run in the forked task.
+priv fn mock_serve(listener: std.os.Fd, challenge_path: str) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let borrowed = listener.borrow()
+    let raw_listener = borrowed.raw_fd()
+    let ready: Option<bool> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .Some(true)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match ready {
+        .None => 0u64,
+        .Some(_) => mock_serve_with_counter(raw_listener, challenge_path.clone()),
+    }
+}
+
+/// Generates an RSA key, mapping failure to `Signing`.
+priv fn test_generate_key() -> neotales.crypto.RsaPrivateKey needs { std.sys.Random } fails { AzureAuthError } {
+    let generated: Result<neotales.crypto.RsaPrivateKey, AzureAuthError> = try {
+        .Ok(neotales.crypto.RsaPrivateKey.generate(2048u64)?)
+    } catch {
+        e => .Err(AzureAuthError.Signing { message: "test rsa key generation failed" }),
+    }
+    match generated {
+        .Ok(key) => key,
+        .Err(err) => fail err,
+    }
+}
+
+/// The parent directory of `path` (test helper).
+priv fn parent_dir_of(path: str) -> str {
+    let bytes = std.bytes.of_str(path)
+    let i = bytes.len()
+    let found = false
+    while i > 0u64 {
+        i = i - 1u64
+        if bytes[i] == 47u8 && !found {
+            found = true
+            return path[0u64..i].clone()
+        }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------
+// Client flows
+// ---------------------------------------------------------------------
+
+/// Client-secret grant against the mock Entra endpoint.
+priv fn mock_secret_work(port: u16) -> u64 needs { std.sys.Net, std.test.Asserts } fails { AzureAuthError } {
+    let cred = ClientSecretCredential.new("tenant-1", "client-1", "super-secret")
+        .with_authority("http://127.0.0.1:${port}")
+    let tok = cred.token_at("https://vault.azure.net/.default", 1700000000i64)?
+    assert tok.token == "secret-token-1"
+    assert tok.expires_on_epoch_s == 1700003600i64
+    assert !tok.describe().contains("secret-token-1")
+    assert !cred.describe().contains("super-secret")
+    1u64
+}
+
+/// RFC 7523 client-certificate grant (server validates the
+/// assertion type and JWT format).
+priv fn mock_cert_work(port: u16) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.test.Asserts } fails { AzureAuthError } {
+    let key = test_generate_key()?
+    let cred = ClientCertificateCredential.new("tenant-1", "client-1", key.clone(), std.bytes.of_str("live-cert-der"))
+        .with_authority("http://127.0.0.1:${port}")
+    let tok = cred.token_at("https://vault.azure.net/.default", 1700000000i64)?
+    assert tok.token == "cert-token"
+    assert !tok.describe().contains("cert-token")
+    1u64
+}
+
+/// Workload-identity exchange from a token file.
+priv fn mock_workload_work(port: u16) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.test.Asserts } fails { AzureAuthError } {
+    let dir = try { std.test.TempDir.with_prefix("neotales-azure-auth-wl")? } catch { std.sys.IoError { .. } => fail AzureAuthError.Io { message: "could not create temp dir" } }
+    defer std.test.TempDir.close_quiet(move dir)
+    let token_path = try { dir.join("token.jwt")? } catch { std.sys.IoError { .. } => fail AzureAuthError.Io { message: "could not build token path" } }
+    try { std.sys.write_text(token_path.clone(), "federated-token-123\n")? } catch { std.sys.IoError { .. } => fail AzureAuthError.Io { message: "could not write token file" } }
+    let cred = WorkloadIdentityCredential.new("tenant-1", "client-1", token_path.clone())
+        .with_authority("http://127.0.0.1:${port}")
+    let tok = cred.token_at("https://vault.azure.net/.default", 1700000000i64)?
+    assert tok.token == "workload-token"
+    assert !tok.describe().contains("workload-token")
+    1u64
+}
+
+/// Environment credential dispatching to the client-secret grant
+/// against the mock authority (snapshot with loopback authority).
+priv fn mock_env_work(port: u16) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.test.Asserts } fails { AzureAuthError } {
+    let cred = EnvironmentCredential.from_environment(test_environment([
+        ("AZURE_TENANT_ID", "tenant-1"),
+        ("AZURE_CLIENT_ID", "client-1"),
+        ("AZURE_CLIENT_SECRET", "super-secret"),
+        ("AZURE_AUTHORITY_HOST", "http://127.0.0.1:${port}"),
+    ]))
+    assert cred.kind_name() == "client_secret"
+    let tok = cred.token_at("https://vault.azure.net/.default", 1700000000i64)?
+    assert tok.token == "secret-token-1"
+    1u64
+}
+
+/// VM IMDS managed identity (`Metadata: true`, client_id selector).
+priv fn mock_imds_work(port: u16) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.test.Asserts } fails { AzureAuthError } {
+    let cred = ManagedIdentityCredential.new()
+        .with_imds_endpoint("http://127.0.0.1:${port}")
+        .with_client_id("mi-client-1")
+    let tok = cred.token_at("https://vault.azure.net/.default", 1700000000i64)?
+    assert tok.token == "imds-token"
+    assert tok.expires_on_epoch_s == 1700003600i64
+    1u64
+}
+
+/// App Service managed identity (`X-IDENTITY-HEADER`).
+priv fn mock_app_service_work(port: u16) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.test.Asserts } fails { AzureAuthError } {
+    let cred = ManagedIdentityCredential.for_app_service("http://127.0.0.1:${port}/appservice/token", "app-secret-header")
+        .with_client_id("mi-client-1")
+    let tok = cred.token_at("https://vault.azure.net/.default", 1700000000i64)?
+    assert tok.token == "app-token"
+    assert !cred.describe().contains("app-secret-header")
+    1u64
+}
+
+/// Azure Arc 401 challenge-response (`Basic realm=<temp file>`).
+priv fn mock_arc_work(port: u16, challenge_path: str) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.test.Asserts } fails { AzureAuthError } {
+    let cred = ManagedIdentityCredential.for_arc("http://127.0.0.1:${port}/arc/token")
+        .with_arc_challenge_dir(parent_dir_of(challenge_path.clone()))
+    let tok = cred.token_at("https://vault.azure.net/.default", 1700000000i64)?
+    assert tok.token == "arc-token"
+    assert !tok.describe().contains("arc-challenge-secret")
+    1u64
+}
+
+/// Default-chain caching over the rotating mock secret token.
+priv fn mock_chain_work(port: u16) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.test.Asserts } fails { AzureAuthError } {
+    let cred = ClientSecretCredential.new("tenant-1", "client-1", "super-secret")
+        .with_authority("http://127.0.0.1:${port}")
+    let chain = DefaultAzureCredential.new([.ClientSecret(cred)])
+    defer DefaultAzureCredential.close(move chain)
+    let first = chain.token_at("https://vault.azure.net/.default", 1700000000i64)?
+    assert first.token == "secret-token-1"
+    let second = chain.token_at("https://vault.azure.net/.default", 1700000000i64)?
+    assert second.token == "secret-token-1"
+    let refreshed = chain.token_at("https://vault.azure.net/.default", first.expires_on_epoch_s - 60i64)?
+    assert refreshed.token == "secret-token-2"
+    1u64
+}
+
+/// Runs the mock scenario selected by `kind` against a fresh
+/// ephemeral-port server (0=secret, 1=cert, 2=workload, 3=env,
+/// 4=IMDS, 5=App Service, 6=Arc, 7=chain cache).
+priv fn mock_scenario(kind: u64) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { AzureAuthError, std.sys.IoError } {
+    let dir = try { std.test.TempDir.with_prefix("neotales-azure-auth-arc")? } catch { std.sys.IoError { .. } => fail AzureAuthError.Io { message: "could not create temp dir" } }
+    defer std.test.TempDir.close_quiet(move dir)
+    let challenge_path = try { dir.join("challenge-key")? } catch { std.sys.IoError { .. } => fail AzureAuthError.Io { message: "could not build challenge path" } }
+    try { std.sys.write_text(challenge_path.clone(), "arc-challenge-secret\n")? } catch { std.sys.IoError { .. } => fail AzureAuthError.Io { message: "could not write challenge file" } }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    assert port != 0u16
+    scope {
+        let tok = std.tasks.scope_token()
+        let server = fork { mock_serve(listener, challenge_path.clone()) }
+        let outcome: Result<u64, AzureAuthError> = try {
+            .Ok(if kind == 0u64 {
+                mock_secret_work(port)?
+            } else if kind == 1u64 {
+                mock_cert_work(port)?
+            } else if kind == 2u64 {
+                mock_workload_work(port)?
+            } else if kind == 3u64 {
+                mock_env_work(port)?
+            } else if kind == 4u64 {
+                mock_imds_work(port)?
+            } else if kind == 5u64 {
+                mock_app_service_work(port)?
+            } else if kind == 6u64 {
+                mock_arc_work(port, challenge_path.clone())?
+            } else {
+                mock_chain_work(port)?
+            })
+        } catch {
+            e => .Err(e.clone()),
+        }
+        tok.cancel()
+        assert server.join().is_ok()
+        match outcome {
+            .Ok(_) => (),
+            .Err(err) => fail err,
+        }
+    }
+    1u64
+}
+
+test "live client secret token exchange" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert mock_scenario(0u64)? == 1u64
+    }
+}
+
+test "live client certificate assertion exchange" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert mock_scenario(1u64)? == 1u64
+    }
+}
+
+test "live workload identity federated exchange" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert mock_scenario(2u64)? == 1u64
+    }
+}
+
+test "live environment credential dispatch exchange" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert mock_scenario(3u64)? == 1u64
+    }
+}
+
+test "live vm imds managed identity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert mock_scenario(4u64)? == 1u64
+    }
+}
+
+test "live app service managed identity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert mock_scenario(5u64)? == 1u64
+    }
+}
+
+test "live azure arc challenge response" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert mock_scenario(6u64)? == 1u64
+    }
+}
+
+test "live default chain cache and early refresh" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert mock_scenario(7u64)? == 1u64
+    }
+}

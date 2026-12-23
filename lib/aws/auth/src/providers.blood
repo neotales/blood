@@ -1,0 +1,1123 @@
+namespace neotales.aws.auth
+
+// Credential providers and the default chain, modeled on the AWS
+// SDK default credential chain and on `vaults/src/aws.rs` behavior:
+// environment variables, shared credentials/config files, web
+// identity (STS AssumeRoleWithWebIdentity), ECS container
+// credentials, then EC2 IMDSv2. Every error message is built from
+// fixed text and statuses only — secrets and tokens are never
+// echoed (see `error.blood`).
+
+/// The early-refresh window for the default chain, in seconds:
+/// cached credentials are refreshed this long before expiration.
+pub const DEFAULT_REFRESH_WINDOW_S: i64 = 120i64
+
+/// Builds a `neotales.os.env.Environment` snapshot of the process
+/// environment, skipping entries that cannot be stored.
+priv fn process_environment_snapshot() -> neotales.os.env.Environment needs { std.sys.Env } {
+    let env = neotales.os.env.Environment.new(neotales.os.env.Platform.host())
+    for pair in std.sys.Env.vars() {
+        let inserted = env.insert(pair.0, pair.1) ?? .None
+        let _ = inserted
+    }
+    env
+}
+
+/// Looks up `key` in `snapshot` when one is held, else in the
+/// process environment.
+priv fn env_lookup(snapshot: Option<neotales.os.env.Environment>, key: str) -> Option<str> needs { std.sys.Env } {
+    match snapshot.clone() {
+        .Some(env) => env.get(key),
+        .None => std.sys.Env.var(key),
+    }
+}
+
+/// The first non-empty value among `keys` in `snapshot`/process env.
+priv fn env_lookup_first(snapshot: Option<neotales.os.env.Environment>, keys: Vec<str>) -> Option<str> needs { std.sys.Env } {
+    for key in keys.clone() {
+        match env_lookup(snapshot, key) {
+            .Some(v) => {
+                if !v.is_empty() {
+                    return .Some(v.clone())
+                }
+            }
+            .None => (),
+        }
+    }
+    .None
+}
+
+/// The AWS region from `env`: `AWS_REGION`, else
+/// `AWS_DEFAULT_REGION`, else none.
+pub fn region_from_environment(env: neotales.os.env.Environment) -> Option<str> {
+    match env.get("AWS_REGION") {
+        .Some(v) => {
+            if v.is_empty() { region_default_from_environment(env) } else { .Some(v.clone()) }
+        }
+        .None => region_default_from_environment(env),
+    }
+}
+
+/// The `AWS_DEFAULT_REGION` fallback of `region_from_environment`.
+priv fn region_default_from_environment(env: neotales.os.env.Environment) -> Option<str> {
+    match env.get("AWS_DEFAULT_REGION") {
+        .Some(v) => {
+            if v.is_empty() { .None } else { .Some(v.clone()) }
+        }
+        .None => .None,
+    }
+}
+
+/// Credentials from an explicit `Environment` snapshot: reads
+/// `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and the optional
+/// `AWS_SESSION_TOKEN`. Pure (no process access), for unit tests.
+/// Fails with `MissingCredentials` when either key is absent/empty.
+pub fn credentials_from_environment(env: neotales.os.env.Environment) -> AwsCredentials fails { AwsAuthError } {
+    let access_key_id: str = env.get("AWS_ACCESS_KEY_ID") ?? ""
+    let secret: str = env.get("AWS_SECRET_ACCESS_KEY") ?? ""
+    if access_key_id.is_empty() || secret.is_empty() {
+        fail AwsAuthError.MissingCredentials { message: "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are not set in the environment" }
+    }
+    let creds = AwsCredentials.new(access_key_id, secret)
+    match env.get("AWS_SESSION_TOKEN") {
+        .Some(token) => {
+            if !token.is_empty() {
+                creds = creds.with_session_token(token)
+            }
+        }
+        .None => (),
+    }
+    creds
+}
+
+/// Credential source reading the process environment (or an
+/// explicit `Environment` snapshot for tests): `AWS_ACCESS_KEY_ID`
+/// / `AWS_SECRET_ACCESS_KEY` / optional `AWS_SESSION_TOKEN`, plus
+/// region resolution via `AWS_REGION` / `AWS_DEFAULT_REGION`.
+pub struct EnvProvider {
+    priv environment: Option<neotales.os.env.Environment>,
+    priv use_process: bool,
+}
+
+/// Creates a provider that reads the process environment.
+pub fn EnvProvider.new() -> EnvProvider {
+    EnvProvider { environment: .None, use_process: true }
+}
+
+/// Creates a provider that reads `environment` instead of the
+/// process environment (pure; for tests).
+pub fn EnvProvider.from_environment(move environment: neotales.os.env.Environment) -> EnvProvider {
+    EnvProvider { environment: .Some(environment), use_process: false }
+}
+
+/// Whether this provider reads the process environment.
+pub fn EnvProvider.is_process(p: EnvProvider) -> bool {
+    p.use_process
+}
+
+/// A secret-free description of this provider.
+pub fn EnvProvider.describe(p: EnvProvider) -> str {
+    "EnvProvider { process: ${p.use_process}, has_snapshot: ${p.environment.is_some()} }"
+}
+
+/// Resolves credentials: from the snapshot when one is held, else
+/// from the process environment (`AWS_ACCESS_KEY_ID`,
+/// `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`).
+pub fn EnvProvider.credentials(p: EnvProvider) -> AwsCredentials needs { std.sys.Env } fails { AwsAuthError } {
+    match p.environment.clone() {
+        .Some(env) => credentials_from_environment(env)?,
+        .None => credentials_from_environment(process_environment_snapshot())?,
+    }
+}
+
+/// Resolves the region: `AWS_REGION`, else `AWS_DEFAULT_REGION`,
+/// from the snapshot or the process environment.
+pub fn EnvProvider.region(p: EnvProvider) -> Option<str> needs { std.sys.Env } {
+    match p.environment.clone() {
+        .Some(env) => region_from_environment(env),
+        .None => region_from_environment(process_environment_snapshot()),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Shared credentials/config INI files
+// ---------------------------------------------------------------------
+
+/// One INI section: a name and ordered `(key, value)` entries.
+pub struct IniSection {
+    /// The section name (trimmed, exactly as written).
+    pub name: str,
+    /// Ordered key/value entries in file order.
+    pub entries: Vec<(str, str)>,
+}
+
+/// The value of `key` in this section (case-insensitive key match),
+/// if present.
+pub fn IniSection.get(section: IniSection, key: str) -> Option<str> {
+    for entry in section.entries.clone() {
+        if lower_ascii(entry.0) == lower_ascii(key) {
+            return .Some(entry.1.clone())
+        }
+    }
+    .None
+}
+
+/// Parses INI `text` into sections. Handles `[section]` headers,
+/// `key = value` / `key=value` lines, `#`/`;` full-line comments,
+/// blank lines, and surrounding whitespace. Lines before the first
+/// header and malformed lines without `=` are ignored. Inline
+/// comments are not stripped (values may contain `#`/`;`).
+pub fn parse_ini(text: str) -> Vec<IniSection> {
+    let sections: Vec<IniSection> = []
+    let current: Option<IniSection> = .None
+    for raw_line in text.lines() {
+        let line = raw_line.trim().clone()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") && line.len() >= 2u64 {
+            match current.clone() {
+                .Some(section) => sections.push(section),
+                .None => (),
+            }
+            let name: str = line[1u64..line.len() - 1u64].trim().clone()
+            current = .Some(IniSection { name, entries: [] })
+            continue
+        }
+        match current.clone() {
+            .Some(section) => {
+                match find_byte_in_ini(line, 61u8) {
+                    .Some(at) => {
+                        let key: str = line[0u64..at].trim().clone()
+                        let value: str = line[at + 1u64..line.len()].trim().clone()
+                        if !key.is_empty() {
+                            section.entries.push((key, value))
+                            current = .Some(section)
+                        }
+                    }
+                    .None => (),
+                }
+            }
+            .None => (),
+        }
+    }
+    match current.clone() {
+        .Some(section) => sections.push(section),
+        .None => (),
+    }
+    sections
+}
+
+/// The first byte index of `needle` in `s`, if any.
+priv fn find_byte_in_ini(s: str, needle: u8) -> Option<u64> {
+    let bytes = std.bytes.of_str(s)
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] == needle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// The named section of `sections`, if present.
+pub fn ini_section(sections: Vec<IniSection>, name: str) -> Option<IniSection> {
+    for section in sections.clone() {
+        if section.name == name {
+            return .Some(section.clone())
+        }
+    }
+    .None
+}
+
+/// The credentials held by profile `profile` in a shared
+/// credentials/config text pair, if any: the credentials file is
+/// consulted first under `[<profile>]`, then the config file under
+/// `[<profile>]` (or `[profile <profile>]` in config), matching
+/// AWS CLI conventions. Either text may be empty (file absent).
+/// Returns `.None` when the profile or its key pair is missing.
+pub fn credentials_from_ini_texts(credentials_text: str, config_text: str, profile: str) -> Option<AwsCredentials> {
+    match ini_credentials_in(parse_ini(credentials_text), profile) {
+        .Some(creds) => .Some(creds),
+        .None => ini_credentials_in_config(parse_ini(config_text), profile),
+    }
+}
+
+/// Credentials for `profile` from a credentials-file section list.
+priv fn ini_credentials_in(sections: Vec<IniSection>, profile: str) -> Option<AwsCredentials> {
+    match ini_section(sections, profile) {
+        .Some(section) => section_credentials(section),
+        .None => .None,
+    }
+}
+
+/// Credentials for `profile` from a config-file section list
+/// (`[profile <name>]`, or `[default]` for the default profile).
+priv fn ini_credentials_in_config(sections: Vec<IniSection>, profile: str) -> Option<AwsCredentials> {
+    let names: Vec<str> = if profile == "default" {
+        ["default", "profile default"]
+    } else {
+        ["profile ${profile}", profile.clone()]
+    }
+    for name in names.clone() {
+        match ini_section(sections, name) {
+            .Some(section) => {
+                match section_credentials(section) {
+                    .Some(creds) => return .Some(creds),
+                    .None => (),
+                }
+            }
+            .None => (),
+        }
+    }
+    .None
+}
+
+/// Credentials from one INI section's `aws_access_key_id` /
+/// `aws_secret_access_key` / `aws_session_token` entries.
+priv fn section_credentials(section: IniSection) -> Option<AwsCredentials> {
+    let access_key_id: str = section.get("aws_access_key_id") ?? ""
+    let secret: str = section.get("aws_secret_access_key") ?? ""
+    if access_key_id.is_empty() || secret.is_empty() {
+        return .None
+    }
+    let creds = AwsCredentials.new(access_key_id, secret)
+    let token: str = section.get("aws_session_token") ?? section.get("session_token") ?? ""
+    if !token.is_empty() {
+        creds = creds.with_session_token(token)
+    }
+    .Some(creds)
+}
+
+/// The `region` of `profile` from a config text, if set.
+pub fn region_from_ini_text(config_text: str, profile: str) -> Option<str> {
+    let sections = parse_ini(config_text)
+    let names: Vec<str> = if profile == "default" {
+        ["default", "profile default"]
+    } else {
+        ["profile ${profile}", profile.clone()]
+    }
+    for name in names.clone() {
+        match ini_section(sections, name) {
+            .Some(section) => {
+                match section.get("region") {
+                    .Some(region_name) => {
+                        if !region_name.is_empty() {
+                            return .Some(region_name.clone())
+                        }
+                    }
+                    .None => (),
+                }
+            }
+            .None => (),
+        }
+    }
+    .None
+}
+
+/// A resolved shared-files profile: credentials plus optional
+/// region from the config file.
+pub struct SharedFilesProfile {
+    /// The profile's credentials.
+    pub credentials: AwsCredentials,
+    /// The profile's `region`, when set in the config file.
+    pub region_name: Option<str>,
+}
+
+/// Resolves a shared-files profile from file texts: credentials
+/// (credentials file first, then config) plus the config `region`.
+pub fn resolve_shared_profile(credentials_text: str, config_text: str, profile: str) -> Option<SharedFilesProfile> {
+    match credentials_from_ini_texts(credentials_text, config_text, profile) {
+        .Some(creds) => .Some(SharedFilesProfile { credentials: creds, region_name: region_from_ini_text(config_text, profile) }),
+        .None => .None,
+    }
+}
+
+/// Credential source reading the AWS shared credentials and config
+/// files (`~/.aws/credentials`, `~/.aws/config` by default),
+/// respecting `AWS_PROFILE`, `AWS_SHARED_CREDENTIALS_FILE`, and
+/// `AWS_CONFIG_FILE` when paths/profile are not given explicitly.
+pub struct SharedFilesProvider {
+    priv credentials_file: Option<str>,
+    priv config_file: Option<str>,
+    priv profile: Option<str>,
+    priv environment: Option<neotales.os.env.Environment>,
+}
+
+/// Creates a provider resolving paths/profile from the process
+/// environment at call time (defaults under `$HOME/.aws/`).
+pub fn SharedFilesProvider.new() -> SharedFilesProvider {
+    SharedFilesProvider { credentials_file: .None, config_file: .None, profile: .None, environment: .None }
+}
+
+/// Creates a provider reading the process environment through an
+/// explicit `Environment` snapshot (paths/profile still resolved
+/// from that snapshot at call time).
+pub fn SharedFilesProvider.from_environment(move environment: neotales.os.env.Environment) -> SharedFilesProvider {
+    SharedFilesProvider { credentials_file: .None, config_file: .None, profile: .None, environment: .Some(environment) }
+}
+
+/// Creates a provider for explicit `credentials_file`/`config_file`
+/// paths and an optional `profile` (empty profile = `default`).
+pub fn SharedFilesProvider.with_files(credentials_file: str, config_file: str, profile: Option<str>) -> SharedFilesProvider {
+    SharedFilesProvider { credentials_file: .Some(credentials_file.clone()), config_file: .Some(config_file.clone()), profile: profile.clone(), environment: .None }
+}
+
+/// Returns the provider locked to `profile`.
+pub fn SharedFilesProvider.with_profile(move p: SharedFilesProvider, profile: str) -> SharedFilesProvider {
+    p.profile = .Some(profile.clone())
+    p
+}
+
+/// A secret-free description of this provider (paths are not
+/// secrets, but the profile name is the only identifier shown).
+pub fn SharedFilesProvider.describe(p: SharedFilesProvider) -> str {
+    let profile: str = p.profile.clone() ?? "<env>"
+    "SharedFilesProvider { profile: ${profile} }"
+}
+
+/// The effective profile name: explicit, else `AWS_PROFILE`, else
+/// `AWS_DEFAULT_PROFILE`, else `default`.
+priv fn shared_profile_name(p: SharedFilesProvider) -> str needs { std.sys.Env } {
+    match p.profile.clone() {
+        .Some(name) => {
+            if name.is_empty() { "default" } else { name.clone() }
+        }
+        .None => env_lookup_first(p.environment.clone(), ["AWS_PROFILE", "AWS_DEFAULT_PROFILE"]) ?? "default",
+    }
+}
+
+/// The home directory from the snapshot/process env (`HOME`, else
+/// `USERPROFILE`), or "" when neither is set.
+priv fn shared_home_dir(p: SharedFilesProvider) -> str needs { std.sys.Env } {
+    env_lookup_first(p.environment.clone(), ["HOME", "USERPROFILE"]) ?? ""
+}
+
+/// The effective credentials-file path for this provider.
+priv fn shared_credentials_path(p: SharedFilesProvider) -> str needs { std.sys.Env } {
+    match p.credentials_file.clone() {
+        .Some(path) => path.clone(),
+        .None => match env_lookup(p.environment.clone(), "AWS_SHARED_CREDENTIALS_FILE") {
+            .Some(path) => {
+                if path.is_empty() { "${shared_home_dir(p.clone())}/.aws/credentials" } else { path.clone() }
+            }
+            .None => "${shared_home_dir(p.clone())}/.aws/credentials",
+        },
+    }
+}
+
+/// The effective config-file path for this provider.
+priv fn shared_config_path(p: SharedFilesProvider) -> str needs { std.sys.Env } {
+    match p.config_file.clone() {
+        .Some(path) => path.clone(),
+        .None => match env_lookup(p.environment.clone(), "AWS_CONFIG_FILE") {
+            .Some(path) => {
+                if path.is_empty() { "${shared_home_dir(p.clone())}/.aws/config" } else { path.clone() }
+            }
+            .None => "${shared_home_dir(p.clone())}/.aws/config",
+        },
+    }
+}
+
+/// Reads `path` as text, or `.None` when it cannot be read
+/// (a missing shared file is an expected chain condition, not an
+/// I/O error here; callers treat `.None` as empty text).
+priv fn read_text_optional(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() {
+        .None
+    } else {
+        try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+    }
+}
+
+/// Resolves the full shared-files profile (credentials + region)
+/// from disk. Fails with `MissingCredentials` when no profile
+/// credentials are found in either file.
+pub fn SharedFilesProvider.resolve_profile(p: SharedFilesProvider) -> SharedFilesProfile needs { std.sys.Env, std.sys.Fs } fails { AwsAuthError } {
+    let profile = shared_profile_name(p.clone())
+    let credentials_text = read_text_optional(shared_credentials_path(p.clone())) ?? ""
+    let config_text = read_text_optional(shared_config_path(p.clone())) ?? ""
+    match resolve_shared_profile(credentials_text, config_text, profile.clone()) {
+        .Some(resolved) => resolved,
+        .None => fail AwsAuthError.MissingCredentials { message: "no credentials for profile in shared aws files" },
+    }
+}
+
+/// Resolves the profile's credentials from the shared files.
+pub fn SharedFilesProvider.credentials(p: SharedFilesProvider) -> AwsCredentials needs { std.sys.Env, std.sys.Fs } fails { AwsAuthError } {
+    p.clone().resolve_profile()?.credentials.clone()
+}
+
+/// Resolves the profile's region from the config file, if set.
+pub fn SharedFilesProvider.region(p: SharedFilesProvider) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let profile = shared_profile_name(p.clone())
+    let config_text = read_text_optional(shared_config_path(p.clone())) ?? ""
+    region_from_ini_text(config_text, profile)
+}
+
+// ---------------------------------------------------------------------
+// JSON credentials responses (IMDS / ECS)
+// ---------------------------------------------------------------------
+
+/// A JSON object field of `root` as text, when it is a string.
+priv fn json_text_field(root: std.json.Value, key: str) -> Option<str> {
+    match root.get_view(key) {
+        .Some(child) => match child.to_owned().as_str() {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Parses an IMDS/ECS JSON credentials body (`AccessKeyId`,
+/// `SecretAccessKey`, `Token`/`SessionToken`, `Expiration`) into
+/// `AwsCredentials`. Fails with `Protocol` on malformed JSON,
+/// missing key fields, or a malformed expiration — the body is
+/// never echoed into the message.
+pub fn parse_json_credentials(body: str) -> AwsCredentials fails { AwsAuthError } {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(body)?) } catch { std.json.Bad { .. } => .None }
+    let root = match parsed {
+        .Some(v) => v,
+        .None => fail AwsAuthError.Protocol { message: "credentials response is not valid JSON" },
+    }
+    let access_key_id: str = json_text_field(root.clone(), "AccessKeyId") ?? ""
+    let secret: str = json_text_field(root.clone(), "SecretAccessKey") ?? ""
+    if access_key_id.is_empty() || secret.is_empty() {
+        fail AwsAuthError.Protocol { message: "credentials response is missing access key fields" }
+    }
+    let creds = AwsCredentials.new(access_key_id, secret)
+    let token: str = json_text_field(root.clone(), "Token") ?? json_text_field(root.clone(), "SessionToken") ?? ""
+    if !token.is_empty() {
+        creds = creds.with_session_token(token)
+    }
+    match json_text_field(root.clone(), "Expiration") {
+        .Some(text) => {
+            if !text.trim().is_empty() {
+                creds = creds.with_expiration(parse_iso8601_epoch_s_or_fail(text)?)
+            }
+        }
+        .None => (),
+    }
+    creds
+}
+
+/// Whether `status` is a 2xx HTTP status.
+priv fn http_status_ok(status: u64) -> bool {
+    status >= 200u64 && status < 300u64
+}
+
+// ---------------------------------------------------------------------
+// EC2 IMDSv2 provider
+// ---------------------------------------------------------------------
+
+/// EC2 Instance Metadata Service (IMDSv2) credential source:
+/// `PUT /latest/api/token` (TTL 21600) → role discovery →
+/// `GET /latest/meta-data/iam/security-credentials/<role>`.
+/// Defaults to the link-local endpoint `http://169.254.169.254`;
+/// a loopback override (`http://127.0.0.1:<port>`) enables local
+/// mock testing.
+pub struct ImdsProvider {
+    priv endpoint: str,
+    priv role: Option<str>,
+}
+
+/// Creates a provider for the default IMDS endpoint with role
+/// auto-discovery.
+pub fn ImdsProvider.new() -> ImdsProvider {
+    ImdsProvider { endpoint: DEFAULT_IMDS_ENDPOINT.clone(), role: .None }
+}
+
+/// Creates a provider for `endpoint` (e.g.
+/// `http://127.0.0.1:8080` for tests) with role auto-discovery.
+pub fn ImdsProvider.with_endpoint(endpoint: str) -> ImdsProvider {
+    ImdsProvider { endpoint: endpoint.clone(), role: .None }
+}
+
+/// Returns the provider using `endpoint` as its base URL.
+pub fn ImdsProvider.with_base_endpoint(move p: ImdsProvider, endpoint: str) -> ImdsProvider {
+    p.endpoint = endpoint.clone()
+    p
+}
+
+/// Returns the provider using a fixed IAM `role` (skipping
+/// discovery).
+pub fn ImdsProvider.with_role(move p: ImdsProvider, role: str) -> ImdsProvider {
+    p.role = .Some(role.clone())
+    p
+}
+
+/// The endpoint this provider dials.
+pub fn ImdsProvider.endpoint(p: ImdsProvider) -> str {
+    p.endpoint.clone()
+}
+
+/// A secret-free description of this provider.
+pub fn ImdsProvider.describe(p: ImdsProvider) -> str {
+    let role: str = p.role.clone() ?? "<discover>"
+    "ImdsProvider { endpoint: ${p.endpoint}, role: ${role} }"
+}
+
+/// Joins an endpoint base path with a `suffix` starting in `/`.
+priv fn join_endpoint_path(base_path: str, suffix: str) -> str {
+    if base_path.is_empty() { suffix.clone() } else { "${base_path}${suffix}" }
+}
+
+/// Runs the IMDSv2 flow over plain HTTP and returns the instance
+/// profile credentials. HTTPS endpoints fail closed with
+/// `UnsupportedTls`.
+pub fn ImdsProvider.credentials(p: ImdsProvider) -> AwsCredentials needs { std.sys.Net } fails { AwsAuthError } {
+    let endpoint = AwsEndpoint.parse(p.endpoint.clone())?
+    require_plain_http(endpoint.clone())?
+    let host = endpoint.host_header()
+    // IMDSv2 session token.
+    let token_req = AwsHttpRequest.put(join_endpoint_path(endpoint.base_path.clone(), "/latest/api/token"))
+        .with_host(host.clone())
+        .with_header("X-aws-ec2-metadata-token-ttl-seconds", "21600")
+    let token_resp = http_exchange(endpoint.clone(), token_req)?
+    if !http_status_ok(token_resp.status) {
+        fail AwsAuthError.Http { message: "imds token request failed with http status ${token_resp.status}" }
+    }
+    let token = token_resp.body_text().clone()
+    let token = token.trim().clone()
+    if token.is_empty() {
+        fail AwsAuthError.Protocol { message: "imds token response is empty" }
+    }
+    // Role discovery, unless fixed.
+    let role: str = match p.role.clone() {
+        .Some(fixed) => fixed.clone(),
+        .None => {
+            let role_req = AwsHttpRequest.get(join_endpoint_path(endpoint.base_path.clone(), "/latest/meta-data/iam/security-credentials/"))
+                .with_host(host.clone())
+                .with_header("X-aws-ec2-metadata-token", token.clone())
+            let role_resp = http_exchange(endpoint.clone(), role_req)?
+            if !http_status_ok(role_resp.status) {
+                fail AwsAuthError.Http { message: "imds role request failed with http status ${role_resp.status}" }
+            }
+            let found: str = ""
+            for line in role_resp.body_text().clone().lines() {
+                let trimmed = line.trim().clone()
+                if !trimmed.is_empty() && found.is_empty() {
+                    found = trimmed.clone()
+                }
+            }
+            if found.is_empty() {
+                fail AwsAuthError.Protocol { message: "imds response has no iam role" }
+            }
+            found.clone()
+        }
+    }
+    let creds_req = AwsHttpRequest.get(join_endpoint_path(endpoint.base_path.clone(), "/latest/meta-data/iam/security-credentials/${percent_encode(role, false)}"))
+        .with_host(host.clone())
+        .with_header("X-aws-ec2-metadata-token", token.clone())
+    let creds_resp = http_exchange(endpoint.clone(), creds_req)?
+    if !http_status_ok(creds_resp.status) {
+        fail AwsAuthError.Http { message: "imds credentials request failed with http status ${creds_resp.status}" }
+    }
+    parse_json_credentials(creds_resp.body_text())?
+}
+
+// ---------------------------------------------------------------------
+// ECS container credentials provider
+// ---------------------------------------------------------------------
+
+/// ECS task / EKS Pod Identity container credential source. The
+/// relative URI (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`) takes
+/// precedence over the full URI, resolved against
+/// `http://169.254.170.2/`; an optional authorization token (inline
+/// or from a file) is sent as the `Authorization` header. A token
+/// file, when set, wins over the inline token.
+pub struct EcsContainerProvider {
+    priv full_uri: str,
+    priv authorization_token: Option<str>,
+    priv authorization_token_file: Option<str>,
+    priv from_process_env: bool,
+}
+
+/// Creates a provider for the full credentials `full_uri`.
+pub fn EcsContainerProvider.new(full_uri: str) -> EcsContainerProvider {
+    EcsContainerProvider { full_uri: full_uri.clone(), authorization_token: .None, authorization_token_file: .None, from_process_env: false }
+}
+
+/// Creates a provider that resolves its URI/token from the process
+/// environment (`AWS_CONTAINER_CREDENTIALS_*`) at call time.
+pub fn EcsContainerProvider.from_process_env() -> EcsContainerProvider {
+    EcsContainerProvider { full_uri: "", authorization_token: .None, authorization_token_file: .None, from_process_env: true }
+}
+
+/// Builds a provider from an explicit `Environment` snapshot,
+/// following ECS precedence (relative URI over full URI). Returns
+/// `.None` when neither URI variable is set.
+pub fn EcsContainerProvider.from_environment(env: neotales.os.env.Environment) -> Option<EcsContainerProvider> {
+    let full_uri: Option<str> = match env.get("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") {
+        .Some(rel) => {
+            if rel.is_empty() {
+                .None
+            } else {
+                let trimmed: str = rel.clone()
+                while trimmed.starts_with("/") {
+                    trimmed = trimmed[1u64..].clone()
+                }
+                .Some("${DEFAULT_ECS_ENDPOINT}/${trimmed}")
+            }
+        }
+        .None => .None,
+    }
+    let uri: Option<str> = match full_uri.clone() {
+        .Some(u) => .Some(u.clone()),
+        .None => match env.get("AWS_CONTAINER_CREDENTIALS_FULL_URI") {
+            .Some(v) => {
+                if v.is_empty() { .None } else { .Some(v.clone()) }
+            }
+            .None => .None,
+        },
+    }
+    match uri {
+        .Some(u) => .Some(EcsContainerProvider {
+            full_uri: u.clone(),
+            authorization_token: match env.get("AWS_CONTAINER_AUTHORIZATION_TOKEN") {
+                .Some(v) => {
+                    if v.is_empty() { .None } else { .Some(v.clone()) }
+                }
+                .None => .None,
+            },
+            authorization_token_file: match env.get("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE") {
+                .Some(v) => {
+                    if v.is_empty() { .None } else { .Some(v.clone()) }
+                }
+                .None => .None,
+            },
+            from_process_env: false,
+        }),
+        .None => .None,
+    }
+}
+
+/// Returns the provider sending `token` as its `Authorization`
+/// header.
+pub fn EcsContainerProvider.with_authorization_token(move p: EcsContainerProvider, token: str) -> EcsContainerProvider {
+    p.authorization_token = .Some(token.clone())
+    p
+}
+
+/// Returns the provider reading its `Authorization` header token
+/// from `path` (trimmed; wins over an inline token).
+pub fn EcsContainerProvider.with_authorization_token_file(move p: EcsContainerProvider, path: str) -> EcsContainerProvider {
+    p.authorization_token_file = .Some(path.clone())
+    p
+}
+
+/// A secret-free description of this provider.
+pub fn EcsContainerProvider.describe(p: EcsContainerProvider) -> str {
+    let has_token = p.authorization_token.is_some() || p.authorization_token_file.is_some()
+    "EcsContainerProvider { uri: ${p.full_uri}, authorization: ${has_token} }"
+}
+
+/// Fetches the container credentials over plain HTTP. HTTPS URIs
+/// fail closed with `UnsupportedTls`.
+pub fn EcsContainerProvider.credentials(p: EcsContainerProvider) -> AwsCredentials needs { std.sys.Net, std.sys.Fs, std.sys.Env } fails { AwsAuthError } {
+    let resolved: EcsContainerProvider = if p.from_process_env {
+        match EcsContainerProvider.from_environment(process_environment_snapshot()) {
+            .Some(built) => built,
+            .None => fail AwsAuthError.MissingCredentials { message: "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI and AWS_CONTAINER_CREDENTIALS_FULL_URI are not set" },
+        }
+    } else {
+        p.clone()
+    }
+    if resolved.full_uri.is_empty() {
+        fail AwsAuthError.MissingCredentials { message: "ecs container credentials uri is not configured" }
+    }
+    // Authorization token: file wins over inline.
+    let auth_token: str = match resolved.authorization_token_file.clone() {
+        .Some(path) => {
+            let text = try { std.sys.Fs.read_text(path.clone())? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail AwsAuthError.Io { message: "could not read ecs authorization token file" } }
+            text.trim().clone()
+        }
+        .None => resolved.authorization_token.clone() ?? "",
+    }
+    let req = AwsHttpRequest.get("/")
+    if !auth_token.is_empty() {
+        req = req.with_header("Authorization", auth_token.clone())
+    }
+    let resp = http_request_url(resolved.full_uri.clone(), req)?
+    if !http_status_ok(resp.status) {
+        fail AwsAuthError.Http { message: "ecs container credentials request failed with http status ${resp.status}" }
+    }
+    parse_json_credentials(resp.body_text())?
+}
+
+// ---------------------------------------------------------------------
+// STS web identity provider
+// ---------------------------------------------------------------------
+
+/// Encodes an STS `AssumeRoleWithWebIdentity` form body:
+/// `Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=…&
+/// RoleSessionName=…&WebIdentityToken=…`, each value RFC 3986
+/// percent-encoded.
+pub fn encode_sts_form_body(role_arn: str, role_session_name: str, web_identity_token: str) -> str {
+    "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=${percent_encode(role_arn, false)}&RoleSessionName=${percent_encode(role_session_name, false)}&WebIdentityToken=${percent_encode(web_identity_token, false)}"
+}
+
+/// The first index of ASCII `needle` in `text`, if any.
+priv fn find_substr(text: str, needle: str) -> Option<u64> {
+    let hay = std.bytes.of_str(text)
+    let ned = std.bytes.of_str(needle)
+    if ned.is_empty() || ned.len() > hay.len() {
+        return .None
+    }
+    let i = 0u64
+    while i + ned.len() <= hay.len() {
+        let j = 0u64
+        let matched = true
+        while j < ned.len() {
+            if hay[i + j] != ned[j] {
+                matched = false
+            }
+            j = j + 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// The trimmed text of `<tag>…</tag>` in `xml`, when it is a leaf
+/// (no nested markup or entity references).
+priv fn xml_tag_text(xml: str, tag: str) -> Option<str> {
+    let open = "<${tag}>"
+    let close = "</${tag}>"
+    let start = find_substr(xml, open)?
+    let inner_start = start + open.len()
+    let end_at = find_substr(xml[inner_start..].clone(), close)?
+    let inner: str = xml[inner_start..inner_start + end_at].clone()
+    if inner.contains("<") || inner.contains("&") {
+        return .None
+    }
+    .Some(inner.trim().clone())
+}
+
+/// Parses an STS `AssumeRoleWithWebIdentity` XML response
+/// (`<Credentials><AccessKeyId>…<SecretAccessKey>…<SessionToken>…
+/// <Expiration>…`) into `AwsCredentials`. DOCTYPE/ENTITY/comment/
+/// CDATA constructs are rejected. Fails with `Protocol` on any
+/// malformation; credential values are never echoed.
+pub fn parse_sts_credentials(xml: str) -> AwsCredentials fails { AwsAuthError } {
+    let lower = lower_ascii(xml)
+    if lower.contains("<!doctype") || lower.contains("<!entity") || xml.contains("<!--") || lower.contains("<![cdata[") {
+        fail AwsAuthError.Protocol { message: "sts xml response contains forbidden constructs" }
+    }
+    let access_key_id: str = xml_tag_text(xml, "AccessKeyId") ?? ""
+    let secret: str = xml_tag_text(xml, "SecretAccessKey") ?? ""
+    if access_key_id.is_empty() || secret.is_empty() {
+        fail AwsAuthError.Protocol { message: "sts xml response is missing credential fields" }
+    }
+    let creds = AwsCredentials.new(access_key_id, secret)
+    match xml_tag_text(xml, "SessionToken") {
+        .Some(token) => {
+            if !token.is_empty() {
+                creds = creds.with_session_token(token)
+            }
+        }
+        .None => (),
+    }
+    match xml_tag_text(xml, "Expiration") {
+        .Some(text) => {
+            if !text.is_empty() {
+                creds = creds.with_expiration(parse_iso8601_epoch_s_or_fail(text)?)
+            }
+        }
+        .None => (),
+    }
+    creds
+}
+
+/// OIDC web-identity credential source: reads the JWT from
+/// `AWS_WEB_IDENTITY_TOKEN_FILE`, exchanges it at STS via
+/// `AssumeRoleWithWebIdentity` for `AWS_ROLE_ARN`. The default STS
+/// endpoint is HTTPS, which fails closed with `UnsupportedTls`
+/// until Blood has a TLS transport; a loopback HTTP endpoint
+/// enables local mock testing.
+pub struct WebIdentityProvider {
+    priv role_arn: str,
+    priv role_session_name: str,
+    priv token_file: str,
+    priv sts_endpoint: str,
+    priv web_identity_token: Option<str>,
+    priv from_process_env: bool,
+}
+
+/// Creates a provider for `role_arn` reading its token from
+/// `token_file`, with the default session name and the default
+/// (HTTPS) STS endpoint.
+pub fn WebIdentityProvider.new(role_arn: str, token_file: str) -> WebIdentityProvider {
+    WebIdentityProvider { role_arn: role_arn.clone(), role_session_name: "neotales-aws-auth", token_file: token_file.clone(), sts_endpoint: "", web_identity_token: .None, from_process_env: false }
+}
+
+/// Creates a provider resolving its configuration from the process
+/// environment at call time (`AWS_ROLE_ARN`,
+/// `AWS_WEB_IDENTITY_TOKEN_FILE`, optional
+/// `AWS_ROLE_SESSION_NAME`).
+pub fn WebIdentityProvider.from_process_env() -> WebIdentityProvider {
+    WebIdentityProvider { role_arn: "", role_session_name: "", token_file: "", sts_endpoint: "", web_identity_token: .None, from_process_env: true }
+}
+
+/// Builds a provider from an explicit `Environment` snapshot.
+/// Returns `.None` unless both `AWS_ROLE_ARN` and
+/// `AWS_WEB_IDENTITY_TOKEN_FILE` are set.
+pub fn WebIdentityProvider.from_environment(env: neotales.os.env.Environment) -> Option<WebIdentityProvider> {
+    let role_arn: str = env.get("AWS_ROLE_ARN") ?? ""
+    let token_file: str = env.get("AWS_WEB_IDENTITY_TOKEN_FILE") ?? ""
+    if role_arn.is_empty() || token_file.is_empty() {
+        return .None
+    }
+    let session: str = match env.get("AWS_ROLE_SESSION_NAME") {
+        .Some(v) => {
+            if v.is_empty() { "neotales-aws-auth" } else { v.clone() }
+        }
+        .None => "neotales-aws-auth",
+    }
+    .Some(WebIdentityProvider { role_arn, role_session_name: session, token_file, sts_endpoint: "", web_identity_token: .None, from_process_env: false })
+}
+
+/// Returns the provider using `name` as its role session name.
+pub fn WebIdentityProvider.with_role_session_name(move p: WebIdentityProvider, name: str) -> WebIdentityProvider {
+    p.role_session_name = name.clone()
+    p
+}
+
+/// Returns the provider posting to STS `endpoint` instead of the
+/// default HTTPS STS endpoint (loopback HTTP for local mocks).
+pub fn WebIdentityProvider.with_sts_endpoint(move p: WebIdentityProvider, endpoint: str) -> WebIdentityProvider {
+    p.sts_endpoint = endpoint.clone()
+    p
+}
+
+/// Returns the provider using an in-memory `token` instead of
+/// reading `token_file` (for tests and already-loaded JWTs).
+pub fn WebIdentityProvider.with_token(move p: WebIdentityProvider, token: str) -> WebIdentityProvider {
+    p.web_identity_token = .Some(token.clone())
+    p
+}
+
+/// A secret-free description of this provider.
+pub fn WebIdentityProvider.describe(p: WebIdentityProvider) -> str {
+    "WebIdentityProvider { role_arn: ${p.role_arn}, session: ${p.role_session_name}, sts: ${p.sts_endpoint} }"
+}
+
+/// Exchanges the web identity token at STS and returns the assumed
+/// role credentials. HTTPS STS endpoints fail closed with
+/// `UnsupportedTls`.
+pub fn WebIdentityProvider.credentials(p: WebIdentityProvider) -> AwsCredentials needs { std.sys.Net, std.sys.Fs, std.sys.Env } fails { AwsAuthError } {
+    let resolved: WebIdentityProvider = if p.from_process_env {
+        match WebIdentityProvider.from_environment(process_environment_snapshot()) {
+            .Some(built) => built,
+            .None => fail AwsAuthError.MissingCredentials { message: "AWS_ROLE_ARN and AWS_WEB_IDENTITY_TOKEN_FILE are not set" },
+        }
+    } else {
+        p.clone()
+    }
+    if resolved.role_arn.is_empty() {
+        fail AwsAuthError.InvalidConfig { message: "web identity role arn is empty" }
+    }
+    let token: str = match resolved.web_identity_token.clone() {
+        .Some(inline) => inline.clone(),
+        .None => {
+            if resolved.token_file.is_empty() {
+                fail AwsAuthError.InvalidConfig { message: "web identity token file is not configured" }
+            }
+            let text = try { std.sys.Fs.read_text(resolved.token_file.clone())? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail AwsAuthError.Io { message: "could not read web identity token file" } }
+            text.trim().clone()
+        }
+    }
+    if token.is_empty() {
+        fail AwsAuthError.InvalidConfig { message: "web identity token is empty" }
+    }
+    let session = if resolved.role_session_name.is_empty() { "neotales-aws-auth" } else { resolved.role_session_name.clone() }
+    let endpoint = if resolved.sts_endpoint.is_empty() { "https://sts.amazonaws.com" } else { resolved.sts_endpoint.clone() }
+    let body = encode_sts_form_body(resolved.role_arn.clone(), session, token.clone())
+    let req = AwsHttpRequest.post("/")
+        .with_header("Content-Type", "application/x-www-form-urlencoded")
+        .with_text_body(body)
+    let resp = http_request_url(endpoint, req)?
+    if !http_status_ok(resp.status) {
+        fail AwsAuthError.Http { message: "sts AssumeRoleWithWebIdentity failed with http status ${resp.status}" }
+    }
+    parse_sts_credentials(resp.body_text())?
+}
+
+// ---------------------------------------------------------------------
+// Default credential chain
+// ---------------------------------------------------------------------
+
+/// One credential source in the default chain, in resolution order:
+/// environment, shared files, web identity, ECS container, IMDS.
+pub enum CredentialSource {
+    /// Environment variables (`EnvProvider`).
+    Env(EnvProvider),
+    /// Shared credentials/config files (`SharedFilesProvider`).
+    SharedFiles(SharedFilesProvider),
+    /// STS web identity (`WebIdentityProvider`).
+    WebIdentity(WebIdentityProvider),
+    /// ECS container credentials (`EcsContainerProvider`).
+    EcsContainer(EcsContainerProvider),
+    /// EC2 IMDSv2 (`ImdsProvider`).
+    Imds(ImdsProvider),
+}
+
+/// The ordered default AWS credential chain with thread-safe
+/// in-memory caching and an early-refresh window (default 120s
+/// before expiration): the first source that yields credentials
+/// wins, and the result is served from cache until it nears
+/// expiration.
+pub struct DefaultAwsCredentialChain {
+    priv sources: Vec<CredentialSource>,
+    priv cache: std.sync.Shared<std.sync.Mutex<Option<AwsCredentials>>>,
+    priv refresh_window_s: i64,
+}
+
+/// Creates a chain over `sources` with the default 120s
+/// early-refresh window and an empty cache.
+pub fn DefaultAwsCredentialChain.new(sources: Vec<CredentialSource>) -> DefaultAwsCredentialChain {
+    DefaultAwsCredentialChain { sources: sources.clone(), cache: std.sync.Shared.new_mutex(.None), refresh_window_s: DEFAULT_REFRESH_WINDOW_S }
+}
+
+/// Creates a chain over `sources` with early-refresh window
+/// `refresh_window_s` seconds.
+pub fn DefaultAwsCredentialChain.with_refresh_window(sources: Vec<CredentialSource>, refresh_window_s: i64) -> DefaultAwsCredentialChain {
+    DefaultAwsCredentialChain { sources: sources.clone(), cache: std.sync.Shared.new_mutex(.None), refresh_window_s }
+}
+
+/// The standard chain: Env → SharedFiles → WebIdentity → ECS
+/// container → IMDS. Sources that are not configured in the
+/// environment simply miss and the chain moves on. Note the IMDS
+/// tail dials the link-local endpoint; with no instance metadata
+/// available it fails rather than returning credentials.
+pub fn DefaultAwsCredentialChain.standard() -> DefaultAwsCredentialChain {
+    DefaultAwsCredentialChain.new([
+        .Env(EnvProvider.new()),
+        .SharedFiles(SharedFilesProvider.new()),
+        .WebIdentity(WebIdentityProvider.from_process_env()),
+        .EcsContainer(EcsContainerProvider.from_process_env()),
+        .Imds(ImdsProvider.new()),
+    ])
+}
+
+/// Returns the chain with `creds` pre-seeded into its cache (for
+/// tests and pre-warmed processes).
+pub fn DefaultAwsCredentialChain.with_cached_credentials(move chain: DefaultAwsCredentialChain, creds: AwsCredentials) -> DefaultAwsCredentialChain {
+    chain_cache_put(chain.cache, creds)
+    chain
+}
+
+/// The chain's ordered sources.
+pub fn DefaultAwsCredentialChain.sources(chain: DefaultAwsCredentialChain) -> Vec<CredentialSource> {
+    chain.sources.clone()
+}
+
+/// The early-refresh window of this chain, in seconds.
+pub fn DefaultAwsCredentialChain.refresh_window_s(chain: DefaultAwsCredentialChain) -> i64 {
+    chain.refresh_window_s
+}
+
+/// Reads the cached credentials, if any.
+priv fn chain_cache_get(state: view std.sync.Shared<std.sync.Mutex<Option<AwsCredentials>>>) -> Option<AwsCredentials> {
+    std.sync.Shared.with_mutex(state, { v => v.clone() })
+}
+
+/// Stores `creds` in the cache.
+priv fn chain_cache_put(state: view std.sync.Shared<std.sync.Mutex<Option<AwsCredentials>>>, creds: AwsCredentials) {
+    std.sync.Shared.with_mutex(state, { mut v => { v = .Some(creds.clone()); () } })
+}
+
+/// The cached credentials, if any (fresh or not).
+pub fn DefaultAwsCredentialChain.cached_credentials(chain: DefaultAwsCredentialChain) -> Option<AwsCredentials> {
+    chain_cache_get(chain.cache)
+}
+
+/// The cached credentials when still fresh at `now_epoch_s` under
+/// this chain's early-refresh window, else `.None`.
+pub fn DefaultAwsCredentialChain.cached_fresh_credentials(chain: DefaultAwsCredentialChain, now_epoch_s: i64) -> Option<AwsCredentials> {
+    match chain_cache_get(chain.cache) {
+        .Some(creds) => {
+            if creds.needs_refresh(now_epoch_s, chain.refresh_window_s) {
+                .None
+            } else {
+                .Some(creds.clone())
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Drops the cached credentials; the next resolution re-runs the
+/// chain.
+pub fn DefaultAwsCredentialChain.clear_cache(chain: DefaultAwsCredentialChain) {
+    std.sync.Shared.with_mutex(chain.cache, { mut v => { v = .None; () } })
+}
+
+/// Consumes the chain, releasing its credential cache. Call this
+/// (usually via `defer DefaultAwsCredentialChain.close(move chain)`)
+/// when a chain is done: the cache handle is linear and must be
+/// released on every exit path.
+pub fn DefaultAwsCredentialChain.close(move chain: DefaultAwsCredentialChain) {
+    std.sync.Shared.release_mutex(move chain.cache)
+}
+
+/// A secret-free description: source count and refresh window.
+pub fn DefaultAwsCredentialChain.describe(chain: DefaultAwsCredentialChain) -> str {
+    "DefaultAwsCredentialChain { sources: ${chain.sources.len()}, refresh_window_s: ${chain.refresh_window_s} }"
+}
+
+/// Resolves one source.
+priv fn resolve_source(source: CredentialSource) -> AwsCredentials needs { std.sys.Net, std.sys.Fs, std.sys.Env } fails { AwsAuthError } {
+    match source.clone() {
+        .Env(provider) => provider.credentials()?,
+        .SharedFiles(provider) => provider.credentials()?,
+        .WebIdentity(provider) => provider.credentials()?,
+        .EcsContainer(provider) => provider.credentials()?,
+        .Imds(provider) => provider.credentials()?,
+    }
+}
+
+/// Resolves credentials at `now_epoch_s`: serves the cache while
+/// fresh (see `cached_fresh_credentials`), otherwise walks the
+/// chain in order, caching the first success. When every source
+/// fails, the last source's error is returned; an empty chain
+/// fails with `MissingCredentials`.
+pub fn DefaultAwsCredentialChain.credentials_at(chain: DefaultAwsCredentialChain, now_epoch_s: i64) -> AwsCredentials needs { std.sys.Net, std.sys.Fs, std.sys.Env } fails { AwsAuthError } {
+    match chain.cached_fresh_credentials(now_epoch_s) {
+        .Some(creds) => return creds.clone(),
+        .None => (),
+    }
+    chain.credentials_force_refresh_at(now_epoch_s)?
+}
+
+/// Resolves credentials at `now_epoch_s`, ignoring any cached
+/// value, and caches the result.
+pub fn DefaultAwsCredentialChain.credentials_force_refresh_at(chain: DefaultAwsCredentialChain, now_epoch_s: i64) -> AwsCredentials needs { std.sys.Net, std.sys.Fs, std.sys.Env } fails { AwsAuthError } {
+    let _ = now_epoch_s
+    let last_error: Option<AwsAuthError> = .None
+    for source in chain.sources.clone() {
+        let outcome: Result<AwsCredentials, AwsAuthError> = try { .Ok(resolve_source(source)?) } catch { e => .Err(e.clone()) }
+        match outcome {
+            .Ok(creds) => {
+                chain_cache_put(chain.cache, creds.clone())
+                return creds.clone()
+            }
+            .Err(err) => last_error = .Some(err.clone()),
+        }
+    }
+    match last_error {
+        .Some(err) => fail err,
+        .None => fail AwsAuthError.MissingCredentials { message: "credential chain has no sources" },
+    }
+}
+
+/// Resolves credentials at the current time (see
+/// `credentials_at`).
+pub fn DefaultAwsCredentialChain.credentials(chain: DefaultAwsCredentialChain) -> AwsCredentials needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { AwsAuthError } {
+    chain.credentials_at(now_epoch_s())?
+}

@@ -1,0 +1,355 @@
+namespace neotales.gcp.auth
+
+// Live tests over real loopback TCP (`std.sys.Net`): a mock Google
+// OAuth2 token server and GCE metadata server on an ephemeral
+// `127.0.0.1` port serving the exact wire shapes the providers
+// expect, driven by the real providers. The service-account route
+// validates the RS256 JWT bearer assertion (header/claims shape)
+// and rotates its token per fetch (`counter`), which makes chain
+// caching and early refresh observable from the client side.
+
+/// Reads one complete HTTP request from `fd`, or `.None` on
+/// EOF/I/O failure.
+priv fn mock_read_request(fd: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let rounds: u64 = 0u64
+    while rounds < 1000u64 {
+        rounds += 1u64
+        if request_complete(buf.view_of()) {
+            break
+        }
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut buf, 65536u64)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match got {
+            .None => break,
+            .Some(0u64) => break,
+            .Some(_) => (),
+        }
+    }
+    if buf.view_of().is_empty() {
+        .None
+    } else {
+        .Some(buf.view_of().to_vec())
+    }
+}
+
+/// A text response with a content type.
+priv fn mock_text(status: u64, content_type: str, body: str) -> GcpHttpResponse {
+    let resp = GcpHttpResponse.text(status, body)
+    resp.headers.push(("Content-Type", content_type.clone()))
+    resp
+}
+
+/// The first byte index of `needle` in `text`, if any.
+priv fn find_substr_live(text: str, needle: str) -> Option<u64> {
+    let hay = std.bytes.of_str(text)
+    let ned = std.bytes.of_str(needle)
+    if ned.is_empty() || ned.len() > hay.len() {
+        return .None
+    }
+    let i = 0u64
+    while i + ned.len() <= hay.len() {
+        let matched = true
+        let j = 0u64
+        while j < ned.len() {
+            if hay[i + j] != ned[j] {
+                matched = false
+            }
+            j = j + 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// The JWT assertion form value from a token request body.
+priv fn assertion_value(body: str) -> str {
+    match find_substr_live(body.clone(), "assertion=") {
+        .Some(at) => {
+            let rest: str = body[at + 10u64..].clone()
+            match find_substr_live(rest.clone(), "&") {
+                .Some(end) => rest[0u64..end].clone(),
+                .None => rest.clone(),
+            }
+        }
+        .None => "",
+    }
+}
+
+/// Whether `assertion` is a three-segment RS256 JWT whose header
+/// carries `kid=key-123` and whose claims name the demo service
+/// account, a `/token` audience, and the cloud-platform scope.
+priv fn assertion_looks_valid(assertion: str) -> bool {
+    let parts = assertion.split(".")
+    if parts.len() != 3u64 {
+        return false
+    }
+    let header_decoded: Option<Vec<u8>> = try { .Some(base64url_decode(parts[0u64].clone())?) } catch {
+        GcpAuthError.MissingCredentials { .. } | GcpAuthError.InvalidConfig { .. } | GcpAuthError.Http { .. } | GcpAuthError.Protocol { .. } | GcpAuthError.Io { .. } | GcpAuthError.Signing { .. } | GcpAuthError.Cli { .. } | GcpAuthError.UnsupportedTls { .. } => .None,
+    }
+    let claims_decoded: Option<Vec<u8>> = try { .Some(base64url_decode(parts[1u64].clone())?) } catch {
+        GcpAuthError.MissingCredentials { .. } | GcpAuthError.InvalidConfig { .. } | GcpAuthError.Http { .. } | GcpAuthError.Protocol { .. } | GcpAuthError.Io { .. } | GcpAuthError.Signing { .. } | GcpAuthError.Cli { .. } | GcpAuthError.UnsupportedTls { .. } => .None,
+    }
+    match (header_decoded, claims_decoded) {
+        (.Some(hb), .Some(cb)) => {
+            let header = std.text.from_utf8_lossy(hb)
+            let claims = std.text.from_utf8_lossy(cb)
+            header.contains("\"RS256\"")
+                && header.contains("\"kid\":\"key-123\"")
+                && claims.contains("\"iss\":\"svc@demo-project.iam.gserviceaccount.com\"")
+                && claims.contains("\"sub\":\"svc@demo-project.iam.gserviceaccount.com\"")
+                && claims.contains("/token")
+                && claims.contains("https://www.googleapis.com/auth/cloud-platform")
+                && claims.contains("\"exp\":")
+        }
+        _ => false,
+    }
+}
+
+/// Routes one mock request. Returns the response and new counter.
+priv fn mock_handle(req: GcpHttpRequest, counter: u64) -> (GcpHttpResponse, u64) {
+    if req.method == "POST" && req.path.contains("/token") {
+        let body = req.body_text()
+        if !req.header("Content-Type").contains("application/x-www-form-urlencoded") {
+            return (mock_text(400u64, "text/plain", "bad content type"), counter)
+        }
+        if body.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer") {
+            let assertion = assertion_value(body.clone())
+            if assertion_looks_valid(assertion.clone()) {
+                let next = counter + 1u64
+                let json = "{\"access_token\":\"sa-token-${next}\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"
+                return (mock_text(200u64, "application/json", json), next)
+            }
+            return (mock_text(400u64, "text/plain", "bad assertion"), counter)
+        }
+        if body.contains("grant_type=refresh_token")
+            && body.contains("client_id=au-client-1")
+            && body.contains("client_secret=au-secret-value")
+            && body.contains("refresh_token=au-refresh-value") {
+            return (mock_text(200u64, "application/json", "{\"access_token\":\"au-token\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"), counter)
+        }
+        return (mock_text(400u64, "text/plain", "bad token form"), counter)
+    }
+    if req.method == "GET" && req.path.starts_with("/computeMetadata/v1/instance/service-accounts/default/token") {
+        if req.header("Metadata-Flavor") != "Google" {
+            return (mock_text(401u64, "text/plain", "missing metadata flavor header"), counter)
+        }
+        if req.path.contains("scopes=") {
+            return (mock_text(200u64, "application/json", "{\"access_token\":\"meta-scoped-token\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"), counter)
+        }
+        return (mock_text(200u64, "application/json", "{\"access_token\":\"meta-token\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"), counter)
+    }
+    (mock_text(404u64, "text/plain", "not found"), counter)
+}
+
+/// Accepts and answers mock connections until the scope cancels.
+priv fn mock_serve_with_counter(raw_listener: i32) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let counter: u64 = 0u64
+    while !std.tasks.scope_cancelled() {
+        let lfd = std.os.from_raw(raw_listener)
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(lfd)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move lfd)
+        match next {
+            .Some(client_fd) => {
+                match mock_read_request(client_fd) {
+                    .Some(bytes) => {
+                        let parsed: Option<GcpHttpRequest> = try { .Some(parse_request(bytes)?) } catch {
+                            GcpAuthError.MissingCredentials { .. } | GcpAuthError.InvalidConfig { .. } | GcpAuthError.Http { .. } | GcpAuthError.Protocol { .. } | GcpAuthError.Io { .. } | GcpAuthError.Signing { .. } | GcpAuthError.Cli { .. } | GcpAuthError.UnsupportedTls { .. } => .None,
+                        }
+                        let handled = match parsed {
+                            .Some(req) => mock_handle(req, counter),
+                            .None => (mock_text(400u64, "text/plain", "malformed request"), counter),
+                        }
+                        counter = handled.1
+                        let sent_ok: bool = try {
+                            std.sys.Net.send(client_fd, handled.0.to_bytes())?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        let _ = sent_ok
+                    }
+                    .None => (),
+                }
+                std.sys.Net.close_quiet(move client_fd)
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(2)),
+        }
+    }
+    counter
+}
+
+/// Server entry run in the forked task.
+priv fn mock_serve(listener: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let borrowed = listener.borrow()
+    let raw_listener = borrowed.raw_fd()
+    let ready: Option<bool> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .Some(true)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match ready {
+        .None => 0u64,
+        .Some(_) => mock_serve_with_counter(raw_listener),
+    }
+}
+
+/// Generates an RSA key, mapping failure to `Signing`.
+priv fn test_generate_key() -> neotales.crypto.RsaPrivateKey needs { std.sys.Random } fails { GcpAuthError } {
+    let generated: Result<neotales.crypto.RsaPrivateKey, GcpAuthError> = try {
+        .Ok(neotales.crypto.RsaPrivateKey.generate(2048u64)?)
+    } catch {
+        e => .Err(GcpAuthError.Signing { message: "test rsa key generation failed" }),
+    }
+    match generated {
+        .Ok(key) => key,
+        .Err(err) => fail err,
+    }
+}
+
+/// A service-account credential against the mock token endpoint
+/// on `port`, built from a fresh RSA key (`key-123`).
+priv fn mock_service_account(port: u16, key: neotales.crypto.RsaPrivateKey) -> ServiceAccountCredential fails { GcpAuthError } {
+    let pem = fixture_pem("PRIVATE KEY", fixture_pkcs8_der(key.clone()))
+    let token_uri = "http://127.0.0.1:${port}/token"
+    ServiceAccountCredential.from_json(fixture_service_account_json(pem, token_uri))?
+}
+
+// ---------------------------------------------------------------------
+// Client flows
+// ---------------------------------------------------------------------
+
+/// Service-account JWT bearer exchange against the mock server.
+priv fn mock_sa_work(port: u16) -> u64 needs { std.sys.Net, std.sys.Random, std.test.Asserts } fails { GcpAuthError } {
+    let key = test_generate_key()?
+    let cred = mock_service_account(port, key.clone())?
+    let tok = cred.token_at([DEFAULT_SCOPE.clone()], 1700000000i64)?
+    assert tok.token == "sa-token-1"
+    assert tok.token_type == "Bearer"
+    assert tok.expires_on_epoch_s == 1700003600i64
+    assert !tok.describe().contains("sa-token-1")
+    assert !cred.describe().contains("PRIVATE KEY")
+    1u64
+}
+
+/// Authorized-user refresh-token exchange against the mock server.
+priv fn mock_au_work(port: u16) -> u64 needs { std.sys.Net, std.test.Asserts } fails { GcpAuthError } {
+    let cred = AuthorizedUserCredential.new("au-client-1", "au-secret-value", "au-refresh-value")
+        .with_token_uri("http://127.0.0.1:${port}/token")
+    let tok = cred.token_at([], 1700000000i64)?
+    assert tok.token == "au-token"
+    assert tok.expires_on_epoch_s == 1700003600i64
+    assert !tok.describe().contains("au-token")
+    assert !cred.describe().contains("au-secret-value")
+    assert !cred.describe().contains("au-refresh-value")
+    1u64
+}
+
+/// Metadata-server token fetch (no scopes query).
+priv fn mock_meta_work(port: u16) -> u64 needs { std.sys.Net, std.sys.Env, std.test.Asserts } fails { GcpAuthError } {
+    let cred = MetadataServerCredential.new().with_endpoint("http://127.0.0.1:${port}")
+    let tok = cred.token_at([], 1700000000i64)?
+    assert tok.token == "meta-token"
+    assert tok.expires_on_epoch_s == 1700003600i64
+    1u64
+}
+
+/// Metadata-server token fetch with a scopes query.
+priv fn mock_meta_scoped_work(port: u16) -> u64 needs { std.sys.Net, std.sys.Env, std.test.Asserts } fails { GcpAuthError } {
+    let cred = MetadataServerCredential.new().with_host("http://127.0.0.1:${port}")
+    let tok = cred.token_at([DEFAULT_SCOPE.clone()], 1700000000i64)?
+    assert tok.token == "meta-scoped-token"
+    // The URL itself carries the encoded scopes for the emulator.
+    assert cred.metadata_url([DEFAULT_SCOPE.clone()]).contains("?scopes=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform")
+    1u64
+}
+
+/// Default-chain caching over the rotating mock SA token.
+priv fn mock_chain_work(port: u16) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.test.Asserts } fails { GcpAuthError } {
+    let key = test_generate_key()?
+    let cred = mock_service_account(port, key.clone())?
+    let chain = DefaultGcpCredentialChain.new([.ServiceAccount(cred)])
+    defer DefaultGcpCredentialChain.close(move chain)
+    let scopes: Vec<str> = [DEFAULT_SCOPE.clone()]
+    let first = chain.token_at(scopes.clone(), 1700000000i64)?
+    assert first.token == "sa-token-1"
+    let second = chain.token_at(scopes.clone(), 1700000000i64)?
+    assert second.token == "sa-token-1"
+    assert chain.cached_fresh_token(scopes.clone(), 1700000000i64) == .Some(first.clone())
+    let refreshed = chain.token_at(scopes.clone(), first.expires_on_epoch_s - 60i64)?
+    assert refreshed.token == "sa-token-2"
+    1u64
+}
+
+/// Runs the mock scenario selected by `kind` against a fresh
+/// ephemeral-port server (0=service account, 1=authorized user,
+/// 2=metadata, 3=metadata scoped, 4=chain cache).
+priv fn mock_scenario(kind: u64) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { GcpAuthError, std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    assert port != 0u16
+    scope {
+        let tok = std.tasks.scope_token()
+        let server = fork { mock_serve(listener) }
+        let outcome: Result<u64, GcpAuthError> = try {
+            .Ok(if kind == 0u64 {
+                mock_sa_work(port)?
+            } else if kind == 1u64 {
+                mock_au_work(port)?
+            } else if kind == 2u64 {
+                mock_meta_work(port)?
+            } else if kind == 3u64 {
+                mock_meta_scoped_work(port)?
+            } else {
+                mock_chain_work(port)?
+            })
+        } catch {
+            e => .Err(e.clone()),
+        }
+        tok.cancel()
+        assert server.join().is_ok()
+        match outcome {
+            .Ok(_) => (),
+            .Err(err) => fail err,
+        }
+    }
+    1u64
+}
+
+test "live service account jwt bearer exchange" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert mock_scenario(0u64)? == 1u64
+    }
+}
+
+test "live authorized user refresh exchange" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert mock_scenario(1u64)? == 1u64
+    }
+}
+
+test "live metadata server token fetch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert mock_scenario(2u64)? == 1u64
+    }
+}
+
+test "live metadata server scoped token fetch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert mock_scenario(3u64)? == 1u64
+    }
+}
+
+test "live default chain cache and early refresh" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert mock_scenario(4u64)? == 1u64
+    }
+}

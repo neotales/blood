@@ -1,0 +1,281 @@
+namespace neotales.aws.auth
+
+// Live tests over real loopback TCP (`std.sys.Net`): a mock
+// IMDS/ECS/STS server on an ephemeral `127.0.0.1` port serving the
+// exact wire shapes the providers expect, driven by the real
+// providers. The server counts IMDS credential fetches and rotates
+// the returned secret per fetch, which makes chain caching and
+// early refresh observable from the client side.
+
+// ---------------------------------------------------------------------
+// Mock server
+// ---------------------------------------------------------------------
+
+/// Reads one complete HTTP request from `fd` (header plus
+/// `Content-Length` body), or `.None` on EOF/I/O failure.
+priv fn mock_read_request(fd: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let rounds: u64 = 0u64
+    while rounds < 1000u64 {
+        rounds += 1u64
+        if request_complete(buf.view_of()) {
+            break
+        }
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut buf, 65536u64)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match got {
+            .None => break,
+            .Some(0u64) => break,
+            .Some(_) => (),
+        }
+    }
+    if buf.view_of().is_empty() {
+        .None
+    } else {
+        .Some(buf.view_of().to_vec())
+    }
+}
+
+/// A text response with a content type.
+priv fn mock_text(status: u64, content_type: str, body: str) -> AwsHttpResponse {
+    let resp = AwsHttpResponse.text(status, body)
+    resp.headers.push(("Content-Type", content_type.clone()))
+    resp
+}
+
+/// Routes one mock request: IMDSv2 token (PUT), role discovery,
+/// IMDS credentials (secret rotates per fetch via `counter`), ECS
+/// container credentials (Authorization-gated), and the STS
+/// web-identity form POST. Returns the response and new counter.
+priv fn mock_handle(req: AwsHttpRequest, counter: u64) -> (AwsHttpResponse, u64) {
+    if req.method == "PUT" && req.path == "/latest/api/token" {
+        if req.header("X-aws-ec2-metadata-token-ttl-seconds") != "21600" {
+            return (mock_text(400u64, "text/plain", "bad ttl"), counter)
+        }
+        return (mock_text(200u64, "text/plain", "mock-imds-token"), counter)
+    }
+    if req.method == "GET" && req.path == "/latest/meta-data/iam/security-credentials/" {
+        if req.header("X-aws-ec2-metadata-token") != "mock-imds-token" {
+            return (mock_text(401u64, "text/plain", "bad token"), counter)
+        }
+        return (mock_text(200u64, "text/plain", "mock-role\n"), counter)
+    }
+    if req.method == "GET" && req.path == "/latest/meta-data/iam/security-credentials/mock-role" {
+        if req.header("X-aws-ec2-metadata-token") != "mock-imds-token" {
+            return (mock_text(401u64, "text/plain", "bad token"), counter)
+        }
+        let next = counter + 1u64
+        let body = "{\"AccessKeyId\":\"AKIAIMDSEXAMPLE\",\"SecretAccessKey\":\"imds-secret-${next}\",\"Token\":\"imds-session-token\",\"Expiration\":\"2030-01-01T00:00:00Z\"}"
+        return (mock_text(200u64, "application/json", body), next)
+    }
+    if req.method == "GET" && req.path == "/v2/credentials" {
+        if req.header("Authorization") != "ecs-auth-token" {
+            return (mock_text(401u64, "text/plain", "bad authorization"), counter)
+        }
+        let body = "{\"AccessKeyId\":\"AKIAECSEXAMPLE\",\"SecretAccessKey\":\"ecs-secret\",\"Token\":\"ecs-session-token\",\"Expiration\":\"2030-01-01T00:00:00Z\"}"
+        return (mock_text(200u64, "application/json", body), counter)
+    }
+    if req.method == "POST" && req.path == "/" {
+        let body = req.body_text()
+        let form_ok = body.contains("Action=AssumeRoleWithWebIdentity")
+            && body.contains("Version=2011-06-15")
+            && body.contains("RoleArn=arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2Fdemo")
+            && body.contains("WebIdentityToken=jwt-token-123")
+        if !form_ok || !req.header("Content-Type").contains("application/x-www-form-urlencoded") {
+            return (mock_text(400u64, "text/plain", "bad sts form"), counter)
+        }
+        let xml = "<AssumeRoleWithWebIdentityResult xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><Credentials><AccessKeyId>AKIASTSEXAMPLE</AccessKeyId><SecretAccessKey>sts-secret</SecretAccessKey><SessionToken>sts-session-token</SessionToken><Expiration>2030-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleWithWebIdentityResult>"
+        return (mock_text(200u64, "application/xml", xml), counter)
+    }
+    (mock_text(404u64, "text/plain", "not found"), counter)
+}
+
+/// Accepts and answers mock connections until the scope cancels.
+priv fn mock_serve_with_counter(raw_listener: i32) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let counter: u64 = 0u64
+    while !std.tasks.scope_cancelled() {
+        let lfd = std.os.from_raw(raw_listener)
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(lfd)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move lfd)
+        match next {
+            .Some(client_fd) => {
+                match mock_read_request(client_fd) {
+                    .Some(bytes) => {
+                        let parsed: Option<AwsHttpRequest> = try { .Some(parse_request(bytes)?) } catch {
+                            AwsAuthError.MissingCredentials { .. } | AwsAuthError.InvalidConfig { .. } | AwsAuthError.Http { .. } | AwsAuthError.Protocol { .. } | AwsAuthError.Io { .. } | AwsAuthError.Signing { .. } | AwsAuthError.UnsupportedTls { .. } => .None,
+                        }
+                        let handled = match parsed {
+                            .Some(req) => mock_handle(req, counter),
+                            .None => (mock_text(400u64, "text/plain", "malformed request"), counter),
+                        }
+                        counter = handled.1
+                        let sent_ok: bool = try {
+                            std.sys.Net.send(client_fd, handled.0.to_bytes())?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        let _ = sent_ok
+                    }
+                    .None => (),
+                }
+                std.sys.Net.close_quiet(move client_fd)
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(2)),
+        }
+    }
+    counter
+}
+
+/// Server entry run in the forked task: sets the listener
+/// non-blocking and serves.
+priv fn mock_serve(listener: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let borrowed = listener.borrow()
+    let raw_listener = borrowed.raw_fd()
+    let ready: Option<bool> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .Some(true)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match ready {
+        .None => 0u64,
+        .Some(_) => mock_serve_with_counter(raw_listener),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Client flows (run while the server task serves in the background)
+// ---------------------------------------------------------------------
+
+/// IMDSv2: token PUT → role discovery → credentials JSON.
+priv fn mock_imds_work(port: u16) -> u64 needs { std.sys.Net, std.test.Asserts } fails { AwsAuthError } {
+    let provider = ImdsProvider.with_endpoint("http://127.0.0.1:${port}")
+    let creds = provider.credentials()?
+    assert creds.access_key_id == "AKIAIMDSEXAMPLE"
+    assert creds.secret_access_key == "imds-secret-1"
+    assert creds.session_token == .Some("imds-session-token")
+    assert creds.expiration_epoch_s == .Some(1893456000i64)
+    assert !creds.describe().contains("imds-secret-1")
+    assert !provider.describe().contains("imds-secret-1")
+    1u64
+}
+
+/// ECS container credentials with the Authorization token; a wrong
+/// token is an Http error carrying only the status.
+priv fn mock_ecs_work(port: u16) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.test.Asserts } fails { AwsAuthError } {
+    let provider = EcsContainerProvider.new("http://127.0.0.1:${port}/v2/credentials")
+        .with_authorization_token("ecs-auth-token")
+    let creds = provider.credentials()?
+    assert creds.access_key_id == "AKIAECSEXAMPLE"
+    assert creds.session_token == .Some("ecs-session-token")
+    assert !creds.describe().contains("ecs-secret")
+
+    let wrong = EcsContainerProvider.new("http://127.0.0.1:${port}/v2/credentials")
+        .with_authorization_token("wrong-token")
+    let tag = try {
+        wrong.credentials()?
+        "ran"
+    } catch {
+        AwsAuthError.Http { message } => message.clone(),
+        _ => ?,
+    }
+    assert tag.contains("401")
+    assert !tag.contains("wrong-token")
+    1u64
+}
+
+/// STS AssumeRoleWithWebIdentity: JWT from a token file, form POST,
+/// XML credentials response.
+priv fn mock_sts_work(port: u16) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.test.Asserts } fails { AwsAuthError } {
+    let dir = try { std.test.TempDir.with_prefix("neotales-aws-auth-sts")? } catch { std.sys.IoError { .. } => fail AwsAuthError.Io { message: "could not create temp dir for sts token" } }
+    defer std.test.TempDir.close_quiet(move dir)
+    let token_path = try { dir.join("token.jwt")? } catch { std.sys.IoError { .. } => fail AwsAuthError.Io { message: "could not build sts token path" } }
+    try { std.sys.write_text(token_path.clone(), "jwt-token-123\n")? } catch { std.sys.IoError { .. } => fail AwsAuthError.Io { message: "could not write sts token file" } }
+    let provider = WebIdentityProvider.new("arn:aws:iam::123456789012:role/demo", token_path.clone())
+        .with_sts_endpoint("http://127.0.0.1:${port}")
+    let creds = provider.credentials()?
+    assert creds.access_key_id == "AKIASTSEXAMPLE"
+    assert creds.session_token == .Some("sts-session-token")
+    assert creds.expiration_epoch_s == .Some(1893456000i64)
+    assert !creds.describe().contains("sts-secret")
+    1u64
+}
+
+/// Chain caching over IMDS: a fresh cache serves without a second
+/// fetch; entering the 120s refresh window fetches again (the mock
+/// rotates the secret per fetch, so a refetch is observable).
+priv fn mock_chain_cache_work(port: u16) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.test.Asserts } fails { AwsAuthError } {
+    let expiration = 1893456000i64
+    let chain = DefaultAwsCredentialChain.new([
+        .Imds(ImdsProvider.with_endpoint("http://127.0.0.1:${port}")),
+    ])
+    defer DefaultAwsCredentialChain.close(move chain)
+    let first = chain.credentials_at(expiration - 3600i64)?
+    assert first.secret_access_key == "imds-secret-1"
+    let second = chain.credentials_at(expiration - 3600i64)?
+    assert second.secret_access_key == "imds-secret-1"
+    let refreshed = chain.credentials_at(expiration - 60i64)?
+    assert refreshed.secret_access_key == "imds-secret-2"
+    1u64
+}
+
+/// Runs the mock scenario selected by `kind` (0=IMDS, 1=ECS, 2=STS,
+/// 3=chain cache) against a fresh ephemeral-port server.
+priv fn mock_scenario(kind: u64) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { AwsAuthError, std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    assert port != 0u16
+    scope {
+        let tok = std.tasks.scope_token()
+        let server = fork { mock_serve(listener) }
+        let outcome: Result<u64, AwsAuthError> = try {
+            .Ok(if kind == 0u64 {
+                mock_imds_work(port)?
+            } else if kind == 1u64 {
+                mock_ecs_work(port)?
+            } else if kind == 2u64 {
+                mock_sts_work(port)?
+            } else {
+                mock_chain_cache_work(port)?
+            })
+        } catch {
+            e => .Err(e.clone()),
+        }
+        tok.cancel()
+        assert server.join().is_ok()
+        match outcome {
+            .Ok(_) => (),
+            .Err(err) => fail err,
+        }
+    }
+    1u64
+}
+
+test "live imdsv2 token role and credentials flow" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert mock_scenario(0u64)? == 1u64
+    }
+}
+
+test "live ecs container credentials with authorization token" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert mock_scenario(1u64)? == 1u64
+    }
+}
+
+test "live sts assume role with web identity exchange" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert mock_scenario(2u64)? == 1u64
+    }
+}
+
+test "live default chain cache and early refresh over imds" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert mock_scenario(3u64)? == 1u64
+    }
+}

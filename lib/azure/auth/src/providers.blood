@@ -1,0 +1,1334 @@
+namespace neotales.azure.auth
+
+// Azure identity providers, modeled on `vaults/src/azure.rs`
+// behavior and the AWS auth package's Blood patterns: Entra ID
+// client-secret and RFC 7523 client-certificate grants, workload
+// identity federation, environment dispatch, Managed Identity over
+// VM IMDS / App Service / Azure Arc, and the Azure CLI. Every error
+// message is built from fixed text and statuses only — secrets,
+// tokens, assertions, identity headers, and challenge keys are
+// never echoed (see `error.blood`). Endpoints are configurable so
+// local loopback HTTP mocks can drive every flow; `https://`
+// endpoints fail closed with `UnsupportedTls` (no TLS transport in
+// Blood 0.0.19 yet — never a silent downgrade).
+
+/// The default Microsoft Entra ID authority host.
+pub const DEFAULT_AUTHORITY: str = "https://login.microsoftonline.com"
+
+/// The OAuth2 client-assertion-type URN (RFC 7523).
+pub const CLIENT_ASSERTION_TYPE: str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+
+/// The IMDS token path on `DEFAULT_IMDS_ENDPOINT`.
+pub const IMDS_TOKEN_PATH: str = "/metadata/identity/oauth2/token"
+
+/// The default Azure Arc challenge-key directory: Arc serves a
+/// per-request challenge file path in its `401` response, and the
+/// key is read only from inside this directory.
+pub const DEFAULT_ARC_CHALLENGE_DIR: str = "/var/opt/azcmagent/tokens"
+
+/// Builds a `neotales.os.env.Environment` snapshot of the process
+/// environment, skipping entries that cannot be stored.
+priv fn process_environment_snapshot() -> neotales.os.env.Environment needs { std.sys.Env } {
+    let env = neotales.os.env.Environment.new(neotales.os.env.Platform.host())
+    for pair in std.sys.Env.vars() {
+        let inserted = env.insert(pair.0, pair.1) ?? .None
+        let _ = inserted
+    }
+    env
+}
+
+/// Looks up `key` in `snapshot` when one is held, else in the
+/// process environment.
+priv fn env_lookup(snapshot: Option<neotales.os.env.Environment>, key: str) -> Option<str> needs { std.sys.Env } {
+    match snapshot.clone() {
+        .Some(env) => env.get(key),
+        .None => std.sys.Env.var(key),
+    }
+}
+
+/// The non-empty value of `key` in `env`, or "" when missing/empty.
+priv fn env_nonempty(env: neotales.os.env.Environment, key: str) -> str {
+    env.get(key) ?? ""
+}
+
+/// Strips trailing `/` characters from `s`.
+priv fn strip_trailing_slashes_az2(s: str) -> str {
+    let out: str = s.clone()
+    while out.len() > 1u64 && out.ends_with("/") {
+        out = out[0u64..out.len() - 1u64].clone()
+    }
+    if out == "/" { "" } else { out.clone() }
+}
+
+/// Normalizes an authority value: empty yields the default Entra
+/// authority, a bare host (`login.microsoftonline.com`, the form
+/// `AZURE_AUTHORITY_HOST` takes) gains `https://`, and trailing
+/// slashes are removed. HTTPS authorities later fail closed with
+/// `UnsupportedTls` at the HTTP layer until Blood has TLS.
+pub fn normalize_authority(authority: str) -> str {
+    let trimmed = authority.trim().clone()
+    if trimmed.is_empty() {
+        DEFAULT_AUTHORITY.clone()
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        strip_trailing_slashes_az2(trimmed)
+    } else {
+        strip_trailing_slashes_az2("https://${trimmed}")
+    }
+}
+
+/// The Entra ID OAuth2 v2.0 token endpoint for `tenant_id` under
+/// `authority` (normalized; see `normalize_authority`).
+pub fn token_endpoint(authority: str, tenant_id: str) -> str {
+    "${normalize_authority(authority)}/${tenant_id}/oauth2/v2.0/token"
+}
+
+/// Whether `b` is an RFC 3986 unreserved byte.
+priv fn az_is_unreserved(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+}
+
+/// RFC 3986 percent-encoding of `text`: unreserved bytes pass
+/// through, every other UTF-8 byte becomes `%XX` (uppercase hex).
+pub fn percent_encode(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let hex = "0123456789ABCDEF"
+    let out = ""
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if az_is_unreserved(b) {
+            out = "${out}${std.text.from_utf8_lossy([b])}"
+        } else {
+            out = "${out}%${hex[(b / 16u8).to_u64()..(b / 16u8).to_u64() + 1u64]}${hex[(b % 16u8).to_u64()..(b % 16u8).to_u64() + 1u64]}"
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Encodes ordered OAuth2 form pairs as an
+/// `application/x-www-form-urlencoded` body (each key and value
+/// percent-encoded). The result carries credentials — never log it.
+pub fn form_encode(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for pair in pairs.clone() {
+        if !out.is_empty() {
+            out = "${out}&"
+        }
+        out = "${out}${percent_encode(pair.0)}=${percent_encode(pair.1)}"
+    }
+    out
+}
+
+/// Whether `status` is a 2xx HTTP status.
+priv fn http_status_ok(status: u64) -> bool {
+    status >= 200u64 && status < 300u64
+}
+
+/// Reads `path` as UTF-8 text with a size bound (the file is read
+/// fully, then rejected when over `limit_bytes` — both paths keep
+/// the file's contents out of error messages).
+priv fn read_text_bounded(path: str, limit_bytes: u64, failure: str) -> str needs { std.sys.Fs } fails { AzureAuthError } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path.clone())? } catch {
+        std.sys.IoError { .. } => fail AzureAuthError.Io { message: failure.clone() },
+    }
+    if bytes.len() > limit_bytes {
+        fail AzureAuthError.Io { message: "token file exceeds the size limit" }
+    }
+    let decoded: Option<str> = try { .Some(std.text.from_utf8_slice(bytes.clone())?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    match decoded {
+        .Some(text) => text,
+        .None => fail AzureAuthError.Io { message: "token file is not valid utf8" },
+    }
+}
+
+/// A JSON object field of `root` as text, when it is a string.
+priv fn json_text_field(root: std.json.Value, key: str) -> Option<str> {
+    match root.get_view(key) {
+        .Some(child) => match child.to_owned().as_str() {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Parses a decimal epoch-seconds text, or `.None`.
+priv fn parse_epoch_text(text: str) -> Option<i64> {
+    let t = text.trim().clone()
+    if t.is_empty() {
+        return .None
+    }
+    let digits = true
+    let i = 0u64
+    while i < t.len() {
+        let b = t.byte(i)
+        if !(b >= 48u8 && b <= 57u8) {
+            digits = false
+        }
+        i = i + 1u64
+    }
+    if digits {
+        let parsed: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+        return parsed
+    }
+    parse_iso8601_epoch_s(t)
+}
+
+/// The expiry carried by a token-response JSON root: `expires_in`
+/// (seconds from `now_epoch_s`, number or string) wins, then
+/// `expires_on` / `expiresOn` (epoch number/string or ISO-8601),
+/// else `now_epoch_s + default_ttl_s`.
+priv fn expiry_from_json(root: std.json.Value, now_epoch_s: i64, default_ttl_s: i64) -> i64 {
+    match root.get_view("expires_in") {
+        .Some(child) => match child.to_owned().as_u64() {
+            .Some(secs) => return now_epoch_s + secs.to_i64(),
+            .None => (),
+        },
+        .None => (),
+    }
+    match json_text_field(root.clone(), "expires_in") {
+        .Some(text) => match parse_epoch_text(text) {
+            .Some(secs) => {
+                if secs >= 0i64 && secs < 10000000000i64 {
+                    return now_epoch_s + secs
+                }
+            }
+            .None => (),
+        },
+        .None => (),
+    }
+    for key in ["expires_on", "expiresOn"] {
+        match root.get_view(key) {
+            .Some(child) => match child.to_owned().as_u64() {
+                .Some(epoch) => return epoch.to_i64(),
+                .None => (),
+            },
+            .None => (),
+        }
+        match json_text_field(root, key) {
+            .Some(text) => match parse_epoch_text(text) {
+                .Some(epoch) => return epoch,
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    now_epoch_s + default_ttl_s
+}
+
+/// Parses a JSON token response (`access_token`, `expires_in` /
+/// `expires_on`) into an `AccessToken` expiring relative to
+/// `now_epoch_s`, defaulting to a one-hour TTL when the response
+/// carries no expiry. Fails with `Protocol` on malformed JSON or a
+/// missing/blank token; the body is never echoed.
+pub fn parse_token_response(body: str, now_epoch_s: i64) -> AccessToken fails { AzureAuthError } {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(body)?) } catch { std.json.Bad { .. } => .None }
+    let root = match parsed {
+        .Some(v) => v,
+        .None => fail AzureAuthError.Protocol { message: "token response is not valid JSON" },
+    }
+    let token: str = json_text_field(root.clone(), "access_token") ?? json_text_field(root.clone(), "accessToken") ?? ""
+    if token.trim().is_empty() || token.contains(" ") || token.contains("\n") || token.contains("\r") || token.contains("\t") {
+        fail AzureAuthError.Protocol { message: "token response is missing access_token" }
+    }
+    AccessToken { token: token.clone(), expires_on_epoch_s: expiry_from_json(root, now_epoch_s, 3600i64) }
+}
+
+/// Whether `tenant_id` is usable as a single URL path segment.
+priv fn valid_tenant_segment(tenant_id: str) -> bool {
+    if tenant_id.is_empty() || tenant_id == "." || tenant_id == ".." {
+        return false
+    }
+    let bytes = std.bytes.of_str(tenant_id)
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 47u8 || b == 92u8 || b == 63u8 || b == 35u8 || b == 38u8 || b <= 32u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Validates the tenant/client pair shared by the Entra-backed
+/// credentials. Messages name the missing field only.
+priv fn require_tenant_client(tenant_id: str, client_id: str) -> () fails { AzureAuthError } {
+    if !valid_tenant_segment(tenant_id) {
+        fail AzureAuthError.InvalidConfig { message: "tenant id is missing or invalid" }
+    }
+    if client_id.is_empty() {
+        fail AzureAuthError.InvalidConfig { message: "client id is empty" }
+    }
+}
+
+/// POSTs a form body to the Entra token endpoint and parses the
+/// token response. HTTPS authorities fail closed with
+/// `UnsupportedTls` in the HTTP layer.
+priv fn post_token_form(endpoint_url: str, body: str, now_epoch_s: i64, what: str) -> AccessToken needs { std.sys.Net } fails { AzureAuthError } {
+    let req = AzureHttpRequest.post("/")
+        .with_header("Content-Type", "application/x-www-form-urlencoded")
+        .with_text_body(body.clone())
+    let resp = http_request_url(endpoint_url.clone(), req)?
+    if !http_status_ok(resp.status) {
+        fail AzureAuthError.Http { message: "${what} failed with http status ${resp.status}" }
+    }
+    parse_token_response(resp.body_text(), now_epoch_s)?
+}
+
+// ---------------------------------------------------------------------
+// Client-secret credential
+// ---------------------------------------------------------------------
+
+/// Microsoft Entra ID service-principal credential using the OAuth2
+/// `client_credentials` grant with a client secret.
+pub struct ClientSecretCredential {
+    priv tenant_id: str,
+    priv client_id: str,
+    priv client_secret: str,
+    priv authority: str,
+}
+
+/// Creates a credential for `tenant_id`/`client_id` with the default
+/// Entra authority.
+pub fn ClientSecretCredential.new(tenant_id: str, client_id: str, client_secret: str) -> ClientSecretCredential {
+    ClientSecretCredential { tenant_id: tenant_id.clone(), client_id: client_id.clone(), client_secret: client_secret.clone(), authority: DEFAULT_AUTHORITY.clone() }
+}
+
+/// Returns the credential posting to `authority` (a bare host gains
+/// `https://`; see `normalize_authority`).
+pub fn ClientSecretCredential.with_authority(move cred: ClientSecretCredential, authority: str) -> ClientSecretCredential {
+    cred.authority = normalize_authority(authority)
+    cred
+}
+
+/// The tenant id of this credential.
+pub fn ClientSecretCredential.tenant_id(cred: ClientSecretCredential) -> str {
+    cred.tenant_id.clone()
+}
+
+/// The client id of this credential.
+pub fn ClientSecretCredential.client_id(cred: ClientSecretCredential) -> str {
+    cred.client_id.clone()
+}
+
+/// The token endpoint this credential posts to.
+pub fn ClientSecretCredential.endpoint(cred: ClientSecretCredential) -> str {
+    token_endpoint(cred.authority.clone(), cred.tenant_id.clone())
+}
+
+/// A secret-free description (never the client secret).
+pub fn ClientSecretCredential.describe(cred: ClientSecretCredential) -> str {
+    "ClientSecretCredential { tenant_id: ${cred.tenant_id}, client_id: ${cred.client_id}, authority: ${cred.authority}, client_secret: [REDACTED] }"
+}
+
+/// Exchanges the client secret for an access token for `scope` at
+/// `now_epoch_s` (used to stamp relative expiries).
+pub fn ClientSecretCredential.token_at(cred: ClientSecretCredential, scope: str, now_epoch_s: i64) -> AccessToken needs { std.sys.Net } fails { AzureAuthError } {
+    require_tenant_client(cred.tenant_id.clone(), cred.client_id.clone())?
+    if cred.client_secret.is_empty() {
+        fail AzureAuthError.InvalidConfig { message: "client secret is empty" }
+    }
+    let body = form_encode([
+        ("grant_type", "client_credentials"),
+        ("client_id", cred.client_id.clone()),
+        ("client_secret", cred.client_secret.clone()),
+        ("scope", ensure_scope(scope)),
+    ])
+    post_token_form(token_endpoint(cred.authority.clone(), cred.tenant_id.clone()), body, now_epoch_s, "client credentials token request")?
+}
+
+/// Exchanges the client secret for an access token for `scope` at
+/// the current time.
+pub fn ClientSecretCredential.token(cred: ClientSecretCredential, scope: str) -> AccessToken needs { std.sys.Net, std.sys.Clock } fails { AzureAuthError } {
+    cred.token_at(scope, now_epoch_s())?
+}
+
+// ---------------------------------------------------------------------
+// Client-certificate credential (RFC 7523)
+// ---------------------------------------------------------------------
+
+/// Microsoft Entra ID service-principal credential using an RFC 7523
+/// RS256 `client_assertion` signed with an RSA private key and
+/// carrying `x5t` / `x5t#S256` certificate thumbprints. The key and
+/// certificate are held either parsed, or loaded from a PEM file
+/// that contains both blocks (`AZURE_CLIENT_CERTIFICATE_PATH`).
+pub struct ClientCertificateCredential {
+    priv tenant_id: str,
+    priv client_id: str,
+    priv authority: str,
+    priv private_key: Option<neotales.crypto.RsaPrivateKey>,
+    priv cert_der: Vec<u8>,
+    priv certificate_path: Option<str>,
+}
+
+/// Creates a credential from a parsed RSA private key and DER
+/// certificate bytes.
+pub fn ClientCertificateCredential.new(tenant_id: str, client_id: str, private_key: neotales.crypto.RsaPrivateKey, cert_der: Vec<u8>) -> ClientCertificateCredential {
+    ClientCertificateCredential { tenant_id: tenant_id.clone(), client_id: client_id.clone(), authority: DEFAULT_AUTHORITY.clone(), private_key: .Some(private_key.clone()), cert_der: cert_der.clone(), certificate_path: .None }
+}
+
+/// Creates a credential by parsing a PEM RSA private key and a PEM
+/// X.509 certificate.
+pub fn ClientCertificateCredential.from_pem(tenant_id: str, client_id: str, key_pem: str, cert_pem: str) -> ClientCertificateCredential fails { AzureAuthError } {
+    let key = rsa_private_key_from_pem(key_pem)?
+    let der = certificate_der_from_pem(cert_pem)?
+    ClientCertificateCredential { tenant_id: tenant_id.clone(), client_id: client_id.clone(), authority: DEFAULT_AUTHORITY.clone(), private_key: .Some(key), cert_der: der, certificate_path: .None }
+}
+
+/// Creates a credential that loads key and certificate PEM blocks
+/// from the single file at `certificate_path` when a token is
+/// requested (the `AZURE_CLIENT_CERTIFICATE_PATH` shape).
+pub fn ClientCertificateCredential.from_certificate_path(tenant_id: str, client_id: str, certificate_path: str) -> ClientCertificateCredential {
+    ClientCertificateCredential { tenant_id: tenant_id.clone(), client_id: client_id.clone(), authority: DEFAULT_AUTHORITY.clone(), private_key: .None, cert_der: [], certificate_path: .Some(certificate_path.clone()) }
+}
+
+/// Returns the credential posting to `authority`.
+pub fn ClientCertificateCredential.with_authority(move cred: ClientCertificateCredential, authority: str) -> ClientCertificateCredential {
+    cred.authority = normalize_authority(authority)
+    cred
+}
+
+/// The token endpoint this credential posts to (also the assertion
+/// `aud`).
+pub fn ClientCertificateCredential.endpoint(cred: ClientCertificateCredential) -> str {
+    token_endpoint(cred.authority.clone(), cred.tenant_id.clone())
+}
+
+/// A secret-free description (never key or certificate material).
+pub fn ClientCertificateCredential.describe(cred: ClientCertificateCredential) -> str {
+    let key_state = if cred.private_key.is_some() { "parsed" } else if cred.certificate_path.is_some() { "file" } else { "none" }
+    let path: str = cred.certificate_path.clone() ?? ""
+    "ClientCertificateCredential { tenant_id: ${cred.tenant_id}, client_id: ${cred.client_id}, authority: ${cred.authority}, key: ${key_state}, certificate_path: ${path} }"
+}
+
+/// Resolves the parsed key and certificate DER for this credential,
+/// reading the PEM file when file-backed.
+priv fn cert_credential_key_cert(cred: ClientCertificateCredential) -> (neotales.crypto.RsaPrivateKey, Vec<u8>) needs { std.sys.Fs } fails { AzureAuthError } {
+    match cred.certificate_path.clone() {
+        .Some(path) => {
+            let text = read_text_bounded(path, 262144u64, "could not read client certificate file")?
+            let key = rsa_private_key_from_pem(text.clone())?
+            let der = certificate_der_from_pem(text)?
+            (key, der)
+        }
+        .None => match cred.private_key.clone() {
+            .Some(key) => {
+                if cred.cert_der.is_empty() {
+                    fail AzureAuthError.Signing { message: "client certificate der is empty" }
+                }
+                (key.clone(), cred.cert_der.clone())
+            }
+            .None => fail AzureAuthError.InvalidConfig { message: "client certificate key is not configured" },
+        },
+    }
+}
+
+/// A unique JWT id derived from fresh random bytes.
+priv fn make_jti() -> str needs { std.sys.Random } fails { AzureAuthError } {
+    let bytes: Vec<u8> = try { std.sys.Random.bytes(16u64)? } catch {
+        std.os.Errno { .. } => fail AzureAuthError.Signing { message: "random source unavailable for jwt id" },
+    }
+    base64url_encode(bytes)
+}
+
+/// Builds the RFC 7523 client assertion for this credential at
+/// `now_epoch_s` (ten-minute validity, `aud` = token endpoint).
+pub fn ClientCertificateCredential.client_assertion_at(cred: ClientCertificateCredential, now_epoch_s: i64) -> str needs { std.sys.Fs, std.sys.Random } fails { AzureAuthError } {
+    require_tenant_client(cred.tenant_id.clone(), cred.client_id.clone())?
+    let resolved = cert_credential_key_cert(cred.clone())?
+    let key = resolved.0.clone()
+    let der = resolved.1.clone()
+    build_client_assertion(key, der, token_endpoint(cred.authority.clone(), cred.tenant_id.clone()), cred.client_id.clone(), make_jti()?, now_epoch_s)?
+}
+
+/// Exchanges an RFC 7523 client assertion for an access token for
+/// `scope` at `now_epoch_s`.
+pub fn ClientCertificateCredential.token_at(cred: ClientCertificateCredential, scope: str, now_epoch_s: i64) -> AccessToken needs { std.sys.Net, std.sys.Fs, std.sys.Random } fails { AzureAuthError } {
+    let assertion = cred.client_assertion_at(now_epoch_s)?
+    let body = form_encode([
+        ("grant_type", "client_credentials"),
+        ("client_id", cred.client_id.clone()),
+        ("scope", ensure_scope(scope)),
+        ("client_assertion_type", CLIENT_ASSERTION_TYPE.clone()),
+        ("client_assertion", assertion.clone()),
+    ])
+    post_token_form(token_endpoint(cred.authority.clone(), cred.tenant_id.clone()), body, now_epoch_s, "client certificate token request")?
+}
+
+/// Exchanges an RFC 7523 client assertion for an access token for
+/// `scope` at the current time.
+pub fn ClientCertificateCredential.token(cred: ClientCertificateCredential, scope: str) -> AccessToken needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { AzureAuthError } {
+    cred.token_at(scope, now_epoch_s())?
+}
+
+// ---------------------------------------------------------------------
+// Workload-identity credential
+// ---------------------------------------------------------------------
+
+/// Azure Kubernetes workload-identity credential: exchanges the
+/// projected federated token file (`AZURE_FEDERATED_TOKEN_FILE`) at
+/// the Entra token endpoint via an RFC 7523 client assertion.
+pub struct WorkloadIdentityCredential {
+    priv tenant_id: str,
+    priv client_id: str,
+    priv token_file: str,
+    priv authority: str,
+    priv inline_token: Option<str>,
+    priv from_process_env: bool,
+}
+
+/// Creates a credential reading the federated token from
+/// `token_file`.
+pub fn WorkloadIdentityCredential.new(tenant_id: str, client_id: str, token_file: str) -> WorkloadIdentityCredential {
+    WorkloadIdentityCredential { tenant_id: tenant_id.clone(), client_id: client_id.clone(), token_file: token_file.clone(), authority: DEFAULT_AUTHORITY.clone(), inline_token: .None, from_process_env: false }
+}
+
+/// Creates a credential resolving tenant/client/token file from the
+/// process environment (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`,
+/// `AZURE_FEDERATED_TOKEN_FILE`, optional `AZURE_AUTHORITY_HOST`)
+/// at call time.
+pub fn WorkloadIdentityCredential.from_process_env() -> WorkloadIdentityCredential {
+    WorkloadIdentityCredential { tenant_id: "", client_id: "", token_file: "", authority: DEFAULT_AUTHORITY.clone(), inline_token: .None, from_process_env: true }
+}
+
+/// Builds a credential from an explicit `Environment` snapshot, or
+/// `.None` when tenant/client/token file are not all set.
+pub fn WorkloadIdentityCredential.from_environment(env: neotales.os.env.Environment) -> Option<WorkloadIdentityCredential> {
+    let tenant_id = env_nonempty(env.clone(), "AZURE_TENANT_ID")
+    let client_id = env_nonempty(env.clone(), "AZURE_CLIENT_ID")
+    let token_file = env_nonempty(env.clone(), "AZURE_FEDERATED_TOKEN_FILE")
+    if tenant_id.is_empty() || client_id.is_empty() || token_file.is_empty() {
+        return .None
+    }
+    .Some(WorkloadIdentityCredential { tenant_id, client_id, token_file, authority: normalize_authority(env_nonempty(env, "AZURE_AUTHORITY_HOST")), inline_token: .None, from_process_env: false })
+}
+
+/// Returns the credential posting to `authority`.
+pub fn WorkloadIdentityCredential.with_authority(move cred: WorkloadIdentityCredential, authority: str) -> WorkloadIdentityCredential {
+    cred.authority = normalize_authority(authority)
+    cred
+}
+
+/// Returns the credential using an in-memory federated `token`
+/// instead of reading its token file (tests, already-loaded JWTs).
+pub fn WorkloadIdentityCredential.with_token(move cred: WorkloadIdentityCredential, token: str) -> WorkloadIdentityCredential {
+    cred.inline_token = .Some(token.clone())
+    cred
+}
+
+/// A secret-free description (the token file path, never its contents).
+pub fn WorkloadIdentityCredential.describe(cred: WorkloadIdentityCredential) -> str {
+    "WorkloadIdentityCredential { tenant_id: ${cred.tenant_id}, client_id: ${cred.client_id}, authority: ${cred.authority}, token_file: ${cred.token_file}, inline_token: ${cred.inline_token.is_some()} }"
+}
+
+/// The token endpoint this credential posts to.
+pub fn WorkloadIdentityCredential.endpoint(cred: WorkloadIdentityCredential) -> str {
+    token_endpoint(cred.authority.clone(), cred.tenant_id.clone())
+}
+
+/// The fully-resolved credential (process-env placeholders resolved).
+priv fn workload_resolved(cred: WorkloadIdentityCredential) -> WorkloadIdentityCredential needs { std.sys.Env } fails { AzureAuthError } {
+    if cred.from_process_env {
+        match WorkloadIdentityCredential.from_environment(process_environment_snapshot()) {
+            .Some(built) => built,
+            .None => fail AzureAuthError.MissingCredentials { message: "AZURE_TENANT_ID, AZURE_CLIENT_ID and AZURE_FEDERATED_TOKEN_FILE are not set" },
+        }
+    } else {
+        cred.clone()
+    }
+}
+
+/// Exchanges the federated token for an access token for `scope`
+/// at `now_epoch_s` (bounded read, trimmed).
+pub fn WorkloadIdentityCredential.token_at(cred: WorkloadIdentityCredential, scope: str, now_epoch_s: i64) -> AccessToken needs { std.sys.Net, std.sys.Fs, std.sys.Env } fails { AzureAuthError } {
+    let resolved = workload_resolved(cred)?
+    require_tenant_client(resolved.tenant_id.clone(), resolved.client_id.clone())?
+    let assertion: str = match resolved.inline_token.clone() {
+        .Some(inline) => inline.trim().clone(),
+        .None => {
+            if resolved.token_file.is_empty() {
+                fail AzureAuthError.InvalidConfig { message: "federated token file is not configured" }
+            }
+            read_text_bounded(resolved.token_file.clone(), 65536u64, "could not read federated token file")?.trim().clone()
+        }
+    }
+    if assertion.is_empty() {
+        fail AzureAuthError.InvalidConfig { message: "federated token is empty" }
+    }
+    let body = form_encode([
+        ("grant_type", "client_credentials"),
+        ("client_id", resolved.client_id.clone()),
+        ("client_assertion_type", CLIENT_ASSERTION_TYPE.clone()),
+        ("client_assertion", assertion.clone()),
+        ("scope", ensure_scope(scope)),
+    ])
+    post_token_form(token_endpoint(resolved.authority.clone(), resolved.tenant_id.clone()), body, now_epoch_s, "workload identity token request")?
+}
+
+/// Exchanges the federated token for an access token for `scope`
+/// at the current time.
+pub fn WorkloadIdentityCredential.token(cred: WorkloadIdentityCredential, scope: str) -> AccessToken needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { AzureAuthError } {
+    cred.token_at(scope, now_epoch_s())?
+}
+
+// ---------------------------------------------------------------------
+// Environment credential (dispatch)
+// ---------------------------------------------------------------------
+
+/// The credential selected by `EnvironmentCredential` from the
+/// Azure environment variables.
+pub enum EnvironmentCredentialKind {
+    /// `AZURE_CLIENT_SECRET` present: `ClientSecretCredential`.
+    ClientSecret(ClientSecretCredential),
+    /// `AZURE_CLIENT_CERTIFICATE_PATH` present:
+    /// `ClientCertificateCredential` backed by that PEM file.
+    ClientCertificate(ClientCertificateCredential),
+    /// `AZURE_FEDERATED_TOKEN_FILE` present:
+    /// `WorkloadIdentityCredential`.
+    WorkloadIdentity(WorkloadIdentityCredential),
+    /// Tenant/client (or all auth material) missing.
+    Missing,
+}
+
+/// Dispatches an `Environment` snapshot to a credential kind:
+/// client secret first, then client certificate, then workload
+/// identity; tenant and client id are required for every kind.
+/// Pure (no process or file access), for unit tests.
+pub fn environment_credential_kind_from_env(env: neotales.os.env.Environment) -> EnvironmentCredentialKind {
+    let tenant_id = env_nonempty(env.clone(), "AZURE_TENANT_ID")
+    let client_id = env_nonempty(env.clone(), "AZURE_CLIENT_ID")
+    let authority = normalize_authority(env_nonempty(env.clone(), "AZURE_AUTHORITY_HOST"))
+    let secret = env.get("AZURE_CLIENT_SECRET") ?? ""
+    let cert_path = env_nonempty(env.clone(), "AZURE_CLIENT_CERTIFICATE_PATH")
+    let fed_file = env_nonempty(env.clone(), "AZURE_FEDERATED_TOKEN_FILE")
+    if tenant_id.is_empty() || client_id.is_empty() {
+        return .Missing
+    }
+    if !secret.is_empty() {
+        return .ClientSecret(ClientSecretCredential { tenant_id, client_id, client_secret: secret, authority })
+    }
+    if !cert_path.is_empty() {
+        return .ClientCertificate(ClientCertificateCredential { tenant_id, client_id, authority, private_key: .None, cert_der: [], certificate_path: .Some(cert_path) })
+    }
+    if !fed_file.is_empty() {
+        return .WorkloadIdentity(WorkloadIdentityCredential { tenant_id, client_id, token_file: fed_file, authority, inline_token: .None, from_process_env: false })
+    }
+    .Missing
+}
+
+/// Credential source dispatching on the Azure environment
+/// variables (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`,
+/// `AZURE_CLIENT_SECRET`, `AZURE_CLIENT_CERTIFICATE_PATH`,
+/// `AZURE_FEDERATED_TOKEN_FILE`, `AZURE_AUTHORITY_HOST`), either
+/// from an explicit `Environment` snapshot or the live process
+/// environment.
+pub struct EnvironmentCredential {
+    priv kind: EnvironmentCredentialKind,
+    priv use_process: bool,
+}
+
+/// Creates a credential that resolves the process environment at
+/// call time.
+pub fn EnvironmentCredential.new() -> EnvironmentCredential {
+    EnvironmentCredential { kind: .Missing, use_process: true }
+}
+
+/// Creates a credential resolving the process environment at call
+/// time (same as `new`).
+pub fn EnvironmentCredential.from_process_env() -> EnvironmentCredential {
+    EnvironmentCredential { kind: .Missing, use_process: true }
+}
+
+/// Creates a credential dispatching on the explicit `environment`
+/// snapshot (pure; for tests).
+pub fn EnvironmentCredential.from_environment(environment: neotales.os.env.Environment) -> EnvironmentCredential {
+    EnvironmentCredential { kind: environment_credential_kind_from_env(environment), use_process: false }
+}
+
+/// The selected kind tag: `"client_secret"`, `"client_certificate"`,
+/// `"workload_identity"`, or `"missing"`. Process-backed instances
+/// resolve lazily, so their tag is `"missing"` until first use.
+pub fn EnvironmentCredential.kind_name(cred: EnvironmentCredential) -> str {
+    match cred.kind.clone() {
+        .ClientSecret(_) => "client_secret",
+        .ClientCertificate(_) => "client_certificate",
+        .WorkloadIdentity(_) => "workload_identity",
+        .Missing => "missing",
+    }
+}
+
+/// A secret-free description: kind, tenant, and client id only
+/// (never a secret, certificate path contents, or token).
+pub fn EnvironmentCredential.describe(cred: EnvironmentCredential) -> str {
+    match cred.kind.clone() {
+        .ClientSecret(inner) => "EnvironmentCredential { kind: client_secret, tenant_id: ${inner.tenant_id}, client_id: ${inner.client_id} }",
+        .ClientCertificate(inner) => "EnvironmentCredential { kind: client_certificate, tenant_id: ${inner.tenant_id}, client_id: ${inner.client_id} }",
+        .WorkloadIdentity(inner) => "EnvironmentCredential { kind: workload_identity, tenant_id: ${inner.tenant_id}, client_id: ${inner.client_id} }",
+        .Missing => "EnvironmentCredential { kind: missing, process: ${cred.use_process} }",
+    }
+}
+
+/// The resolved kind (process-backed instances snapshot now).
+priv fn environment_resolved_kind(cred: EnvironmentCredential) -> EnvironmentCredentialKind needs { std.sys.Env } {
+    if cred.use_process {
+        environment_credential_kind_from_env(process_environment_snapshot())
+    } else {
+        cred.kind.clone()
+    }
+}
+
+/// Exchanges the dispatched credential for an access token for
+/// `scope` at `now_epoch_s`.
+pub fn EnvironmentCredential.token_at(cred: EnvironmentCredential, scope: str, now_epoch_s: i64) -> AccessToken needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random } fails { AzureAuthError } {
+    match environment_resolved_kind(cred.clone()) {
+        .ClientSecret(inner) => inner.token_at(scope, now_epoch_s)?,
+        .ClientCertificate(inner) => inner.token_at(scope, now_epoch_s)?,
+        .WorkloadIdentity(inner) => inner.token_at(scope, now_epoch_s)?,
+        .Missing => fail AzureAuthError.MissingCredentials { message: "azure environment credential is not configured (tenant, client id, and a secret, certificate path, or federated token file are required)" },
+    }
+}
+
+/// Exchanges the dispatched credential for an access token for
+/// `scope` at the current time.
+pub fn EnvironmentCredential.token(cred: EnvironmentCredential, scope: str) -> AccessToken needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { AzureAuthError } {
+    cred.token_at(scope, now_epoch_s())?
+}
+
+// ---------------------------------------------------------------------
+// Managed identity credential (IMDS / App Service / Azure Arc)
+// ---------------------------------------------------------------------
+
+/// How a `ManagedIdentityCredential` reaches its token endpoint.
+pub enum ManagedIdentityMode {
+    /// Azure VM / AKS IMDS (`Metadata: true`).
+    Imds,
+    /// Azure App Service / Functions / Container Apps
+    /// (`IDENTITY_ENDPOINT` + `IDENTITY_HEADER`).
+    AppService,
+    /// Azure Arc challenge-response (`401` + `Www-Authenticate`).
+    Arc,
+    /// Resolve from the process environment at call time.
+    Auto,
+}
+
+/// Azure managed-identity credential supporting all three token
+/// endpoints: VM IMDS (`http://169.254.169.254`), App Service /
+/// Container Apps (`IDENTITY_ENDPOINT` + `IDENTITY_HEADER`), and
+/// Azure Arc (IMDS/identity challenge-response). Endpoints are
+/// configurable for local loopback testing.
+pub struct ManagedIdentityCredential {
+    priv mode: ManagedIdentityMode,
+    priv client_id: Option<str>,
+    priv object_id: Option<str>,
+    priv resource_id: Option<str>,
+    priv imds_endpoint: str,
+    priv identity_endpoint: str,
+    priv identity_header: Option<str>,
+    priv arc_challenge_dir: str,
+}
+
+/// Creates a credential using the default VM IMDS endpoint
+/// (`http://169.254.169.254`).
+pub fn ManagedIdentityCredential.new() -> ManagedIdentityCredential {
+    ManagedIdentityCredential { mode: .Imds, client_id: .None, object_id: .None, resource_id: .None, imds_endpoint: "", identity_endpoint: "", identity_header: .None, arc_challenge_dir: DEFAULT_ARC_CHALLENGE_DIR.clone() }
+}
+
+/// Creates a credential for the App Service / Container Apps flow
+/// at `identity_endpoint` presenting `identity_header`.
+pub fn ManagedIdentityCredential.for_app_service(identity_endpoint: str, identity_header: str) -> ManagedIdentityCredential {
+    ManagedIdentityCredential { mode: .AppService, client_id: .None, object_id: .None, resource_id: .None, imds_endpoint: "", identity_endpoint: identity_endpoint.clone(), identity_header: .Some(identity_header.clone()), arc_challenge_dir: DEFAULT_ARC_CHALLENGE_DIR.clone() }
+}
+
+/// Creates a credential for the Azure Arc flow against
+/// `identity_endpoint` (the `IDENTITY_ENDPOINT` URL).
+pub fn ManagedIdentityCredential.for_arc(identity_endpoint: str) -> ManagedIdentityCredential {
+    ManagedIdentityCredential { mode: .Arc, client_id: .None, object_id: .None, resource_id: .None, imds_endpoint: "", identity_endpoint: identity_endpoint.clone(), identity_header: .None, arc_challenge_dir: DEFAULT_ARC_CHALLENGE_DIR.clone() }
+}
+
+/// Creates a credential resolving its mode, endpoints, header, and
+/// client-id from the process environment at call time
+/// (`IDENTITY_ENDPOINT`, `IDENTITY_HEADER`, `IMDS_ENDPOINT`,
+/// `AZURE_CLIENT_ID`).
+pub fn ManagedIdentityCredential.from_process_env() -> ManagedIdentityCredential {
+    ManagedIdentityCredential { mode: .Auto, client_id: .None, object_id: .None, resource_id: .None, imds_endpoint: "", identity_endpoint: "", identity_header: .None, arc_challenge_dir: DEFAULT_ARC_CHALLENGE_DIR.clone() }
+}
+
+/// Returns the credential with its mode set explicitly.
+pub fn ManagedIdentityCredential.with_mode(move cred: ManagedIdentityCredential, mode: ManagedIdentityMode) -> ManagedIdentityCredential {
+    cred.mode = mode.clone()
+    cred
+}
+
+/// Returns the credential selecting the user-assigned identity by
+/// client id.
+pub fn ManagedIdentityCredential.with_client_id(move cred: ManagedIdentityCredential, client_id: str) -> ManagedIdentityCredential {
+    cred.client_id = .Some(client_id.clone())
+    cred
+}
+
+/// Returns the credential selecting the user-assigned identity by
+/// object (principal) id.
+pub fn ManagedIdentityCredential.with_object_id(move cred: ManagedIdentityCredential, object_id: str) -> ManagedIdentityCredential {
+    cred.object_id = .Some(object_id.clone())
+    cred
+}
+
+/// Returns the credential selecting the user-assigned identity by
+/// ARM resource id (`msi_res_id` on IMDS, `mi_res_id` on App
+/// Service).
+pub fn ManagedIdentityCredential.with_resource_id(move cred: ManagedIdentityCredential, resource_id: str) -> ManagedIdentityCredential {
+    cred.resource_id = .Some(resource_id.clone())
+    cred
+}
+
+/// Returns the credential using `endpoint` as its IMDS base (a bare
+/// origin gains `IMDS_TOKEN_PATH`; a full token URL is used as-is).
+pub fn ManagedIdentityCredential.with_imds_endpoint(move cred: ManagedIdentityCredential, endpoint: str) -> ManagedIdentityCredential {
+    cred.imds_endpoint = endpoint.clone()
+    cred
+}
+
+/// Returns the credential using `endpoint` as its App Service /
+/// Arc identity endpoint.
+pub fn ManagedIdentityCredential.with_identity_endpoint(move cred: ManagedIdentityCredential, endpoint: str) -> ManagedIdentityCredential {
+    cred.identity_endpoint = endpoint.clone()
+    cred
+}
+
+/// Returns the credential presenting `header` as its
+/// `X-IDENTITY-HEADER` secret (App Service flow).
+pub fn ManagedIdentityCredential.with_identity_header(move cred: ManagedIdentityCredential, header: str) -> ManagedIdentityCredential {
+    cred.identity_header = .Some(header.clone())
+    cred
+}
+
+/// Returns the credential accepting Azure Arc challenge files only
+/// under `dir` (default `/var/opt/azcmagent/tokens`; set a temp
+/// directory in tests).
+pub fn ManagedIdentityCredential.with_arc_challenge_dir(move cred: ManagedIdentityCredential, dir: str) -> ManagedIdentityCredential {
+    cred.arc_challenge_dir = dir.clone()
+    cred
+}
+
+/// The mode tag: `"imds"`, `"app_service"`, `"arc"`, or `"auto"`.
+pub fn ManagedIdentityCredential.mode_name(cred: ManagedIdentityCredential) -> str {
+    match cred.mode.clone() {
+        .Imds => "imds",
+        .AppService => "app_service",
+        .Arc => "arc",
+        .Auto => "auto",
+    }
+}
+
+/// A secret-free description: mode and endpoints only — the
+/// identity header value is always `[REDACTED]`.
+pub fn ManagedIdentityCredential.describe(cred: ManagedIdentityCredential) -> str {
+    let header: str = match cred.identity_header.clone() {
+        .Some(_) => "[REDACTED]",
+        .None => "None",
+    }
+    let imds = if cred.imds_endpoint.is_empty() { DEFAULT_IMDS_ENDPOINT.clone() } else { cred.imds_endpoint.clone() }
+    "ManagedIdentityCredential { mode: ${cred.mode_name()}, imds_endpoint: ${imds}, identity_endpoint: ${cred.identity_endpoint}, identity_header: ${header} }"
+}
+
+/// Appends `params` (already encoded) to `url` as query text.
+priv fn append_query_params(url: str, params: str) -> str {
+    if url.contains("?") {
+        "${url}&${params}"
+    } else {
+        "${url}?${params}"
+    }
+}
+
+/// The selector query fragment for managed identity URLs: at most
+/// one of client/object/resource id, named `resource_param` for the
+/// resource-id selector (`msi_res_id` / `mi_res_id`) and
+/// `client_id` / `object_id` otherwise. Empty when unset.
+priv fn managed_selector_fragment(client_id: Option<str>, object_id: Option<str>, resource_id: Option<str>, resource_param: str) -> str {
+    match client_id.clone() {
+        .Some(value) => {
+            if !value.is_empty() {
+                return "&client_id=${percent_encode(value)}"
+            }
+        }
+        .None => (),
+    }
+    match object_id.clone() {
+        .Some(value) => {
+            if !value.is_empty() {
+                return "&object_id=${percent_encode(value)}"
+            }
+        }
+        .None => (),
+    }
+    match resource_id.clone() {
+        .Some(value) => {
+            if !value.is_empty() {
+                return "&${resource_param}=${percent_encode(value)}"
+            }
+        }
+        .None => (),
+    }
+    ""
+}
+
+/// Builds the Azure VM IMDS token URL for `resource` at `endpoint`
+/// (a bare origin or a full token URL): `api-version=2018-02-01`,
+/// `resource`, and an optional `client_id` / `object_id` /
+/// `msi_res_id` selector when the matching option is `.Some`.
+pub fn managed_identity_imds_url(endpoint: str, resource: str, client_id: Option<str>, object_id: Option<str>, resource_id: Option<str>) -> str {
+    let trimmed = strip_trailing_slashes_az2(endpoint.trim().clone())
+    let base = if trimmed.contains(IMDS_TOKEN_PATH) || trimmed.contains("?") {
+        trimmed.clone()
+    } else {
+        "${trimmed}${IMDS_TOKEN_PATH}"
+    }
+    let params = "api-version=2018-02-01&resource=${percent_encode(resource)}${managed_selector_fragment(client_id, object_id, resource_id, "msi_res_id")}"
+    append_query_params(base, params)
+}
+
+/// Builds the App Service / Container Apps token URL for `resource`
+/// at `endpoint`: `api-version=2019-08-01`, `resource`, and an
+/// optional `client_id` / `object_id` / `mi_res_id` selector.
+pub fn managed_identity_app_service_url(endpoint: str, resource: str, client_id: Option<str>, object_id: Option<str>, resource_id: Option<str>) -> str {
+    let trimmed = strip_trailing_slashes_az2(endpoint.trim().clone())
+    let params = "api-version=2019-08-01&resource=${percent_encode(resource)}${managed_selector_fragment(client_id, object_id, resource_id, "mi_res_id")}"
+    append_query_params(trimmed, params)
+}
+
+/// Builds the Azure Arc token URL for `resource` at `endpoint`:
+/// `api-version=2020-06-01` and `resource`.
+pub fn managed_identity_arc_url(endpoint: str, resource: str) -> str {
+    let trimmed = strip_trailing_slashes_az2(endpoint.trim().clone())
+    append_query_params(trimmed, "api-version=2020-06-01&resource=${percent_encode(resource)}")
+}
+
+/// The first index of ASCII `needle` in `text`, if any.
+priv fn find_substr_az3(text: str, needle: str) -> Option<u64> {
+    let hay = std.bytes.of_str(text)
+    let ned = std.bytes.of_str(needle)
+    if ned.is_empty() || ned.len() > hay.len() {
+        return .None
+    }
+    let i = 0u64
+    while i + ned.len() <= hay.len() {
+        let matched = true
+        let j = 0u64
+        while j < ned.len() {
+            if hay[i + j] != ned[j] {
+                matched = false
+            }
+            j = j + 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Extracts the challenge file path from an Azure Arc
+/// `Www-Authenticate: Basic realm=<path>` header value (quoted or
+/// bare). Fails with `Protocol` when no realm is present; the
+/// header value is never echoed.
+pub fn arc_challenge_path(header_value: str) -> str fails { AzureAuthError } {
+    let lower = lower_ascii(header_value)
+    let at = match find_substr_az3(lower.clone(), "realm") {
+        .Some(index) => index,
+        .None => fail AzureAuthError.Protocol { message: "arc challenge header has no realm" },
+    }
+    let n = header_value.len()
+    let j = at + 5u64
+    while j < n && lower.byte(j) == 32u8 {
+        j = j + 1u64
+    }
+    if j >= n || lower.byte(j) != 61u8 {
+        fail AzureAuthError.Protocol { message: "arc challenge header realm is malformed" }
+    }
+    j = j + 1u64
+    while j < n && lower.byte(j) == 32u8 {
+        j = j + 1u64
+    }
+    if j >= n {
+        fail AzureAuthError.Protocol { message: "arc challenge path is empty" }
+    }
+    if lower.byte(j) == 34u8 {
+        let start = j + 1u64
+        let end = start
+        while end < n && lower.byte(end) != 34u8 {
+            end = end + 1u64
+        }
+        if end >= n {
+            fail AzureAuthError.Protocol { message: "arc challenge realm quote is unterminated" }
+        }
+        return header_value[start..end].clone()
+    }
+    let start = j
+    let end = start
+    while end < n {
+        let b = lower.byte(end)
+        if b == 32u8 || b == 44u8 || b == 59u8 {
+            break
+        }
+        end = end + 1u64
+    }
+    if end <= start {
+        fail AzureAuthError.Protocol { message: "arc challenge path is empty" }
+    }
+    header_value[start..end].clone()
+}
+
+/// Whether `path` is a safe Azure Arc challenge file path under
+/// `allowed_dir`: absolute, no `..` segment or backslash, and
+/// strictly inside the allowed directory (a bare file name or a
+/// nested path under it is never accepted).
+pub fn validate_arc_challenge_path(path: str, allowed_dir: str) -> bool {
+    if !path.starts_with("/") || path.contains("\\") {
+        return false
+    }
+    for segment in path.split("/") {
+        if segment == ".." {
+            return false
+        }
+    }
+    let dir = strip_trailing_slashes_az2(allowed_dir.clone())
+    if dir.is_empty() || path == dir {
+        return false
+    }
+    path.starts_with("${dir}/") && path.len() > dir.len() + 1u64
+}
+
+/// Fails when more than one user-assigned selector is configured.
+priv fn require_single_selector(cred: ManagedIdentityCredential) -> () fails { AzureAuthError } {
+    let count = 0u64
+    match cred.client_id.clone() {
+        .Some(_) => count = count + 1u64,
+        .None => (),
+    }
+    match cred.object_id.clone() {
+        .Some(_) => count = count + 1u64,
+        .None => (),
+    }
+    match cred.resource_id.clone() {
+        .Some(_) => count = count + 1u64,
+        .None => (),
+    }
+    if count > 1u64 {
+        fail AzureAuthError.InvalidConfig { message: "specify at most one managed identity selector" }
+    }
+}
+
+/// Resolves an `Auto` credential from the process environment:
+/// App Service when endpoint+header are present, Arc when only an
+/// identity endpoint is present, otherwise IMDS (endpoint from
+/// `IMDS_ENDPOINT` when set). Explicit fields win over the
+/// environment.
+priv fn managed_resolved(cred: ManagedIdentityCredential) -> ManagedIdentityCredential needs { std.sys.Env } fails { AzureAuthError } {
+    match cred.mode.clone() {
+        .Auto => {
+            let env = process_environment_snapshot()
+            let resolved = cred.clone()
+            if resolved.client_id.is_none() {
+                let from_env = env_nonempty(env.clone(), "AZURE_CLIENT_ID")
+                if !from_env.is_empty() {
+                    resolved = resolved.with_client_id(from_env)
+                }
+            }
+            if resolved.identity_endpoint.is_empty() {
+                let from_env = env_nonempty(env.clone(), "IDENTITY_ENDPOINT")
+                if !from_env.is_empty() {
+                    resolved = resolved.with_identity_endpoint(from_env)
+                }
+            }
+            if resolved.identity_header.is_none() {
+                match env.get("IDENTITY_HEADER") {
+                    .Some(value) => {
+                        if !value.is_empty() {
+                            resolved = resolved.with_identity_header(value)
+                        }
+                    }
+                    .None => (),
+                }
+            }
+            if resolved.imds_endpoint.is_empty() {
+                let from_env = env_nonempty(env.clone(), "IMDS_ENDPOINT")
+                if !from_env.is_empty() {
+                    resolved = resolved.with_imds_endpoint(from_env)
+                }
+            }
+            if !resolved.identity_endpoint.is_empty() && resolved.identity_header.is_some() {
+                return resolved.with_mode(.AppService)
+            }
+            if !resolved.identity_endpoint.is_empty() {
+                return resolved.with_mode(.Arc)
+            }
+            if resolved.identity_header.is_some() {
+                fail AzureAuthError.InvalidConfig { message: "managed identity endpoint and header must be configured together" }
+            }
+            resolved.with_mode(.Imds)
+        }
+        _ => cred.clone(),
+    }
+}
+
+/// Parses a managed-identity token response or fails with `Http`
+/// carrying only the status (never the body).
+priv fn managed_token_from_response(resp: AzureHttpResponse, now_epoch_s: i64, what: str) -> AccessToken fails { AzureAuthError } {
+    if !http_status_ok(resp.status) {
+        fail AzureAuthError.Http { message: "${what} failed with http status ${resp.status}" }
+    }
+    parse_token_response(resp.body_text(), now_epoch_s)?
+}
+
+/// Runs the VM IMDS flow for `resource` at `now_epoch_s`.
+priv fn managed_imds_token(cred: ManagedIdentityCredential, resource: str, now_epoch_s: i64) -> AccessToken needs { std.sys.Net } fails { AzureAuthError } {
+    let endpoint = if cred.imds_endpoint.is_empty() { DEFAULT_IMDS_ENDPOINT.clone() } else { cred.imds_endpoint.clone() }
+    let url = managed_identity_imds_url(endpoint, resource.clone(), cred.client_id.clone(), cred.object_id.clone(), cred.resource_id.clone())
+    let req = AzureHttpRequest.get("/").with_header("Metadata", "true")
+    let resp = http_request_url(url, req)?
+    managed_token_from_response(resp, now_epoch_s, "azure vm imds token request")?
+}
+
+/// Runs the App Service / Container Apps flow for `resource`.
+priv fn managed_app_service_token(cred: ManagedIdentityCredential, resource: str, now_epoch_s: i64) -> AccessToken needs { std.sys.Net } fails { AzureAuthError } {
+    if cred.identity_endpoint.is_empty() {
+        fail AzureAuthError.InvalidConfig { message: "managed identity endpoint is not configured" }
+    }
+    let header: str = cred.identity_header.clone() ?? ""
+    if header.is_empty() {
+        fail AzureAuthError.InvalidConfig { message: "managed identity_endpoint requires identity_header" }
+    }
+    let url = managed_identity_app_service_url(cred.identity_endpoint.clone(), resource.clone(), cred.client_id.clone(), cred.object_id.clone(), cred.resource_id.clone())
+    let req = AzureHttpRequest.get("/").with_header("X-IDENTITY-HEADER", header.clone())
+    let resp = http_request_url(url, req)?
+    managed_token_from_response(resp, now_epoch_s, "azure app service token request")?
+}
+
+/// Runs the Azure Arc challenge-response flow for `resource`: an
+/// initial `Metadata: true` request, a `401` carrying the challenge
+/// file path, then a retry with `Authorization: Basic <key>` read
+/// from that validated file.
+priv fn managed_arc_token(cred: ManagedIdentityCredential, resource: str, now_epoch_s: i64) -> AccessToken needs { std.sys.Net, std.sys.Fs } fails { AzureAuthError } {
+    if cred.identity_endpoint.is_empty() {
+        fail AzureAuthError.InvalidConfig { message: "azure arc identity endpoint is not configured" }
+    }
+    let url = managed_identity_arc_url(cred.identity_endpoint.clone(), resource.clone())
+    let first = AzureHttpRequest.get("/").with_header("Metadata", "true")
+    let resp = http_request_url(url.clone(), first)?
+    if resp.status != 401u64 {
+        return managed_token_from_response(resp, now_epoch_s, "azure arc token request")?
+    }
+    let challenge_path = arc_challenge_path(resp.header("Www-Authenticate"))?
+    let allowed = if cred.arc_challenge_dir.is_empty() { DEFAULT_ARC_CHALLENGE_DIR.clone() } else { cred.arc_challenge_dir.clone() }
+    if !validate_arc_challenge_path(challenge_path.clone(), allowed) {
+        fail AzureAuthError.Protocol { message: "azure arc challenge path is not in the allowed directory" }
+    }
+    let key = read_text_bounded(challenge_path, 16384u64, "could not read azure arc challenge key file")?.trim().clone()
+    if key.is_empty() {
+        fail AzureAuthError.Protocol { message: "azure arc challenge key file is empty" }
+    }
+    let retry = AzureHttpRequest.get("/")
+        .with_header("Metadata", "true")
+        .with_header("Authorization", "Basic ${key}")
+    let resp2 = http_request_url(url.clone(), retry)?
+    managed_token_from_response(resp2, now_epoch_s, "azure arc token request")?
+}
+
+/// Acquires a managed-identity access token for `scope` at
+/// `now_epoch_s` via the configured endpoint flow.
+pub fn ManagedIdentityCredential.token_at(cred: ManagedIdentityCredential, scope: str, now_epoch_s: i64) -> AccessToken needs { std.sys.Net, std.sys.Fs, std.sys.Env } fails { AzureAuthError } {
+    require_single_selector(cred.clone())?
+    let resolved = managed_resolved(cred)?
+    require_single_selector(resolved.clone())?
+    let resource = scope_to_resource(scope)
+    match resolved.mode.clone() {
+        .Imds => managed_imds_token(resolved.clone(), resource, now_epoch_s)?,
+        .AppService => managed_app_service_token(resolved.clone(), resource, now_epoch_s)?,
+        .Arc => managed_arc_token(resolved.clone(), resource, now_epoch_s)?,
+        .Auto => managed_imds_token(resolved.clone(), resource, now_epoch_s)?,
+    }
+}
+
+/// Acquires a managed-identity access token for `scope` at the
+/// current time.
+pub fn ManagedIdentityCredential.token(cred: ManagedIdentityCredential, scope: str) -> AccessToken needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { AzureAuthError } {
+    cred.token_at(scope, now_epoch_s())?
+}
+
+// ---------------------------------------------------------------------
+// Azure CLI credential
+// ---------------------------------------------------------------------
+
+/// Parses Azure CLI JSON output (`accessToken`, `expires_on` epoch
+/// or `expiresOn` ISO-8601) into an `AccessToken` relative to
+/// `now_epoch_s`, defaulting to a five-minute TTL. Fails with
+/// `Protocol` on malformed output; the output text (which carries
+/// the token) is never echoed.
+pub fn parse_cli_token_response(body: str, now_epoch_s: i64) -> AccessToken fails { AzureAuthError } {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(body)?) } catch { std.json.Bad { .. } => .None }
+    let root = match parsed {
+        .Some(v) => v,
+        .None => fail AzureAuthError.Protocol { message: "azure cli output is not valid JSON" },
+    }
+    let token: str = json_text_field(root.clone(), "accessToken") ?? json_text_field(root.clone(), "access_token") ?? ""
+    if token.trim().is_empty() {
+        fail AzureAuthError.Protocol { message: "azure cli output is missing accessToken" }
+    }
+    AccessToken { token: token.clone(), expires_on_epoch_s: expiry_from_json(root, now_epoch_s, 300i64) }
+}
+
+/// Whether `value` is safe to pass as a single Azure CLI option
+/// value: non-empty, not starting with `-`, and free of whitespace
+/// and control characters.
+pub fn is_valid_cli_option_value(value: str) -> bool {
+    if value.is_empty() || value.starts_with("-") {
+        return false
+    }
+    let bytes = std.bytes.of_str(value)
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] <= 32u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Azure CLI credential: runs `az account get-access-token` via
+/// `neotales.exec.Command` and parses the JSON token. A mock runner
+/// (canned stdout/exit code) can be injected for pure unit tests;
+/// the real runner records nothing and echoes nothing.
+pub struct AzureCliCredential {
+    priv program: str,
+    priv tenant_id: Option<str>,
+    priv subscription: Option<str>,
+    priv mock_stdout: Option<str>,
+    priv mock_code: i32,
+    priv has_mock: bool,
+}
+
+/// Creates a credential running the `az` program.
+pub fn AzureCliCredential.new() -> AzureCliCredential {
+    AzureCliCredential { program: "az", tenant_id: .None, subscription: .None, mock_stdout: .None, mock_code: 0i32, has_mock: false }
+}
+
+/// Returns the credential running `program` (default `az`).
+pub fn AzureCliCredential.with_program(move cred: AzureCliCredential, program: str) -> AzureCliCredential {
+    cred.program = program.clone()
+    cred
+}
+
+/// Returns the credential passing `--tenant tenant_id`.
+pub fn AzureCliCredential.with_tenant(move cred: AzureCliCredential, tenant_id: str) -> AzureCliCredential {
+    cred.tenant_id = .Some(tenant_id.clone())
+    cred
+}
+
+/// Returns the credential passing `--subscription subscription`.
+pub fn AzureCliCredential.with_subscription(move cred: AzureCliCredential, subscription: str) -> AzureCliCredential {
+    cred.subscription = .Some(subscription.clone())
+    cred
+}
+
+/// Returns the credential using a mock runner that succeeds with
+/// `stdout` as the CLI output (pure unit tests; `az` never runs).
+pub fn AzureCliCredential.with_mock_output(move cred: AzureCliCredential, stdout: str) -> AzureCliCredential {
+    cred.mock_stdout = .Some(stdout.clone())
+    cred.mock_code = 0i32
+    cred.has_mock = true
+    cred
+}
+
+/// Returns the credential using a mock runner that exits with
+/// `code` and produces `stdout`.
+pub fn AzureCliCredential.with_mock_runner(move cred: AzureCliCredential, stdout: str, code: i32) -> AzureCliCredential {
+    cred.mock_stdout = .Some(stdout.clone())
+    cred.mock_code = code
+    cred.has_mock = true
+    cred
+}
+
+/// A secret-free description (program and presence flags only).
+pub fn AzureCliCredential.describe(cred: AzureCliCredential) -> str {
+    "AzureCliCredential { program: ${cred.program}, tenant: ${cred.tenant_id.is_some()}, subscription: ${cred.subscription.is_some()}, mock: ${cred.has_mock} }"
+}
+
+/// The argument vector (without the program) for resource
+/// `resource`: `account get-access-token --resource <r> --output
+/// json`, plus `--tenant` / `--subscription` when configured.
+pub fn AzureCliCredential.command_args(cred: AzureCliCredential, resource: str) -> Vec<str> {
+    let args: Vec<str> = ["account", "get-access-token", "--resource", resource.clone(), "--output", "json"]
+    match cred.tenant_id.clone() {
+        .Some(tenant) => {
+            args.push("--tenant")
+            args.push(tenant.clone())
+        }
+        .None => (),
+    }
+    match cred.subscription.clone() {
+        .Some(sub) => {
+            args.push("--subscription")
+            args.push(sub.clone())
+        }
+        .None => (),
+    }
+    args
+}
+
+
+/// Acquires a token for `scope` at `now_epoch_s` by running (or
+/// mocking) `az account get-access-token`. CLI failures map to
+/// `Cli` with fixed messages — captured output is never echoed.
+pub fn AzureCliCredential.token_at(cred: AzureCliCredential, scope: str, now_epoch_s: i64) -> AccessToken needs { std.sys.Process } fails { AzureAuthError } {
+    match cred.tenant_id.clone() {
+        .Some(tenant) => {
+            if !is_valid_cli_option_value(tenant) {
+                fail AzureAuthError.InvalidConfig { message: "invalid azure cli tenant value" }
+            }
+        }
+        .None => (),
+    }
+    match cred.subscription.clone() {
+        .Some(sub) => {
+            if !is_valid_cli_option_value(sub) {
+                fail AzureAuthError.InvalidConfig { message: "invalid azure cli subscription value" }
+            }
+        }
+        .None => (),
+    }
+    if cred.program.is_empty() {
+        fail AzureAuthError.InvalidConfig { message: "azure cli program is empty" }
+    }
+    let resource = scope_to_resource(scope)
+    let args = cred.command_args(resource.clone())
+    if cred.has_mock {
+        if cred.mock_code != 0i32 {
+            fail AzureAuthError.Cli { message: "azure cli failed with exit code ${cred.mock_code}" }
+        }
+        return parse_cli_token_response(cred.mock_stdout.clone() ?? "", now_epoch_s)?
+    }
+    let cmd = neotales.exec.Command.new(cred.program.clone()).args(args.clone()).timeout_ms(20000u64)
+    let outcome: Result<neotales.exec.Output, AzureAuthError> = try { .Ok(cmd.output()?) } catch {
+        e => .Err(AzureAuthError.Cli { message: "azure cli could not be executed" }),
+    }
+    let output = match outcome {
+        .Ok(out) => out,
+        .Err(err) => fail err,
+    }
+    if output.code != 0i32 {
+        fail AzureAuthError.Cli { message: "azure cli failed with exit code ${output.code}" }
+    }
+    parse_cli_token_response(std.text.from_utf8_lossy(output.stdout.clone()), now_epoch_s)?
+}
+
+/// Acquires a token for `scope` at the current time via the Azure
+/// CLI (or its mock runner).
+pub fn AzureCliCredential.token(cred: AzureCliCredential, scope: str) -> AccessToken needs { std.sys.Process, std.sys.Clock } fails { AzureAuthError } {
+    cred.token_at(scope, now_epoch_s())?
+}
