@@ -1,6 +1,6 @@
 # neotales/blood
 
-This repository is a Blood workspace monorepo (`workspace.blood` with `members: ["lib/*"]`).
+This repository is a Blood workspace monorepo (`workspace.blood` with `members: ["lib/**"]`).
 
 ## Default branch
 
@@ -19,18 +19,43 @@ Link to them rather than copying them; local rules may be stricter but must not 
 
 ## Layout
 
-- `workspace.blood`: root Blood workspace including all `lib/*` packages.
-- `lib/<name>/`: Blood library packages (each with `package.blood`, `src/`, and tests).
+- `workspace.blood`: root Blood workspace (`members: ["lib/**"]`) including all packages under `lib/`, nested or not.
+- `lib/<name>/` or `lib/<group>/<name>/`: Blood library packages (each with `package.blood`, `src/`, and tests). Platform groups are `lib/os/`, `lib/linux/`, `lib/darwin/`, and `lib/win/`; everything else is top-level.
 - `docs/`: shared documentation.
 - `eng/`: shared automation scripts (VaelJS `.vts`/`.ts`).
 - `.blood/` store directories are ignored; never commit them.
 
 ## Package naming
 
-Use snake_case consistently for a package identifier: the directory is
-`lib/<pkg_name>/`, its manifest declares `Package { name: "<pkg_name>" }`, and
-source files declare `namespace <pkg_name>;`. Use underscores where words
-join; never use hyphens in these identifiers.
+Every package uses a `neotales.*` name: the manifest declares
+`Package { name: "neotales.<...>" }`, source files declare the matching
+dotted `namespace neotales.<...>;`, and cross-package references use the
+full dotted qualifier (for example `neotales.os.env.Environment`).
+Segments use snake_case (underscores where words join); never use hyphens
+in these identifiers. The directory mirrors the namespace, with platform
+packages nested under their platform group:
+
+| Path | Package / namespace |
+| --- | --- |
+| `lib/args/` | `neotales.args` |
+| `lib/asn1/` | `neotales.asn1` |
+| `lib/crypto/` | `neotales.crypto` |
+| `lib/dotenv/` | `neotales.dotenv` |
+| `lib/exec/` | `neotales.exec` |
+| `lib/exec_script/` | `neotales.exec_script` |
+| `lib/gotmpl/` | `neotales.gotmpl` |
+| `lib/run_script/` | `neotales.run_script` |
+| `lib/sprig/` | `neotales.sprig` |
+| `lib/ssh/` | `neotales.ssh` |
+| `lib/x509/` | `neotales.x509` |
+| `lib/os/elevated/` | `neotales.os` |
+| `lib/os/env/` | `neotales.os.env` |
+| `lib/os/keyring/` | `neotales.os.keyring` |
+| `lib/os/user/` | `neotales.os.user` |
+| `lib/linux/libsecret/` | `neotales.linux.libsecret` |
+| `lib/darwin/keychain/` | `neotales.darwin.keychain` |
+| `lib/win/acl/` | `neotales.win.acl` |
+| `lib/win/cred/` | `neotales.win.cred` |
 
 ## Blood skill & workflow
 

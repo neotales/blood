@@ -1,11 +1,11 @@
-# sprig
+# neotales.sprig
 
-Sprig-compatible template helpers for Blood's `gotmpl` engine: the
+Sprig-compatible template helpers for Blood's `neotales.gotmpl` engine: the
 deterministic, side-effect-free subset of Masterminds Sprig — strings,
 defaults, integer math, lists, dicts, base64 and SHA-2 digests, JSON, and
 lexical paths — modelled on the Rust `neotales-sprig` crate and registered
 through the `neotales-gotmpl-sprig` bridge shape. Zero dependencies beyond
-`gotmpl` and Blood `std` (`std.enc`, `std.crypto`, `std.json`, `std.text`);
+`neotales.gotmpl` and Blood `std` (`std.enc`, `std.crypto`, `std.json`, `std.text`);
 no clock, environment, filesystem, network, or randomness is ever read.
 
 ## Install
@@ -14,16 +14,16 @@ This package lives at `lib/sprig` in the `neotales/blood` workspace:
 
 ```blood
 Package {
-    name: "sprig"
+    name: "neotales.sprig"
     deps: [
-        Dep { name: "gotmpl" }
+        Dep { name: "neotales.gotmpl" }
     ]
 }
 ```
 
 Consume it from another Blood project with
 `blood pkg add github:neotales/blood@v0.1.0 --path lib/sprig`.
-The namespace is `sprig`. This is a port of `rs/gotmpl/sprig` to pure
+The namespace is `neotales.sprig`. This is a port of `rs/gotmpl/sprig` to pure
 Blood; semantics below follow that reference, with Blood deviations
 called out explicitly.
 
@@ -34,12 +34,12 @@ answers every helper by name, and a template renders through it with
 `render_custom`:
 
 ```blood
-let template = gotmpl.Template.parse("{{ .name | upper | quote }}; {{ .items | join \",\" }}")?
-let data = gotmpl.Value.Map([
-    ("name", gotmpl.Value.Str("acme")),
-    ("items", gotmpl.Value.List([gotmpl.Value.Str("web"), gotmpl.Value.Str("api")])),
+let template = neotales.gotmpl.Template.parse("{{ .name | upper | quote }}; {{ .items | join \",\" }}")?
+let data = neotales.gotmpl.Value.Map([
+    ("name", neotales.gotmpl.Value.Str("acme")),
+    ("items", neotales.gotmpl.Value.List([neotales.gotmpl.Value.Str("web"), neotales.gotmpl.Value.Str("api")])),
 ])
-assert template.render_custom(data, sprig.call)? == "\"ACME\"; web,api"
+assert template.render_custom(data, neotales.sprig.call)? == "\"ACME\"; web,api"
 ```
 
 Go template argument order applies throughout: **the piped value is the
@@ -51,28 +51,28 @@ map second, exactly as the reference's `MapKey` does.
 Or call a helper directly on typed values, without a template:
 
 ```blood
-let joined = sprig.call("join", [gotmpl.Value.Str("-"), gotmpl.Value.List([gotmpl.Value.Int(2i64), gotmpl.Value.Int(3i64)])])?
-// joined == gotmpl.Value.Str("2-3")
+let joined = neotales.sprig.call("join", [neotales.gotmpl.Value.Str("-"), neotales.gotmpl.Value.List([neotales.gotmpl.Value.Int(2i64), neotales.gotmpl.Value.Int(3i64)])])?
+// joined == neotales.gotmpl.Value.Str("2-3")
 
-let settings = sprig.call("dict", [gotmpl.Value.Str("replicas"), gotmpl.Value.Int(3i64)])?
-let replicas = sprig.call("get", [settings, gotmpl.Value.Str("replicas")])?
-assert replicas.equals(gotmpl.Value.Int(3i64))
+let settings = neotales.sprig.call("dict", [neotales.gotmpl.Value.Str("replicas"), neotales.gotmpl.Value.Int(3i64)])?
+let replicas = neotales.sprig.call("get", [settings, neotales.gotmpl.Value.Str("replicas")])?
+assert replicas.equals(neotales.gotmpl.Value.Int(3i64))
 ```
 
-(`gotmpl.Value` has no `Eq` derive, so values compare with
+(`neotales.gotmpl.Value` has no `Eq` derive, so values compare with
 `Value.equals`.)
 
 ## The `call` dispatch
 
 ```blood
-pub fn call(name: str, args: Vec<gotmpl.Value>) -> Result<gotmpl.Value, gotmpl.GotmplError>
-pub fn call_selected(name: str, names: Vec<str>, args: Vec<gotmpl.Value>) -> Result<gotmpl.Value, gotmpl.GotmplError>
+pub fn call(name: str, args: Vec<neotales.gotmpl.Value>) -> Result<neotales.gotmpl.Value, neotales.gotmpl.GotmplError>
+pub fn call_selected(name: str, names: Vec<str>, args: Vec<neotales.gotmpl.Value>) -> Result<neotales.gotmpl.Value, neotales.gotmpl.GotmplError>
 pub fn helper_names() -> Vec<str>   // all 95 names, sorted
 pub fn is_helper(name: str) -> bool
 ```
 
 - An unknown name is refused with `GotmplError.unknown_function(name)`.
-  That is the signal `render_custom` uses to fall back to the `gotmpl`
+  That is the signal `render_custom` uses to fall back to the `neotales.gotmpl`
   built-ins, so a Sprig name and a built-in (`len`, `printf`, `index`, …)
   coexist in one template.
 - A known helper with wrong arguments is refused with
@@ -84,35 +84,35 @@ pub fn is_helper(name: str) -> bool
 
 ## Registering helpers on a template
 
-Blood closures are second-class, so — as with `gotmpl` itself — a
+Blood closures are second-class, so — as with `neotales.gotmpl` itself — a
 registration attaches *names* and the dispatch is supplied per render:
 
 ```blood
-let funcs = sprig.func_map()
-let template = gotmpl.Template.parse("{{ .name | upper }}")?.with_funcs(funcs.clone())
-let opts = gotmpl.RenderOptions.new()
-assert template.render_with_funcs(data, opts, funcs, { (n: str, a: Vec<gotmpl.Value>) -> Result<gotmpl.Value, gotmpl.GotmplError> => sprig.call(n, a) })? == "ACME"
+let funcs = neotales.sprig.func_map()
+let template = neotales.gotmpl.Template.parse("{{ .name | upper }}")?.with_funcs(funcs.clone())
+let opts = neotales.gotmpl.RenderOptions.new()
+assert template.render_with_funcs(data, opts, funcs, { (n: str, a: Vec<neotales.gotmpl.Value>) -> Result<neotales.gotmpl.Value, neotales.gotmpl.GotmplError> => neotales.sprig.call(n, a) })? == "ACME"
 ```
 
 | Entry point | Returns | Effect |
 | --- | --- | --- |
-| `sprig.func_map()` | `gotmpl.FuncMap` | fresh registry with all 95 names |
-| `sprig.register_all(tmpl)` | `gotmpl.Template` | attaches every name to `tmpl` |
-| `sprig.with_sprig(tmpl)` | `gotmpl.Template` | alias of `register_all` |
-| `sprig.register_selected(tmpl, names)` | `gotmpl.Template` | attaches only the named helpers (unknown names ignored) |
-| `sprig.register_selected_funcs(base, names)` | `gotmpl.FuncMap` | `register_selected` for a bare registry |
-| `sprig.render(tmpl, data)` | `str` | renders with every helper (custom-first `call`) |
-| `sprig.render_selected(tmpl, data, names)` | `str` | renders with only `names` available |
+| `neotales.sprig.func_map()` | `neotales.gotmpl.FuncMap` | fresh registry with all 95 names |
+| `neotales.sprig.register_all(tmpl)` | `neotales.gotmpl.Template` | attaches every name to `tmpl` |
+| `neotales.sprig.with_sprig(tmpl)` | `neotales.gotmpl.Template` | alias of `register_all` |
+| `neotales.sprig.register_selected(tmpl, names)` | `neotales.gotmpl.Template` | attaches only the named helpers (unknown names ignored) |
+| `neotales.sprig.register_selected_funcs(base, names)` | `neotales.gotmpl.FuncMap` | `register_selected` for a bare registry |
+| `neotales.sprig.render(tmpl, data)` | `str` | renders with every helper (custom-first `call`) |
+| `neotales.sprig.render_selected(tmpl, data, names)` | `str` | renders with only `names` available |
 
 ```blood
 let names: Vec<str> = ["upper", "lower"]
-let template = sprig.register_selected(gotmpl.Template.parse("{{ .name | upper }}")?, names.clone())
-assert sprig.render_selected(template, data, names)? == "ACME"
+let template = neotales.sprig.register_selected(neotales.gotmpl.Template.parse("{{ .name | upper }}")?, names.clone())
+assert neotales.sprig.render_selected(template, data, names)? == "ACME"
 // render_selected with the same names on a `lower` template fails with
 // UnknownFunction { name: "lower" } — unselected helpers stay unknown.
 ```
 
-Registered names take precedence over `gotmpl` built-ins of the same
+Registered names take precedence over `neotales.gotmpl` built-ins of the same
 name (notably `slice`: Sprig's clamping `slice` replaces the built-in
 when registered, and `render_custom` consults Sprig first). `len` is
 not a Sprig helper here and stays the built-in.
@@ -212,7 +212,7 @@ so `append "a" "b"` and `append (list "a") "b"` spell the same `[a b]`.
 
 ### Dicts
 
-A dict is `gotmpl.Value.Map`'s ordered pairs. `dict` keys are rendered
+A dict is `neotales.gotmpl.Value.Map`'s ordered pairs. `dict` keys are rendered
 text; a duplicated key keeps its first position and last value.
 
 | Helper | Call shape | Behaviour |
@@ -229,10 +229,10 @@ text; a duplicated key keeps its first position and last value.
 | `dig` | `dig k1 k2… default dict` | nested lookup; default on a miss (see Deviations) |
 
 ```blood
-let merged = sprig.call("merge", [dst, src])?
+let merged = neotales.sprig.call("merge", [dst, src])?
 // dst {a: 1, nested: {x: 1}} merged with src {a: 9, nested: {y: 2}}
 //   == {a: 1 (destination wins), nested: {x: 1, y: 2}}
-let found = sprig.call("dig", [gotmpl.Value.Str("a"), gotmpl.Value.Str("b"), gotmpl.Value.Str("nope"), deep])?
+let found = neotales.sprig.call("dig", [neotales.gotmpl.Value.Str("a"), neotales.gotmpl.Value.Str("b"), neotales.gotmpl.Value.Str("nope"), deep])?
 ```
 
 ### Encoding and hashing
@@ -277,7 +277,7 @@ characters are refused.
 Documented differences from Masterminds Sprig, inherited from the Rust
 reference or imposed by Blood/gotmpl:
 
-- **Deterministic subset only.** No `now`/`date`/`ago` (clock), `env`/
+- **Deterministic subset only.** No `now`/`date`/`ago` (clock), `neotales.os.env`/
   `expandenv` (environment), regex, semver, URL, UUID, crypto-random, or
   network helpers — the reference's hermetic set minus dates. `is_helper("now")`
   is false.
@@ -297,7 +297,7 @@ reference or imposed by Blood/gotmpl:
   out-of-range floats instead of Go's read-as-zero; overflow and
   division by zero are errors, never traps. Results build at most
   4 MiB of text (`repeat`, `indent`).
-- **`toString` of null is `<no value>`** (the `gotmpl` display), not
+- **`toString` of null is `<no value>`** (the `neotales.gotmpl` display), not
   Go's `<nil>`. `toStrings` drops null elements.
 - **`get` answers `""` for a missing key** (a stored null stays null);
   **`dict` with a trailing key** stores it against `""` rather than
@@ -319,13 +319,13 @@ reference or imposed by Blood/gotmpl:
   unconditionally, matching the reference's single-platform choice —
   a Windows host still gets forward-slash answers.
 - **No typed per-helper Blood functions.** As in the Rust crate and
-  `gotmpl`'s own design, helpers are reached through `call` on
-  `gotmpl.Value`s; build values with `gotmpl.Value` constructors (or
+  `neotales.gotmpl`'s own design, helpers are reached through `call` on
+  `neotales.gotmpl.Value`s; build values with `neotales.gotmpl.Value` constructors (or
   `dict`/`list` inside a template) and compare with `Value.equals`.
 
 ## Errors
 
-Everything failing a call is a `gotmpl.GotmplError`:
+Everything failing a call is a `neotales.gotmpl.GotmplError`:
 
 - `UnknownFunction { name }` — a name `call` does not implement (or
   `call_selected` was not given). Through `render_custom` this falls

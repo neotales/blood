@@ -1,4 +1,4 @@
-# gotmpl
+# neotales.gotmpl
 
 A pure Blood implementation of Go's `text/template` language: lexer,
 parser, and renderer with dynamic values, resource limits, and an
@@ -13,10 +13,10 @@ escaping/printing built-ins (`print`, `printf`, `println`, `html`, `js`,
 ## Install
 
 ```blood
-Package { name: "gotmpl" }
+Package { name: "neotales.gotmpl" }
 ```
 is already declared in `lib/gotmpl/package.blood`; add `"lib/gotmpl"` to
-your workspace members. The namespace is `gotmpl`.
+your workspace members. The namespace is `neotales.gotmpl`.
 
 ## Quick start
 
@@ -99,7 +99,7 @@ let funcs = FuncMap.new().with("upper").with("lower")
 let template = Template.parse("{{ .name | upper }}")?.with_funcs(funcs.clone())
 let out = template.render_with_funcs(
     data, RenderOptions.new(), funcs.clone(),
-    { (name: str, args: Vec<Value>) -> Result<Value, GotmplError> => sprig.call(name, args) },
+    { (name: str, args: Vec<Value>) -> Result<Value, GotmplError> => neotales.sprig.call(name, args) },
 )?
 ```
 

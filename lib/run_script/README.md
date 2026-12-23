@@ -1,18 +1,18 @@
-# run_script (Blood)
+# neotales.run_script (Blood)
 
-Builds [`exec`](../exec) commands for 28 script runtimes through a
+Builds [`neotales.exec`](../exec) commands for 28 script runtimes through a
 fluent builder API: argument passing without inserting arguments
 into source, safe defaults, and per-runtime validation. A Blood
 port of [`neotales-run-script`](https://github.com/neotales/rs-exec),
-built on `exec.Command` (no shell evaluation anywhere). Depends
-only on `exec`.
+built on `neotales.exec.Command` (no shell evaluation anywhere). Depends
+only on `neotales.exec`.
 
 ## Install
 
 This package lives at `lib/run_script` in the `neotales/blood` workspace:
 
 ```blood
-Package { name: "run_script" }
+Package { name: "neotales.run_script" }
 ```
 
 Consume it from another Blood project with
@@ -20,9 +20,9 @@ Consume it from another Blood project with
 
 Builders are pure construction: they fail with `RunScriptError` and
 need no services, except `build_temp`, which also needs
-`{ std.sys.Fs, std.sys.Env }`. Running a built command is the `exec`
+`{ std.sys.Fs, std.sys.Env }`. Running a built command is the `neotales.exec`
 API (`Command.output()` / `run()` / `text()` need `std.sys.Process`
-and fail with `exec.ExecError`).
+and fail with `neotales.exec.ExecError`).
 
 ## The fluent builder
 
@@ -33,9 +33,9 @@ Every runtime has a companion type named for its program (`Bash`,
 `.shell_args(xs)` for extra runtime flags (appended after the
 runtime's default flags, before the script) — then finish with:
 
-- `.build()` → `exec.Command`: for a file path or a direct-inline
+- `.build()` → `neotales.exec.Command`: for a file path or a direct-inline
   runtime. With no script set it is the bare `new_command`.
-- `.build_temp()` → `(Option<TempScript>, exec.Command)`: like
+- `.build_temp()` → `(Option<TempScript>, neotales.exec.Command)`: like
   `build`, but inline source for a file-backed runtime is
   materialized to a private temp file (returned `.Some` — clean it
   up after running). A file path or a direct-inline runtime
@@ -59,7 +59,7 @@ assert bash.program() == "bash"
 let cmd = Node.file("app.mjs").args(["--port", "3000"]).build()?
 assert cmd.get_args() == ["app.mjs", "--port", "3000"]
 let py = Python.file("job.py").arg("--fast").build()?
-let out = py.output()?   // exec: needs { std.sys.Process }, fails { exec.ExecError }
+let out = py.output()?   // exec: needs { std.sys.Process }, fails { neotales.exec.ExecError }
 assert out.is_ok()
 ```
 
@@ -141,7 +141,7 @@ assert RunScriptError.InvalidArgument { message: "bad combo" }.describe() == "in
   `env_override_key` (`RUN_BASH_EXE`, `RUN_NODE_EXE`, `COMSPEC` for
   Cmd, `POWERSHELL_EXE`, …). Builders emit the bare program name
   and leave lookup to spawn (or resolve it yourself via
-  `exec.which`), so construction is deterministic on Linux, macOS,
+  `neotales.exec.which`), so construction is deterministic on Linux, macOS,
   and Windows.
 - **Core builder** (`builder.blood`): `ScriptBuilder.new(runtime)`,
   setters `.file(path)` / `.inline(source)` / `.script(input)`
@@ -183,7 +183,7 @@ the temp file is merely private.
 ## Errors
 
 `RunScriptError`: `InvalidArgument`, `UnsupportedOperation`,
-`IoError`, `InvalidPath`, and `Exec(exec.ExecError)`.
+`IoError`, `InvalidPath`, and `Exec(neotales.exec.ExecError)`.
 `describe()` reports only the failure kind/message — never script
 text or captured output.
 

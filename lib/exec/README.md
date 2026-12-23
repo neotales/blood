@@ -1,4 +1,4 @@
-# exec (Blood)
+# neotales.exec (Blood)
 
 Run external commands and pipelines with owned, chainable builders and
 no shell evaluation, and locate executables on `PATH`. A Blood port of
@@ -7,7 +7,7 @@ no shell evaluation, and locate executables on `PATH`. A Blood port of
 Windows). Captured stdout/stderr are the child's exact raw bytes (no
 lossy UTF-8 decoding), multi-stage pipelines stream concurrently
 between stages, and commands can be reported to a scoped `ExecLogger`
-service. Depends only on `args` (for `arg_line` splitting and display
+service. Depends only on `neotales.args` (for `arg_line` splitting and display
 joining); everything else is Blood `std`.
 
 ## Install
@@ -19,13 +19,13 @@ Consume it from another Blood project with:
 blood pkg add github:neotales/blood@v0.1.0 --path lib/exec
 ```
 
-All symbols live in the `exec` namespace, and execution needs a process
+All symbols live in the `neotales.exec` namespace, and execution needs a process
 layer: declare `needs { std.sys.Process }` on your functions and provide a
 real implementation at the root (`provide { std.sys.Host }`) or in tests
 (`provide { std.sys.Process.Test }`, where every non-empty program succeeds
 with empty output). Streaming pipelines additionally need
 `std.tasks.Tasks` (provide `std.tasks.PoolTasks` alongside the process
-layer), and the `*_logged` variants need an `exec.ExecLogger` layer. The
+layer), and the `*_logged` variants need an `neotales.exec.ExecLogger` layer. The
 examples below are written as a consumer in another namespace would write
 them.
 
@@ -42,8 +42,8 @@ up to the std capture cap of 128 MiB per stream, beyond which the run
 fails `IoError`. Use `status()` when you only want the code.
 
 ```blood
-pub fn version() -> exec.Output needs { std.sys.Process } fails { exec.ExecError } {
-    exec.Command.new("blood").arg("--version").output()?
+pub fn version() -> neotales.exec.Output needs { std.sys.Process } fails { neotales.exec.ExecError } {
+    neotales.exec.Command.new("blood").arg("--version").output()?
 }
 
 test "capture output and status" {
@@ -52,8 +52,8 @@ test "capture output and status" {
         assert out.is_ok()
         assert out.text().contains("blood")
         assert out.lines().len() >= 1u64
-        assert exec.Command.new("blood").arg("--version").status()? == 0
-        assert exec.Command.new("blood").arg("frobnicate-xyz").output()?.code != 0
+        assert neotales.exec.Command.new("blood").arg("--version").status()? == 0
+        assert neotales.exec.Command.new("blood").arg("frobnicate-xyz").output()?.code != 0
     }
 }
 ```
@@ -62,10 +62,10 @@ test "capture output and status" {
 
 Builders take ownership (`move`) and return the command, so they chain; if
 you store an intermediate command, rebind it (`let cmd = cmd.env_remove("B")`).
-`arg_line` splits its line with `args.split` (quoting only — no expansion or
+`arg_line` splits its line with `neotales.args.split` (quoting only — no expansion or
 shell evaluation, so nothing is ever re-parsed by a shell). Environment
 semantics mirror `std.sys.Command`: it takes an exact replacement list, so
-once any `env`/`envs`/`env_remove`/`env_clear` call is made the child
+once any `neotales.os.env`/`envs`/`env_remove`/`env_clear` call is made the child
 receives exactly the variables set here (`env_clear` starts from empty);
 making no environment calls lets the child inherit this process's
 environment unchanged. Resolve the program to an absolute path first
@@ -74,10 +74,10 @@ spawn searches the child's `PATH`. Settings made directly on a command win
 over `CommandDefaults` supplied with `with_defaults`.
 
 ```blood
-pub fn version_isolated() -> exec.Output needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { exec.ExecError } {
-    let prog = exec.which("blood") ?? "blood"
-    let defaults = exec.CommandDefaults.new().with_timeout_ms(5000u64).with_stderr(.Null)
-    exec.Command.new(prog)
+pub fn version_isolated() -> neotales.exec.Output needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { neotales.exec.ExecError } {
+    let prog = neotales.exec.which("blood") ?? "blood"
+    let defaults = neotales.exec.CommandDefaults.new().with_timeout_ms(5000u64).with_stderr(.Null)
+    neotales.exec.Command.new(prog)
         .arg("--version")
         .env_clear()
         .env("DEMO_MARKER", "1")
@@ -87,7 +87,7 @@ pub fn version_isolated() -> exec.Output needs { std.sys.Process, std.sys.Env, s
 }
 
 pub fn describe_cmd() -> str {
-    exec.Command.from_args(["git", "status", "--short"]).to_display_string()
+    neotales.exec.Command.from_args(["git", "status", "--short"]).to_display_string()
 }
 // describe_cmd() == "git status --short" (display only, not shell-safe input)
 ```
@@ -97,20 +97,20 @@ pub fn describe_cmd() -> str {
 `run()` is `output()` plus a `NonZeroExit` failure carrying the captured
 bytes; `text()` additionally decodes stdout as strict UTF-8 (`Utf8Error` on
 invalid bytes) and trims it. Catch failures with `try`/`catch`, matching on
-the `exec.ExecError` variants.
+the `neotales.exec.ExecError` variants.
 
 ```blood
-pub fn version_text() -> str needs { std.sys.Process } fails { exec.ExecError } {
-    exec.Command.new("blood").arg("--version").text()?
+pub fn version_text() -> str needs { std.sys.Process } fails { neotales.exec.ExecError } {
+    neotales.exec.Command.new("blood").arg("--version").text()?
 }
 
 test "run fails with NonZeroExit" {
     provide { std.sys.Host } {
         let tag = try {
-            exec.Command.new("blood").arg("frobnicate-xyz").run()?
+            neotales.exec.Command.new("blood").arg("frobnicate-xyz").run()?
             "ran"
         } catch {
-            exec.ExecError.NonZeroExit { code, .. } => "nonzero:${code}",
+            neotales.exec.ExecError.NonZeroExit { code, .. } => "nonzero:${code}",
             _ => ?,
         }
         assert tag.contains("nonzero:")
@@ -145,20 +145,20 @@ stdin): a single-stage pipeline, and layers that cannot spawn natively
 pipeline falls back cleanly to the deterministic empty success).
 
 ```blood
-pub fn piped() -> exec.Output needs { std.sys.Process, std.tasks.Tasks } fails { exec.ExecError } {
-    exec.Command.new("blood").arg("--version")
-        .pipe(exec.Command.new("blood").arg("--version"))
-        .pipe(exec.Command.new("blood").arg("--version"))
+pub fn piped() -> neotales.exec.Output needs { std.sys.Process, std.tasks.Tasks } fails { neotales.exec.ExecError } {
+    neotales.exec.Command.new("blood").arg("--version")
+        .pipe(neotales.exec.Command.new("blood").arg("--version"))
+        .pipe(neotales.exec.Command.new("blood").arg("--version"))
         .stdin_text("hi")
         .run()?
 }
 
 test "pipeline stages" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let pipe = exec.Pipeline.new()
+        let pipe = neotales.exec.Pipeline.new()
             .stdin_text("hi")
-            .pipe(exec.Command.new("blood").arg("--version"))
-            .pipe(exec.Command.new("blood").arg("--version"))
+            .pipe(neotales.exec.Command.new("blood").arg("--version"))
+            .pipe(neotales.exec.Command.new("blood").arg("--version"))
         assert pipe.stage_count() == 2u64
         assert pipe.output()?.is_ok()
         assert piped()?.is_ok()
@@ -183,19 +183,19 @@ test "find executables" {
         std.sys.Fs.write("/bin/tool", std.bytes.of_str("x"))?
         std.sys.Fs.make_dir_all("/opt")?
         std.sys.Fs.write("/opt/special", std.bytes.of_str("x"))?
-        assert exec.which_in("tool", "/nope:/bin", false) == .Some("/bin/tool")
-        assert exec.which_in("tool", "/opt", false) == .None
+        assert neotales.exec.which_in("tool", "/nope:/bin", false) == .Some("/bin/tool")
+        assert neotales.exec.which_in("tool", "/opt", false) == .None
 
-        let finder = exec.PathFinder.with_paths(["/bin"], false)
+        let finder = neotales.exec.PathFinder.with_paths(["/bin"], false)
         assert finder.find("tool") == .Some("/bin/tool")
         let finder = finder.register("tool", "/opt/special")
         assert finder.find("tool") == .Some("/opt/special")
 
-        let exes = exec.Executables.new().register("tool", "/opt/special")
+        let exes = neotales.exec.Executables.new().register("tool", "/opt/special")
         assert exes.lookup("tool") == .Some("/opt/special")
         let (exes, added) = exes.register_if_absent("other", "/bin/tool")
         assert added
-        let finder = exes.register_on(exec.PathFinder.with_paths(["/bin"], false))
+        let finder = exes.register_on(neotales.exec.PathFinder.with_paths(["/bin"], false))
         assert finder.find("tool") == .Some("/opt/special")
     }
 }
@@ -217,12 +217,12 @@ log.
 
 ```blood
 pub fn output_demo() -> (bool, Vec<str>, str) {
-    let out = exec.Output.from_parts(0, std.bytes.of_str("a\nb"), std.bytes.of_str("e1\ne2\n"))
+    let out = neotales.exec.Output.from_parts(0, std.bytes.of_str("a\nb"), std.bytes.of_str("e1\ne2\n"))
     (out.is_ok(), out.lines(), out.error_text())
 }
 
 test "error describe never echoes output" {
-    let err = exec.ExecError.NonZeroExit {
+    let err = neotales.exec.ExecError.NonZeroExit {
         program: "blood",
         code: 2,
         stdout: std.bytes.of_str("secret-out"),
@@ -238,7 +238,7 @@ test "error describe never echoes output" {
 
 `Command.output_logged()` / `run_logged()` behave exactly like
 `output()` / `run()`, except they first report the command to the scoped
-`exec.ExecLogger` service (they need `{ std.sys.Process, ExecLogger }`;
+`neotales.exec.ExecLogger` service (they need `{ std.sys.Process, ExecLogger }`;
 the plain variants never touch it, so existing callers are unaffected).
 Each report is a `LogEntry { program, args, cwd, display }` — `display`
 is the human-readable joining, never shell-safe input. Provide one layer
@@ -254,10 +254,10 @@ at the root:
 
 ```blood
 test "logged commands are collected" {
-    provide { std.sys.Host, exec.ExecLogger.Collect } {
-        let out = exec.Command.new("blood").arg("--version").cwd(".").output_logged()?
+    provide { std.sys.Host, neotales.exec.ExecLogger.Collect } {
+        let out = neotales.exec.Command.new("blood").arg("--version").cwd(".").output_logged()?
         assert out.is_ok()
-        let entries = exec.ExecLogger.entries()
+        let entries = neotales.exec.ExecLogger.entries()
         assert entries.len() == 1u64
         assert entries[0].program == "blood"
         assert entries[0].args == ["--version"]
@@ -267,9 +267,9 @@ test "logged commands are collected" {
 }
 
 test "null logger records nothing" {
-    provide { std.sys.Host, exec.ExecLogger.Null } {
-        assert exec.Command.new("blood").arg("--version").run_logged()?.is_ok()
-        assert exec.ExecLogger.entries() == []
+    provide { std.sys.Host, neotales.exec.ExecLogger.Null } {
+        assert neotales.exec.Command.new("blood").arg("--version").run_logged()?.is_ok()
+        assert neotales.exec.ExecLogger.entries() == []
     }
 }
 ```
@@ -282,12 +282,12 @@ running anything, for callers that source their own reporting.
 - **`Command`** (`command.blood`): `new(program)`, `from_args(argv)` (first
   element is the program; empty argv fails at run time with
   `InvalidCommand`). Builders, each consuming and returning the command:
-  `arg`, `args`, `arg_line` (split via `args.split`, quoting only), `cwd`,
-  `env`, `envs`, `env_remove`, `env_clear`, `stdin_bytes`, `stdin_text`,
+  `arg`, `neotales.args`, `arg_line` (split via `neotales.args.split`, quoting only), `cwd`,
+  `neotales.os.env`, `envs`, `env_remove`, `env_clear`, `stdin_bytes`, `stdin_text`,
   `stdout(mode)`/`stderr(mode)` with `StdioMode` (`.Inherit`, `.Piped` —
   the default, `.Null`), `timeout_ms`, `with_defaults`, and `pipe(next)`.
   Getters: `program()`, `get_args()`, `get_cwd()`, `get_envs()`,
-  `to_display_string()` (via `args.join`; display only, not shell-safe).
+  `to_display_string()` (via `neotales.args.join`; display only, not shell-safe).
   Execution, all `needs { std.sys.Process } fails { ExecError }`:
   `output()` (non-zero exit is data; captured bytes are exact raw bytes),
   `status()` (exit code only), `run()` (`output()` plus `NonZeroExit`),

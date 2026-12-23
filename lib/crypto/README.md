@@ -1,4 +1,4 @@
-# crypto
+# neotales.crypto
 
 Pure-Blood symmetric cryptography and NIST elliptic-curve signatures for
 `neotales/blood`: AES-128/256 (FIPS 197), AES-CBC with PKCS#7 padding and
@@ -23,12 +23,12 @@ Written for Blood 0.0.19.
 This package lives at `lib/crypto` in the `neotales/blood` workspace:
 
 ```blood
-Package { name: "crypto" }
+Package { name: "neotales.crypto" }
 ```
 
 Consume it from another Blood project with
 `blood pkg add github:neotales/blood@v0.1.0 --path lib/crypto`.
-Call its items with the `crypto.` prefix, as in the examples below.
+Call its items with the `neotales.crypto.` prefix, as in the examples below.
 
 ## Examples
 
@@ -50,7 +50,7 @@ and zeroes the expanded round keys, so call it when the cipher is done.
 ```blood
 let key = [0u8; 32]
 let block = [0u8; 16]
-let cipher = crypto.Aes256.new(key)?
+let cipher = neotales.crypto.Aes256.new(key)?
 let encrypted = cipher.encrypt_block(block)
 assert cipher.decrypt_block(encrypted) == block
 cipher.wipe()
@@ -69,9 +69,9 @@ ciphertext), and `InvalidPadding`.
 let key = [0u8; 32]
 let iv = [0u8; 16]
 let plaintext = b"hello blood"
-let ciphertext = crypto.aes256_cbc_encrypt(key, iv, plaintext)?
+let ciphertext = neotales.crypto.aes256_cbc_encrypt(key, iv, plaintext)?
 assert ciphertext.len() == 16u64
-let recovered = crypto.aes256_cbc_decrypt(key, iv, ciphertext)?
+let recovered = neotales.crypto.aes256_cbc_decrypt(key, iv, ciphertext)?
 assert std.crypto.ct_eq(recovered, plaintext)
 ```
 
@@ -85,9 +85,9 @@ fails only on a bad key or IV length.
 ```blood
 let key = [0u8; 16]
 let nonce = [0u8; 16]
-let sealed = crypto.aes128_ctr_apply(key, nonce, b"hello blood")?
+let sealed = neotales.crypto.aes128_ctr_apply(key, nonce, b"hello blood")?
 assert sealed.len() == 11u64
-assert std.crypto.ct_eq(crypto.aes128_ctr_apply(key, nonce, sealed)?, b"hello blood")
+assert std.crypto.ct_eq(neotales.crypto.aes128_ctr_apply(key, nonce, sealed)?, b"hello blood")
 ```
 
 ### 4. Derive a key with PBKDF2
@@ -98,9 +98,9 @@ assert std.crypto.ct_eq(crypto.aes128_ctr_apply(key, nonce, sealed)?, b"hello bl
 Choose your own work factor and use a fresh random salt per password.
 
 ```blood
-let derived = crypto.pbkdf2_hmac_sha256(b"correct horse", b"random salt", 1000u32, 32u64)?
+let derived = neotales.crypto.pbkdf2_hmac_sha256(b"correct horse", b"random salt", 1000u32, 32u64)?
 assert derived.len() == 32u64
-let derived512 = crypto.pbkdf2_hmac_sha512(b"correct horse", b"random salt", 1000u32, 32u64)?
+let derived512 = neotales.crypto.pbkdf2_hmac_sha512(b"correct horse", b"random salt", 1000u32, 32u64)?
 assert derived512.len() == 32u64
 ```
 
@@ -118,7 +118,7 @@ bad signature rather than failing.
 
 ```blood
 provide { std.sys.Random.Fixed } {
-    let secret = crypto.P256SecretKey.generate()?
+    let secret = neotales.crypto.P256SecretKey.generate()?
     let public = secret.public_key()
     let signature = secret.sign(b"hello blood")
     assert public.verify(b"hello blood", signature)
@@ -135,14 +135,14 @@ the curve. `wipe()` zeroes a secret key scalar.
 
 ```blood
 provide { std.sys.Random.Fixed } {
-    let secret = crypto.P384SecretKey.generate()?
+    let secret = neotales.crypto.P384SecretKey.generate()?
     let public = secret.public_key()
     let signature = secret.sign(b"hello blood")
     assert public.verify(b"hello blood", signature)
-    let restored = crypto.P384PublicKey.from_sec1_bytes(public.to_sec1_compressed())?
+    let restored = neotales.crypto.P384PublicKey.from_sec1_bytes(public.to_sec1_compressed())?
     assert restored == public
     let raw = signature.to_bytes()
-    assert crypto.P384Signature.from_bytes(raw)? == signature
+    assert neotales.crypto.P384Signature.from_bytes(raw)? == signature
     secret.wipe()
 }
 ```
@@ -156,11 +156,11 @@ multiplication uses the Mersenne form of p = 2^521 - 1.
 
 ```blood
 provide { std.sys.Random.Fixed } {
-    let secret = crypto.P521SecretKey.generate()?
+    let secret = neotales.crypto.P521SecretKey.generate()?
     let public = secret.public_key()
     let signature = secret.sign(b"hello blood")
     assert public.verify(b"hello blood", signature)
-    let restored = crypto.P521PublicKey.from_sec1_bytes(public.to_sec1_compressed())?
+    let restored = neotales.crypto.P521PublicKey.from_sec1_bytes(public.to_sec1_compressed())?
     assert restored == public
     secret.wipe()
 }
@@ -173,14 +173,14 @@ XOFs: absorb with `update`, then `finalize` once and draw any number of
 bytes with `squeeze`/`squeeze_vec`. The one-shot helpers do all of it.
 
 ```blood
-let h = crypto.Shake128.new()
+let h = neotales.crypto.Shake128.new()
 h.update(b"abc")
 h.finalize()
 let first: [u8; 10] = [0u8; 10]
 h.squeeze(mut first)
 assert h.squeeze_vec(22u64).len() == 22u64
-assert crypto.shake256(b"abc", 32u64).len() == 32u64
-assert std.crypto.ct_eq(crypto.shake128(b"", 32u64), crypto.shake128(b"", 32u64))
+assert neotales.crypto.shake256(b"abc", 32u64).len() == 32u64
+assert std.crypto.ct_eq(neotales.crypto.shake128(b"", 32u64), neotales.crypto.shake128(b"", 32u64))
 ```
 
 ### 9. Derive a key with OpenSSH bcrypt_pbkdf
@@ -191,7 +191,7 @@ password-hash format). Empty password/salt fail with
 `InvalidIterations`, and a zero output length with `InvalidOutputLength`.
 
 ```blood
-let derived = crypto.bcrypt_pbkdf(b"password", b"salt", 4u32, 32u64)?
+let derived = neotales.crypto.bcrypt_pbkdf(b"password", b"salt", 4u32, 32u64)?
 assert derived.len() == 32u64
 ```
 
@@ -205,7 +205,7 @@ PSS uses a fresh 32-byte salt and MGF1-SHA-256.
 
 ```blood
 provide { std.sys.Random.Fixed } {
-    let secret = crypto.RsaPrivateKey.generate(2048u64)?
+    let secret = neotales.crypto.RsaPrivateKey.generate(2048u64)?
     let public = secret.public_key()
     let signature = secret.sign_pkcs1v15_sha256(b"hello blood")?
     assert public.verify_pkcs1v15_sha256(b"hello blood", signature)
@@ -225,7 +225,7 @@ same seed and message always produce the same signature. Contexts up to
 
 ```blood
 let seed: [u8; 32] = [0u8; 32]
-let secret = crypto.MlDsaSigningKey.from_seed(crypto.MlDsaLevel.MlDsa44, seed)
+let secret = neotales.crypto.MlDsaSigningKey.from_seed(neotales.crypto.MlDsaLevel.MlDsa44, seed)
 let public = secret.verifying_key()
 let signature = secret.sign(b"hello blood")
 assert public.verify(b"hello blood", signature)

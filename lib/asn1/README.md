@@ -1,4 +1,4 @@
-# asn1
+# neotales.asn1
 
 Strict ASN.1 DER encoding/decoding, OID, X.509 time, and RFC 7468 PEM for
 Blood, with no dependencies beyond `std`. Built for X.509, PKCS#8, PKCS#10,
@@ -13,9 +13,9 @@ blood pkg add github:neotales/blood@v0.1.0 --path lib/asn1
 ```
 
 Examples below are from a consuming package, so names carry the
-`asn1.` prefix (as in `lib/x509`, which depends on this package).
+`neotales.asn1.` prefix (as in `lib/x509`, which depends on this package).
 Fallible calls use `?` inside functions declared
-`fails { asn1.Asn1Error }`.
+`fails { neotales.asn1.Asn1Error }`.
 
 ## Examples
 
@@ -24,13 +24,13 @@ back.** Nested readers must be finished, and the outer reader too —
 `finish` is what rejects trailing bytes.
 
 ```blood
-pub fn sequence_round_trip() -> Vec<u8> fails { asn1.Asn1Error } {
-    let w = asn1.DerWriter.new()
+pub fn sequence_round_trip() -> Vec<u8> fails { neotales.asn1.Asn1Error } {
+    let w = neotales.asn1.DerWriter.new()
     w.write_u64(42)
     w.write_oid([1u32, 2, 840, 113549])?
-    let body = asn1.encode_tlv(asn1.TAG_SEQUENCE, w.as_bytes())
+    let body = neotales.asn1.encode_tlv(neotales.asn1.TAG_SEQUENCE, w.as_bytes())
 
-    let r = asn1.DerReader.new(body)
+    let r = neotales.asn1.DerReader.new(body)
     let inner = r.read_sequence()?
     assert inner.read_u64()? == 42
     assert inner.read_oid()? == [1u32, 2, 840, 113549]
@@ -45,13 +45,13 @@ against a fresh writer whose output is wrapped in a `SEQUENCE`;
 `write_sequence` then wraps that as the content of an outer one.
 
 ```blood
-pub fn nested_value() -> u64 fails { asn1.Asn1Error } {
-    let body = asn1.encode_sequence { mut w => w.write_u64(42) }
-    let w = asn1.DerWriter.new()
+pub fn nested_value() -> u64 fails { neotales.asn1.Asn1Error } {
+    let body = neotales.asn1.encode_sequence { mut w => w.write_u64(42) }
+    let w = neotales.asn1.DerWriter.new()
     w.write_sequence(body)
     let der = w.into_vec()
 
-    let r = asn1.DerReader.new(der)
+    let r = neotales.asn1.DerReader.new(der)
     let outer = r.read_sequence()?
     let inner = outer.read_sequence()?
     let value = inner.read_u64()?
@@ -68,8 +68,8 @@ pub fn nested_value() -> u64 fails { asn1.Asn1Error } {
 `(bytes, unused_bits)`.
 
 ```blood
-pub fn primitives() -> () fails { asn1.Asn1Error } {
-    let w = asn1.DerWriter.new()
+pub fn primitives() -> () fails { neotales.asn1.Asn1Error } {
+    let w = neotales.asn1.DerWriter.new()
     w.write_boolean(true)
     w.write_bit_string([0xA8u8], 3)?
     w.write_octet_string([1u8, 2, 3])
@@ -78,7 +78,7 @@ pub fn primitives() -> () fails { asn1.Asn1Error } {
     w.write_ia5_string("user@example.com")?
     let bytes = w.into_vec()
 
-    let r = asn1.DerReader.new(bytes)
+    let r = neotales.asn1.DerReader.new(bytes)
     assert r.read_boolean()? == true
     let bits = r.read_bit_string()?
     assert bits.0 == [0xA8u8] && bits.1 == 3u8
@@ -95,17 +95,17 @@ DER in `[0]`; `write_implicit(1, …)` takes raw content octets for `[1]`.
 Read them back with `read_explicit` and `expect_tag(context_implicit(1))`.
 
 ```blood
-pub fn context_specific() -> () fails { asn1.Asn1Error } {
-    let w = asn1.DerWriter.new()
-    w.write_explicit(0, asn1.encode_tlv(asn1.TAG_INTEGER, [42u8]))?
+pub fn context_specific() -> () fails { neotales.asn1.Asn1Error } {
+    let w = neotales.asn1.DerWriter.new()
+    w.write_explicit(0, neotales.asn1.encode_tlv(neotales.asn1.TAG_INTEGER, [42u8]))?
     w.write_implicit(1, [42u8])?
     let bytes = w.into_vec()
 
-    let r = asn1.DerReader.new(bytes)
+    let r = neotales.asn1.DerReader.new(bytes)
     let explicit = r.read_explicit(0)?
     assert explicit.read_u64()? == 42
     explicit.finish()?
-    assert r.expect_tag(asn1.context_implicit(1))? == [42u8]
+    assert r.expect_tag(neotales.asn1.context_implicit(1))? == [42u8]
     r.finish()?
 }
 ```
@@ -116,20 +116,20 @@ precision; `read_x509_time` returns `(year, month, day, hour, minute,
 second)`.
 
 ```blood
-pub fn x509_times() -> () fails { asn1.Asn1Error } {
-    let w = asn1.DerWriter.new()
+pub fn x509_times() -> () fails { neotales.asn1.Asn1Error } {
+    let w = neotales.asn1.DerWriter.new()
     w.write_x509_time(2049, 12, 31, 23, 59, 59)?
     let utc = w.into_vec()
-    assert utc[0] == asn1.TAG_UTC_TIME
-    let r = asn1.DerReader.new(utc)
+    assert utc[0] == neotales.asn1.TAG_UTC_TIME
+    let r = neotales.asn1.DerReader.new(utc)
     let t = r.read_x509_time()?
     assert t.0 == 2049i32 && t.1 == 12u8 && t.2 == 31u8 && t.3 == 23u8
 
-    let w2 = asn1.DerWriter.new()
+    let w2 = neotales.asn1.DerWriter.new()
     w2.write_x509_time(2050, 1, 1, 0, 0, 0)?
     let generalized = w2.into_vec()
-    assert generalized[0] == asn1.TAG_GENERALIZED_TIME
-    let r2 = asn1.DerReader.new(generalized)
+    assert generalized[0] == neotales.asn1.TAG_GENERALIZED_TIME
+    let r2 = neotales.asn1.DerReader.new(generalized)
     let t2 = r2.read_x509_time()?
     assert t2.0 == 2050i32 && t2.1 == 1u8 && t2.2 == 1u8
 }
@@ -140,30 +140,30 @@ second block; `pem_decode_all` reads a whole bundle. Handle one named
 failure and let the rest propagate with `_ => ?`.
 
 ```blood
-pub fn pem_chain() -> () fails { asn1.Asn1Error } {
-    let leaf = asn1.encode_tlv(asn1.TAG_SEQUENCE, [])
-    let root = asn1.encode_tlv(asn1.TAG_SEQUENCE, [0x02u8, 0x01, 0x2A])
-    let chain = asn1.pem_encode("CERTIFICATE", leaf)
-    chain.push(asn1.pem_encode("CERTIFICATE", root))
+pub fn pem_chain() -> () fails { neotales.asn1.Asn1Error } {
+    let leaf = neotales.asn1.encode_tlv(neotales.asn1.TAG_SEQUENCE, [])
+    let root = neotales.asn1.encode_tlv(neotales.asn1.TAG_SEQUENCE, [0x02u8, 0x01, 0x2A])
+    let chain = neotales.asn1.pem_encode("CERTIFICATE", leaf)
+    chain.push(neotales.asn1.pem_encode("CERTIFICATE", root))
 
-    let blocks = asn1.pem_decode_all(chain)?
+    let blocks = neotales.asn1.pem_decode_all(chain)?
     assert blocks.len() == 2u64
     assert blocks[0].label == "CERTIFICATE"
     assert blocks[1].bytes == [0x30u8, 0x03, 0x02, 0x01, 0x2A]
 
-    let single = asn1.pem_decode(asn1.pem_encode("CERTIFICATE", blocks[0].bytes))?
+    let single = neotales.asn1.pem_decode(neotales.asn1.pem_encode("CERTIFICATE", blocks[0].bytes))?
     assert single.bytes == blocks[0].bytes
 }
 
-pub fn pem_label_or_empty(text: str) -> str fails { asn1.Asn1Error } {
-    try { asn1.pem_decode(text)?.label } catch { asn1.Asn1Error.InvalidPem => "", _ => ? }
+pub fn pem_label_or_empty(text: str) -> str fails { neotales.asn1.Asn1Error } {
+    try { neotales.asn1.pem_decode(text)?.label } catch { neotales.asn1.Asn1Error.InvalidPem => "", _ => ? }
 }
 // pem_label_or_empty("junk")? == ""
 ```
 
 ## API overview
 
-- **Tags & errors** (`asn1.blood`): `TAG_BOOLEAN`, `TAG_INTEGER`,
+- **Tags & errors** (`neotales.asn1.blood`): `TAG_BOOLEAN`, `TAG_INTEGER`,
   `TAG_BIT_STRING`, `TAG_OCTET_STRING`, `TAG_NULL`, `TAG_OID`,
   `TAG_UTF8_STRING`, `TAG_PRINTABLE_STRING`, `TAG_IA5_STRING`,
   `TAG_UTC_TIME`, `TAG_GENERALIZED_TIME`, `TAG_SEQUENCE`, `TAG_SET`;

@@ -1,8 +1,8 @@
-# exec_script (Blood)
+# neotales.exec_script (Blood)
 
 **Language reference:** [`.vrun` guide](docs/vrun-guide.md) — syntax, control flow, redirection, builtins, and portable fallback utilities.
 
-`exec_script` parses and runs portable command scripts without invoking a
+`neotales.exec_script` parses and runs portable command scripts without invoking a
 POSIX shell. External programs are started directly; a small set of fallback
 utilities runs in-process when no matching executable is found on the script
 `PATH`. This is portability plumbing, not a sandbox.
@@ -67,7 +67,7 @@ syntax and option sets.
 ## Package
 
 This package is `lib/exec_script` in the `neotales/blood` workspace. It depends
-on `args`, `dotenv`, `env`, and `exec`. In another Blood project:
+on `neotales.args`, `neotales.dotenv`, `neotales.os.env`, and `neotales.exec`. In another Blood project:
 
 ```sh
 blood pkg add github:neotales/blood@v0.1.0 --path lib/exec_script
