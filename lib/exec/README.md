@@ -4,7 +4,10 @@ Run external commands and pipelines with owned, chainable builders and
 no shell evaluation, and locate executables on `PATH`. A Blood port of
 [`neotales-exec`](https://github.com/neotales/rs-exec), built on
 `std.sys.Process` (which handles spawning natively on Linux, macOS, and
-Windows). Depends only on `args` (for `arg_line` splitting and display
+Windows). Captured stdout/stderr are the child's exact raw bytes (no
+lossy UTF-8 decoding), multi-stage pipelines stream concurrently
+between stages, and commands can be reported to a scoped `ExecLogger`
+service. Depends only on `args` (for `arg_line` splitting and display
 joining); everything else is Blood `std`.
 
 ## Install
@@ -20,8 +23,11 @@ All symbols live in the `exec` namespace, and execution needs a process
 layer: declare `needs { std.sys.Process }` on your functions and provide a
 real implementation at the root (`provide { std.sys.Host }`) or in tests
 (`provide { std.sys.Process.Test }`, where every non-empty program succeeds
-with empty output). The examples below are written as a consumer in another
-namespace would write them.
+with empty output). Streaming pipelines additionally need
+`std.tasks.Tasks` (provide `std.tasks.PoolTasks` alongside the process
+layer), and the `*_logged` variants need an `exec.ExecLogger` layer. The
+examples below are written as a consumer in another namespace would write
+them.
 
 ## Examples
 
@@ -29,7 +35,11 @@ namespace would write them.
 
 `output()` captures stdout and stderr, feeds any stdin bytes, and succeeds
 even when the program exits non-zero: the exit code is reported in
-`Output.code`, not raised. Use `status()` when you only want the code.
+`Output.code`, not raised. Capture is lossless raw bytes (via
+`std.sys.run_bytes`, or `std.sys.IoChild` pipe draining when stdin is fed):
+invalid UTF-8 comes back byte for byte in `Output.stdout`/`Output.stderr`,
+up to the std capture cap of 128 MiB per stream, beyond which the run
+fails `IoError`. Use `status()` when you only want the code.
 
 ```blood
 pub fn version() -> exec.Output needs { std.sys.Process } fails { exec.ExecError } {
@@ -109,19 +119,33 @@ test "run fails with NonZeroExit" {
 }
 ```
 
-### 4. Chain stages with `Pipeline`
+### 4. Chain stages with `Pipeline` — concurrent streaming
 
 `Command.pipe(next)` starts a pipeline with that command as the first stage
 and `next` as the second; further stages use `Pipeline.pipe`, and
-`stdin_text`/`stdin_bytes` feed the first stage. Stages run sequentially
-with buffered handoff — each stage runs to completion and its captured
-stdout becomes the next stage's stdin bytes — which cannot deadlock on a
-full pipe buffer on any OS, at the cost of holding each stage's output in
-memory. Only the last stage's exit code decides success, so `run()` fails
-only when the last stage fails; an empty pipeline fails `EmptyPipeline`.
+`stdin_text`/`stdin_bytes` feed the first stage. Multi-stage pipelines
+stream: every stage is spawned up front and run in its own forked task
+(`std.tasks`), pumping stdout chunks into the next stage's stdin while
+concurrently feeding stdin and draining stderr (non-blocking `IoChild`
+reads/writes in a poll loop), so a stage producing far more than a pipe
+buffer cannot deadlock the chain on Linux, macOS, or Windows. Stdin is
+closed on EOF and on error; a failure in any stage cancels the pipeline
+scope — aborting the remaining children — and the earliest stage's real
+failure is reported. Intermediate stages are always captured (their
+configured stdout mode is overridden so bytes can flow onward); the last
+stage's configured modes apply. Only the last stage's exit code decides
+success, so `run()` fails only when the last stage fails *or* an earlier
+stage could not run at all; an empty pipeline fails `EmptyPipeline`.
+Running a pipeline needs `std.tasks.Tasks` in addition to
+`std.sys.Process`. Two cases use the sequential buffered handoff instead
+(each stage runs to completion, its captured stdout the next stage's
+stdin): a single-stage pipeline, and layers that cannot spawn natively
+(`std.sys.Process.Test`, where `spawn_io` is not mocked and fails
+`Denied` — every stage reports that before running anything, and the
+pipeline falls back cleanly to the deterministic empty success).
 
 ```blood
-pub fn piped() -> exec.Output needs { std.sys.Process } fails { exec.ExecError } {
+pub fn piped() -> exec.Output needs { std.sys.Process, std.tasks.Tasks } fails { exec.ExecError } {
     exec.Command.new("blood").arg("--version")
         .pipe(exec.Command.new("blood").arg("--version"))
         .pipe(exec.Command.new("blood").arg("--version"))
@@ -130,7 +154,7 @@ pub fn piped() -> exec.Output needs { std.sys.Process } fails { exec.ExecError }
 }
 
 test "pipeline stages" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let pipe = exec.Pipeline.new()
             .stdin_text("hi")
             .pipe(exec.Command.new("blood").arg("--version"))
@@ -210,6 +234,49 @@ test "error describe never echoes output" {
 }
 ```
 
+### 7. Log commands with the `ExecLogger` service
+
+`Command.output_logged()` / `run_logged()` behave exactly like
+`output()` / `run()`, except they first report the command to the scoped
+`exec.ExecLogger` service (they need `{ std.sys.Process, ExecLogger }`;
+the plain variants never touch it, so existing callers are unaffected).
+Each report is a `LogEntry { program, args, cwd, display }` — `display`
+is the human-readable joining, never shell-safe input. Provide one layer
+at the root:
+
+- `ExecLogger.Null` — no-op (the default choice when logging is off).
+- `ExecLogger.Collect` — records every entry in a
+  `Shared<Mutex<Vec<LogEntry>>>`; read them back in the same scope with
+  `ExecLogger.entries()`. This is the layer tests should use.
+- `ExecLogger.Stderr` — prints each display line to standard error via
+  `std.sys.Stdio.eprintln` (provide `std.sys.Stdio`, e.g. through
+  `std.sys.Host`, alongside it); `entries()` stays empty.
+
+```blood
+test "logged commands are collected" {
+    provide { std.sys.Host, exec.ExecLogger.Collect } {
+        let out = exec.Command.new("blood").arg("--version").cwd(".").output_logged()?
+        assert out.is_ok()
+        let entries = exec.ExecLogger.entries()
+        assert entries.len() == 1u64
+        assert entries[0].program == "blood"
+        assert entries[0].args == ["--version"]
+        assert entries[0].cwd == "."
+        assert entries[0].display.contains("--version")
+    }
+}
+
+test "null logger records nothing" {
+    provide { std.sys.Host, exec.ExecLogger.Null } {
+        assert exec.Command.new("blood").arg("--version").run_logged()?.is_ok()
+        assert exec.ExecLogger.entries() == []
+    }
+}
+```
+
+`Command.log_entry()` snapshots the same `LogEntry` without logging or
+running anything, for callers that source their own reporting.
+
 ## API overview
 
 - **`Command`** (`command.blood`): `new(program)`, `from_args(argv)` (first
@@ -222,9 +289,12 @@ test "error describe never echoes output" {
   Getters: `program()`, `get_args()`, `get_cwd()`, `get_envs()`,
   `to_display_string()` (via `args.join`; display only, not shell-safe).
   Execution, all `needs { std.sys.Process } fails { ExecError }`:
-  `output()` (non-zero exit is data), `status()` (exit code only), `run()`
-  (`output()` plus `NonZeroExit`), `text()` (`run()` plus strict-UTF-8
-  decoding and trimming).
+  `output()` (non-zero exit is data; captured bytes are exact raw bytes),
+  `status()` (exit code only), `run()` (`output()` plus `NonZeroExit`),
+  `text()` (`run()` plus strict-UTF-8 decoding and trimming). Logged
+  variants `output_logged()`/`run_logged()` additionally need
+  `{ ExecLogger }` and report a `LogEntry` before running (see §7);
+  `log_entry()` snapshots that entry without running.
 - **`CommandDefaults`** (`defaults.blood`): `new()`, `with_timeout_ms`,
   `with_stdout`, `with_stderr` — applied by `Command.with_defaults`, with
   explicit per-command settings winning.
@@ -235,8 +305,17 @@ test "error describe never echoes output" {
   output, `fails { ExecError }`).
 - **`Pipeline`** (`pipeline.blood`): `new()`, `pipe(cmd)`,
   `stdin_bytes`/`stdin_text`, `stage_count()`, `output()`, `run()` — the
-  last two `needs { std.sys.Process } fails { ExecError }`, and an empty
-  pipeline fails `EmptyPipeline`.
+  last two `needs { std.sys.Process, std.tasks.Tasks } fails { ExecError }`,
+  and an empty pipeline fails `EmptyPipeline`. Multi-stage pipelines
+  stream concurrently between forked stage tasks (see §4); single-stage
+  pipelines and layers without native spawn (`std.sys.Process.Test`) use
+  the sequential buffered handoff.
+- **`ExecLogger`** (`log.blood`): scoped service with
+  `log_command(entry)` / `entries()`; `LogEntry { program, args, cwd,
+  display }`. Layers: `ExecLogger.Null` (no-op), `ExecLogger.Collect`
+  (records into a `Shared<Mutex<Vec<LogEntry>>>`, read back with
+  `entries()` in the same scope), `ExecLogger.Stderr` (prints the display
+  line via `std.sys.Stdio.eprintln`; needs `std.sys.Stdio`).
 - **Finding executables** (`finder.blood`, `executables.blood`):
   `which(name)` needs `{ std.sys.Env, std.sys.Fs }` (on Windows it also
   reads `PATHEXT`, valid `.EXT` entries only, defaulting to `.exe`, `.cmd`,
@@ -254,10 +333,15 @@ test "error describe never echoes output" {
   `NonZeroExit` (program, code, stdout, stderr), `Timeout`,
   `InvalidCommand`, `IoError`, `EmptyPipeline`, `Utf8Error`; `describe()`
   reports only the program and kind. Signals map to `128 + signal`; an
-  unreportable status is `-1`. Captured stdout/stderr arrive from `std.sys`
-  as lossy text, so byte identity is exact for valid UTF-8 output. A timeout
-  kills the child and fails `Timeout`, losing partial output (the std run
-  budget).
+  unreportable status is `-1`. Captured stdout/stderr are the child's exact
+  raw bytes (`std.sys.run_bytes` / `IoChild` drains); only the
+  `std.sys.Process.Test` fallback path converts through lossy text, where
+  output is empty anyway. A timeout kills the *direct* child and fails
+  `Timeout`, losing partial output (the std run budget): honestly,
+  Blood's `std.sys.Process` exposes no portable process-group / Job
+  Object kill for grandchildren, so a grandchild the timed-out (or
+  pipeline-aborted) child spawned may outlive it — wrap such children in
+  their own supervisor if that matters.
 
 ## Develop
 
@@ -267,7 +351,11 @@ blood check lib/exec
 blood lint lib/exec
 ```
 
-The stdin path uses `std.sys.spawn_io` and therefore needs a real process
-layer; the no-stdin paths also work under `std.sys.Process.Test` (empty
-program name fails `InvalidCommand`, everything else succeeds with empty
-output).
+Everything also works under `std.sys.Process.Test`: layers that cannot
+spawn natively fail the raw runners with `Denied`, and every path falls
+back cleanly (empty program name fails `InvalidCommand`, everything else
+succeeds with empty output, stdin bytes ignored, pipelines sequential).
+Streaming pipelines additionally need `std.tasks.PoolTasks` provided
+(even under `Process.Test`, where the sequential fallback runs).
+`ExecLogger` layers are explicit: provide `ExecLogger.Null`,
+`ExecLogger.Collect`, or `ExecLogger.Stderr` wherever `*_logged` runs.
