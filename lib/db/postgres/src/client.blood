@@ -37,8 +37,19 @@ priv struct QueryOutcome {
 /// before the connection is trusted). Hosts must be IP literals
 /// (`std.sys.Net` connects by address). Any handshake failure
 /// closes the socket before the error surfaces.
+///
+/// `SslMode` governs the pre-startup negotiation: `Disable`
+/// sends the `StartupMessage` directly, `Prefer` sends an
+/// `SSLRequest` and proceeds in plaintext when the server
+/// replies `N` (a server offering TLS (`S`) fails, since this
+/// package has no TLS termination yet), and `Require` /
+/// `VerifyCa` / `VerifyFull` fail closed before dialing —
+/// they never silently downgrade to plaintext.
 pub fn PgConnection.connect(config: PgConfig) -> PgConnection needs { std.sys.Net, std.sys.Random } fails { neotales.db.DbError } {
     config.validate()?
+    if config.ssl_mode == .Require || config.ssl_mode == .VerifyCa || config.ssl_mode == .VerifyFull {
+        fail neotales.db.DbError.Connection { message: "TLS upgrade requires tls.io" }
+    }
     let fd = dial(config)?
     let conn: PgConnection = PgConnection {
         raw_fd_value: std.os.into_raw(fd),
@@ -47,7 +58,8 @@ pub fn PgConnection.connect(config: PgConfig) -> PgConnection needs { std.sys.Ne
         closed_flag: false,
     }
     let outcome: Result<PgConnection, neotales.db.DbError> = try {
-        .Ok(authenticate(move conn)?)
+        let negotiated = negotiate_ssl(move conn)?
+        .Ok(authenticate(move negotiated)?)
     } catch {
         neotales.db.DbError.Connection { message } => .Err(neotales.db.DbError.Connection { message: message.clone() }),
         neotales.db.DbError.Query { message } => .Err(neotales.db.DbError.Query { message: message.clone() }),
@@ -65,6 +77,92 @@ pub fn PgConnection.connect(config: PgConfig) -> PgConnection needs { std.sys.Ne
         // socket is already closed there, so just re-raise.
         .Err(err) => fail err,
     }
+}
+
+/// Runs the `SSLRequest` negotiation for an `SslMode.Prefer`
+/// connection, before the `StartupMessage` is sent. A server
+/// reply of `N` (plaintext only) proceeds cleanly; a reply of
+/// `S` (TLS offered) fails closed, because plaintext after a TLS
+/// offer would silently weaken the connection the user asked
+/// for, and this package cannot complete the TLS upgrade yet.
+/// `Disable` skips the negotiation entirely (the TLS-required
+/// modes are rejected in `PgConnection.connect` before dialing).
+/// On any failure the socket is closed before the error surfaces.
+priv fn negotiate_ssl(move c: PgConnection) -> PgConnection needs { std.sys.Net } fails { neotales.db.DbError } {
+    if c.config_state.ssl_mode != .Prefer {
+        return c
+    }
+    let step: Result<u8, neotales.db.DbError> = try {
+        send_bytes(mut c, encode_ssl_request())?
+        .Ok(recv_byte(mut c)?)
+    } catch {
+        neotales.db.DbError.Connection { message } => .Err(neotales.db.DbError.Connection { message: message.clone() }),
+        neotales.db.DbError.Query { message } => .Err(neotales.db.DbError.Query { message: message.clone() }),
+        neotales.db.DbError.Schema { message } => .Err(neotales.db.DbError.Schema { message: message.clone() }),
+        neotales.db.DbError.Migration { message } => .Err(neotales.db.DbError.Migration { message: message.clone() }),
+        neotales.db.DbError.TypeMismatch { message } => .Err(neotales.db.DbError.TypeMismatch { message: message.clone() }),
+        neotales.db.DbError.NotFound { message } => .Err(neotales.db.DbError.NotFound { message: message.clone() }),
+        neotales.db.DbError.ConstraintViolation { message } => .Err(neotales.db.DbError.ConstraintViolation { message: message.clone() }),
+        neotales.db.DbError.UnsupportedDialect { message } => .Err(neotales.db.DbError.UnsupportedDialect { message: message.clone() }),
+        neotales.db.DbError.InvalidConfig { message } => .Err(neotales.db.DbError.InvalidConfig { message: message.clone() }),
+    }
+    let byte = match step {
+        .Ok(b) => b,
+        .Err(err) => {
+            c.close()
+            fail err.clone()
+        }
+    }
+    let parsed: Result<bool, neotales.db.DbError> = try {
+        .Ok(parse_ssl_response(byte)?)
+    } catch {
+        neotales.db.DbError.Connection { message } => .Err(neotales.db.DbError.Connection { message: message.clone() }),
+        neotales.db.DbError.Query { message } => .Err(neotales.db.DbError.Query { message: message.clone() }),
+        neotales.db.DbError.Schema { message } => .Err(neotales.db.DbError.Schema { message: message.clone() }),
+        neotales.db.DbError.Migration { message } => .Err(neotales.db.DbError.Migration { message: message.clone() }),
+        neotales.db.DbError.TypeMismatch { message } => .Err(neotales.db.DbError.TypeMismatch { message: message.clone() }),
+        neotales.db.DbError.NotFound { message } => .Err(neotales.db.DbError.NotFound { message: message.clone() }),
+        neotales.db.DbError.ConstraintViolation { message } => .Err(neotales.db.DbError.ConstraintViolation { message: message.clone() }),
+        neotales.db.DbError.UnsupportedDialect { message } => .Err(neotales.db.DbError.UnsupportedDialect { message: message.clone() }),
+        neotales.db.DbError.InvalidConfig { message } => .Err(neotales.db.DbError.InvalidConfig { message: message.clone() }),
+    }
+    match parsed {
+        .Ok(false) => c,
+        .Ok(true) => {
+            c.close()
+            fail neotales.db.DbError.Connection { message: "TLS upgrade requires tls.io; use SslMode.Disable for plaintext" }
+        }
+        .Err(err) => {
+            c.close()
+            fail err.clone()
+        }
+    }
+}
+
+/// Receives exactly one byte from the connection socket (the
+/// `SSLRequest` reply; reading more could swallow the head of
+/// the first framed backend message).
+priv fn recv_byte(mut c: PgConnection) -> u8 needs { std.sys.Net } fails { neotales.db.DbError } {
+    if c.closed_flag {
+        fail neotales.db.DbError.Connection { message: "postgres connection is closed" }
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+    let fd = std.os.from_raw(c.raw_fd_value)
+    let count: i64 = try {
+        std.sys.Net.recv_upto(fd, mut buf, 1u64)?.to_i64()
+    } catch {
+        std.sys.IoError { .. } => -1i64,
+    }
+    let raw = std.os.into_raw(fd)
+    c.raw_fd_value = raw
+    if count < 0i64 {
+        fail neotales.db.DbError.Connection { message: "postgres receive failed" }
+    }
+    if count == 0i64 {
+        fail neotales.db.DbError.Connection { message: "postgres closed the connection during SSL negotiation" }
+    }
+    let view = buf.view_of()
+    view[0]
 }
 
 /// The configuration this connection was opened with.
