@@ -20,7 +20,7 @@ Link to them rather than copying them; local rules may be stricter but must not 
 ## Layout
 
 - `workspace.blood`: root Blood workspace (`members: ["lib/**"]`) including all packages under `lib/`, nested or not.
-- `lib/<name>/` or `lib/<group>/<name>/`: Blood library packages (each with `package.blood`, `src/`, and tests). Platform groups are `lib/os/`, `lib/linux/`, `lib/darwin/`, and `lib/win/`; everything else is top-level.
+- `lib/<name>/` or `lib/<group>/<name>/`: Blood library packages (each with `package.blood`, `src/`, and tests). Groups include `lib/db/`, `lib/docker/`, `lib/ospm/`, and platform areas `lib/os/`, `lib/linux/`, `lib/darwin/`, and `lib/win/`.
 - `docs/`: shared documentation.
 - `eng/`: shared automation scripts (VaelJS `.vts`/`.ts`).
 - `.blood/` store directories are ignored; never commit them.
@@ -40,6 +40,14 @@ packages nested under their platform group:
 | `lib/args/` | `neotales.args` |
 | `lib/asn1/` | `neotales.asn1` |
 | `lib/crypto/` | `neotales.crypto` |
+| `lib/db/api/` | `neotales.db` |
+| `lib/db/postgres/` | `neotales.db.postgres` |
+| `lib/db/sqlite/` | `neotales.db.sqlite` |
+| `lib/docker/engine/` | `neotales.docker` |
+| `lib/docker/bake/` | `neotales.docker.bake` |
+| `lib/docker/buildkit/` | `neotales.docker.buildkit` |
+| `lib/docker/compose/` | `neotales.docker.compose` |
+| `lib/docker/oci/` | `neotales.docker.oci` |
 | `lib/dotenv/` | `neotales.dotenv` |
 | `lib/exec/` | `neotales.exec` |
 | `lib/exec_script/` | `neotales.exec_script` |
@@ -52,10 +60,21 @@ packages nested under their platform group:
 | `lib/os/env/` | `neotales.os.env` |
 | `lib/os/keyring/` | `neotales.os.keyring` |
 | `lib/os/user/` | `neotales.os.user` |
+| `lib/ospm/facade/` | `neotales.ospm` |
+| `lib/ospm/archives/` | `neotales.ospm.archives` |
+| `lib/ospm/core/` | `neotales.ospm.core` |
+| `lib/ospm/lang_tools/` | `neotales.ospm.lang_tools` |
+| `lib/ospm/linux/` | `neotales.ospm.linux` |
+| `lib/ospm/unix/` | `neotales.ospm.unix` |
+| `lib/ospm/windows/` | `neotales.ospm.windows` |
 | `lib/linux/libsecret/` | `neotales.linux.libsecret` |
 | `lib/darwin/keychain/` | `neotales.darwin.keychain` |
 | `lib/win/acl/` | `neotales.win.acl` |
+| `lib/win/accounts/` | `neotales.win.accounts` |
 | `lib/win/cred/` | `neotales.win.cred` |
+| `lib/win/reg/` | `neotales.win.reg` |
+| `lib/win/scheduler/` | `neotales.win.scheduler` |
+| `lib/win/service/` | `neotales.win.service` |
 
 ## Blood skill & workflow
 

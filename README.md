@@ -10,28 +10,48 @@ dotted `namespace` in its sources.
 
 | Package | Path | Tests | Purpose |
 | --- | --- | ---: | --- |
-| [`neotales.args`](lib/args/README.md) | `lib/args` | 33 | Split/join, parse CLI arguments, edit argument vectors, and splat options |
-| [`neotales.asn1`](lib/asn1/README.md) | `lib/asn1` | 11 | Strict DER encoding/decoding and PEM |
-| [`neotales.crypto`](lib/crypto/README.md) | `lib/crypto` | 41 | AES, PBKDF2, P-256/P-384/P-521 ECDSA, RSA, ML-DSA |
+| [`neotales.args`](lib/args/README.md) | `lib/args` | 33 | CLI argument parsing and editing |
+| [`neotales.asn1`](lib/asn1/README.md) | `lib/asn1` | 11 | Strict DER and PEM |
+| [`neotales.crypto`](lib/crypto/README.md) | `lib/crypto` | 41 | AES, PBKDF2, ECDSA, RSA, and ML-DSA |
+| [`neotales.db`](lib/db/api/README.md) | `lib/db/api` | 15 | Unified database values, queries, transactions, pools, and service API |
+| [`neotales.db.postgres`](lib/db/postgres/README.md) | `lib/db/postgres` | 11 | PostgreSQL v3 wire-protocol client |
+| [`neotales.db.sqlite`](lib/db/sqlite/README.md) | `lib/db/sqlite` | 9 | SQLite backend for the unified database API |
+| [`neotales.docker`](lib/docker/engine/README.md) | `lib/docker/engine` | 10 | Docker Engine API models and mockable service |
+| [`neotales.docker.bake`](lib/docker/bake/README.md) | `lib/docker/bake` | 15 | Docker Bake parsing and build plans |
+| [`neotales.docker.buildkit`](lib/docker/buildkit/README.md) | `lib/docker/buildkit` | 14 | BuildKit solve contract and fixture |
+| [`neotales.docker.compose`](lib/docker/compose/README.md) | `lib/docker/compose` | 8 | Compose v2 builders and parsers |
+| [`neotales.docker.oci`](lib/docker/oci/README.md) | `lib/docker/oci` | 15 | OCI image references, digests, and registry policy |
 | [`neotales.dotenv`](lib/dotenv/README.md) | `lib/dotenv` | 43 | Parse, edit, diagnose, and render dotenv documents |
-| [`neotales.exec`](lib/exec/README.md) | `lib/exec` | 27 | Run commands/pipelines and find executables |
-| [`neotales.exec_script`](lib/exec_script/README.md) | `lib/exec_script` | 23 | Parse and run a constrained shell-like language |
-| [`neotales.gotmpl`](lib/gotmpl/README.md) | `lib/gotmpl` | 28 | Go `text/template`-compatible lexer, parser, and renderer |
-| [`neotales.run_script`](lib/run_script/README.md) | `lib/run_script` | 20 | Build runtime commands and manage temporary scripts |
-| [`neotales.sprig`](lib/sprig/README.md) | `lib/sprig` | 13 | Sprig-compatible template helpers for `neotales.gotmpl` |
-| [`neotales.ssh`](lib/ssh/README.md) | `lib/ssh` | 18 | Pure-Blood SSH-2: wire codec, transport, auth, channels, SFTP/SCP |
-| [`neotales.x509`](lib/x509/README.md) | `lib/x509` | 19 | Build and inspect certificates, CSRs, CRLs, and key containers |
-| [`neotales.os`](lib/os/elevated/README.md) | `lib/os/elevated` | 8 | Whether the current process runs with administrative rights |
-| [`neotales.os.env`](lib/os/env/README.md) | `lib/os/env` | 63 | Expand templates, manage environments/PATH, render shell diffs |
-| [`neotales.os.keyring`](lib/os/keyring/README.md) | `lib/os/keyring` | 16 | Unified keyring over the Windows, Linux, and macOS native stores |
-| [`neotales.os.user`](lib/os/user/README.md) | `lib/os/user` | 7 | User and group account lookups |
-| [`neotales.linux.libsecret`](lib/linux/libsecret/README.md) | `lib/linux/libsecret` | 12 | Linux Secret Service / GNOME Keyring access |
+| [`neotales.exec`](lib/exec/README.md) | `lib/exec` | 27 | Run commands and find executables |
+| [`neotales.exec_script`](lib/exec_script/README.md) | `lib/exec_script` | 23 | Constrained shell-like script language |
+| [`neotales.gotmpl`](lib/gotmpl/README.md) | `lib/gotmpl` | 28 | Go template lexer, parser, and renderer |
+| [`neotales.ospm`](lib/ospm/facade/README.md) | `lib/ospm/facade` | 11 | Unified manager facade and host detection |
+| [`neotales.ospm.archives`](lib/ospm/archives/README.md) | `lib/ospm/archives` | 16 | Verified archives and release recipes |
+| [`neotales.ospm.core`](lib/ospm/core/README.md) | `lib/ospm/core` | 23 | Validated package-manager types and shared errors |
+| [`neotales.ospm.lang_tools`](lib/ospm/lang_tools/README.md) | `lib/ospm/lang_tools` | 12 | Language tool managers |
+| [`neotales.ospm.linux`](lib/ospm/linux/README.md) | `lib/ospm/linux` | 11 | Linux system package managers |
+| [`neotales.ospm.unix`](lib/ospm/unix/README.md) | `lib/ospm/unix` | 7 | Unix and BSD package managers |
+| [`neotales.ospm.windows`](lib/ospm/windows/README.md) | `lib/ospm/windows` | 7 | Windows package managers and installers |
+| [`neotales.os`](lib/os/elevated/README.md) | `lib/os/elevated` | 8 | Process elevation |
+| [`neotales.os.env`](lib/os/env/README.md) | `lib/os/env` | 63 | Environment and PATH management |
+| [`neotales.os.keyring`](lib/os/keyring/README.md) | `lib/os/keyring` | 16 | Cross-platform keyring |
+| [`neotales.os.user`](lib/os/user/README.md) | `lib/os/user` | 7 | User and group lookups |
+| [`neotales.run_script`](lib/run_script/README.md) | `lib/run_script` | 20 | Runtime commands and temporary scripts |
+| [`neotales.sprig`](lib/sprig/README.md) | `lib/sprig` | 13 | Sprig-compatible template helpers |
+| [`neotales.ssh`](lib/ssh/README.md) | `lib/ssh` | 18 | SSH-2, channels, SFTP, and SCP |
+| [`neotales.x509`](lib/x509/README.md) | `lib/x509` | 19 | Certificates, CSRs, CRLs, and key containers |
 | [`neotales.darwin.keychain`](lib/darwin/keychain/README.md) | `lib/darwin/keychain` | 14 | macOS Keychain access |
-| [`neotales.win.acl`](lib/win/acl/README.md) | `lib/win/acl` | 10 | Windows filesystem ACL (DACL/SDDL) management |
-| [`neotales.win.cred`](lib/win/cred/README.md) | `lib/win/cred` | 13 | Windows Credential Manager access |
+| [`neotales.linux.libsecret`](lib/linux/libsecret/README.md) | `lib/linux/libsecret` | 12 | Linux Secret Service access |
+| [`neotales.win.accounts`](lib/win/accounts/README.md) | `lib/win/accounts` | 10 | Windows local users and groups |
+| [`neotales.win.acl`](lib/win/acl/README.md) | `lib/win/acl` | 10 | Windows filesystem ACL management |
+| [`neotales.win.cred`](lib/win/cred/README.md) | `lib/win/cred` | 13 | Windows Credential Manager |
+| [`neotales.win.reg`](lib/win/reg/README.md) | `lib/win/reg` | 10 | Windows Registry |
+| [`neotales.win.scheduler`](lib/win/scheduler/README.md) | `lib/win/scheduler` | 14 | Windows Task Scheduler |
+| [`neotales.win.service`](lib/win/service/README.md) | `lib/win/service` | 9 | Windows Service Control Manager |
+
 
 Counts are the tests `blood test` lists for each package; run `blood test`
-for the actual test result.
+for the actual test result. Deferred database backends are tracked in [`lib/db/TODO.md`](lib/db/TODO.md).
 
 ## Repository layout
 
