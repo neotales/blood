@@ -1,0 +1,376 @@
+namespace neotales.notifications;
+
+/// Default ceiling on a sink response body kept for diagnostics (64 KiB).
+pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 65536u64;
+
+/// Default cap applied to a server `Retry-After` hint (seconds).
+pub const DEFAULT_MAX_RETRY_AFTER_SECS: u64 = 120u64;
+
+/// Outbound transport security policy shared by every HTTP sink.
+///
+/// Defaults are fail-closed: HTTPS only (`allow_http: false`), no
+/// private/loopback/RFC 6890 destinations, redirects never followed
+/// (a 3xx response is a `RedirectBlocked` error, checked in
+/// `check_response`), and a capped response body. Relaxing these is
+/// intended only for trusted local relays in tests.
+@derive(Copy, Eq)
+pub struct TransportSecurityPolicy {
+    /// Permit plaintext `http://` endpoints (`false` by default).
+    pub allow_http: bool,
+    /// Permit loopback, RFC 1918, link-local, and other non-global IP
+    /// destinations and `localhost` (`false` by default).
+    pub allow_private_ips: bool,
+    /// Maximum response body bytes buffered per request.
+    pub max_response_bytes: u64,
+    /// Per-request total timeout in milliseconds (`10_000` by default).
+    pub timeout_ms: u64,
+    /// Cap applied to any server `Retry-After` hint, in seconds.
+    pub max_retry_after_secs: u64,
+}
+
+/// The hardened default policy: HTTPS only, global IPs only, 64 KiB
+/// response cap, 10 s timeout, 120 s `Retry-After` cap.
+pub fn TransportSecurityPolicy.new() -> TransportSecurityPolicy {
+    TransportSecurityPolicy {
+        allow_http: false,
+        allow_private_ips: false,
+        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        timeout_ms: 10000u64,
+        max_retry_after_secs: DEFAULT_MAX_RETRY_AFTER_SECS,
+    }
+}
+
+/// Returns a copy permitting (or refusing) plaintext `http://` URLs.
+pub fn TransportSecurityPolicy.with_allow_http(move p: TransportSecurityPolicy, allow: bool) -> TransportSecurityPolicy {
+    p.allow_http = allow
+    p
+}
+
+/// Returns a copy permitting (or refusing) non-global IP destinations.
+pub fn TransportSecurityPolicy.with_allow_private_ips(move p: TransportSecurityPolicy, allow: bool) -> TransportSecurityPolicy {
+    p.allow_private_ips = allow
+    p
+}
+
+/// Returns a copy with a different response-body ceiling in bytes.
+pub fn TransportSecurityPolicy.with_max_response_bytes(move p: TransportSecurityPolicy, max_response_bytes: u64) -> TransportSecurityPolicy {
+    p.max_response_bytes = max_response_bytes
+    p
+}
+
+/// Returns a copy with a different per-request timeout in milliseconds.
+pub fn TransportSecurityPolicy.with_timeout_ms(move p: TransportSecurityPolicy, timeout_ms: u64) -> TransportSecurityPolicy {
+    p.timeout_ms = timeout_ms
+    p
+}
+
+/// Splits `url` into `(scheme, authority)` at the first `"://"`.
+/// Returns `.None` when the URL has no scheme separator. The authority
+/// keeps any userinfo/port; callers strip those without echoing them.
+priv fn split_url(url: str) -> Option<(str, str)> {
+    let idx = try { url.find("://")? } catch { std.NotFound { .. } => return .None }
+    let scheme = url[0u64..idx].clone()
+    let rest = url[idx + 3u64..url.len()]
+    let end = first_of(rest, "/?#")
+    let authority = match end {
+        .Some(i) => rest[0u64..i].clone(),
+        .None => rest.clone(),
+    }
+    .Some((scheme, authority))
+}
+
+/// Index of the first byte of `s` contained in `set`, if any.
+priv fn first_of(s: str, set: str) -> Option<u64> {
+    let i = 0u64
+    while i < s.len() {
+        let j = 0u64
+        while j < set.len() {
+            if s.byte(i) == set.byte(j) {
+                return .Some(i)
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Host part of an authority: strips userinfo and port, and brackets
+/// around IPv6 literals (including a `%zone` suffix).
+priv fn authority_host(authority: str) -> str {
+    let hostport = text_after_last(authority, "@")
+    let no_zone = text_before(hostport, "%")
+    if no_zone.starts_with("[") {
+        let close = first_of(no_zone, "]")
+        match close {
+            .Some(i) => return no_zone[1u64..i].clone(),
+            .None => return no_zone.clone(),
+        }
+    }
+    text_before(no_zone, ":")
+}
+
+/// Substring after the last occurrence of `needle` (or all of `s`).
+priv fn text_after_last(s: str, needle: str) -> str {
+    let found = last_of(s, needle)
+    match found {
+        .Some(i) => s[i + needle.len()..s.len()].clone(),
+        .None => s.clone(),
+    }
+}
+
+/// Index of the last occurrence of single-byte `needle` in `s`.
+priv fn last_of(s: str, needle: str) -> Option<u64> {
+    if needle.len() != 1u64 {
+        return .None
+    }
+    let want = needle.byte(0u64)
+    let at = s.len()
+    while at > 0u64 {
+        at = at - 1u64
+        if s.byte(at) == want {
+            return .Some(at)
+        }
+    }
+    .None
+}
+
+/// Substring before the first occurrence of `needle` (or all of `s`).
+priv fn text_before(s: str, needle: str) -> str {
+    if needle.len() == 1u64 {
+        let want = needle.byte(0u64)
+        let i = 0u64
+        while i < s.len() {
+            if s.byte(i) == want {
+                return s[0u64..i].clone()
+            }
+            i = i + 1u64
+        }
+    }
+    s.clone()
+}
+
+/// Redacts a URL for diagnostics: keeps only `scheme://host[:port]`,
+/// discarding userinfo, path, query, and fragment (webhook URLs carry
+/// their secret token in the path). Unparseable input yields
+/// `"<redacted-url>"` and is never echoed.
+pub fn redact_url(url: str) -> str {
+    match split_url(url.trim()) {
+        .None => "<redacted-url>",
+        .Some((scheme, authority)) => {
+            let host = authority_host(authority.clone())
+            if host.is_empty() {
+                return "<redacted-url>"
+            }
+            let portpart = authority_port(authority)
+            "${lower_ascii(scheme)}://${host}${portpart}/<redacted>"
+        }
+    }
+}
+
+/// Owned copy of a redacted secret string (the `view` returned by
+/// `Redacted.expose` clones stay borrowed, so owned materialisation
+/// goes through a byte copy).
+pub fn redacted_string(r: std.Redacted<str>) -> str {
+    let bytes = std.bytes.of_str(r.expose())
+    try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => "${r.expose()}" }
+}
+
+/// `":port"` suffix of an authority, or `""` when absent/invalid.
+priv fn authority_port(authority: str) -> str {
+    let hostport = text_after_last(authority, "@")
+    if hostport.starts_with("[") {
+        let close = first_of(hostport, "]")
+        match close {
+            .Some(i) => {
+                let tail = hostport[i + 1u64..hostport.len()]
+                if tail.starts_with(":") {
+                    return tail.clone()
+                }
+                return ""
+            }
+            .None => return "",
+        }
+    }
+    match first_of(hostport, ":") {
+        .Some(i) => hostport[i..hostport.len()].clone(),
+        .None => "",
+    }
+}
+
+/// Validates `url` against `policy` and `field_name` (a label such as
+/// `"webhook url"` used in messages; the URL itself is never echoed).
+///
+/// Refuses: empty input, embedded userinfo credentials, non-HTTPS
+/// schemes (unless `allow_http`), empty hosts, and — unless
+/// `allow_private_ips` — `localhost` names and IP literals classified
+/// private/non-global by `http.parse_ip`/`http.is_private` (RFC 6890).
+///
+/// Note: hostnames are not resolved here, so a public name that
+/// resolves to a private address (DNS rebinding) is only stopped by
+/// the `http.Client` transport's own dial-time checks; see README.
+pub fn validate_url(url: str, field_name: str, policy: TransportSecurityPolicy) -> () fails { NotificationError } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        fail .InvalidConfig { message: "${field_name} must not be empty" }
+    }
+    let (scheme_raw, authority) = match split_url(trimmed) {
+        .Some(p) => p,
+        .None => fail .InvalidConfig { message: "${field_name} is not a valid URL" },
+    }
+    let scheme = lower_ascii(scheme_raw.clone())
+    if authority.contains("@") {
+        fail .InvalidConfig { message: "${field_name} must not contain embedded credentials" }
+    }
+    if scheme == "https" {
+    } else if scheme == "http" && policy.allow_http {
+    } else if scheme == "http" {
+        fail .InvalidConfig { message: "${field_name} must use https unless allow_http is enabled" }
+    } else {
+        fail .InvalidConfig { message: "${field_name} must use https" }
+    }
+    let host = authority_host(authority)
+    if host.is_empty() {
+        fail .InvalidConfig { message: "${field_name} must include a host" }
+    }
+    if !policy.allow_private_ips {
+        let lower = lower_ascii(host.clone())
+        if lower == "localhost" || lower.ends_with(".localhost") {
+            fail .SsrfBlocked { message: "${field_name} targets localhost" }
+        }
+        if http.parse_ip(lower.clone()) is .Some(_) && http.is_private(lower.clone()) {
+            fail .SsrfBlocked { message: "${field_name} targets a non-global/private IP address" }
+        }
+    }
+    ()
+}
+
+/// Caps a `Retry-After` hint at `policy.max_retry_after_secs`.
+pub fn cap_retry_after(policy: TransportSecurityPolicy, secs: Option<u64>) -> Option<u64> {
+    match secs {
+        .None => .None,
+        .Some(s) => .Some(if s > policy.max_retry_after_secs { policy.max_retry_after_secs } else { s }),
+    }
+}
+
+/// Whether an HTTP status is worth retrying (408, 425, 429, 5xx).
+pub fn is_retryable_status(status: u16) -> bool {
+    status == 408u16 || status == 425u16 || status == 429u16 || status >= 500u16
+}
+
+/// Classifies a buffered sink response. Success is any 2xx within the
+/// policy body cap; 3xx is `RedirectBlocked` (redirects are never
+/// followed); retryable statuses become `Transient` with the capped
+/// `Retry-After` hint; other 4xx become `Permanent`. The response body
+/// is never copied into the error message.
+pub fn check_response(sink_name: str, resp: http.ClientResponse, policy: TransportSecurityPolicy) -> () fails { NotificationError } {
+    let status = resp.status
+    if status >= 200u16 && status < 300u16 {
+        if resp.body.len() > policy.max_response_bytes {
+            fail .Permanent { message: "sink '${sink_name}' response body exceeds policy cap", status: .Some(status), retry_after_secs: .None }
+        }
+        return ()
+    }
+    if status >= 300u16 && status < 400u16 {
+        fail .RedirectBlocked { message: "sink '${sink_name}' returned HTTP ${status.to_u64()}; redirects are refused" }
+    }
+    let retry_after = cap_retry_after(policy, resp.retry_after_secs())
+    if is_retryable_status(status) {
+        fail .Transient { message: "sink '${sink_name}' returned HTTP ${status.to_u64()}", status: .Some(status), retry_after_secs: retry_after }
+    }
+    fail .Permanent { message: "sink '${sink_name}' returned HTTP ${status.to_u64()}", status: .Some(status), retry_after_secs: retry_after }
+}
+
+/// Maps an `http.ClientError` to a redacted `NotificationError`.
+/// Client error details that embed the request URL are dropped; only
+/// the failure phase is described.
+pub fn map_client_error(sink_name: str, err: http.ClientError) -> NotificationError {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Timeout { phase } => {
+                let phase_name = match phase {
+                    http.TimeoutPhase.Connect => "connect",
+                    http.TimeoutPhase.Header => "headers",
+                    http.TimeoutPhase.Idle => "idle",
+                    http.TimeoutPhase.Total => "total",
+                }
+                NotificationError.Timeout { message: "sink '${sink_name}' timed out during ${phase_name}" }
+            }
+            http.RequestError.Insecure => .Permanent { message: "sink '${sink_name}' refused insecure transport", status: .None, retry_after_secs: .None },
+            http.RequestError.InvalidUrl { .. } => .Permanent { message: "sink '${sink_name}' has an invalid URL", status: .None, retry_after_secs: .None },
+            http.RequestError.InvalidHeader { .. } => .Permanent { message: "sink '${sink_name}' has an invalid header value", status: .None, retry_after_secs: .None },
+            http.RequestError.BadRedirect { .. } => .RedirectBlocked { message: "sink '${sink_name}' redirect refused" },
+            http.RequestError.TooManyRedirects { .. } => .RedirectBlocked { message: "sink '${sink_name}' redirect refused" },
+            http.RequestError.Downgrade { .. } => .RedirectBlocked { message: "sink '${sink_name}' redirect refused" },
+            http.RequestError.Connect { .. } => .Transient { message: "sink '${sink_name}' could not connect", status: .None, retry_after_secs: .None },
+            http.RequestError.Dns { .. } => .Transient { message: "sink '${sink_name}' DNS lookup failed", status: .None, retry_after_secs: .None },
+            http.RequestError.Transport { .. } => .Transient { message: "sink '${sink_name}' transport failed", status: .None, retry_after_secs: .None },
+            http.RequestError.BodyRead { .. } => .Transient { message: "sink '${sink_name}' failed reading response body", status: .None, retry_after_secs: .None },
+            http.RequestError.Tls { .. } => .Permanent { message: "sink '${sink_name}' TLS handshake failed", status: .None, retry_after_secs: .None },
+            http.RequestError.Cancelled => .Permanent { message: "sink '${sink_name}' request cancelled", status: .None, retry_after_secs: .None },
+        },
+        http.ClientError.Response { status, kind, .. } => match kind {
+            http.ResponseError.BodyTooLarge { .. } => .Permanent { message: "sink '${sink_name}' response body exceeds policy cap", status: .Some(status), retry_after_secs: .None },
+            http.ResponseError.Status => .Transient { message: "sink '${sink_name}' returned HTTP ${status.to_u64()}", status: .Some(status), retry_after_secs: .None },
+            http.ResponseError.Decode { .. } => .Permanent { message: "sink '${sink_name}' response could not be decoded", status: .Some(status), retry_after_secs: .None },
+            http.ResponseError.Malformed { .. } => .Permanent { message: "sink '${sink_name}' response was malformed", status: .Some(status), retry_after_secs: .None },
+        },
+    }
+}
+
+/// Applies the policy timeout phases and response cap to `req`.
+pub fn apply_policy(move req: http.ClientRequest, policy: TransportSecurityPolicy) -> http.ClientRequest {
+    let timeout = http.ClientTimeout {
+        connect_ms: policy.timeout_ms,
+        headers_ms: policy.timeout_ms,
+        total_ms: policy.timeout_ms,
+        idle_ms: policy.timeout_ms,
+    }
+    req.with_timeout(timeout).with_max_response_bytes(policy.max_response_bytes)
+}
+
+/// Sets header `name` to `value` on `req`, mapping an invalid header
+/// (bad name byte or control/non-ASCII value byte) to `Permanent`.
+/// Neither the value nor the URL is ever echoed in the message.
+pub fn request_header(move req: http.ClientRequest, sink_name: str, name: str, value: str) -> http.ClientRequest fails { NotificationError } {
+    try { req.with_header(name, value)? } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail .Permanent { message: "sink '${sink_name}' has an invalid '${name}' header value", status: .None, retry_after_secs: .None },
+    }
+}
+
+/// Executes one sink request through the provided `http.Client` and
+/// classifies the outcome with `check_response`. Header failures while
+/// building the request surface as `Permanent` with the header value
+/// never echoed.
+pub fn execute_request(
+    sink_name: str,
+    move req: http.ClientRequest,
+    policy: TransportSecurityPolicy,
+) -> () needs { http.Client } fails { NotificationError } {
+    let req = apply_policy(move req, policy)
+    let resp = try { http.Client.execute(req)? } catch {
+        err => fail map_client_error(sink_name, err),
+    }
+    check_response(sink_name, resp, policy)?
+}
+
+/// Standard-alphabet base64 encoding with `=` padding.
+pub fn base64_encode(bytes: [u8]) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = ""
+    let i = 0u64
+    while i + 3u64 <= bytes.len() {
+        let n = bytes[i].to_u64() * 65536u64 + bytes[i + 1u64].to_u64() * 256u64 + bytes[i + 2u64].to_u64()
+        out = "${out}${alphabet[(n / 262144u64)..(n / 262144u64) + 1u64]}${alphabet[((n / 4096u64) % 64u64)..((n / 4096u64) % 64u64) + 1u64]}${alphabet[((n / 64u64) % 64u64)..((n / 64u64) % 64u64) + 1u64]}${alphabet[(n % 64u64)..(n % 64u64) + 1u64]}"
+        i = i + 3u64
+    }
+    let rem = bytes.len() - i
+    if rem == 1u64 {
+        let n = bytes[i].to_u64() * 65536u64
+        out = "${out}${alphabet[(n / 262144u64)..(n / 262144u64) + 1u64]}${alphabet[((n / 4096u64) % 64u64)..((n / 4096u64) % 64u64) + 1u64]}=="
+    } else if rem == 2u64 {
+        let n = bytes[i].to_u64() * 65536u64 + bytes[i + 1u64].to_u64() * 256u64
+        out = "${out}${alphabet[(n / 262144u64)..(n / 262144u64) + 1u64]}${alphabet[((n / 4096u64) % 64u64)..((n / 4096u64) % 64u64) + 1u64]}${alphabet[((n / 64u64) % 64u64)..((n / 64u64) % 64u64) + 1u64]}="
+    }
+    out
+}

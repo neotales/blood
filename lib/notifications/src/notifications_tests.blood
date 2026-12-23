@@ -1,0 +1,766 @@
+namespace neotales.notifications;
+
+// Zero-socket conformance tests: every HTTP sink runs against
+// `http.Client.Stub`, email against in-memory/log transports, and
+// the router against `MemorySink` probes. No real network, clock,
+// or randomness is involved beyond fixed test providers.
+
+/// Short kind label for an error (for variant assertions).
+/// ClientResponse with a fixed method/url for classification tests.
+priv fn mk_response(status: u16) -> http.ClientResponse {
+    http.ClientResponse { status, headers: http.ClientHeaders.new(), body: [], method: http.Method.Post, url: "https://hooks.example.com/x" }
+}
+
+priv fn err_kind(e: NotificationError) -> str {
+    match e {
+        .InvalidConfig { .. } => "invalid_config",
+        .SsrfBlocked { .. } => "ssrf_blocked",
+        .RedirectBlocked { .. } => "redirect_blocked",
+        .Transient { .. } => "transient",
+        .Permanent { .. } => "permanent",
+        .Uncertain { .. } => "uncertain",
+        .QueueFull { .. } => "queue_full",
+        .Closed { .. } => "closed",
+        .Timeout { .. } => "timeout",
+    }
+}
+
+/// Message payload of any error variant.
+priv fn err_message(e: NotificationError) -> str {
+    match e {
+        .InvalidConfig { message } => message.clone(),
+        .SsrfBlocked { message } => message.clone(),
+        .RedirectBlocked { message } => message.clone(),
+        .Transient { message, .. } => message.clone(),
+        .Permanent { message, .. } => message.clone(),
+        .Uncertain { message } => message.clone(),
+        .QueueFull { message } => message.clone(),
+        .Closed { message } => message.clone(),
+        .Timeout { message } => message.clone(),
+    }
+}
+
+/// Deterministic sample event (fixed UUIDv7-shaped id and timestamp).
+priv fn sample_event() -> AlertEvent {
+    let id = neotales.uuid.Uuid.parse("01890d8a-7c2e-7f3a-9b1c-2d4e5f607182") ?? neotales.uuid.Uuid.nil()
+    AlertEvent.at(id, .Error, "security.anomaly", "Password spray", "Elevated failures from one subnet", 1700000000u64)
+        .with_source("auth-service")
+        .with_field("attempts", "137")
+        .with_field("ip_subnet", "203.0.113.0/24")
+}
+
+/// Stub routing one POST path to `status` with body `"ok"`.
+priv fn stub_post(path: str, status: u16) -> http.ClientStubConfig {
+    http.ClientStubConfig.empty().with_route(
+        http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: path.clone() }, status, "ok"),
+    )
+}
+
+/// The `i`-th request recorded by the active stub.
+priv fn recorded(i: u64) -> http.ClientRequest needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.requests()[i].clone()
+}
+
+/// First value of header `name` on a recorded request (`""` if absent).
+priv fn req_header(req: http.ClientRequest, name: str) -> str {
+    match req.headers.get(name) {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+}
+
+/// Text payload of a recorded request body.
+priv fn req_body_text(req: http.ClientRequest) -> str {
+    match req.body {
+        http.ClientBody.Json { data } => data.clone(),
+        http.ClientBody.Text { data } => data.clone(),
+        http.ClientBody.Bytes { data } => std.text.from_utf8_slice(data.view_of()) ?? "",
+        http.ClientBody.Empty => "",
+    }
+}
+
+test "severity labels ordering parsing and sink mappings" {
+    assert Severity.Debug < Severity.Info
+    assert Severity.Info < Severity.Warn
+    assert Severity.Warn < Severity.Error
+    assert Severity.Error < Severity.Critical
+    assert Severity.Debug.as_str() == "debug"
+    assert Severity.Critical.as_str() == "critical"
+    assert Severity.Warn.badge() == "WARN"
+    assert Severity.parse("warn") == .Some(.Warn)
+    assert Severity.parse("CRITICAL") == .Some(.Critical)
+    assert Severity.parse("warning") == .Some(.Warn)
+    assert Severity.parse("high") == .Some(.Critical)
+    assert Severity.parse("nope") == .None
+    assert Severity.Debug.gotify_priority() == 1u64
+    assert Severity.Info.gotify_priority() == 3u64
+    assert Severity.Warn.gotify_priority() == 6u64
+    assert Severity.Error.gotify_priority() == 8u64
+    assert Severity.Critical.gotify_priority() == 9u64
+    assert Severity.Info.ntfy_priority() == "default"
+    assert Severity.Warn.ntfy_priority() == "high"
+    assert Severity.Critical.ntfy_priority() == "urgent"
+    assert Severity.Critical.accent_rgb() == 12597547u64
+    assert Severity.Info.accent_rgb() == 13934615u64
+}
+
+test "event constructors builders plain and sms rendering" {
+    let ev = sample_event()
+    assert ev.id.version() == 7u8
+    assert ev.source == "auth-service"
+    assert ev.field("attempts") == .Some("137")
+    assert ev.field("missing") == .None
+    let plain = ev.format_plain_text()
+    assert plain.contains("[ERROR] Password spray (auth-service)")
+    assert plain.contains("category: security.anomaly")
+    assert plain.contains("attempts: 137")
+    let sms = ev.format_sms_text()
+    assert sms.starts_with("[ERROR] auth-service: Password spray")
+    let xs = ""
+    let xi = 0u64
+    while xi < 400u64 {
+        xs = "${xs}x"
+        xi = xi + 1u64
+    }
+    let long = ev.clone().with_summary_text(xs)
+    assert long.format_sms_text().len() <= 300u64
+    assert long.format_sms_text().ends_with("...")
+    let json = ev.to_json()
+    assert json.contains("\"severity\":\"error\"")
+    assert json.contains("\"dedupe_key\":null")
+    assert json.contains("\"attempts\":\"137\"")
+    assert json.contains("\"timestamp_unix\":1700000000")
+    let deduped = ev.clone().with_dedupe_key("spray:203.0.113.0/24")
+    assert deduped.to_json().contains("\"dedupe_key\":\"spray:203.0.113.0/24\"")
+    let replaced = ev.clone().with_field("attempts", "200")
+    assert replaced.field("attempts") == .Some("200")
+}
+
+test "event new stamps uuidv7 and wall time from providers" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ev = AlertEvent.new(.Info, "ops.deploy", "Deployed", "v1.2.3 shipped")?
+        assert ev.id.version() == 7u8
+        assert ev.timestamp_unix == 0u64
+        assert ev.source == "application"
+        assert ev.dedupe_key == .None
+    }
+}
+
+test "url validation enforces https and ssrf policy" {
+    let policy = TransportSecurityPolicy.new()
+    let ok: Option<NotificationError> = try { validate_url("https://hooks.example.com/alerts?token=x", "url", policy)?; .None } catch { e => .Some(e) }
+    assert ok == .None
+    let http_err: Option<NotificationError> = try { validate_url("http://hooks.example.com/alerts", "url", policy)?; .None } catch { e => .Some(e) }
+    assert err_kind(http_err.unwrap_or(.Closed { message: "" })) == "invalid_config"
+    let lax = policy.with_allow_http(true)
+    let http_ok: Option<NotificationError> = try { validate_url("http://relay.local/alerts", "url", lax)?; .None } catch { e => .Some(e) }
+    assert http_ok == .None
+    for blocked in ["https://127.0.0.1/hook", "https://10.1.2.3/hook", "https://[::1]/hook", "https://localhost/hook", "https://svc.localhost/hook", "https://172.16.0.9/hook", "https://192.168.1.1/hook", "https://169.254.169.254/latest/meta-data"] {
+        let got: Option<NotificationError> = try { validate_url(blocked, "url", policy)?; .None } catch { e => .Some(e) }
+        assert err_kind(got.unwrap_or(.Closed { message: "" })) == "ssrf_blocked"
+    }
+    let priv_ok = policy.with_allow_private_ips(true)
+    let local: Option<NotificationError> = try { validate_url("https://127.0.0.1:9000/hook", "url", priv_ok)?; .None } catch { e => .Some(e) }
+    assert local == .None
+    for bad in ["", "ftp://hooks.example.com/x", "https://user:pass@hooks.example.com/x", "hooks.example.com/x"] {
+        let got2: Option<NotificationError> = try { validate_url(bad, "url", policy)?; .None } catch { e => .Some(e) }
+        assert err_kind(got2.unwrap_or(.Closed { message: "" })) == "invalid_config"
+    }
+}
+
+test "url redaction drops path query userinfo and secrets" {
+    let redacted = redact_url("https://user:s3cr3t@hooks.example.com:8443/services/T123/B456secret?token=abc")
+    assert redacted == "https://hooks.example.com:8443/<redacted>"
+    assert !redacted.contains("s3cr3t")
+    assert !redacted.contains("B456secret")
+    assert !redacted.contains("token")
+    assert redact_url("not a url at all") == "<redacted-url>"
+    assert redact_url("https://hooks.slack.com/services/T/B") == "https://hooks.slack.com/<redacted>"
+}
+
+test "error classification retryable status and retry-after" {
+    let t = NotificationError.Transient { message: "boom", status: .Some(503u16), retry_after_secs: .Some(30u64) }
+    assert t.is_retryable()
+    assert t.status() == .Some(503u16)
+    assert t.retry_after_secs() == .Some(30u64)
+    assert !NotificationError.Permanent { message: "no", status: .Some(400u16), retry_after_secs: .None }.is_retryable()
+    assert !NotificationError.Uncertain { message: "maybe" }.is_retryable()
+    assert NotificationError.Timeout { message: "slow" }.is_retryable()
+    assert NotificationError.QueueFull { message: "full" }.is_retryable()
+    assert !NotificationError.Closed { message: "gone" }.is_retryable()
+    assert err_kind(t) == "transient"
+    assert t.describe() == "transient delivery failure"
+}
+
+test "response classification redirects transient permanent and caps" {
+    let policy = TransportSecurityPolicy.new()
+    let ok_resp: Option<NotificationError> = try { check_response("slack", mk_response(200u16), policy)?; .None } catch { e => .Some(e) }
+    assert ok_resp == .None
+    let redir: Option<NotificationError> = try { check_response("slack", mk_response(302u16), policy)?; .None } catch { e => .Some(e) }
+    assert err_kind(redir.unwrap_or(.Closed { message: "" })) == "redirect_blocked"
+    let temp: Option<NotificationError> = try { check_response("slack", mk_response(503u16), policy)?; .None } catch { e => .Some(e) }
+    let temp_err = temp.unwrap_or(.Closed { message: "" })
+    assert err_kind(temp_err.clone()) == "transient"
+    assert temp_err.status() == .Some(503u16)
+    assert temp_err.is_retryable()
+    let perm: Option<NotificationError> = try { check_response("slack", mk_response(400u16), policy)?; .None } catch { e => .Some(e) }
+    assert err_kind(perm.unwrap_or(.Closed { message: "" })) == "permanent"
+    let headers = http.ClientHeaders.new()
+    headers.set("Retry-After", "9999") ?? ()
+    let busy = http.ClientResponse { status: 429u16, headers, body: [], method: http.Method.Post, url: "https://hooks.example.com/x" }
+    let busy_err: Option<NotificationError> = try { check_response("slack", busy, policy)?; .None } catch { e => .Some(e) }
+    assert busy_err.unwrap_or(.Closed { message: "" }).retry_after_secs() == .Some(120u64)
+}
+
+test "hmac sha256 golden vectors and timestamped verification" {
+    let sig = sign_hmac_sha256("key", "The quick brown fox jumps over the lazy dog")
+    assert sig == "sha256=f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+    assert verify_hmac_sha256("key", "The quick brown fox jumps over the lazy dog", sig)
+    assert !verify_hmac_sha256("key", "tampered body", sig)
+    assert !verify_hmac_sha256("wrong", "The quick brown fox jumps over the lazy dog", sig)
+    let tsig = sign_hmac_sha256_timestamped("secret", 1700000000u64, "delivery-1", "hello")
+    assert tsig == "sha256=1b1ca405535d362145490be6ac1b598dc4e6dbdcf27d1b1cbc36ff45b692f7c3"
+    assert verify_hmac_sha256_timestamped("secret", 1700000000u64, "delivery-1", "hello", tsig, 1700000300u64, 600u64)
+    assert !verify_hmac_sha256_timestamped("secret", 1700000000u64, "delivery-1", "hello", tsig, 1700000700u64, 600u64)
+    assert !verify_hmac_sha256_timestamped("secret", 1700000000u64, "delivery-1", "hello", tsig, 1699999900u64, 600u64)
+    assert !verify_hmac_sha256_timestamped("secret", 1700000000u64, "delivery-2", "hello", tsig, 1700000300u64, 600u64)
+}
+
+test "base64 and form encoding vectors" {
+    assert base64_encode(std.bytes.of_str("")) == ""
+    assert base64_encode(std.bytes.of_str("f")) == "Zg=="
+    assert base64_encode(std.bytes.of_str("fo")) == "Zm8="
+    assert base64_encode(std.bytes.of_str("foo")) == "Zm9v"
+    assert base64_encode(std.bytes.of_str("hello world")) == "aGVsbG8gd29ybGQ="
+    assert form_encode("a b+c/d") == "a+b%2Bc%2Fd"
+    assert form_encode("+15551234567") == "%2B15551234567"
+}
+
+test "webhook sink posts signed json and classifies statuses" {
+    let cfg = WebhookConfig.new("https://hooks.example.com/alerts")
+        .with_signing_secret("s3cr3t-signing")
+        .with_header("X-Custom", "yes")
+    let sink = WebhookSink.new(move cfg)?
+    let ev = sample_event()
+    provide { http.Client.Stub(stub_post("/alerts", 200u16)) } {
+        sink.send_to(ev.clone())?
+        let req = recorded(0u64)
+        assert req.method == http.Method.Post
+        assert req.url == "https://hooks.example.com/alerts"
+        let body = req_body_text(req.clone())
+        assert body.contains("\"title\":\"Password spray\"")
+        assert body.contains("\"attempts\":\"137\"")
+        assert req_header(req.clone(), "Content-Type") == "application/json"
+        assert req_header(req.clone(), "X-Custom") == "yes"
+        assert req_header(req.clone(), HEADER_SIGNATURE_256) == sign_hmac_sha256("s3cr3t-signing", body.clone())
+        assert req_header(req.clone(), HEADER_WEBHOOK_ID) == ev.id.to_hyphenated()
+        assert req_header(req.clone(), HEADER_WEBHOOK_TIMESTAMP) == "1700000000"
+        assert req_header(req.clone(), HEADER_SIGNATURE_256_TIMESTAMPED) == sign_hmac_sha256_timestamped("s3cr3t-signing", 1700000000u64, ev.id.to_hyphenated(), body.clone())
+    }
+    provide { http.Client.Stub(stub_post("/alerts", 503u16)) } {
+        let got: Option<NotificationError> = try { sink.send_to(ev.clone())?; .None } catch { e => .Some(e) }
+        let e = got.unwrap_or(.Closed { message: "" })
+        assert err_kind(e.clone()) == "transient"
+        assert e.status() == .Some(503u16)
+    }
+    provide { http.Client.Stub(stub_post("/alerts", 302u16)) } {
+        let got2: Option<NotificationError> = try { sink.send_to(ev.clone())?; .None } catch { e => .Some(e) }
+        assert err_kind(got2.unwrap_or(.Closed { message: "" })) == "redirect_blocked"
+    }
+}
+
+test "webhook construction rejects ssrf and reserved headers without leaking" {
+    let bad_url: Option<NotificationError> = try { WebhookSink.new(WebhookConfig.new("https://10.0.0.9/secret-token-path"))?; .None } catch { e => .Some(e) }
+    let e1 = bad_url.unwrap_or(.Closed { message: "" })
+    assert err_kind(e1.clone()) == "ssrf_blocked"
+    assert !err_message(e1).contains("secret-token-path")
+    let bad_header: Option<NotificationError> = try { WebhookSink.new(WebhookConfig.new("https://hooks.example.com/x").with_header("X-Signature-256", "forged"))?; .None } catch { e => .Some(e) }
+    assert err_kind(bad_header.unwrap_or(.Closed { message: "" })) == "invalid_config"
+    let shown = std.text.show(WebhookSink.new(WebhookConfig.new("https://hooks.example.com/very/secret/path").with_signing_secret("shh"))?)
+    assert !shown.contains("very/secret")
+    assert !shown.contains("shh")
+}
+
+test "slack sink escapes mrkdwn and posts block kit" {
+    let cfg = SlackConfig.new("https://hooks.slack.com/services/T000/B000/secret-token")
+        .with_channel("#ops")
+        .with_username("alertbot")
+    let sink = SlackSink.new(move cfg)?
+    let ev = sample_event().with_summary_text("a <b> & <!channel> payload")
+    provide { http.Client.Stub(stub_post("/services/T000/B000/secret-token", 200u16)) } {
+        sink.send_to(ev)?
+        let body = req_body_text(recorded(0u64))
+        assert body.contains("\"text\":\"[ERROR] Password spray")
+        assert body.contains("&lt;b&gt;")
+        assert body.contains("\"channel\":\"#ops\"")
+        assert body.contains("\"username\":\"alertbot\"")
+        assert !body.contains("<!channel>")
+    }
+}
+
+test "discord sink posts severity colored embeds with iso timestamps" {
+    let sink = DiscordSink.new(DiscordConfig.new("https://discord.com/api/webhooks/1/secret-token"))?
+    let ev = sample_event()
+    provide { http.Client.Stub(stub_post("/api/webhooks/1/secret-token", 204u16)) } {
+        sink.send_to(ev)?
+        let body = req_body_text(recorded(0u64))
+        assert body.contains("\"embeds\"")
+        assert body.contains("\"color\":13849600")
+        assert body.contains("\"timestamp\":\"2023-11-14T22:13:20Z\"")
+        assert body.contains("\"name\":\"attempts\"")
+    }
+    assert iso8601_utc(0u64) == "1970-01-01T00:00:00Z"
+    assert iso8601_utc(1700000000u64) == "2023-11-14T22:13:20Z"
+    assert iso8601_utc(951782400u64) == "2000-02-29T00:00:00Z"
+}
+
+test "teams sink posts adaptive card 1.4" {
+    let sink = TeamsSink.new(TeamsConfig.new("https://example.webhook.office.com/secret"))?
+    let ev = sample_event()
+    provide { http.Client.Stub(stub_post("/secret", 200u16)) } {
+        sink.send_to(ev)?
+        let body = req_body_text(recorded(0u64))
+        assert body.contains("application/vnd.microsoft.card.adaptive")
+        assert body.contains("\"version\":\"1.4\"")
+        assert body.contains("\"color\":\"Attention\"")
+        assert body.contains("\"title\":\"Source\"")
+        assert body.contains("auth-service")
+    }
+}
+
+test "gotify sink posts with key header and priority mapping" {
+    let sink = GotifySink.new(GotifyConfig.new("https://push.example.com", "app-token-123"))?
+    let ev = sample_event()
+    provide { http.Client.Stub(stub_post("/message", 200u16)) } {
+        sink.send_to(ev)?
+        let req = recorded(0u64)
+        assert req_header(req.clone(), "X-Gotify-Key") == "app-token-123"
+        let body = req_body_text(req)
+        assert body.contains("\"priority\":8")
+        assert body.contains("\"title\":\"[ERROR] Password spray\"")
+        assert body.contains("neotales::alert")
+    }
+}
+
+test "ntfy sink encodes title priority tags and auth" {
+    let bearer = NtfySink.new(NtfyConfig.new("https://ntfy.example.com/ops").with_bearer_token("tk_secret"))?
+    let ev = sample_event()
+    provide { http.Client.Stub(stub_post("/ops", 200u16)) } {
+        bearer.send_to(ev.clone())?
+        let req = recorded(0u64)
+        assert req_header(req.clone(), "Title") == "[ERROR] Password spray"
+        assert req_header(req.clone(), "Priority") == "high"
+        assert req_header(req.clone(), "Tags") == "warning"
+        assert req_header(req.clone(), "Authorization") == "Bearer tk_secret"
+        assert req_body_text(req).contains("Password spray")
+    }
+    let basic = NtfySink.new(NtfyConfig.new("https://ntfy.example.com/ops").with_basic_auth("user", "pass"))?
+    provide { http.Client.Stub(stub_post("/ops", 200u16)) } {
+        basic.send_to(ev.clone())?
+        assert req_header(recorded(0u64), "Authorization") == "Basic dXNlcjpwYXNz"
+    }
+    let unicode_ev = ev.with_title_text("Alerte brûlante")
+    provide { http.Client.Stub(stub_post("/ops", 200u16)) } {
+        bearer.send_to(unicode_ev)?
+        assert req_header(recorded(0u64), "Title").starts_with("=?UTF-8?B?")
+    }
+    let no_topic: Option<NotificationError> = try { NtfySink.new(NtfyConfig.new("https://ntfy.example.com/"))?; .None } catch { e => .Some(e) }
+    assert err_kind(no_topic.unwrap_or(.Closed { message: "" })) == "invalid_config"
+}
+
+test "twilio sms sink encodes form and auth and reports capabilities" {
+    let cfg = TwilioConfig.new("AC123", "token", "+15550001111", ["+15551234567"])
+    let sink = TwilioSmsSink.new(move cfg)?
+    let caps = sink.capabilities()
+    assert !caps.is_multi_recipient
+    assert caps.retry_on_timeout
+    let multi_cfg = TwilioConfig.new("AC123", "token", "+15550001111", ["+15551234567", "+15557654321"])
+    let multi = TwilioSmsSink.new(move multi_cfg)?
+    let mcaps = multi.capabilities()
+    assert mcaps.is_multi_recipient
+    assert !mcaps.retry_on_timeout
+    let ev = sample_event()
+    let route = http.StubRoute.text(http.Method.Post, http.StubMatch.Prefix { prefix: "/2010-04-01/Accounts/" }, 201u16, "{}")
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(route)) } {
+        sink.send_to(ev)?
+        let req = recorded(0u64)
+        assert req.url.contains("/2010-04-01/Accounts/AC123/Messages.json")
+        assert req_header(req.clone(), "Authorization") == "Basic QUMxMjM6dG9rZW4="
+        let body = req_body_text(req)
+        assert body.contains("To=%2B15551234567")
+        assert body.contains("From=%2B15550001111")
+        assert body.contains("Body=")
+    }
+}
+
+test "generic sms gateway posts json per recipient with bearer" {
+    let cfg = GenericSmsConfig.new("https://sms.example.com/send", "ALERTS", ["+15551234567"])
+        .with_bearer_token("gw-token")
+    let sink = GenericSmsSink.new(move cfg)?
+    let ev = sample_event()
+    provide { http.Client.Stub(stub_post("/send", 200u16)) } {
+        sink.send_to(ev)?
+        let req = recorded(0u64)
+        assert req_header(req.clone(), "Authorization") == "Bearer gw-token"
+        let body = req_body_text(req)
+        assert body.contains("\"from\":\"ALERTS\"")
+        assert body.contains("\"to\":\"+15551234567\"")
+        assert body.contains("Password spray")
+    }
+}
+
+test "email transport seam memory log none and no timeout retry" {
+    let sink = EmailSink.new(EmailConfig.new("alerts@example.com", ["ops@example.com", "dev@example.com"]))?
+    assert !sink.retry_on_timeout()
+    let caps = sink.capabilities()
+    assert caps.is_multi_recipient
+    assert !caps.retry_on_timeout
+    let ev = sample_event()
+    let transport = MemoryEmailTransport.new()
+    defer MemoryEmailTransport.close(move transport)
+    let probe = transport.shared()
+    defer MemoryEmailTransport.close(move probe)
+    provide { MemoryEmailTransport.Alert(transport) } {
+        assert !email_retry_on_timeout()
+        sink.send_to(ev.clone())?
+        assert probe.len() == 1u64
+        let msg = probe.messages()[0].clone()
+        assert msg.from == "alerts@example.com"
+        assert msg.to.len() == 2u64
+        assert msg.subject == "[ERROR] Password spray"
+        assert msg.body.contains("Elevated failures")
+    }
+    provide { std.Log.Null, EmailTransport.None } {
+        let got: Option<NotificationError> = try { sink.send_to(ev.clone())?; .None } catch { e => .Some(e) }
+        let e = got.unwrap_or(.Closed { message: "" })
+        assert err_kind(e.clone()) == "permanent"
+        assert err_message(e).contains("not configured")
+    }
+    let log_tx = LogEmailTransport.new("staging")
+    provide { std.Log.Null, LogEmailTransport.Alert(log_tx) } {
+        sink.send_to(ev.clone())?
+    }
+}
+
+test "alertsink service layer delegates to webhook sink" {
+    let sink = WebhookSink.new(WebhookConfig.new("https://hooks.example.com/alerts"))?
+    let ev = sample_event()
+    provide { http.Client.Stub(stub_post("/alerts", 200u16)), WebhookSink.Alert(sink) } {
+        assert AlertSink.name() == "webhook"
+        assert !AlertSink.capabilities().is_multi_recipient
+        send_alert(ev)?
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "memory sink shared handle captures and drains" {
+    let mem = MemorySink.new("probe")
+    let probe = mem.shared()
+    let ev = sample_event()
+    mem.send_to(ev.clone())
+    mem.send_to(ev.clone())
+    assert probe.len() == 2u64
+    assert probe.events()[0].title == "Password spray"
+    let drained = probe.take_events()
+    assert drained.len() == 2u64
+    assert probe.is_empty()
+    probe.close()
+    mem.close()
+}
+
+/// Email transport whose send always times out (test layer).
+pub layer TimeoutEmailTransport: EmailTransport {
+    fn send(message: EmailMessage) -> () fails { NotificationError } {
+        let _ = message
+        fail .Timeout { message: "simulated smtp timeout" }
+    }
+    fn retry_on_timeout() -> bool { false }
+}
+
+/// Severity-replacing builder used by tests.
+priv fn AlertEvent.with_severity_text(move e: AlertEvent, sev: Severity) -> AlertEvent {
+    e.severity = sev
+    e
+}
+
+/// Title-replacing builder used by tests.
+priv fn AlertEvent.with_title_text(move e: AlertEvent, title: str) -> AlertEvent {
+    e.title = title.clone()
+    e
+}
+
+/// Summary-replacing builder used by tests.
+priv fn AlertEvent.with_summary_text(move e: AlertEvent, summary: str) -> AlertEvent {
+    e.summary = summary.clone()
+    e
+}
+
+test "router filters by severity and dot category prefix" {
+    let mem = MemorySink.new("all")
+    let probe = mem.shared()
+    let router = AlertRouter.new()
+        .with_rule(SinkRule.new(.Memory(mem)).with_min_severity(.Warn).with_category_prefix("security"))
+    defer MemorySink.close(move probe)
+    defer AlertRouter.close(move router)
+    let ev = sample_event()
+    let info_ev = ev.clone().with_severity_text(.Info)
+    let other_cat = ev.clone()
+    other_cat.category = "ops.deploy"
+    let boundary_cat = ev.clone()
+    boundary_cat.category = "securityx"
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), EmailTransport.None, std.Log.Null } {
+        let r1 = router.dispatch_now(info_ev, 1700000000u64)?
+        assert r1.delivered == 0u64
+        let r2 = router.dispatch_now(other_cat, 1700000000u64)?
+        assert r2.delivered == 0u64
+        let r3 = router.dispatch_now(boundary_cat, 1700000000u64)?
+        assert r3.delivered == 0u64
+        assert probe.is_empty()
+        let r4 = router.dispatch_now(ev.clone(), 1700000000u64)?
+        assert r4.delivered == 1u64
+        assert probe.len() == 1u64
+    }
+}
+
+test "router dedupe suppresses within window and expires" {
+    let mem = MemorySink.new("dedupe")
+    let probe = mem.shared()
+    let dedupe = DedupeConfig.new().with_window_secs(60u64)
+    let router = AlertRouter.new()
+        .with_dedupe(dedupe)
+        .with_rule(SinkRule.new(.Memory(mem)))
+    defer MemorySink.close(move probe)
+    defer AlertRouter.close(move router)
+    let ev = sample_event().with_dedupe_key("spray:203.0.113.0/24")
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), EmailTransport.None, std.Log.Null } {
+        let r1 = router.dispatch_now(ev.clone(), 1700000000u64)?
+        assert r1.delivered == 1u64
+        let r2 = router.dispatch_now(ev.clone(), 1700000030u64)?
+        assert r2.delivered == 0u64
+        assert r2.suppressed == 1u64
+        let r3 = router.dispatch_now(ev.clone(), 1700000061u64)?
+        assert r3.delivered == 1u64
+        assert probe.len() == 2u64
+        let stats = router.dedupe_stats(1700000061u64)
+        assert stats.0 == 1u64
+    }
+    let no_dedupe = DedupeConfig.disabled()
+    let mem2 = MemorySink.new("nodupe")
+    let probe2 = mem2.shared()
+    let router2 = AlertRouter.new()
+        .with_dedupe(no_dedupe)
+        .with_rule(SinkRule.new(.Memory(mem2)))
+    defer MemorySink.close(move probe2)
+    defer AlertRouter.close(move router2)
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), EmailTransport.None, std.Log.Null } {
+        let a = router2.dispatch_now(ev.clone(), 1700000000u64)?
+        let b = router2.dispatch_now(ev.clone(), 1700000001u64)?
+        assert a.delivered + b.delivered == 2u64
+        assert probe2.len() == 2u64
+    }
+}
+
+test "router dedupe bounds entries and key bytes" {
+    let mem = MemorySink.new("bounded")
+    let probe = mem.shared()
+    let dedupe = DedupeConfig.new().with_window_secs(3600u64).with_max_entries(2u64).with_max_key_bytes(16u64)
+    let router = AlertRouter.new()
+        .with_dedupe(dedupe)
+        .with_rule(SinkRule.new(.Memory(mem)))
+    defer MemorySink.close(move probe)
+    defer AlertRouter.close(move router)
+    let base = sample_event()
+    let ev_a = base.clone().with_dedupe_key("key-alpha-0000001")
+    let ev_b = base.clone().with_dedupe_key("key-bravo-0000002")
+    let ev_c = base.clone().with_dedupe_key("key-charlie-0003")
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), EmailTransport.None, std.Log.Null } {
+        router.dispatch_now(ev_a.clone(), 1700000000u64)?
+        router.dispatch_now(ev_b.clone(), 1700000000u64)?
+        let r3 = router.dispatch_now(ev_c.clone(), 1700000000u64)?
+        assert r3.delivered == 1u64
+        let stats = router.dedupe_stats(1700000000u64)
+        assert stats.1 >= 1u64
+        assert stats.2 <= 2u64
+        let r4 = router.dispatch_now(ev_a.clone(), 1700000001u64)?
+        assert r4.delivered == 1u64
+        assert probe.len() == 4u64
+    }
+    let bad: Option<NotificationError> = try { DedupeConfig { window_secs: 60u64, max_entries: 0u64, max_key_bytes: 256u64 }.validate()?; .None } catch { e => .Some(e) }
+    assert err_kind(bad.unwrap_or(.Closed { message: "" })) == "invalid_config"
+    let bad2: Option<NotificationError> = try { DedupeConfig { window_secs: 60u64, max_entries: 4u64, max_key_bytes: 8u64 }.validate()?; .None } catch { e => .Some(e) }
+    assert err_kind(bad2.unwrap_or(.Closed { message: "" })) == "invalid_config"
+}
+
+test "router bounded queue flush and shutdown lifecycle" {
+    let mem = MemorySink.new("queue")
+    let probe = mem.shared()
+    let router = AlertRouter.new()
+        .with_queue_capacity(2u64)
+        .with_rule(SinkRule.new(.Memory(mem)))
+    defer MemorySink.close(move probe)
+    defer AlertRouter.close(move router)
+    let ev = sample_event()
+    router.try_enqueue(ev.clone())?
+    router.try_enqueue(ev.clone())?
+    let full: Option<NotificationError> = try { router.try_enqueue(ev.clone())?; .None } catch { e => .Some(e) }
+    assert err_kind(full.unwrap_or(.Closed { message: "" })) == "queue_full"
+    assert router.queue_len() == 2u64
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), EmailTransport.None, std.Log.Null } {
+        let flushed = router.flush(1700000000u64)
+        assert flushed.delivered == 2u64
+        assert router.queue_len() == 0u64
+        router.try_enqueue(ev.clone())?
+        let shut = router.shutdown(1700000000u64)
+        assert shut.delivered == 1u64
+        assert router.is_closed()
+        assert probe.len() == 3u64
+        let closed_err: Option<NotificationError> = try { router.try_enqueue(ev.clone())?; .None } catch { e => .Some(e) }
+        assert err_kind(closed_err.unwrap_or(.Closed { message: "" })) == "closed"
+        let closed_dispatch: Option<NotificationError> = try { router.dispatch_now(ev.clone(), 1700000000u64)?; .None } catch { e => .Some(e) }
+        assert err_kind(closed_dispatch.unwrap_or(.Closed { message: "" })) == "closed"
+    }
+}
+
+test "router retries transient failures with recorded jitter waits" {
+    let sink = WebhookSink.new(WebhookConfig.new("https://hooks.example.com/alerts"))?
+    let router = AlertRouter.new()
+        .with_retry(2u64, 250u64, 30000u64)
+        .with_rule(SinkRule.new(.Webhook(sink)))
+    defer AlertRouter.close(move router)
+    let ev = sample_event()
+    provide { http.Client.Stub(stub_post("/alerts", 503u16)), EmailTransport.None, std.Log.Null } {
+        let report = router.dispatch_now(ev.clone(), 1700000000u64)?
+        assert report.delivered == 0u64
+        assert report.failed == 1u64
+        assert report.attempts == 3u64
+        assert report.waits_ms.len() == 2u64
+        for w in report.waits_ms.view_of() {
+            assert w >= 250u64 && w <= 30000u64
+        }
+        assert http.ClientStubCtrl.request_count() == 3u64
+        assert err_kind(report.errors[0].clone()) == "transient"
+    }
+    provide { http.Client.Stub(stub_post("/alerts", 400u16)), EmailTransport.None, std.Log.Null } {
+        let report2 = router.dispatch_now(ev.clone(), 1700000000u64)?
+        assert report2.attempts == 1u64
+        assert err_kind(report2.errors[0].clone()) == "permanent"
+    }
+}
+
+test "router honours retry-after floor and cap" {
+    let sink = WebhookSink.new(WebhookConfig.new("https://hooks.example.com/alerts"))?
+    let router = AlertRouter.new()
+        .with_retry(1u64, 250u64, 30000u64)
+        .with_retry_after_cap(120u64)
+        .with_rule(SinkRule.new(.Webhook(sink)))
+    defer AlertRouter.close(move router)
+    let ev = sample_event()
+    let route429 = http.StubRoute.ok(http.Method.Post, http.StubMatch.Exact { path: "/alerts" }, 429u16, retry_after_headers("5"), [])
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(route429)), EmailTransport.None, std.Log.Null } {
+        let report = router.dispatch_now(ev.clone(), 1700000000u64)?
+        assert report.attempts == 2u64
+        assert report.waits_ms[0] >= 5000u64
+    }
+    let route_cap = http.StubRoute.ok(http.Method.Post, http.StubMatch.Exact { path: "/alerts" }, 429u16, retry_after_headers("9999"), [])
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(route_cap)), EmailTransport.None, std.Log.Null } {
+        let report2 = router.dispatch_now(ev.clone(), 1700000000u64)?
+        assert report2.waits_ms[0] == 120000u64
+    }
+}
+
+/// Headers carrying `Retry-After: secs` for stub replies.
+priv fn retry_after_headers(secs: str) -> http.ClientHeaders {
+    let headers = http.ClientHeaders.new()
+    headers.set("Retry-After", secs.clone()) ?? ()
+    headers
+}
+
+test "router converts email timeout to uncertain without retrying" {
+    let sink = EmailSink.new(EmailConfig.new("alerts@example.com", ["ops@example.com"]))?
+    let router = AlertRouter.new()
+        .with_retry(3u64, 250u64, 30000u64)
+        .with_rule(SinkRule.new(.Email(sink)))
+    defer AlertRouter.close(move router)
+    let ev = sample_event()
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), TimeoutEmailTransport, std.Log.Null } {
+        let report = router.dispatch_now(ev.clone(), 1700000000u64)?
+        assert report.attempts == 1u64
+        assert report.failed == 1u64
+        assert err_kind(report.errors[0].clone()) == "uncertain"
+        assert report.waits_ms.is_empty()
+    }
+}
+
+test "router delivers through http and memory rules together" {
+    let sink = WebhookSink.new(WebhookConfig.new("https://hooks.example.com/alerts"))?
+    let mem = MemorySink.new("mirror")
+    let probe = mem.shared()
+    let router = AlertRouter.new()
+        .with_rule(SinkRule.new(.Webhook(sink)))
+        .with_rule(SinkRule.new(.Memory(mem)))
+    defer MemorySink.close(move probe)
+    defer AlertRouter.close(move router)
+    let ev = sample_event()
+    provide { http.Client.Stub(stub_post("/alerts", 200u16)), EmailTransport.None, std.Log.Null } {
+        let report = router.dispatch_now(ev.clone(), 1700000000u64)?
+        assert report.is_clean()
+        assert report.delivered == 2u64
+        assert probe.len() == 1u64
+    }
+}
+
+test "alerts config json decodes builds and rejects unknown fields" {
+    let text = "{\"dedupe_window_secs\":30,\"queue_capacity\":8,\"sinks\":[{\"type\":\"memory\",\"name\":\"probe\",\"min_severity\":\"warn\"},{\"type\":\"slack\",\"url\":\"https://hooks.slack.com/services/T/B/secret\",\"min_severity\":\"error\"},{\"type\":\"webhook\",\"url\":\"https://hooks.example.com/h\",\"signing_secret\":\"shh-secret\",\"headers\":{\"X-Team\":\"ops\"}}]}"
+    let cfg = AlertsConfig.from_json(text)?
+    assert cfg.dedupe_window_secs == 30u64
+    assert cfg.queue_capacity == 8u64
+    assert cfg.sinks.len() == 3u64
+    let shown = std.text.show(cfg.clone())
+    assert !shown.contains("shh-secret")
+    assert !shown.contains("services/T/B")
+    let router = cfg.build()?
+    defer AlertRouter.close(move router)
+    assert router.rule_count() == 3u64
+    let ev = sample_event()
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 200u16, headers: http.ClientHeaders.new(), body: [] })), EmailTransport.None, std.Log.Null } {
+        let report = router.dispatch_now(ev.clone(), 1700000000u64)?
+        assert report.delivered == 3u64
+    }
+    let unknown_root: Option<NotificationError> = try { AlertsConfig.from_json("{\"bogus_field\":1}")?; .None } catch { e => .Some(e) }
+    assert err_kind(unknown_root.unwrap_or(.Closed { message: "" })) == "invalid_config"
+    let unknown_sink: Option<NotificationError> = try { AlertsConfig.from_json("{\"sinks\":[{\"type\":\"slack\",\"url\":\"https://hooks.slack.com/x\",\"bogus\":true}]}")?; .None } catch { e => .Some(e) }
+    assert err_kind(unknown_sink.unwrap_or(.Closed { message: "" })) == "invalid_config"
+    let malformed: Option<NotificationError> = try { AlertsConfig.from_json("{\"sinks\":[{\"type\":\"slack\",\"url\":\"https://x/SECRETJSON\"}")?; .None } catch { e => .Some(e) }
+    let m_err = malformed.unwrap_or(.Closed { message: "" })
+    assert err_kind(m_err.clone()) == "invalid_config"
+    assert !err_message(m_err).contains("SECRETJSON")
+    let bad_sev: Option<NotificationError> = try { AlertsConfig.from_json("{\"sinks\":[{\"type\":\"memory\",\"min_severity\":\"banana\"}]}")?; .None } catch { e => .Some(e) }
+    assert err_kind(bad_sev.unwrap_or(.Closed { message: "" })) == "invalid_config"
+    let bad_kind: Option<NotificationError> = try { let built = AlertsConfig.from_json("{\"sinks\":[{\"type\":\"carrier-pigeon\"}]}")?.build()?; built.close(); .None } catch { e => .Some(e) }
+    assert err_kind(bad_kind.unwrap_or(.Closed { message: "" })) == "invalid_config"
+    let ntfy_clash: Option<NotificationError> = try { { let built = AlertsConfig.from_json("{\"sinks\":[{\"type\":\"ntfy\",\"url\":\"https://ntfy.example.com/ops\",\"token\":\"t\",\"username\":\"u\",\"password\":\"p\"}]}")?.build()?; built.close(); .None } } catch { e => .Some(e) }
+    assert err_kind(ntfy_clash.unwrap_or(.Closed { message: "" })) == "invalid_config"
+    let missing_url: Option<NotificationError> = try { { let built = AlertsConfig.from_json("{\"sinks\":[{\"type\":\"webhook\"}]}")?.build()?; built.close(); .None } } catch { e => .Some(e) }
+    assert err_kind(missing_url.unwrap_or(.Closed { message: "" })) == "invalid_config"
+}
+
+test "redacted show output never contains the secret" {
+    let wrapped = std.Redacted.new("hunter2-secret")
+    let shown = std.text.show(wrapped)
+    assert !shown.contains("hunter2")
+    assert shown.contains("REDACTED")
+}
+
+test "log sink emits through std log without failing" {
+    let sink = LogSink.new("ops-log")
+    let ev = sample_event()
+    provide { std.Log.Null } {
+        sink.send_to(ev.clone())
+    }
+    let router = AlertRouter.new().with_rule(SinkRule.new(.Log(sink)))
+    defer AlertRouter.close(move router)
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null, EmailTransport.None } {
+        let report = router.dispatch_now(ev.clone(), 1700000000u64)?
+        assert report.delivered == 1u64
+    }
+}
