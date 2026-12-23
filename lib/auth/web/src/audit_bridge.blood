@@ -1,0 +1,174 @@
+namespace neotales.auth.web
+
+// `VaelxAuditHook`: bridges `neotales.auth`'s post-commit `AuditHook`
+// seam to `neotales.audit.AuditPipeline`. The engine emits
+// secret-free `AuditHookEvent`s; the bridge maps them to
+// `AuditRecord`s (outcome mapping, W3C trace attachment) and emits
+// through the caller's pipeline, so the pipeline's privacy pass,
+// enrichment, validation, and hash chain all apply unchanged.
+//
+// Failure policy mirrors the engine's: hook delivery is best-effort
+// at the engine level (`emit_audit` never breaks authentication), and
+// this hook fails with `AuthError.Db` when the pipeline reports an
+// error (closed, invalid, chained failure, or — with
+// `fail_on_sync_error` — a sync sink failure).
+
+/// Shared bridge state: the pipeline plus the ambient trace context
+/// stamped onto every forwarded record.
+priv struct BridgeState {
+    pipe: neotales.audit.AuditPipeline,
+    otel: neotales.audit.AuditOtelContext,
+}
+
+/// A shareable handle to one `AuditPipeline` plus its ambient trace
+/// context. Clone with `share` (cheap handle copy) to hand one copy
+/// to the `VaelxAuditHook` layer and keep another for inspection.
+pub struct VaelxAuditBridge {
+    priv state: std.sync.Shared<std.sync.Mutex<BridgeState>>,
+}
+
+/// Creates a bridge over `pipe` stamping `otel` (ambient W3C context)
+/// onto forwarded records.
+pub fn VaelxAuditBridge.new(move pipe: neotales.audit.AuditPipeline, otel: neotales.audit.AuditOtelContext) -> VaelxAuditBridge {
+    let state: std.sync.Shared<std.sync.Mutex<BridgeState>> = std.sync.Shared.new_mutex(BridgeState { pipe, otel: otel.clone() })
+    VaelxAuditBridge { state }
+}
+
+/// Creates a bridge whose ambient context is parsed from a W3C
+/// `traceparent` header (the inbound span becomes the parent;
+/// `service_name` becomes the otel service name when non-empty).
+/// A malformed header yields an empty ambient context.
+pub fn VaelxAuditBridge.from_traceparent(move pipe: neotales.audit.AuditPipeline, traceparent: str, tracestate: Option<str>, service_name: str) -> VaelxAuditBridge {
+    let mut_hit: neotales.audit.AuditOtelContext = neotales.audit.AuditOtelContext.from_traceparent(traceparent, tracestate) ?? neotales.audit.AuditOtelContext.new()
+    if service_name.trim().len() > 0u64 {
+        mut_hit = mut_hit.with_service_name(service_name)
+    }
+    VaelxAuditBridge.new(pipe, mut_hit)
+}
+
+/// A second handle to the same underlying pipeline state.
+pub fn VaelxAuditBridge.share(bridge: VaelxAuditBridge) -> VaelxAuditBridge {
+    VaelxAuditBridge { state: std.sync.Shared.share(bridge.state) }
+}
+
+/// Releases this handle's share of the underlying state. Every
+/// handle (`new`/`share`/layer copies) is released exactly once —
+/// typically `defer bridge.release()` beside creation.
+pub fn VaelxAuditBridge.release(move bridge: VaelxAuditBridge) {
+    std.sync.Shared.release_mutex(move bridge.state)
+}
+
+/// The ambient trace context currently stamped on forwarded records.
+pub fn VaelxAuditBridge.otel(bridge: VaelxAuditBridge) -> neotales.audit.AuditOtelContext {
+    std.sync.Shared.with_mutex(bridge.state, { st => st.otel.clone() })
+}
+
+/// The ambient context formatted as a W3C `traceparent`, when valid.
+pub fn VaelxAuditBridge.traceparent(bridge: VaelxAuditBridge) -> Option<str> {
+    bridge.otel().to_traceparent()
+}
+
+/// Replaces the ambient trace context (per-request trace propagation
+/// for apps that rebuild the hook context outside the `AuditHook`
+/// seam; the provided layer keeps the context it was built with).
+pub fn VaelxAuditBridge.set_otel(mut bridge: VaelxAuditBridge, otel: neotales.audit.AuditOtelContext) {
+    std.sync.Shared.with_mutex(bridge.state, { mut st => {
+        st.otel = otel.clone()
+    } })
+    let _ = bridge
+}
+
+/// Maps an auth outcome string (`"ok"`/`"denied"`/`"error"`) to the
+/// audit outcome; unknown strings map to `Error` (fail-closed
+/// observability: never silently drop an event as success).
+pub fn audit_outcome_of(outcome: str) -> neotales.audit.AuditOutcome {
+    match neotales.audit.AuditOutcome.parse(outcome) {
+        .Some(o) => o,
+        .None => neotales.audit.AuditOutcome.Error,
+    }
+}
+
+/// Clamps Unix seconds to a nanoseconds `i64` without overflow.
+priv fn timestamp_ns(secs: u64) -> i64 {
+    if secs > 9000000000u64 {
+        return 9000000000000000000i64
+    }
+    secs.to_i64() * 1000000000i64
+}
+
+/// Record id for an event: its own id when it parses as a UUID
+/// (engine-emitted events carry `new_id()` UUIDs), else a fresh
+/// UUIDv7, else nil (only when both clock and random are broken).
+priv fn record_id(event: neotales.auth.AuditHookEvent) -> neotales.uuid.Uuid needs { std.sys.Clock, std.sys.Random } {
+    match (try neotales.uuid.Uuid.parse(event.id)) {
+        .Ok(u) => u,
+        .Err(_) => match (try neotales.uuid.Uuid.v7()) {
+            .Ok(u) => u,
+            .Err(_) => neotales.uuid.Uuid.nil(),
+        },
+    }
+}
+
+/// Builds the `AuditRecord` for one auth event under `otel`:
+/// identity fields copied (the pipeline privacy pass re-applies
+/// masking/truncation after enrichment, so a raw email/IP here is
+/// still safe), outcome mapped, `metadata.source = "neotales.auth"`.
+pub fn record_from_event(event: neotales.auth.AuditHookEvent, otel: neotales.audit.AuditOtelContext) -> neotales.audit.AuditRecord needs { std.sys.Clock, std.sys.Random } {
+    let mut_hit: neotales.audit.AuditRecord = neotales.audit.AuditRecord.new_at(event.name, record_id(event), timestamp_ns(event.timestamp))
+    mut_hit.outcome = audit_outcome_of(event.outcome)
+    mut_hit.tenant_id = event.tenant_id.clone()
+    mut_hit.user_id = event.user_id.clone()
+    mut_hit.user_name = event.user_name.clone()
+    mut_hit.ip = event.ip.clone()
+    mut_hit.user_agent = event.user_agent.clone()
+    mut_hit.otel = otel.clone()
+    mut_hit.metadata = neotales.audit.json_object_set(mut_hit.metadata, "source", std.json.Value.Str { value: "neotales.auth" })
+    mut_hit
+}
+
+/// Forwards one event through the bridge's pipeline, returning the
+/// dispatch report (never fails: pipeline failures ride in the
+/// report, exactly like `AuditPipeline.emit`).
+pub fn forward_event(bridge: VaelxAuditBridge, event: neotales.auth.AuditHookEvent) -> neotales.audit.DispatchReport needs { neotales.db.Db, std.sys.Clock, std.sys.Random } {
+    let otel: neotales.audit.AuditOtelContext = bridge.otel()
+    let record: neotales.audit.AuditRecord = record_from_event(event, otel)
+    std.sync.Shared.with_mutex(bridge.state, { mut st => st.pipe.emit(move record.clone()) })
+}
+
+/// Records held by sync sink `index` of the bridged pipeline, when it
+/// is a memory sink (test/diagnostic inspection).
+pub fn VaelxAuditBridge.records(bridge: VaelxAuditBridge, index: u64) -> Vec<neotales.audit.AuditRecord> {
+    std.sync.Shared.with_mutex(bridge.state, { st => st.pipe.sync_memory_records(index) })
+}
+
+/// How many records sync memory sink `index` of the bridged pipeline
+/// currently holds.
+pub fn VaelxAuditBridge.record_count(bridge: VaelxAuditBridge, index: u64) -> u64 {
+    bridge.records(index).len()
+}
+
+/// Releases the bridge's shared state when the hook layer drops
+/// (layer-state hygiene, mirroring `AsExchange`'s deferred releases).
+priv fn release_bridge(move bridge: VaelxAuditBridge) {
+    std.sync.Shared.release_mutex(move bridge.state)
+}
+
+/// The `neotales.auth.AuditHook` layer forwarding every engine event
+/// to the bridged `AuditPipeline`. Provide it at the app root beside
+/// a `neotales.db.Db` layer (the pipeline's sinks may need `Db`
+/// statically) and the usual clock/random layers:
+///
+/// ```blood
+/// let bridge = neotales.auth.web.VaelxAuditBridge.from_traceparent(pipe, traceparent, tracestate, "my-service")
+/// provide { ..., neotales.auth.web.VaelxAuditHook(bridge.share()) } { ... }
+/// ```
+pub layer VaelxAuditHook(move bridge: VaelxAuditBridge): neotales.auth.AuditHook needs { neotales.db.Db, std.sys.Clock, std.sys.Random } {
+    defer release_bridge(move bridge)
+    fn on_audit(event: neotales.auth.AuditHookEvent) fails { neotales.auth.AuthError } {
+        let report: neotales.audit.DispatchReport = forward_event(bridge, event)
+        match report.error.clone() {
+            .Some(_) => fail neotales.auth.AuthError.Db,
+            .None => (),
+        }
+    }
+}
