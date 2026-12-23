@@ -31,7 +31,10 @@
 #define SECURITY_WIN32 1
 #endif
 #include <windows.h>
-#include <secext.h>
+/* <security.h> (with SECURITY_WIN32) pulls in <sspi.h> then <secext.h> in
+ * the right order, defining SEC_ENTRY/BOOLEAN for GetUserNameExW; including
+ * <secext.h> directly fails in the SDK headers. */
+#include <security.h>
 #ifndef ERROR_NONE_MAPPING
 #define ERROR_NONE_MAPPING 1332
 #endif
