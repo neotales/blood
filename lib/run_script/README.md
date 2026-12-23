@@ -22,7 +22,11 @@ Builders are pure construction: they fail with `RunScriptError` and
 need no services, except `build_temp`, which also needs
 `{ std.sys.Fs, std.sys.Env }`. Running a built command is the `neotales.exec`
 API (`Command.output()` / `run()` / `text()` need `std.sys.Process`
-and fail with `neotales.exec.ExecError`).
+and fail with `neotales.exec.ExecError`), or the scoped
+`run_temp_output()` / `run_temp_status()` terminals below, which
+build, run, and always delete any temp script they created (they
+need `{ std.sys.Fs, std.sys.Env, std.sys.Process }` and fail with
+`RunScriptError`, wrapping execution failures as `RunScriptError.Exec`).
 
 ## The fluent builder
 
@@ -40,6 +44,13 @@ runtime's default flags, before the script) — then finish with:
   materialized to a private temp file (returned `.Some` — clean it
   up after running). A file path or a direct-inline runtime
   returns `.None`.
+- `.run_temp_output()` → `neotales.exec.Output` and
+  `.run_temp_status()` → `i32`: build (materializing a temp file
+  when needed), run, and **always delete the temp file via
+  `defer`** — on success and on failure alike, with no manual
+  cleanup boilerplate. A non-zero exit is data (`Output` from
+  `run_temp_output`, the code from `run_temp_status`); a failure
+  to run at all fails `RunScriptError.Exec(neotales.exec.ExecError)`.
 
 **Pass arguments safely to inline source.** The `_` sentinel is
 `$0`, so the first caller argument is `$1` — arguments are never
@@ -91,10 +102,29 @@ assert ScriptBuilder.new(.Bash).build()?.get_args() == []
 assert new_command(.Bash).get_args() == []
 ```
 
-**Run inline source on a file-backed runtime.** Deno, Pwsh, Fish,
+**Run inline source on a file-backed runtime — leak-free.** Deno, Pwsh, Fish,
 Nushell, Lua, Go, Dotnet, Php, Uv, Dart, Rscript, and Tclsh have no
-direct inline flag, so `build_temp` materializes the source to a
-private temp file; run the command, then `cleanup()`:
+direct inline flag, so the source is materialized to a private temp
+file. Prefer the scoped terminals, which create the temp file, run
+the command through `neotales.exec`, and always delete it via
+`defer` — even when execution fails:
+
+```blood
+test "scoped temp run cleans up" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        let out = Deno.inline("console.log(Deno.args)").args(["a"]).run_temp_output()?
+        assert out.is_ok()
+        assert Deno.inline("console.log(1)").run_temp_status()? == 0
+        // No blood-run-script-* temp directory remains under the temp base.
+    }
+}
+```
+
+The manual form still works: `build_temp` materializes the source to
+a private temp file; run the command, then `cleanup()` — or register
+`defer TempScript.remove_quiet(move ts)` right after `build_temp`
+to get the same always-delete guarantee (including when validation
+of the materialized file fails inside `build_temp` itself):
 
 ```blood
 test "temp deno" {
@@ -113,7 +143,9 @@ test "temp deno" {
 ```
 
 On a host, provide `std.sys.Host` instead of the test layers.
-`cleanup()` needs `{ std.sys.Fs }`; `TempScript.command(args)`
+`cleanup()` needs `{ std.sys.Fs }`; `TempScript.remove_quiet(ts)`
+is the failure-swallowing variant for `defer`;
+`TempScript.command(args)`
 rebuilds the command for the same file. Php source without a `<?`
 opener gets `<?php` prepended automatically. Building plain
 `.build()` on a file-backed runtime with inline source fails
@@ -148,8 +180,11 @@ assert RunScriptError.InvalidArgument { message: "bad combo" }.describe() == "in
   (file-vs-inline auto-detection), `.arg(a)` / `.args(xs)`,
   `.shell_arg(a)` / `.shell_args(xs)` (appended after the default
   flags), `.allow_all()` (Deno `-A`) and `.bypass()`
-  (`-ExecutionPolicy Bypass`); terminals `.build()` and
-  `.build_temp()`. Plus the public helpers `new_command(r)` (bare
+  (`-ExecutionPolicy Bypass`); terminals `.build()`,
+  `.build_temp()`, and the scoped `.run_temp_output()` /
+  `.run_temp_status()` (build + run + always delete the temp file
+  via `defer`; execution failures wrap as `RunScriptError.Exec`).
+  Plus the public helpers `new_command(r)` (bare
   program) and `is_script_path(r, input)`. Direct-inline shapes:
   POSIX shells `-c <source> _ <args>`, Python `-c`, Node/Bun/
   Elixir/Groovy/Julia/Perl/Racket/Ruby `-e <source> -- <args>`,
@@ -167,7 +202,10 @@ assert RunScriptError.InvalidArgument { message: "bad combo" }.describe() == "in
   wrappers expose the static constructors and the opt-in escapes
   to `ScriptBuilder` rather than doubling the name).
 - **`TempScript`**: `create(r, source)`, `path()`, `command(args)`,
-  `cleanup()`.
+  `cleanup()`, and `remove_quiet(ts)` (ignores every failure; the
+  `defer` companion to `create`/`build_temp`). The `Deno`, `Pwsh`,
+  and `PowerShell` wrappers expose the same `run_temp_output()` /
+  `run_temp_status()` terminals as the generic builder.
 
 Validation highlights: Dotnet routes by extension (`.cs`/`.csx` →
 `run --file`, `.dll`/`.exe` → direct, else `run --project`); Go
