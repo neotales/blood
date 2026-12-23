@@ -117,18 +117,20 @@ int blood_win_acl_get_sddl(const char *path, size_t path_len, char *out,
         return result;
     }
 
-    /* text_len includes the terminating NUL; SDL text is ASCII. */
-    if (text_len == 0 || (size_t)text_len > out_cap) {
-        result = -(1000 + (int)ERROR_INSUFFICIENT_BUFFER);
-        LocalFree(text);
-        LocalFree(sd);
-        free(wide_path);
-        return result;
-    }
-    for (i = 0; i + 1 < (size_t)text_len; i++) {
+    (void)text_len;
+    i = 0;
+    while (text[i] != L'\0') {
+        if (i >= out_cap) {
+            result = -(1000 + (int)ERROR_INSUFFICIENT_BUFFER);
+            LocalFree(text);
+            LocalFree(sd);
+            free(wide_path);
+            return result;
+        }
         out[i] = (char)text[i];
+        i++;
     }
-    result = (int)(text_len - 1);
+    result = (int)i;
 
     LocalFree(text);
     LocalFree(sd);
