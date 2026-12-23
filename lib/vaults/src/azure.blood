@@ -1,0 +1,253 @@
+namespace neotales.vaults
+
+/// Where the Azure bearer token comes from: a static token (tests
+/// and local emulators) or the `neotales.azure.auth` default
+/// credential chain (environment, workload identity, managed
+/// identity, Azure CLI).
+pub enum AzureTokenSource {
+    /// A static bearer token held directly.
+    Static(str),
+    /// The default Azure credential chain.
+    Chain(neotales.azure.auth.DefaultAzureCredential),
+}
+
+/// Resolves a bearer token from `source` for the Key Vault scope,
+/// mapping failures onto the unified taxonomy (messages dropped).
+priv fn azure_resolve_token(source: AzureTokenSource) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock } fails { VaultError } {
+    match source {
+        .Static(token) => {
+            if token.is_empty() {
+                fail .Unauthorized
+            }
+            token.clone()
+        },
+        .Chain(chain) => {
+            let tok = try { chain.token(neotales.azure.auth.DEFAULT_SCOPE)? } catch { e => fail from_azure_auth_error(e) }
+            tok.token.clone()
+        },
+    }
+}
+
+/// The Azure Key Vault Secrets vault: REST calls against
+/// `{endpoint}/secrets/...?api-version=7.4` with a bearer token
+/// from `neotales.azure.auth`. The default endpoint is HTTPS,
+/// which fails closed with `TlsNotSupported`; point `endpoint` at
+/// a plain-HTTP emulator (e.g. `http://127.0.0.1:4577`) locally.
+pub struct AzureKeyVault {
+    /// Provider endpoint origin (no trailing slash).
+    priv endpoint_field: str = "",
+    /// Token source (never described).
+    priv source_field: AzureTokenSource,
+}
+
+/// Creates a vault with a static bearer token (tests/emulators).
+/// An empty `endpoint` selects the HTTPS Key Vault endpoint for
+/// vault `name` (`https://{name}.vault.azure.net`).
+pub fn AzureKeyVault.new(endpoint: str, name: str, token: str) -> AzureKeyVault {
+    let effective_endpoint: str = if endpoint.is_empty() {
+        "https://${name}.vault.azure.net"
+    } else {
+        endpoint.clone()
+    }
+    AzureKeyVault { endpoint_field: effective_endpoint, source_field: .Static(token.clone()) }
+}
+
+/// Creates a vault over an explicit `DefaultAzureCredential`.
+pub fn AzureKeyVault.new_with_chain(endpoint: str, name: str, move chain: neotales.azure.auth.DefaultAzureCredential) -> AzureKeyVault {
+    let effective_endpoint: str = if endpoint.is_empty() {
+        "https://${name}.vault.azure.net"
+    } else {
+        endpoint.clone()
+    }
+    AzureKeyVault { endpoint_field: effective_endpoint, source_field: .Chain(chain) }
+}
+
+/// Creates a vault over the standard default Azure credential chain.
+pub fn AzureKeyVault.new_default_chain(endpoint: str, name: str) -> AzureKeyVault {
+    AzureKeyVault.new_with_chain(endpoint, name, neotales.azure.auth.DefaultAzureCredential.standard())
+}
+
+/// The provider endpoint.
+pub fn AzureKeyVault.endpoint(v: AzureKeyVault) -> str {
+    v.endpoint_field.clone()
+}
+
+/// Redacted description: the endpoint only, never the token.
+pub fn AzureKeyVault.describe(v: AzureKeyVault) -> str {
+    "AzureKeyVault endpoint=${v.endpoint_field}"
+}
+
+/// Consumes the vault, releasing its credential chain when it
+/// holds one (a chain cache handle is linear and must be released
+/// exactly once). Static-token vaults simply drop.
+pub fn AzureKeyVault.close(move v: AzureKeyVault) {
+    let source: AzureTokenSource = v.source_field
+    match source {
+        .Static(_) => (),
+        .Chain(chain) => neotales.azure.auth.DefaultAzureCredential.close(move chain),
+    }
+}
+
+/// Runs one authenticated Key Vault REST call and returns the
+/// response, failing with the status-mapped error on non-2xx.
+priv fn azure_invoke(v: AzureKeyVault, method: str, path: str, body: str) -> HttpResponse needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock } fails { VaultError } {
+    require_plain_http_endpoint(v.endpoint_field)?
+    let token = azure_resolve_token(v.source_field)?
+    let req = HttpRequest.new(method, path)
+        .with_header("Authorization", "Bearer ${token}")
+        .with_header("Accept", "application/json")
+    let req2: HttpRequest = if body.is_empty() {
+        req.clone()
+    } else {
+        req.clone().with_header("Content-Type", "application/json").with_text_body(body)
+    }
+    let resp = http_exchange(v.endpoint_field, req2)?
+    ensure_http_ok(resp)?
+    resp
+}
+
+/// Reads secret `key`: `GET /secrets/{name}?api-version=7.4`.
+pub fn AzureKeyVault.get(v: AzureKeyVault, key: str) -> SecretRecord needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock } fails { VaultError } {
+    validate_key(key)?
+    let path = "/secrets/${percent_encode_segment(key)}?api-version=7.4"
+    let resp = azure_invoke(v, "GET", path, "")?
+    let root = json_body(resp)?
+    match json_str_field(root, "value") {
+        .Some(text) => SecretRecord.plain(key, SecretValue.from_text(text)),
+        .None => fail .Provider,
+    }
+}
+
+/// Stores `value` under `key`: `PUT /secrets/{name}?api-version=7.4`
+/// with a `{"value": ...}` body (creating or replacing).
+pub fn AzureKeyVault.set(v: AzureKeyVault, key: str, value: SecretValue) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock } fails { VaultError } {
+    validate_key(key)?
+    let text = secret_text(value)?
+    let path = "/secrets/${percent_encode_segment(key)}?api-version=7.4"
+    let body = "{\"value\":\"${json_escape(text)}\"}"
+    azure_invoke(v, "PUT", path, body)?
+    ()
+}
+
+/// Returns the current secret, creating it when absent.
+pub fn AzureKeyVault.ensure(v: AzureKeyVault, key: str, value: SecretValue) -> SecretRecord needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock } fails { VaultError } {
+    validate_key(key)?
+    let existing: str = try {
+        AzureKeyVault.get(v, key)?
+        "found"
+    } catch {
+        VaultError.NotFound => "missing",
+        e => fail e,
+    }
+    if existing == "found" {
+        return AzureKeyVault.get(v, key)?
+    }
+    AzureKeyVault.set(v, key, value)?
+    SecretRecord.plain(key, value)
+}
+
+/// Removes secret `key`: `DELETE /secrets/{name}?api-version=7.4`.
+pub fn AzureKeyVault.delete(v: AzureKeyVault, key: str) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock } fails { VaultError } {
+    validate_key(key)?
+    let path = "/secrets/${percent_encode_segment(key)}?api-version=7.4"
+    azure_invoke(v, "DELETE", path, "")?
+    ()
+}
+
+/// Lists secrets across `nextLink` pages, filtered by `prefix`.
+pub fn AzureKeyVault.list(v: AzureKeyVault, prefix: str) -> Vec<ListEntry> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock } fails { VaultError } {
+    let out: Vec<ListEntry> = []
+    let path: str = "/secrets?api-version=7.4"
+    let pages: u64 = 0u64
+    while pages < 1000u64 {
+        pages = pages + 1u64
+        let resp = azure_invoke(v, "GET", path, "")?
+        let root = json_body(resp)?
+        match json_field(root, "value") {
+            .Some(items) => {
+                for item in json_items(items) {
+                    match json_str_field(item, "name") {
+                        .Some(name) => {
+                            if key_has_prefix(name, prefix) {
+                                out.push(ListEntry.new(name))
+                            }
+                        }
+                        .None => match json_str_field(item, "id") {
+                            // Real Key Vault list items carry only the
+                            // secret resource `id`
+                            // (`https://{vault}.vault.azure.net/secrets/{name}`);
+                            // the name is its last path segment.
+                            .Some(id) => {
+                                let name: str = last_path_segment(id)
+                                if key_has_prefix(name, prefix) {
+                                    out.push(ListEntry.new(name))
+                                }
+                            }
+                            .None => (),
+                        },
+                    }
+                }
+            }
+            .None => (),
+        }
+        let next: str = json_str_field(root, "nextLink") ?? ""
+        if next.is_empty() {
+            return out
+        }
+        let next_path: str = if next.starts_with("http://") || next.starts_with("https://") {
+            path_and_query_of_url(next)
+        } else {
+            next.clone()
+        }
+        if next_path == path {
+            return out
+        }
+        path = next_path
+    }
+    out
+}
+
+/// Whether secret `key` exists (a `GET` probe).
+pub fn AzureKeyVault.exists(v: AzureKeyVault, key: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock } fails { VaultError } {
+    validate_key(key)?
+    let found: bool = try {
+        AzureKeyVault.get(v, key)?
+        true
+    } catch {
+        VaultError.NotFound => false,
+        e => fail e,
+    }
+    found
+}
+
+/// The capabilities this driver declares.
+pub fn AzureKeyVault.capabilities(v: AzureKeyVault) -> VaultCapabilities {
+    VaultCapabilities.new([
+        .GetSecret, .SetSecret, .EnsureSecret, .ListSecrets, .RemoveSecret,
+    ])
+}
+
+/// The `Vault` service layer over an `AzureKeyVault`.
+pub layer AzureKeyVaultLayer(vault: AzureKeyVault): Vault needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    fn get(key: str) -> SecretRecord fails { VaultError } {
+        AzureKeyVault.get(vault, key)?
+    }
+    fn set(key: str, value: SecretValue) fails { VaultError } {
+        AzureKeyVault.set(vault, key, value)?
+    }
+    fn ensure(key: str, value: SecretValue) -> SecretRecord fails { VaultError } {
+        AzureKeyVault.ensure(vault, key, value)?
+    }
+    fn delete(key: str) fails { VaultError } {
+        AzureKeyVault.delete(vault, key)?
+    }
+    fn list(prefix: str) -> Vec<ListEntry> fails { VaultError } {
+        AzureKeyVault.list(vault, prefix)?
+    }
+    fn exists(key: str) -> bool fails { VaultError } {
+        AzureKeyVault.exists(vault, key)?
+    }
+    fn capabilities() -> VaultCapabilities fails { VaultError } {
+        AzureKeyVault.capabilities(vault)
+    }
+}
