@@ -14,9 +14,9 @@ dotted `namespace` in its sources.
 | [`neotales.asn1`](lib/asn1/README.md) | `lib/asn1` | 11 | Strict DER and PEM |
 | [`neotales.crypto`](lib/crypto/README.md) | `lib/crypto` | 41 | AES, PBKDF2, ECDSA, RSA, and ML-DSA |
 | [`neotales.db`](lib/db/api/README.md) | `lib/db/api` | 15 | Unified database values, queries, transactions, pools, and service API |
-| [`neotales.db.postgres`](lib/db/postgres/README.md) | `lib/db/postgres` | 13 | PostgreSQL v3 wire-protocol client, including a TCP client and live container tests |
+| [`neotales.db.postgres`](lib/db/postgres/README.md) | `lib/db/postgres` | 18 | PostgreSQL v3 wire-protocol client, including a TCP client and live container tests |
 | [`neotales.db.sqlite`](lib/db/sqlite/README.md) | `lib/db/sqlite` | 9 | SQLite backend for the unified database API |
-| [`neotales.docker`](lib/docker/engine/README.md) | `lib/docker/engine` | 15 | Docker Engine API models, stream demux, and mockable service |
+| [`neotales.docker`](lib/docker/engine/README.md) | `lib/docker/engine` | 18 | Docker Engine API models, stream demux, and mockable service |
 | [`neotales.docker.bake`](lib/docker/bake/README.md) | `lib/docker/bake` | 22 | Docker Bake parsing and build plans |
 | [`neotales.docker.buildkit`](lib/docker/buildkit/README.md) | `lib/docker/buildkit` | 22 | BuildKit solve contract and fixture |
 | [`neotales.docker.compose`](lib/docker/compose/README.md) | `lib/docker/compose` | 26 | Compose v2 builders, multi-file merge, env files, and profiles |
@@ -38,7 +38,7 @@ dotted `namespace` in its sources.
 | [`neotales.os.user`](lib/os/user/README.md) | `lib/os/user` | 7 | User and group lookups |
 | [`neotales.run_script`](lib/run_script/README.md) | `lib/run_script` | 20 | Runtime commands and temporary scripts |
 | [`neotales.sprig`](lib/sprig/README.md) | `lib/sprig` | 13 | Sprig-compatible template helpers |
-| [`neotales.ssh`](lib/ssh/README.md) | `lib/ssh` | 26 | Wire-compatible SSH-2, TCP client, channels, SFTP, and SCP |
+| [`neotales.ssh`](lib/ssh/README.md) | `lib/ssh` | 32 | Wire-compatible SSH-2, TCP client, channels, SFTP, and SCP |
 | [`neotales.test_containers_lite`](lib/test_containers_lite/README.md) | `lib/test_containers_lite` | 9 | Lightweight Docker CLI integration-test containers |
 | [`neotales.x509`](lib/x509/README.md) | `lib/x509` | 19 | Certificates, CSRs, CRLs, and key containers |
 | [`neotales.darwin.keychain`](lib/darwin/keychain/README.md) | `lib/darwin/keychain` | 14 | macOS Keychain access |
