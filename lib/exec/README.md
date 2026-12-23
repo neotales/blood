@@ -23,6 +23,14 @@ let pipe = Pipeline.new()
     .pipe(Command.new("blood").arg("--version"))
 assert pipe.output()?.is_ok()
 
+let status = Command.new("git").args(["status", "--short"]).output()?
+
+let pipe = Command.new("blood").arg("--version")
+    .pipe(Command.new("blood").arg("--version"))
+    .pipe(Command.new("blood").arg("--version"))
+assert pipe.stage_count() == 3u64
+assert pipe.output()?.is_ok()
+
 assert which("blood") != .None
 let found = which_in("tool", "/bin:/opt/bin", false)  // deterministic, needs Fs only
 ```
@@ -75,7 +83,11 @@ let found = which_in("tool", "/bin:/opt/bin", false)  // deterministic, needs Fs
 ## Pipelines
 
 `Pipeline.new()`, `pipe(cmd)`, `stdin_bytes`/`stdin_text` (fed to the
-first stage), `stage_count()`, `output()`, `run()`. Stages run
+first stage), `stage_count()`, `output()`, `run()`. As a shortcut,
+`Command.pipe(next)` starts a pipeline with that command as the first
+stage and `next` as the second, so
+`Command.new("a").pipe(Command.new("b")).pipe(Command.new("c"))`
+chains ergonomically (further stages via `Pipeline.pipe`). Stages run
 sequentially with buffered handoff — each stage runs to completion
 and its captured stdout becomes the next stage's stdin bytes — which
 cannot deadlock on a full pipe buffer on any OS, at the cost of
