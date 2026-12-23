@@ -1,0 +1,196 @@
+namespace neotales.retry
+
+/// How a retry policy spaces its waits, in milliseconds.
+///
+/// The shape is chosen when the policy is built and never changes. Every
+/// capped shape refuses `max_ms < base_ms` (see `RetryPolicy.new`); the
+/// sequence of waits is produced by `DelaySequence`. Jittered shapes draw
+/// one `u64` per wait from the caller's `Prng`.
+@derive(Copy, Eq)
+pub enum Backoff {
+    /// Wait the same `delay_ms` before every retry.
+    Fixed { delay_ms: u64 },
+    /// Start at `base_ms`, add `step_ms` after every retry, cap at `max_ms`.
+    Linear { base_ms: u64, step_ms: u64, max_ms: u64 },
+    /// Start at `base_ms`, double after every retry, cap at `max_ms`.
+    Exponential { base_ms: u64, max_ms: u64 },
+    /// Uniform in `0..=ceiling`, where the ceiling doubles from `base_ms`
+    /// up to `max_ms` after every retry ("full jitter").
+    FullJitter { base_ms: u64, max_ms: u64 },
+    /// Half of the (doubling, capped) ceiling plus a uniform draw over the
+    /// other half, so waits cluster above the midpoint ("equal jitter").
+    EqualJitter { base_ms: u64, max_ms: u64 },
+    /// Uniform in `base_ms..=min(max_ms, previous_wait * 3)`; the first wait
+    /// is drawn from `base_ms..=min(max_ms, base_ms * 3)`. Concurrent
+    /// callers decorrelate instead of retrying in lockstep.
+    DecorrelatedJitter { base_ms: u64, max_ms: u64 },
+}
+
+/// A constant wait.
+pub fn Backoff.fixed(delay_ms: u64) -> Backoff {
+    Backoff.Fixed { delay_ms }
+}
+
+/// A linearly growing wait, capped at `max_ms`.
+pub fn Backoff.linear(base_ms: u64, step_ms: u64, max_ms: u64) -> Backoff {
+    Backoff.Linear { base_ms, step_ms, max_ms }
+}
+
+/// A doubling wait, capped at `max_ms`.
+pub fn Backoff.exponential(base_ms: u64, max_ms: u64) -> Backoff {
+    Backoff.Exponential { base_ms, max_ms }
+}
+
+/// Full jitter over a doubling ceiling.
+pub fn Backoff.full_jitter(base_ms: u64, max_ms: u64) -> Backoff {
+    Backoff.FullJitter { base_ms, max_ms }
+}
+
+/// Equal jitter over a doubling ceiling.
+pub fn Backoff.equal_jitter(base_ms: u64, max_ms: u64) -> Backoff {
+    Backoff.EqualJitter { base_ms, max_ms }
+}
+
+/// Decorrelated jitter per the AWS Architecture Blog formulation.
+pub fn Backoff.decorrelated_jitter(base_ms: u64, max_ms: u64) -> Backoff {
+    Backoff.DecorrelatedJitter { base_ms, max_ms }
+}
+
+/// The first wait of the schedule (before any cap is applied).
+pub fn Backoff.base_ms(b: Backoff) -> u64 {
+    match b {
+        Backoff.Fixed { delay_ms } => delay_ms,
+        Backoff.Linear { base_ms, .. } => base_ms,
+        Backoff.Exponential { base_ms, .. } => base_ms,
+        Backoff.FullJitter { base_ms, .. } => base_ms,
+        Backoff.EqualJitter { base_ms, .. } => base_ms,
+        Backoff.DecorrelatedJitter { base_ms, .. } => base_ms,
+    }
+}
+
+/// The largest wait the schedule will produce.
+pub fn Backoff.max_ms(b: Backoff) -> u64 {
+    match b {
+        Backoff.Fixed { delay_ms } => delay_ms,
+        Backoff.Linear { max_ms, .. } => max_ms,
+        Backoff.Exponential { max_ms, .. } => max_ms,
+        Backoff.FullJitter { max_ms, .. } => max_ms,
+        Backoff.EqualJitter { max_ms, .. } => max_ms,
+        Backoff.DecorrelatedJitter { max_ms, .. } => max_ms,
+    }
+}
+
+/// Returns `Some(error)` when the schedule cannot be used: a capped shape
+/// whose `max_ms` is below its `base_ms`.
+pub fn Backoff.validate(b: Backoff) -> Option<PolicyError> {
+    match b {
+        Backoff.Fixed { .. } => .None,
+        Backoff.Linear { base_ms, max_ms, .. } => below_base(base_ms, max_ms),
+        Backoff.Exponential { base_ms, max_ms } => below_base(base_ms, max_ms),
+        Backoff.FullJitter { base_ms, max_ms } => below_base(base_ms, max_ms),
+        Backoff.EqualJitter { base_ms, max_ms } => below_base(base_ms, max_ms),
+        Backoff.DecorrelatedJitter { base_ms, max_ms } => below_base(base_ms, max_ms),
+    }
+}
+
+/// Shared `max below base` check for the capped backoff shapes.
+priv fn below_base(base_ms: u64, max_ms: u64) -> Option<PolicyError> {
+    if max_ms < base_ms {
+        .Some(PolicyError.MaxBelowBase { base_ms, max_ms })
+    } else {
+        .None
+    }
+}
+
+/// Reusable backoff state for one run of a policy.
+///
+/// A `RetryPolicy` is immutable and shareable; each execution drives its own
+/// `DelaySequence`, so concurrent runs never share wait state. Server
+/// minimums (`RetryDecision.RetryAfter`) do not feed back into this state.
+@derive(Copy)
+pub struct DelaySequence {
+    priv backoff: Backoff,
+    priv emitted: u64,
+    priv ceiling_ms: u64,
+    priv prev_ms: u64,
+}
+
+/// Starts independent backoff state for `backoff`.
+pub fn DelaySequence.new(backoff: Backoff) -> DelaySequence {
+    DelaySequence {
+        backoff,
+        emitted: 0u64,
+        ceiling_ms: backoff.base_ms(),
+        prev_ms: backoff.base_ms(),
+    }
+}
+
+/// Returns the backoff shape this sequence was built from.
+pub fn DelaySequence.backoff(s: DelaySequence) -> Backoff {
+    s.backoff
+}
+
+/// Returns how many waits have been produced so far.
+pub fn DelaySequence.waits_emitted(s: DelaySequence) -> u64 {
+    s.emitted
+}
+
+/// Computes the next wait, drawing once from `rng` for jittered shapes.
+///
+/// Fixed, linear, and exponential shapes ignore the draw's value but still
+/// advance the generator, so one call site serves every shape.
+pub fn DelaySequence.next_delay(mut s: DelaySequence, mut rng: Prng) -> u64 {
+    let draw = rng.next()
+    s.next_with_draw(draw)
+}
+
+/// Computes the next wait from an explicit `draw`.
+///
+/// This is the deterministic seam for tests: draw `0` for the floor of the
+/// range and `u64::MAX` for (approximately, by modulo reduction) the top;
+/// any caller-supplied source can be scaled into the chosen range.
+pub fn DelaySequence.next_with_draw(mut s: DelaySequence, draw: u64) -> u64 {
+    match s.backoff {
+        Backoff.Fixed { delay_ms } => {
+            s.emitted = sat_add(s.emitted, 1u64)
+            delay_ms
+        }
+        Backoff.Linear { base_ms, step_ms, max_ms } => {
+            let wait = min_u64(max_ms, sat_add(base_ms, sat_mul(step_ms, s.emitted)))
+            s.emitted = sat_add(s.emitted, 1u64)
+            s.prev_ms = wait
+            wait
+        }
+        Backoff.Exponential { max_ms, .. } => {
+            let wait = min_u64(max_ms, s.ceiling_ms)
+            s.ceiling_ms = min_u64(max_ms, sat_mul(s.ceiling_ms, 2u64))
+            s.emitted = sat_add(s.emitted, 1u64)
+            s.prev_ms = wait
+            wait
+        }
+        Backoff.FullJitter { max_ms, .. } => {
+            let ceiling = min_u64(max_ms, s.ceiling_ms)
+            let wait = between_ms(0u64, ceiling, draw)
+            s.ceiling_ms = min_u64(max_ms, sat_mul(ceiling, 2u64))
+            s.emitted = sat_add(s.emitted, 1u64)
+            s.prev_ms = wait
+            wait
+        }
+        Backoff.EqualJitter { max_ms, .. } => {
+            let temp = min_u64(max_ms, s.ceiling_ms)
+            let half = temp / 2u64
+            let wait = half + between_ms(0u64, temp - half, draw)
+            s.ceiling_ms = min_u64(max_ms, sat_mul(temp, 2u64))
+            s.emitted = sat_add(s.emitted, 1u64)
+            s.prev_ms = wait
+            wait
+        }
+        Backoff.DecorrelatedJitter { base_ms, max_ms } => {
+            let ceiling = min_u64(max_ms, sat_mul(s.prev_ms, 3u64))
+            let wait = between_ms(base_ms, ceiling, draw)
+            s.emitted = sat_add(s.emitted, 1u64)
+            s.prev_ms = wait
+            wait
+        }
+    }
+}

@@ -1,0 +1,322 @@
+namespace neotales.retry
+
+/// A policy was built with a value that cannot be used.
+@derive(Copy, Eq)
+pub enum PolicyError {
+    /// An execution must allow its initial attempt.
+    ZeroAttempts,
+    /// A capped schedule cannot have a maximum below its base.
+    MaxBelowBase { base_ms: u64, max_ms: u64 },
+}
+
+/// Renders the error as a short human-readable message.
+pub fn PolicyError.message(e: PolicyError) -> str {
+    match e {
+        PolicyError.ZeroAttempts => "retry policy needs at least one attempt",
+        PolicyError.MaxBelowBase { base_ms, max_ms } => "retry maximum $max_ms must not be below base $base_ms",
+    }
+}
+
+/// The per-failure decision, subordinate to the attempt cap, the elapsed
+/// budget, and any `RetryBudget`.
+///
+/// A decision is asked only when another attempt is allowed: never after a
+/// success, never on the final attempt.
+@derive(Copy, Eq)
+pub enum RetryDecision {
+    /// Use the computed policy delay and try again.
+    Retry,
+    /// Wait at least `after_ms`, without changing the backoff state: the
+    /// effective wait is `max(policy_delay, after_ms)`.
+    RetryAfter { after_ms: u64 },
+    /// Return the error immediately; do not retry.
+    Abort,
+}
+
+/// An immutable retry policy: an attempt cap, a backoff shape, and an
+/// optional elapsed-time budget.
+///
+/// The policy holds no clock, sleeper, or random source, so it is cheap to
+/// copy and share; each run supplies its own effects (see `retry_call` and
+/// friends). Build with `new` (checked) or `standard` plus the `with_*`
+/// builders (unchecked, see `validate`).
+@derive(Copy, Eq)
+pub struct RetryPolicy {
+    priv max_attempts: u64,
+    priv backoff: Backoff,
+    priv max_elapsed_ms: u64,
+    priv has_elapsed_budget: bool,
+}
+
+/// Builds a policy making at most `max_attempts` attempts, counting the
+/// first try: `1` means the operation is tried once and never retried.
+///
+/// Fails with `PolicyError.ZeroAttempts` for zero attempts, or
+/// `PolicyError.MaxBelowBase` when the backoff's cap is below its base.
+pub fn RetryPolicy.new(max_attempts: u64, backoff: Backoff) -> RetryPolicy fails { PolicyError } {
+    if max_attempts == 0u64 {
+        fail PolicyError.ZeroAttempts
+    }
+    match backoff.validate() {
+        .Some(e) => fail e,
+        .None => {}
+    }
+    RetryPolicy {
+        max_attempts,
+        backoff,
+        max_elapsed_ms: 0u64,
+        has_elapsed_budget: false,
+    }
+}
+
+/// The house default: 3 attempts, exponential from 100 ms capped at 2 s.
+pub fn RetryPolicy.standard() -> RetryPolicy {
+    RetryPolicy {
+        max_attempts: 3u64,
+        backoff: Backoff.Exponential { base_ms: 100u64, max_ms: 2000u64 },
+        max_elapsed_ms: 0u64,
+        has_elapsed_budget: false,
+    }
+}
+
+/// Returns a copy allowing at most `max_attempts` attempts (counting the
+/// first). Zero is stored as given; `validate` reports it.
+pub fn RetryPolicy.with_max_attempts(move p: RetryPolicy, max_attempts: u64) -> RetryPolicy {
+    RetryPolicy { max_attempts, ..p }
+}
+
+/// Returns a copy using `backoff` as its wait schedule.
+pub fn RetryPolicy.with_backoff(move p: RetryPolicy, backoff: Backoff) -> RetryPolicy {
+    RetryPolicy { backoff, ..p }
+}
+
+/// Returns a copy with an elapsed-time budget of `ms` milliseconds.
+///
+/// The budget is measured from the start of a run on the run's clock. Once
+/// spent, the policy returns the last error instead of starting another
+/// attempt or scheduling another wait; a wait that would cross the budget
+/// is refused up front. The first attempt always starts, even with `ms == 0`.
+pub fn RetryPolicy.with_max_elapsed_ms(move p: RetryPolicy, ms: u64) -> RetryPolicy {
+    RetryPolicy { max_elapsed_ms: ms, has_elapsed_budget: true, ..p }
+}
+
+/// Returns a copy with no elapsed-time budget (the default).
+pub fn RetryPolicy.without_max_elapsed_ms(move p: RetryPolicy) -> RetryPolicy {
+    RetryPolicy { max_elapsed_ms: 0u64, has_elapsed_budget: false, ..p }
+}
+
+/// The attempt cap, counting the first try.
+pub fn RetryPolicy.max_attempts(p: RetryPolicy) -> u64 {
+    p.max_attempts
+}
+
+/// The backoff shape.
+pub fn RetryPolicy.backoff(p: RetryPolicy) -> Backoff {
+    p.backoff
+}
+
+/// The elapsed-time budget in milliseconds, or `None` when unbounded.
+pub fn RetryPolicy.max_elapsed_ms(p: RetryPolicy) -> Option<u64> {
+    if p.has_elapsed_budget {
+        .Some(p.max_elapsed_ms)
+    } else {
+        .None
+    }
+}
+
+/// Returns `Some(error)` when this (possibly builder-made) policy is unusable.
+pub fn RetryPolicy.validate(p: RetryPolicy) -> Option<PolicyError> {
+    if p.max_attempts == 0u64 {
+        .Some(PolicyError.ZeroAttempts)
+    } else {
+        p.backoff.validate()
+    }
+}
+
+/// Starts independent backoff state for this policy.
+pub fn RetryPolicy.delays(p: RetryPolicy) -> DelaySequence {
+    DelaySequence.new(p.backoff)
+}
+
+/// The final outcome of a run plus how it was reached.
+pub struct RetryReport<T: Discard, E: Discard> {
+    /// The operation's final outcome, returned intact.
+    pub outcome: Result<T, E>,
+    /// Number of started attempts, including the first.
+    pub attempts: u64,
+    /// Every wait actually slept, in order.
+    pub waits_ms: Vec<u64>,
+    /// Sum of `waits_ms`.
+    pub total_wait_ms: u64,
+}
+
+/// Whether the run's outcome is a success.
+pub fn RetryReport.is_ok<T, E>(r: RetryReport<T, E>) -> bool {
+    r.outcome.is_ok()
+}
+
+/// Whether the run's outcome is a failure.
+pub fn RetryReport.is_err<T, E>(r: RetryReport<T, E>) -> bool {
+    r.outcome.is_err()
+}
+
+/// The seed used by the recorded (zero-sleep) runners, so their jitter is
+/// reproducible without threading a seed through every call.
+pub const RECORDED_SEED: u64 = 88172645463325252u64
+
+/// Runs `f` under `policy`, sleeping for real between attempts.
+///
+/// Every error is retried (subject to the cap and elapsed budget); use
+/// `retry_call_decided` for per-error decisions. Jitter draws from a
+/// `Prng` seeded by the system clock — deterministic tests should use
+/// `retry_call_with` or `retry_call_recorded` instead. Needs
+/// `std.sys.Clock`; under `std.sys.Clock.Fixed` the sleeps return at once.
+pub fn retry_call<T, E>(policy: RetryPolicy, f: () -> Result<T, E>) -> Result<T, E> needs { std.sys.Clock } {
+    let report = run_core(policy, mut RetryBudget.token_bucket(0u64, 0u64), false, true, { (_e: E, _attempt: u64, _delay: u64) -> RetryDecision => RetryDecision.Retry }, { () -> u64 => system_now_ms() }, { (ms: u64) -> () => sleep_ms(ms) }, mut Prng.new(clock_seed()), f)
+    report.outcome
+}
+
+/// Like `retry_call`, but asks `decide(error, attempt, policy_delay)` after
+/// each failure that may be retried: `Retry` uses the policy delay,
+/// `RetryAfter` waits at least the server minimum, `Abort` stops.
+pub fn retry_call_decided<T, E>(policy: RetryPolicy, decide: (E, u64, u64) -> RetryDecision, f: () -> Result<T, E>) -> Result<T, E> needs { std.sys.Clock } {
+    let report = run_core(policy, mut RetryBudget.token_bucket(0u64, 0u64), false, true, decide, { () -> u64 => system_now_ms() }, { (ms: u64) -> () => sleep_ms(ms) }, mut Prng.new(clock_seed()), f)
+    report.outcome
+}
+
+/// Like `retry_call_decided`, but retries only while `retry_if(error)` holds.
+pub fn retry_call_if<T, E>(policy: RetryPolicy, retry_if: (E) -> bool, f: () -> Result<T, E>) -> Result<T, E> needs { std.sys.Clock } {
+    retry_call_decided(policy, { (e: E, _attempt: u64, _delay: u64) -> RetryDecision => if retry_if(e) { RetryDecision.Retry } else { RetryDecision.Abort } }, f)
+}
+
+/// Runs with fully injected effects and reports attempts and waits.
+///
+/// `now_ms` supplies the clock reading and `sleep_ms` performs (or records)
+/// each wait; in tests both are usually closures over
+/// `std.sys.Clock.Test` or a `ManualClock` you advance yourself, so no real
+/// time passes. Jitter draws from `rng`, seeded by the caller.
+///
+/// Elapsed-budget checks read `now_ms` before scheduling a wait and again
+/// after sleeping, so an oversleeping `sleep_ms` still refuses the next
+/// attempt.
+pub fn retry_call_with<T, E>(policy: RetryPolicy, decide: (E, u64, u64) -> RetryDecision, now_ms: () -> u64, sleep_ms_fn: (u64) -> (), mut rng: Prng, f: () -> Result<T, E>) -> RetryReport<T, E> {
+    run_core(policy, mut RetryBudget.token_bucket(0u64, 0u64), false, false, decide, now_ms, sleep_ms_fn, mut rng, f)
+}
+
+/// Runs with injected effects and a `RetryBudget` consulted before each retry.
+///
+/// A retry is scheduled only if the budget grants a token at the current
+/// reading; a granted token is spent when the wait is scheduled. One success
+/// is recorded into the budget when the run succeeds.
+pub fn retry_call_with_budget<T, E>(policy: RetryPolicy, mut budget: RetryBudget, decide: (E, u64, u64) -> RetryDecision, now_ms: () -> u64, sleep_ms_fn: (u64) -> (), mut rng: Prng, f: () -> Result<T, E>) -> RetryReport<T, E> {
+    run_core(policy, mut budget, true, false, decide, now_ms, sleep_ms_fn, mut rng, f)
+}
+
+/// Runs on a virtual clock with zero real sleeping, recording every wait.
+///
+/// The virtual now starts at `0` and advances by each wait, which is exactly
+/// what the elapsed budget measures; the jitter `Prng` is seeded with
+/// `RECORDED_SEED`. This is the deterministic workhorse for unit tests.
+pub fn retry_call_recorded<T, E>(policy: RetryPolicy, f: () -> Result<T, E>) -> RetryReport<T, E> {
+    retry_call_recorded_decided(policy, { (_e: E, _attempt: u64, _delay: u64) -> RetryDecision => RetryDecision.Retry }, f)
+}
+
+/// Like `retry_call_recorded`, with a per-error decision closure.
+pub fn retry_call_recorded_decided<T, E>(policy: RetryPolicy, decide: (E, u64, u64) -> RetryDecision, f: () -> Result<T, E>) -> RetryReport<T, E> {
+    run_core(policy, mut RetryBudget.token_bucket(0u64, 0u64), false, true, decide, { () -> u64 => 0u64 }, { (_ms: u64) -> () => () }, mut Prng.new(RECORDED_SEED), f)
+}
+
+/// Like `retry_call_with_budget` on the virtual clock: no real sleeping,
+/// waits are recorded, and the budget reads virtual now.
+pub fn retry_call_recorded_with_budget<T, E>(policy: RetryPolicy, mut budget: RetryBudget, decide: (E, u64, u64) -> RetryDecision, f: () -> Result<T, E>) -> RetryReport<T, E> {
+    run_core(policy, mut budget, true, true, decide, { () -> u64 => 0u64 }, { (_ms: u64) -> () => () }, mut Prng.new(RECORDED_SEED), f)
+}
+
+/// Seeds jitter from the system clock; needs `std.sys.Clock` indirectly via
+/// the caller's `std.sys.Clock.now()` read in `retry_call` wrappers.
+priv fn clock_seed() -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    now ^ 0x9E3779B97F4A7C15u64
+}
+
+/// The shared synchronous runner behind every `retry_call*` entry point.
+///
+/// `recorded` selects the virtual clock: elapsed time is the sum of waits
+/// already slept and `sleep_ms_fn` is never called. Otherwise `now_ms_fn`
+/// is read for budget checks and `sleep_ms_fn` performs each wait.
+priv fn run_core<T, E>(policy: RetryPolicy, mut budget: RetryBudget, use_budget: bool, recorded: bool, decide: (E, u64, u64) -> RetryDecision, now_ms_fn: () -> u64, sleep_ms_fn: (u64) -> (), mut rng: Prng, f: () -> Result<T, E>) -> RetryReport<T, E> {
+    let effective = if policy.max_attempts() == 0u64 { policy.with_max_attempts(1u64) } else { policy }
+    let seq = effective.delays()
+    let start_ms = if recorded { 0u64 } else { now_ms_fn() }
+    let waits: Vec<u64> = []
+    let total_wait_ms = 0u64
+    let attempts = 0u64
+    let outcome: Result<T, E> = loop {
+        attempts = attempts + 1u64
+        match f() {
+            .Ok(v) => break .Ok(v),
+            .Err(e) => {
+                if attempts >= effective.max_attempts() {
+                    break .Err(e)
+                }
+                let now = if recorded { sat_add(start_ms, total_wait_ms) } else { now_ms_fn() }
+                if elapsed_spent(effective, start_ms, now, recorded, total_wait_ms) {
+                    break .Err(e)
+                }
+                let delay = seq.next_delay(mut rng)
+                let wait = match decide(e, attempts, delay) {
+                    RetryDecision.Abort => break .Err(e),
+                    RetryDecision.Retry => delay,
+                    RetryDecision.RetryAfter { after_ms } => max_u64(delay, after_ms),
+                }
+                if !wait_fits(effective, start_ms, now, recorded, total_wait_ms, wait) {
+                    break .Err(e)
+                }
+                if use_budget && !budget.try_acquire(now) {
+                    break .Err(e)
+                }
+                waits.push(wait)
+                total_wait_ms = sat_add(total_wait_ms, wait)
+                if !recorded {
+                    sleep_ms_fn(wait)
+                    let after = now_ms_fn()
+                    if elapsed_spent(effective, start_ms, after, recorded, total_wait_ms) {
+                        break .Err(e)
+                    }
+                }
+            }
+        }
+    }
+    if use_budget && outcome.is_ok() {
+        let now = if recorded { sat_add(start_ms, total_wait_ms) } else { now_ms_fn() }
+        budget.record_success(now)
+    }
+    RetryReport {
+        outcome,
+        attempts,
+        waits_ms: waits,
+        total_wait_ms,
+    }
+}
+
+/// Whether the elapsed budget is already spent at `now`.
+priv fn elapsed_spent(policy: RetryPolicy, start_ms: u64, now: u64, recorded: bool, total_wait_ms: u64) -> bool {
+    match policy.max_elapsed_ms() {
+        .None => false,
+        .Some(budget_ms) => {
+            let elapsed = if recorded { total_wait_ms } else { sat_sub(now, start_ms) }
+            elapsed >= budget_ms
+        }
+    }
+}
+
+/// Whether waiting `wait` keeps elapsed time strictly below the budget.
+priv fn wait_fits(policy: RetryPolicy, start_ms: u64, now: u64, recorded: bool, total_wait_ms: u64, wait: u64) -> bool {
+    match policy.max_elapsed_ms() {
+        .None => true,
+        .Some(budget_ms) => {
+            let elapsed = if recorded { total_wait_ms } else { sat_sub(now, start_ms) }
+            sat_add(elapsed, wait) < budget_ms
+        }
+    }
+}

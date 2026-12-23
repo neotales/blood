@@ -1,0 +1,489 @@
+namespace neotales.resilience
+
+/// Why a call was rejected without running (or retrying) the operation.
+@derive(Copy, Eq)
+pub enum RejectReason {
+    /// The circuit breaker is open or its probes are busy.
+    CircuitOpen,
+    /// The bulkhead has no free slot and nobody may jump the queue.
+    BulkheadFull,
+    /// The rate limiter refused admission.
+    RateLimited,
+}
+
+/// Renders the reason as a short human-readable message.
+pub fn RejectReason.message(r: RejectReason) -> str {
+    match r {
+        RejectReason.CircuitOpen => "circuit breaker is open",
+        RejectReason.BulkheadFull => "bulkhead is full",
+        RejectReason.RateLimited => "rate limiter refused admission",
+    }
+}
+
+/// The result of a pipeline execution.
+@derive(Copy, Eq)
+pub enum Outcome<T: Discard, E: Discard> {
+    /// The operation succeeded; `attempts` counts every try including it.
+    Success { value: T, attempts: u64 },
+    /// The operation failed and retries are exhausted; the last error is
+    /// returned unchanged.
+    Failure { error: E, attempts: u64 },
+    /// The operation failed (or timed out) and a fallback value was
+    /// returned instead; the underlying failure was still recorded.
+    Fallback { value: T, attempts: u64 },
+    /// Admission was refused before any attempt ran.
+    Rejected { reason: RejectReason },
+    /// The timeout elapsed before an attempt could finish or start.
+    TimedOut { attempts: u64 },
+}
+
+/// How many attempts ran to produce this outcome (`0` when rejected, or
+/// when a zero timeout expires before the first attempt).
+pub fn Outcome.attempts<T, E>(o: Outcome<T, E>) -> u64 {
+    match o {
+        Outcome.Success { attempts, .. } => attempts,
+        Outcome.Failure { attempts, .. } => attempts,
+        Outcome.Fallback { attempts, .. } => attempts,
+        Outcome.Rejected { .. } => 0u64,
+        Outcome.TimedOut { attempts } => attempts,
+    }
+}
+
+/// Whether the outcome carries a value produced by the operation itself.
+pub fn Outcome.is_success<T, E>(o: Outcome<T, E>) -> bool {
+    match o {
+        Outcome.Success { .. } => true,
+        Outcome.Failure { .. } => false,
+        Outcome.Fallback { .. } => false,
+        Outcome.Rejected { .. } => false,
+        Outcome.TimedOut { .. } => false,
+    }
+}
+
+/// A cooperative deadline for one synchronous execution.
+///
+/// Synchronous code cannot preempt a running call, so the timeout is
+/// checked before each attempt and before scheduling each retry wait:
+//s — a call that overruns is reported `TimedOut` only once it returns.
+/// `timeout_ms == 0` means no time at all: the first check already expires.
+@derive(Copy, Eq)
+pub struct TimeoutPolicy {
+    /// The deadline budget in milliseconds.
+    pub timeout_ms: u64,
+}
+
+/// Creates a timeout policy with a `timeout_ms` budget.
+pub fn TimeoutPolicy.new(timeout_ms: u64) -> TimeoutPolicy {
+    TimeoutPolicy { timeout_ms }
+}
+
+/// The absolute deadline for a run starting at `start_ms` (saturating).
+pub fn TimeoutPolicy.deadline_ms(p: TimeoutPolicy, start_ms: u64) -> u64 {
+    sat_add(start_ms, p.timeout_ms)
+}
+
+/// Whether `now_ms` has reached the deadline of a run started at `start_ms`.
+pub fn TimeoutPolicy.is_expired(p: TimeoutPolicy, start_ms: u64, now_ms: u64) -> bool {
+    sat_sub(now_ms, start_ms) >= p.timeout_ms
+}
+
+/// Milliseconds remaining until the deadline, saturating at `0`.
+pub fn TimeoutPolicy.remaining_ms(p: TimeoutPolicy, start_ms: u64, now_ms: u64) -> u64 {
+    sat_sub(p.deadline_ms(start_ms), now_ms)
+}
+
+/// Runs `f` once under `timeout`, classifying the result by the clock.
+///
+/// The clock is read before and after the call; a call finishing at or
+/// after the deadline is `TimedOut` even when it succeeded, because the
+/// caller waited too long for its answer. Prefer `Pipeline` for retries.
+pub fn run_with_timeout<T, E>(timeout: TimeoutPolicy, now_ms: () -> u64, f: () -> Result<T, E>) -> Outcome<T, E> {
+    let start_ms = now_ms()
+    match f() {
+        .Ok(v) => {
+            if timeout.is_expired(start_ms, now_ms()) {
+                Outcome.TimedOut { attempts: 1u64 }
+            } else {
+                Outcome.Success { value: v, attempts: 1u64 }
+            }
+        }
+        .Err(e) => {
+            if timeout.is_expired(start_ms, now_ms()) {
+                let _gone = e
+                Outcome.TimedOut { attempts: 1u64 }
+            } else {
+                Outcome.Failure { error: e, attempts: 1u64 }
+            }
+        }
+    }
+}
+
+/// A fallback value returned when an operation fails.
+///
+/// The value is moved into the execution and moved back out as the
+/// `Fallback` outcome; a `FallbackPolicy` is generic because the value is.
+@derive(Copy)
+pub struct FallbackPolicy<T: Discard> {
+    priv value: T,
+}
+
+/// Wraps `value` as the fallback to return on failure.
+pub fn FallbackPolicy.new<T>(move value: T) -> FallbackPolicy<T> {
+    FallbackPolicy { value }
+}
+
+/// Takes the wrapped value back out.
+pub fn FallbackPolicy.into_value<T>(move p: FallbackPolicy<T>) -> T {
+    p.value
+}
+
+/// Runs `f` once, returning `fallback` when `f` fails.
+///
+/// The one-shot shape of the pipeline's fallback: useful around a single
+/// call that is not worth a full `Pipeline`.
+pub fn run_with_fallback<T, E>(move fallback: T, f: () -> Result<T, E>) -> Result<T, E> {
+    match f() {
+        .Ok(v) => .Ok(v),
+        .Err(e) => {
+            let _gone = e
+            .Ok(fallback)
+        }
+    }
+}
+
+/// An ordered resilience pipeline: rate limit, bulkhead, circuit breaker,
+/// then retries under a timeout, with an optional fallback value.
+///
+/// Composition order is fixed and documented rather than configurable:
+///
+/// 1. The `RateLimiter` (when set) is consulted once per execution.
+/// 2. The `Bulkhead` (when set) holds one slot across all retries.
+/// 3. The `CircuitBreaker` (when set) admits the execution once; its final
+///    outcome — success, exhausted failure, or timeout — is recorded once,
+///    after retries, and a fallback does not count as success.
+/// 4. `neotales.retry.RetryPolicy` drives attempts inside the admission,
+///    honouring its decision closure, elapsed budget, and any
+///    `neotales.retry.RetryBudget` (one token per retry).
+/// 5. A `TimeoutPolicy` (when set) bounds the whole execution.
+///
+/// Components are always present as values with enable flags, so the
+/// pipeline itself is a plain struct driven with `mut` methods. Build with
+/// the `with_*` builders. Every `execute*` method takes the operation as a
+/// `() -> Result<T, E>` closure plus injected clock/sleeper closures, or
+/// uses the recorded virtual clock (`execute_recorded*`) for zero-sleep
+/// tests.
+pub struct Pipeline {
+    priv retry_policy: neotales.retry.RetryPolicy,
+    priv breaker: CircuitBreaker,
+    priv has_breaker: bool,
+    priv bulkhead: Bulkhead,
+    priv has_bulkhead: bool,
+    priv limiter: RateLimiter,
+    priv has_limiter: bool,
+    priv budget: neotales.retry.RetryBudget,
+    priv has_budget: bool,
+    priv timeout: TimeoutPolicy,
+    priv has_timeout: bool,
+}
+
+/// An empty pipeline: one attempt, no components, no timeout.
+pub fn Pipeline.new() -> Pipeline {
+    Pipeline {
+        retry_policy: neotales.retry.RetryPolicy.standard().with_max_attempts(1u64),
+        breaker: disabled_breaker(),
+        has_breaker: false,
+        bulkhead: Bulkhead.new(18446744073709551615u64, 0u64),
+        has_bulkhead: false,
+        limiter: RateLimiter.token_bucket(18446744073709551615u64, 0u64),
+        has_limiter: false,
+        budget: neotales.retry.RetryBudget.token_bucket(0u64, 0u64),
+        has_budget: false,
+        timeout: TimeoutPolicy.new(0u64),
+        has_timeout: false,
+    }
+}
+
+/// Returns a copy retrying under `policy`.
+pub fn Pipeline.with_retry(move p: Pipeline, policy: neotales.retry.RetryPolicy) -> Pipeline {
+    Pipeline { retry_policy: policy, ..p }
+}
+
+/// Returns a copy admitting executions through `breaker`.
+pub fn Pipeline.with_breaker(move p: Pipeline, move breaker: CircuitBreaker) -> Pipeline {
+    Pipeline { breaker, has_breaker: true, ..p }
+}
+
+/// Returns a copy holding executions in `bulkhead` across retries.
+pub fn Pipeline.with_bulkhead(move p: Pipeline, move bulkhead: Bulkhead) -> Pipeline {
+    Pipeline { bulkhead, has_bulkhead: true, ..p }
+}
+
+/// Returns a copy consulting `limiter` once per execution.
+pub fn Pipeline.with_rate_limiter(move p: Pipeline, move limiter: RateLimiter) -> Pipeline {
+    Pipeline { limiter, has_limiter: true, ..p }
+}
+
+/// Returns a copy spending one `budget` token per retry.
+pub fn Pipeline.with_retry_budget(move p: Pipeline, move budget: neotales.retry.RetryBudget) -> Pipeline {
+    Pipeline { budget, has_budget: true, ..p }
+}
+
+/// Returns a copy bounding each execution by `timeout`.
+pub fn Pipeline.with_timeout(move p: Pipeline, timeout: TimeoutPolicy) -> Pipeline {
+    Pipeline { timeout, has_timeout: true, ..p }
+}
+
+/// Returns a copy bounding each execution by `timeout_ms` milliseconds.
+pub fn Pipeline.with_timeout_ms(move p: Pipeline, timeout_ms: u64) -> Pipeline {
+    Pipeline { timeout: TimeoutPolicy.new(timeout_ms), has_timeout: true, ..p }
+}
+
+/// The retry policy driving attempts inside the admission.
+pub fn Pipeline.retry_policy(p: Pipeline) -> neotales.retry.RetryPolicy {
+    p.retry_policy
+}
+
+/// Whether a circuit breaker is part of this pipeline.
+pub fn Pipeline.has_breaker(p: Pipeline) -> bool {
+    p.has_breaker
+}
+
+/// The breaker's effective state at `now_ms`, or `Closed` when the pipeline
+/// has no breaker (nothing is ever rejected by one).
+pub fn Pipeline.breaker_state_at(p: Pipeline, now_ms: u64) -> BreakerState {
+    if p.has_breaker {
+        p.breaker.state_at(now_ms)
+    } else {
+        BreakerState.Closed
+    }
+}
+
+/// Slots currently held in the pipeline's bulkhead, or `0` without one.
+pub fn Pipeline.bulkhead_in_flight(p: Pipeline) -> u64 {
+    if p.has_bulkhead {
+        p.bulkhead.in_flight()
+    } else {
+        0u64
+    }
+}
+
+/// Admissions remaining in the pipeline's rate limiter at `now_ms`, or
+/// `u64::MAX` when the pipeline has no limiter.
+pub fn Pipeline.limiter_available(mut p: Pipeline, now_ms: u64) -> u64 {
+    if p.has_limiter {
+        p.limiter.available(now_ms)
+    } else {
+        18446744073709551615u64
+    }
+}
+
+/// Executes `f` through the pipeline with injected clock and sleeper.
+///
+/// `decide(error, attempt, policy_delay)` follows
+/// `neotales.retry.RetryDecision` semantics. `now_ms`/`sleep_ms_fn` are the
+/// injected effects: in tests, closures over `std.sys.Clock.Test` give a
+/// manual clock that the sleeper advances, so nothing really sleeps.
+pub fn Pipeline.execute<T, E>(mut p: Pipeline, decide: (E, u64, u64) -> neotales.retry.RetryDecision, now_ms: () -> u64, sleep_ms_fn: (u64) -> (), f: () -> Result<T, E>) -> Outcome<T, E> {
+    pipeline_core(mut p, .None, decide, now_ms, sleep_ms_fn, false, f)
+}
+
+/// Like `execute`, returning `fallback` (as `Outcome.Fallback`) instead of
+/// `Failure`/`TimedOut` when the operation does not succeed. Rejections
+/// also yield the fallback, with `attempts == 0`.
+pub fn Pipeline.execute_with_fallback<T, E>(mut p: Pipeline, move fallback: T, decide: (E, u64, u64) -> neotales.retry.RetryDecision, now_ms: () -> u64, sleep_ms_fn: (u64) -> (), f: () -> Result<T, E>) -> Outcome<T, E> {
+    pipeline_core(mut p, .Some(fallback), decide, now_ms, sleep_ms_fn, false, f)
+}
+
+/// Like `execute_with_fallback`, taking a `FallbackPolicy` wrapper.
+pub fn Pipeline.execute_with_fallback_policy<T, E>(mut p: Pipeline, move fb: FallbackPolicy<T>, decide: (E, u64, u64) -> neotales.retry.RetryDecision, now_ms: () -> u64, sleep_ms_fn: (u64) -> (), f: () -> Result<T, E>) -> Outcome<T, E> {
+    let fallback = fb.into_value()
+    pipeline_core(mut p, .Some(fallback), decide, now_ms, sleep_ms_fn, false, f)
+}
+
+/// Runs on the virtual clock with zero real sleeping: time starts at `0`
+/// per execution and advances by each wait. Best for retry/timeout logic
+/// inside one call; for breaker or limiter state across calls, use
+/// `execute` with a `std.sys.Clock.Test`-backed clock instead.
+pub fn Pipeline.execute_recorded<T, E>(mut p: Pipeline, decide: (E, u64, u64) -> neotales.retry.RetryDecision, f: () -> Result<T, E>) -> Outcome<T, E> {
+    pipeline_core(mut p, .None, decide, { () -> u64 => 0u64 }, { (_ms: u64) -> () => () }, true, f)
+}
+
+/// Like `execute_recorded`, returning `fallback` on failure or rejection.
+pub fn Pipeline.execute_recorded_with_fallback<T, E>(mut p: Pipeline, move fallback: T, decide: (E, u64, u64) -> neotales.retry.RetryDecision, f: () -> Result<T, E>) -> Outcome<T, E> {
+    pipeline_core(mut p, .Some(fallback), decide, { () -> u64 => 0u64 }, { (_ms: u64) -> () => () }, true, f)
+}
+
+/// Executes with the real system clock and sleeper, retrying every error.
+///
+/// Needs `std.sys.Clock`; under `std.sys.Clock.Fixed` sleeps return at once.
+pub fn Pipeline.execute_simple<T, E>(mut p: Pipeline, f: () -> Result<T, E>) -> Outcome<T, E> needs { std.sys.Clock } {
+    pipeline_core(mut p, .None, { (_e: E, _attempt: u64, _delay: u64) -> neotales.retry.RetryDecision => neotales.retry.RetryDecision.Retry }, { () -> u64 => neotales.retry.system_now_ms() }, { (ms: u64) -> () => neotales.retry.sleep_ms(ms) }, false, f)
+}
+
+/// Maps a rejection through the optional fallback value.
+priv fn rejected_or_fallback<T, E>(move fallback: Option<T>, reason: RejectReason) -> Outcome<T, E> {
+    match fallback {
+        .Some(value) => Outcome.Fallback { value, attempts: 0u64 },
+        .None => Outcome.Rejected { reason },
+    }
+}
+
+/// The shared pipeline runner behind every `execute*` entry point.
+priv fn pipeline_core<T, E>(mut p: Pipeline, move fallback: Option<T>, decide: (E, u64, u64) -> neotales.retry.RetryDecision, now_ms_fn: () -> u64, sleep_ms_fn: (u64) -> (), recorded: bool, f: () -> Result<T, E>) -> Outcome<T, E> {
+    let start_ms = if recorded { 0u64 } else { now_ms_fn() }
+    let total_wait_ms = 0u64
+    if p.has_limiter {
+        let now = if recorded { total_wait_ms } else { now_ms_fn() }
+        if !p.limiter.try_acquire(now) {
+            return rejected_or_fallback(move fallback, RejectReason.RateLimited)
+        }
+    }
+    let bulkhead_permit: Option<BulkheadPermit> = .None
+    if p.has_bulkhead {
+        match p.bulkhead.try_acquire() {
+            .None => return rejected_or_fallback(move fallback, RejectReason.BulkheadFull),
+            .Some(permit) => bulkhead_permit = .Some(permit),
+        }
+    }
+    let breaker_permit: Option<BreakerPermit> = .None
+    if p.has_breaker {
+        let now = if recorded { total_wait_ms } else { now_ms_fn() }
+        match p.breaker.try_acquire(now) {
+            .None => {
+                release_permit(mut p, bulkhead_permit)
+                return rejected_or_fallback(move fallback, RejectReason.CircuitOpen)
+            }
+            .Some(permit) => breaker_permit = .Some(permit),
+        }
+    }
+    let policy = p.retry_policy
+    let seq = policy.delays()
+    let rng = neotales.retry.Prng.new(start_ms ^ 0x9E3779B97F4A7C15u64)
+    let attempts = 0u64
+    let result: Outcome<T, E> = loop {
+        if p.has_timeout {
+            let now = if recorded { total_wait_ms } else { now_ms_fn() }
+            if p.timeout.is_expired(start_ms, now) {
+                break Outcome.TimedOut { attempts }
+            }
+        }
+        attempts = attempts + 1u64
+        match f() {
+            .Ok(v) => break Outcome.Success { value: v, attempts },
+            .Err(e) => {
+                if attempts >= policy.max_attempts() {
+                    break Outcome.Failure { error: e, attempts }
+                }
+                let now = if recorded { total_wait_ms } else { now_ms_fn() }
+                if retry_budget_spent(policy, start_ms, now, recorded, total_wait_ms) {
+                    break Outcome.Failure { error: e, attempts }
+                }
+                let delay = seq.next_delay(mut rng)
+                let wait = match decide(e, attempts, delay) {
+                    neotales.retry.RetryDecision.Abort => break Outcome.Failure { error: e, attempts },
+                    neotales.retry.RetryDecision.Retry => delay,
+                    neotales.retry.RetryDecision.RetryAfter { after_ms } => max_u64(delay, after_ms),
+                }
+                if !retry_wait_fits(policy, start_ms, now, recorded, total_wait_ms, wait) {
+                    break Outcome.Failure { error: e, attempts }
+                }
+                if p.has_timeout && sat_add(sat_sub(now, start_ms), wait) >= p.timeout.timeout_ms {
+                    break Outcome.TimedOut { attempts }
+                }
+                if p.has_budget && !p.budget.try_acquire(now) {
+                    break Outcome.Failure { error: e, attempts }
+                }
+                if recorded {
+                    total_wait_ms = sat_add(total_wait_ms, wait)
+                } else {
+                    sleep_ms_fn(wait)
+                    let after = now_ms_fn()
+                    if p.has_timeout && p.timeout.is_expired(start_ms, after) {
+                        break Outcome.TimedOut { attempts }
+                    }
+                    if retry_budget_spent(policy, start_ms, after, recorded, total_wait_ms) {
+                        break Outcome.Failure { error: e, attempts }
+                    }
+                }
+            }
+        }
+    }
+    let end_now = if recorded { total_wait_ms } else { now_ms_fn() }
+    let outcome = match result {
+        Outcome.Success { value, attempts } => {
+            record_with_breaker(mut p, breaker_permit, end_now, true)
+            Outcome.Success { value, attempts }
+        }
+        Outcome.Failure { error: e, attempts } => {
+            record_with_breaker(mut p, breaker_permit, end_now, false)
+            match fallback {
+                .Some(value) => {
+                    let _gone = e
+                    Outcome.Fallback { value, attempts }
+                }
+                .None => Outcome.Failure { error: e, attempts },
+            }
+        }
+        Outcome.TimedOut { attempts } => {
+            record_with_breaker(mut p, breaker_permit, end_now, false)
+            match fallback {
+                .Some(value) => Outcome.Fallback { value, attempts },
+                .None => Outcome.TimedOut { attempts },
+            }
+        }
+        other => other,
+    }
+    release_permit(mut p, bulkhead_permit)
+    outcome
+}
+
+/// Releases a bulkhead permit when the pipeline holds one.
+priv fn release_permit(mut p: Pipeline, permit: Option<BulkheadPermit>) {
+    if p.has_bulkhead {
+        match permit {
+            .Some(held) => {
+                let _released = p.bulkhead.release(held)
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Records one settled outcome with the pipeline's breaker, when present.
+priv fn record_with_breaker(mut p: Pipeline, permit: Option<BreakerPermit>, now_ms: u64, success: bool) {
+    if !p.has_breaker {
+        return
+    }
+    match permit {
+        .Some(held) => {
+            if success {
+                p.breaker.record_success(now_ms, held)
+            } else {
+                p.breaker.record_failure(now_ms, held)
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Whether the retry policy's elapsed budget is spent at `now`.
+priv fn retry_budget_spent(policy: neotales.retry.RetryPolicy, start_ms: u64, now: u64, recorded: bool, total_wait_ms: u64) -> bool {
+    match policy.max_elapsed_ms() {
+        .None => false,
+        .Some(budget_ms) => {
+            let elapsed = if recorded { total_wait_ms } else { sat_sub(now, start_ms) }
+            elapsed >= budget_ms
+        }
+    }
+}
+
+/// Whether waiting `wait` keeps elapsed time strictly below the budget.
+priv fn retry_wait_fits(policy: neotales.retry.RetryPolicy, start_ms: u64, now: u64, recorded: bool, total_wait_ms: u64, wait: u64) -> bool {
+    match policy.max_elapsed_ms() {
+        .None => true,
+        .Some(budget_ms) => {
+            let elapsed = if recorded { total_wait_ms } else { sat_sub(now, start_ms) }
+            sat_add(elapsed, wait) < budget_ms
+        }
+    }
+}
