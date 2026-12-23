@@ -25,6 +25,13 @@ Link to them rather than copying them; local rules may be stricter but must not 
 - `eng/`: shared automation scripts (VaelJS `.vts`/`.ts`).
 - `.blood/` store directories are ignored; never commit them.
 
+## Package naming
+
+Use snake_case consistently for a package identifier: the directory is
+`lib/<pkg_name>/`, its manifest declares `Package { name: "<pkg_name>" }`, and
+source files declare `namespace <pkg_name>;`. Use underscores where words
+join; never use hyphens in these identifiers.
+
 ## Blood skill & workflow
 
 - **Use the `blood` skill** before writing, editing, testing, or debugging Blood code in this repo. If it is not loaded in your agent's skill list, read upstream [`skills/blood/SKILL.md`](https://github.com/anomalyco/blood/blob/HEAD/skills/blood/SKILL.md) (and `blood guide`).
