@@ -1,0 +1,240 @@
+namespace neotales.mssql
+
+/// Connects to a just-started SQL Server container, retrying
+/// briefly while it finishes booting (the container recipe waits
+/// for the ready log line and TCP, but the first login can still
+/// race server startup). A genuinely wrong config still surfaces
+/// once the budget runs out.
+priv fn mssql_connect_when_ready(cfg: MssqlConfig) -> MssqlConnection needs { std.sys.Net, std.sys.Clock } fails { MssqlError } {
+    let conn: Option<MssqlConnection> = .None
+    let tries: u64 = 0u64
+    while conn.is_none() && tries < 150u64 {
+        tries += 1u64
+        let attempt: Option<MssqlConnection> = try {
+            .Some(MssqlConnection.connect(cfg)?)
+        } catch {
+            MssqlError.Connection { .. } => .None,
+            _ => ?,
+        }
+        match attempt {
+            .Some(ready) => conn = .Some(ready),
+            .None => std.sys.Clock.sleep(std.time.millis(200)),
+        }
+    }
+    match conn {
+        .Some(ready) => ready,
+        .None => fail MssqlError.Connection { message: "mssql did not become ready in time" },
+    }
+}
+
+/// Checks out a pooled connection, retrying briefly while a
+/// just-started container finishes booting. Tests that expect
+/// `pool exhausted` call `pool.acquire()` directly instead.
+priv fn mssql_acquire_when_ready(mut pool: MssqlPool) -> MssqlConnection needs { std.sys.Net, std.sys.Clock } fails { MssqlError } {
+    let conn: Option<MssqlConnection> = .None
+    let tries: u64 = 0u64
+    while conn.is_none() && tries < 150u64 {
+        tries += 1u64
+        let attempt: Option<MssqlConnection> = try {
+            .Some(pool.acquire()?)
+        } catch {
+            MssqlError.Connection { .. } => .None,
+            _ => ?,
+        }
+        match attempt {
+            .Some(ready) => conn = .Some(ready),
+            .None => std.sys.Clock.sleep(std.time.millis(200)),
+        }
+    }
+    match conn {
+        .Some(ready) => ready,
+        .None => fail MssqlError.Connection { message: "mssql pool did not become ready in time" },
+    }
+}
+
+test "live mssql round trip transactions errors and pool" {
+    provide { std.sys.Host } {
+        if neotales.test_containers_lite.is_available() {
+            let container = neotales.test_containers_lite.mssql_request("BloodTest123!").start()?
+            defer container.stop()
+            let host_port = container.mapped_port(1433u16)?
+            assert host_port != 0u16
+            let cfg = MssqlConfig.for_database("sa", container.host(), host_port.to_u64(), "master")
+                .with_password("BloodTest123!")
+            let conn = mssql_connect_when_ready(cfg)?
+            assert !conn.is_closed()
+            assert conn.spid() != 0u16
+            conn.ping()?
+
+            // Simple batch queries over the wire.
+            let first = conn.query_simple("SELECT 1 AS one")?
+            assert first.len() == 1u64
+            assert first[0u64].clone().get_i64("one")? == 1i64
+
+            // Parameterized SELECT covering every TdsValue type.
+            let typed = conn.query("SELECT @p1 AS i, @p2 AS t, @p3 AS b, @p4 AS f, @p5 AS bl", [
+                TdsValue.int(-7i64),
+                TdsValue.text("x"),
+                TdsValue.bool(false),
+                TdsValue.float(0.25),
+                TdsValue.blob([1u8, 2u8]),
+            ])?
+            assert typed.len() == 1u64
+            let typed_row = typed[0u64].clone()
+            assert typed_row.get_i64("i")? == -7i64
+            assert typed_row.get_str("t")? == "x"
+            assert !typed_row.get_bool("b")?
+            assert typed_row.get_f64("f")? == 0.25
+            assert typed_row.get_blob("bl")? == [1u8, 2u8]
+            let null_row = conn.query("SELECT @p1 AS n", [TdsValue.Null])?
+            assert null_row[0u64].clone().is_null("n")?
+
+            // Schema, then a parameterized INSERT of every type.
+            let _created = conn.execute_simple("CREATE TABLE items (id INT PRIMARY KEY, name NVARCHAR(100) NOT NULL, active BIT NOT NULL, score FLOAT, payload VARBINARY(MAX), note NVARCHAR(100) NULL)")?
+            let inserted = conn.execute("INSERT INTO items (id, name, active, score, payload, note) VALUES (@p1, @p2, @p3, @p4, @p5, @p6)", [
+                TdsValue.int(1i64),
+                TdsValue.text("widget"),
+                TdsValue.bool(true),
+                TdsValue.float(2.5),
+                TdsValue.blob([222u8, 173u8, 190u8, 239u8]),
+                TdsValue.Null,
+            ])?
+            assert inserted == 1u64
+            let selected = conn.query("SELECT id, name, active, score, payload, note FROM items WHERE id = @p1", [TdsValue.int(1i64)])?
+            assert selected.len() == 1u64
+            let row = selected[0u64].clone()
+            assert row.get_i64("id")? == 1i64
+            assert row.get_str("name")? == "widget"
+            assert row.get_bool("active")?
+            assert row.get_f64("score")? == 2.5
+            let payload = row.get_blob("payload")?
+            assert payload.len() == 4u64
+            assert payload[0u64] == 222u8
+            assert payload[1u64] == 173u8
+            assert payload[2u64] == 190u8
+            assert payload[3u64] == 239u8
+            assert row.is_null("note")?
+
+            // Parameterized UPDATE.
+            let updated = conn.execute("UPDATE items SET name = @p1 WHERE id = @p2", [TdsValue.text("gadget"), TdsValue.int(1i64)])?
+            assert updated == 1u64
+            let renamed = conn.query("SELECT name FROM items WHERE id = @p1", [TdsValue.int(1i64)])?
+            assert renamed[0u64].clone().get_str("name")? == "gadget"
+
+            // BEGIN -> INSERT -> ROLLBACK leaves no row behind, and
+            // the transaction descriptor tracks ENVCHANGE tokens.
+            assert conn.transaction_descriptor() == 0u64
+            conn.begin()?
+            assert conn.transaction_descriptor() != 0u64
+            let rolled_back_insert = conn.execute("INSERT INTO items (id, name, active, score, payload, note) VALUES (@p1, @p2, @p3, @p4, @p5, @p6)", [
+                TdsValue.int(2i64),
+                TdsValue.text("ghost"),
+                TdsValue.bool(false),
+                TdsValue.float(0.5),
+                TdsValue.blob([1u8, 2u8]),
+                TdsValue.text("never committed"),
+            ])?
+            assert rolled_back_insert == 1u64
+            conn.rollback()?
+            assert conn.transaction_descriptor() == 0u64
+            let after_rollback = conn.query("SELECT id FROM items WHERE id = @p1", [TdsValue.int(2i64)])?
+            assert after_rollback.is_empty()
+
+            // BEGIN -> INSERT -> COMMIT keeps the row.
+            conn.begin()?
+            assert conn.transaction_descriptor() != 0u64
+            let committed_insert = conn.execute("INSERT INTO items (id, name, active, score, payload, note) VALUES (@p1, @p2, @p3, @p4, @p5, @p6)", [
+                TdsValue.int(3i64),
+                TdsValue.text("kept"),
+                TdsValue.bool(true),
+                TdsValue.float(3.25),
+                TdsValue.blob([9u8]),
+                TdsValue.text("committed"),
+            ])?
+            assert committed_insert == 1u64
+            conn.commit()?
+            assert conn.transaction_descriptor() == 0u64
+            let after_commit = conn.query("SELECT name FROM items WHERE id = @p1", [TdsValue.int(3i64)])?
+            assert after_commit.len() == 1u64
+            assert after_commit[0u64].clone().get_str("name")? == "kept"
+
+            // Parameterized DELETE.
+            let deleted = conn.execute("DELETE FROM items WHERE id = @p1", [TdsValue.int(3i64)])?
+            assert deleted == 1u64
+
+            // A duplicate primary key surfaces Server error 2627 and
+            // the same connection keeps working afterwards.
+            let dup_tag = try {
+                conn.execute("INSERT INTO items (id, name, active) VALUES (@p1, @p2, @p3)", [
+                    TdsValue.int(1i64),
+                    TdsValue.text("again"),
+                    TdsValue.bool(true),
+                ])?
+                "ran"
+            } catch {
+                MssqlError.Server { number, .. } => "server:${number}",
+                _ => ?,
+            }
+            assert dup_tag == "server:2627"
+
+            // A SQL error (208: invalid object name) likewise drains
+            // to DONE and leaves the connection usable.
+            let tag = try {
+                conn.query("SELECT * FROM nonexistent_table_xyz", [])?
+                "ran"
+            } catch {
+                MssqlError.Server { number, .. } => "server:${number}",
+                _ => ?,
+            }
+            assert tag == "server:208"
+            let recovered = conn.query_simple("SELECT 42 AS answer")?
+            assert recovered.len() == 1u64
+            assert recovered[0u64].clone().get_i64("answer")? == 42i64
+
+            conn.close()
+            assert conn.is_closed()
+            conn.close()
+
+            // Pool over the same container: acquire, reuse after
+            // SELECT 1 validation, exhaust at max_size, release,
+            // close_all.
+            let pool = MssqlPool.new(MssqlPoolConfig.new(cfg).with_max_size(2u64))?
+            assert pool.max_size() == 2u64
+            assert pool.idle_count() == 0u64
+            assert pool.in_use_count() == 0u64
+            let conn1 = mssql_acquire_when_ready(mut pool)?
+            let rows1 = conn1.query_simple("SELECT 1 AS one")?
+            assert rows1[0u64].clone().get_i64("one")? == 1i64
+            assert pool.in_use_count() == 1u64
+            pool.release(move conn1)
+            assert pool.idle_count() == 1u64
+            assert pool.in_use_count() == 0u64
+            let conn1b = mssql_acquire_when_ready(mut pool)?
+            assert pool.idle_count() == 0u64
+            assert pool.in_use_count() == 1u64
+            let rows2 = conn1b.query_simple("SELECT 42 AS answer")?
+            assert rows2[0u64].clone().get_i64("answer")? == 42i64
+            let conn2 = mssql_acquire_when_ready(mut pool)?
+            assert pool.in_use_count() == 2u64
+            let rows3 = conn2.query_simple("SELECT 7 AS seven")?
+            assert rows3[0u64].clone().get_i64("seven")? == 7i64
+            let pool_tag = try {
+                pool.acquire()?
+                "ran"
+            } catch {
+                MssqlError.Connection { message } => "connection:${message}",
+                _ => ?,
+            }
+            assert pool_tag == "connection:pool exhausted"
+            assert pool.in_use_count() == 2u64
+            pool.release(move conn1b)
+            pool.release(move conn2)
+            assert pool.idle_count() == 2u64
+            assert pool.in_use_count() == 0u64
+            pool.close_all()
+            assert pool.idle_count() == 0u64
+        } else {
+            assert !neotales.test_containers_lite.is_available()
+        }
+    }
+}
