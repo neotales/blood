@@ -164,6 +164,11 @@ single connection is what preserves a `:memory:` pool's tables
 across acquire/release; file-backed `.db` paths pool up to
 `max_size` WAL connections against the same file safely.
 
+> **Windows note:** upstream `bsqlite` v0.0.19 does not yet support
+> concurrent non-exclusive WAL snapshots on Windows (`snapshot_guard`
+> returns `Busy`), so on Windows keep `max_size == 1` for file-backed
+> pools until upstream `bsqlite` adds Windows SHM locking.
+
 ## Tests
 
 ```sh
