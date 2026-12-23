@@ -397,6 +397,34 @@ let template = neotales.gotmpl.Template.parse("{{ env "USER" }} {{ now }}")?
 assert neotales.sprig.render_with_context(template, neotales.gotmpl.Value.Map([]), ctx)? == "dev 2019-06-13T20:39:39.0000000+00:00"
 ```
 
+### Resource budgets (SprigLimits)
+
+High-amplification helpers are bounded by `SprigLimits`, carried on
+`SprigContext`, so an untrusted template cannot make a helper allocate
+without bound. `SprigLimits.default()` is 4 MiB of string, 1,000,000
+collection items, and depth 128 — all nonzero — and a default context
+(plain `call`/`render`) enforces exactly those ceilings:
+
+```blood
+let limits = neotales.sprig.SprigLimits.default()
+    .with_max_string_bytes(1024u64)
+    .with_max_collection_items(100u64)
+    .with_max_depth(16u64)
+let ctx = neotales.sprig.SprigContext.new().with_limits(limits)
+```
+
+| Field | Default | Bounds |
+| --- | --- | --- |
+| `max_string_bytes` | 4194304 | string inputs/results of `repeat`, `nospace`, `replace`, `seq`, `toJson`/`toPrettyJson`/`toRawJson` |
+| `max_collection_items` | 1000000 | results of `list`/`tuple`, `append`/`push`, `prepend`, `concat`, `seq`, `until`, `untilStep` |
+| `max_depth` | 128 | nesting walked by `deepCopy`, `merge`/`mergeOverwrite`, `toJson`/`toPrettyJson` (with total node count also capped by `max_collection_items`) |
+
+A helper that would cross a ceiling refuses before building the result,
+with a `Function` error naming the helper (results past a smaller hard
+ceiling — 4 MiB for `repeat`, 1,000,000 entries for `seq`/`until` — keep
+their existing refusals). The `must*` forms re-raise the refusal under
+the `must*` name, as usual.
+
 ### Types
 
 | Helper | Call shape | Behaviour |

@@ -350,7 +350,11 @@ test "openssh certificates" {
   encrypted PKCS#8 (`to_encrypted_pkcs8_der` / `_pem`,
   `*_with_iterations`, `from_encrypted_pkcs8_der` / `_pem`,
   `ENCRYPTED_PKCS8_ITERATIONS`); RSA PKCS#1 DER/PEM
-  (`to_pkcs1_der` / `_pem`, `from_pkcs1_der` / `_pem`, CRT-validated).
+  (`to_pkcs1_der` / `_pem`, `from_pkcs1_der` / `_pem`, CRT-validated);
+  SEC1 `ECPrivateKey` DER/PEM (`from_sec1_der` / `_pem` for P-256/384/521
+  with an explicit `[0]` curve OID — a missing OID is
+  `UnsupportedAlgorithm`, a mismatched embedded `[1]` public key is
+  `InvalidKey` — and `to_sec1_der` / `_pem`).
   `PublicKey`: `verify(msg, sig) -> bool` (the key's default scheme),
   SPKI DER/PEM round-trips, `same_key(other)`, `key_id_sha256()`.
   `KeyAlgorithm`: `Ed25519`, `EcdsaP256`, `EcdsaP384`, `EcdsaP521`,
@@ -371,16 +375,28 @@ test "openssh certificates" {
   `CertificateBuilder.root_ca` / `intermediate_ca` /
   `tls_server` / `tls_client`, plus `new(subject, validity)`,
   `with_serial(bytes)`, `add_san(san)`, `with_key_usage(ku)`,
-  `with_extended_key_usage(ekus)`, and `.self_sign(key)` on a
-  builder. `Issuer.new(cert, key)`, `Issuer.public_key()`,
+  `with_extended_key_usage(ekus)`, `.code_signing()` (adds the
+  code-signing EKU `1.3.6.1.5.5.7.3.3` and the `digitalSignature` key
+  usage), `.authority_info_access(ocsp_urls, ca_issuers_urls)` (AIA
+  `1.3.6.1.5.5.7.1.1`), `.crl_distribution_points(urls)` (CDP
+  `2.5.29.31`), `.extra_extension(oid, critical, value_der)` (adds or
+  replaces a custom v3 extension; the OID arcs are `u64`s and
+  `value_der` must be one DER value — validated at build time, as are
+  retrieval URIs and clashes with standard extensions), and
+  `.self_sign(key)` on a builder. `Issuer.new(cert, key)`, `Issuer.public_key()`,
   `Issuer.certificate()`, `Issuer.issue(profile, subject_key)`,
   `Issuer.issue_request(csr, approved)`. `Certificate` inspection:
   `version()`, `serial()` / `serial_number()`, `subject()`,
   `issuer()`, `validity()`, `public_key()`, `sans()`, `is_ca()`,
   `path_len()`, `basic_constraints()`, `key_usage()`,
   `extended_key_usage()`, `subject_key_identifier()`,
-  `authority_key_identifier()`, DER/PEM round-trips.
-  `CertificateChain.new(certs)`, `from_pem`, `to_pem`, `certs()`.
+  `authority_key_identifier()`, `ocsp_urls()`, `ca_issuers_urls()`,
+  `crl_distribution_points()`, `extension_value(oid)` /
+  `extension_critical(oid)` for arbitrary extensions, DER/PEM round-trips.
+  `CertificateChain.new(certs)`, `from_pem`, `to_pem`, `certs()`, and
+  `CertificateChain.from_unordered(certs)` (reorders an arbitrary bag
+  leaf-to-root by issuer/subject linkage; structural only — signatures
+  are not verified, unlinked certificates keep their relative order).
   SANs: `SubjectAltName.Dns`, `.Ip4([u8; 4])`, `.Ip6([u8; 16])`,
   `.Email`, `.Uri`. EKUs: `ServerAuth`, `ClientAuth`,
   `CodeSigning`, `EmailProtection`.
