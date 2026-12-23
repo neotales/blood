@@ -242,16 +242,38 @@ pub fn migration_table_sql(dialect: Dialect) -> str {
 /// bookkeeping table, detects checksum drift, applies pending
 /// migrations in version order, and rolls back the most recent
 /// ones on request.
-@derive(Copy)
+///
+/// The runner also carries a `MigrationConfig`: `new` uses the
+/// defaults (the `_neotales_migrations` ledger, no schema), while
+/// `with_config` validates and installs a custom config (split
+/// ledgers such as `auth_schema_history`, schema qualification,
+/// module ledgers, lock timeout). Every operation — the legacy
+/// `apply_all`/`rollback` included — honours the runner's config,
+/// so a default-config runner behaves exactly as before.
 pub struct MigrationRunner {
     /// The dialect the runner was built for; checked against the
     /// provided `Db` layer's dialect on every operation.
     pub dialect: Dialect,
+    /// The ledger/locking configuration for this runner.
+    pub config: MigrationConfig,
 }
 
-/// Builds a runner for `dialect`.
+/// Builds a runner for `dialect` with the default `MigrationConfig`.
 pub fn MigrationRunner.new(dialect: Dialect) -> MigrationRunner {
-    MigrationRunner { dialect }
+    MigrationRunner { dialect, config: MigrationConfig.new() }
+}
+
+/// Builds a runner for `dialect` with `config`, validating the
+/// ledger and schema identifiers first (see
+/// `MigrationConfig.validate`).
+pub fn MigrationRunner.with_config(dialect: Dialect, config: MigrationConfig) -> MigrationRunner fails { DbError } {
+    config.validate()?
+    MigrationRunner { dialect, config: config.clone() }
+}
+
+/// The configuration this runner was built with.
+pub fn MigrationRunner.config(runner: MigrationRunner) -> MigrationConfig {
+    runner.config.clone()
 }
 
 priv fn runner_check(runner: MigrationRunner) -> () needs { Db } fails { DbError } {
@@ -263,10 +285,12 @@ priv fn runner_check(runner: MigrationRunner) -> () needs { Db } fails { DbError
     }
 }
 
-/// Creates the `_neotales_migrations` table if needed.
+/// Creates the configured ledger table if needed (the default
+/// ledger is `_neotales_migrations`).
 pub fn MigrationRunner.ensure_table(runner: MigrationRunner) -> () needs { Db } fails { DbError } {
     runner_check(runner)?
-    let sql = migration_table_sql(runner.dialect)
+    runner.config.validate()?
+    let sql = ledger_table_sql(runner.dialect, runner.config)?
     let _ = Db.execute(sql, [])?
 }
 
@@ -275,7 +299,8 @@ pub fn MigrationRunner.applied(runner: MigrationRunner) -> Vec<AppliedMigration>
     runner_check(runner)?
     runner.ensure_table()?
     let d = runner.dialect
-    let sql: str = "SELECT ${d.quote_ident("version")?}, ${d.quote_ident("name")?}, ${d.quote_ident("checksum")?}, ${d.quote_ident("applied_order")?} FROM ${d.quote_ident(MIGRATION_TABLE)?} ORDER BY ${d.quote_ident("applied_order")?} ASC"
+    let table = qualified_table_name(d, runner.config, runner.config.ledger)?
+    let sql: str = "SELECT ${d.quote_ident("version")?}, ${d.quote_ident("name")?}, ${d.quote_ident("checksum")?}, ${d.quote_ident("applied_order")?} FROM ${table} ORDER BY ${d.quote_ident("applied_order")?} ASC"
     let result = Db.query(sql, [])?
     let out: Vec<AppliedMigration> = []
     for row in result.rows {
@@ -309,19 +334,14 @@ pub fn MigrationRunner.apply_all(runner: MigrationRunner, migrations: Vec<Migrat
     let count: u64 = 0u64
     let sequence: u64 = applied.len()
     for migration in pending {
-        if !migration.up_sql.trim().is_empty() {
-            Db.execute(migration.up_sql, [])?
-        }
+        execute_dialect_sql(migration.up_sql, runner.dialect)?
         sequence += 1u64
-        let compiled = insert_into(runner.dialect, MIGRATION_TABLE, ["version", "name", "checksum", "applied_order"])
-            .row([
-                Value.text(migration.version),
-                Value.text(migration.name),
-                Value.text(migration.checksum()),
-                Value.int(sequence.to_i64()),
-            ])
-            .build()?
-        Db.execute(compiled.sql, compiled.params)?
+        insert_ledger_record(runner.dialect, runner.config, runner.config.ledger, ["version", "name", "checksum", "applied_order"], [
+            Value.text(migration.version),
+            Value.text(migration.name),
+            Value.text(migration.checksum()),
+            Value.int(sequence.to_i64()),
+        ])?
         count += 1u64
     }
     count
@@ -348,18 +368,833 @@ pub fn MigrationRunner.rollback(runner: MigrationRunner, migrations: Vec<Migrati
         let record = applied[idx].clone()
         let migration = plan.get(record.version)
         match migration {
-            .Some(found) => {
-                if !found.down_sql.trim().is_empty() {
-                    Db.execute(found.down_sql, [])?
-                }
-            }
+            .Some(found) => execute_dialect_sql(found.down_sql, runner.dialect)?,
             .None => fail DbError.Migration { message: "applied migration ${record.version} is missing from the plan" },
         }
-        let compiled = delete_from(runner.dialect, MIGRATION_TABLE)
-            .where_eq("version", Value.text(record.version))
-            .build()?
-        Db.execute(compiled.sql, compiled.params)?
+        delete_ledger_record(runner.dialect, runner.config, runner.config.ledger, "version", Value.text(record.version))?
         done += 1u64
     }
     done
+}
+
+// ---------------------------------------------------------------------
+// Wave 0 extensions: configurable ledgers, dialect SQL, modules
+// ---------------------------------------------------------------------
+
+/// Validates one SQL identifier (`ledger` or `schema`): non-empty,
+/// ASCII `[A-Za-z_][A-Za-z0-9_]*`, at most `max_bytes` bytes.
+priv fn validate_sql_identifier(label: str, value: str, max_bytes: u64) -> () fails { DbError } {
+    let bytes = std.bytes.of_str(value)
+    if bytes.is_empty() {
+        fail DbError.InvalidConfig { message: "migration ${label} identifier is empty" }
+    }
+    if bytes.len() > max_bytes {
+        fail DbError.InvalidConfig { message: "migration ${label} identifier exceeds ${max_bytes} bytes" }
+    }
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        let is_alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let is_digit = b >= 48u8 && b <= 57u8
+        let valid = if i == 0u64 { is_alpha || b == 95u8 } else { is_alpha || is_digit || b == 95u8 }
+        if !valid {
+            fail DbError.InvalidConfig { message: "migration ${label} identifier has an invalid character" }
+        }
+        i += 1u64
+    }
+}
+
+/// Configuration for a `MigrationRunner`: which ledger table records
+/// applied migrations, whether it is schema-qualified, whether
+/// module bookkeeping tables are maintained, how long to wait for
+/// the migration lock, and whether applied-but-missing migrations
+/// are tolerated when applying modules.
+///
+/// Identifiers are validated by `validate`: `ledger` is a SQL
+/// identifier of at most 55 bytes (so `{ledger}_modules` and
+/// `{ledger}_meta` stay within PostgreSQL's 63-byte identifier
+/// limit) and `schema`, when present, is a SQL identifier of at
+/// most 63 bytes. Defaults: ledger `_neotales_migrations`, no
+/// schema, no module ledgers, 10 second lock timeout, missing
+/// migrations not allowed.
+pub struct MigrationConfig {
+    /// The ledger table name (default `"_neotales_migrations"`).
+    pub ledger: str,
+    /// Optional schema qualifying the ledger (and aux) tables.
+    pub schema: Option<str>,
+    /// Maintain `{ledger}_modules` / `{ledger}_meta` tables when
+    /// applying migration modules.
+    pub module_ledger: bool,
+    /// Milliseconds to wait for the migration lock before failing.
+    pub lock_timeout_ms: u64,
+    /// Tolerate applied migrations that are absent from the module
+    /// set when applying (they are reported as `missing`).
+    pub allow_missing: bool,
+}
+
+/// Builds the default configuration.
+pub fn MigrationConfig.new() -> MigrationConfig {
+    MigrationConfig { ledger: "_neotales_migrations", schema: .None, module_ledger: false, lock_timeout_ms: 10000u64, allow_missing: false }
+}
+
+/// Returns the config recording migrations in `ledger`.
+pub fn MigrationConfig.with_ledger(move c: MigrationConfig, ledger: str) -> MigrationConfig {
+    c.ledger = ledger.clone()
+    c
+}
+
+/// Returns the config qualifying ledger tables with `schema`.
+pub fn MigrationConfig.with_schema(move c: MigrationConfig, schema: str) -> MigrationConfig {
+    c.schema = .Some(schema.clone())
+    c
+}
+
+/// Returns the config with module-ledger maintenance set to `on`.
+pub fn MigrationConfig.with_module_ledger(move c: MigrationConfig, on: bool) -> MigrationConfig {
+    c.module_ledger = on
+    c
+}
+
+/// Returns the config waiting at most `ms` milliseconds for the
+/// migration lock.
+pub fn MigrationConfig.with_lock_timeout_ms(move c: MigrationConfig, ms: u64) -> MigrationConfig {
+    c.lock_timeout_ms = ms
+    c
+}
+
+/// Returns the config with missing-applied-migration tolerance set
+/// to `on`.
+pub fn MigrationConfig.with_allow_missing(move c: MigrationConfig, on: bool) -> MigrationConfig {
+    c.allow_missing = on
+    c
+}
+
+/// Validates the ledger and schema identifiers (see the struct
+/// docs). Messages name the offending field, never the value.
+pub fn MigrationConfig.validate(c: MigrationConfig) -> () fails { DbError } {
+    validate_sql_identifier("ledger", c.ledger, 55u64)?
+    match c.schema.clone() {
+        .Some(schema) => validate_sql_identifier("schema", schema, 63u64)?,
+        .None => (),
+    }
+}
+
+/// The `{ledger}_modules` table name for this config.
+pub fn MigrationConfig.modules_name(c: MigrationConfig) -> str {
+    "${c.ledger}_modules"
+}
+
+/// The `{ledger}_meta` table name for this config.
+pub fn MigrationConfig.meta_name(c: MigrationConfig) -> str {
+    "${c.ledger}_meta"
+}
+
+/// Dialect-specific SQL branches for one statement: a repeatable
+/// (dialect-keyed) variant of a migration or seed script.
+///
+/// Resolution (`DialectSql.resolve`) prefers the exact branch for
+/// the dialect, then the `sqlite_family` branch for SQLite,
+/// libSQL, and D1, then `default_sql`; a missing branch fails with
+/// `Migration`.
+pub struct DialectSql {
+    /// SQL for the whole SQLite family when no exact branch fits.
+    pub sqlite_family: Option<str>,
+    /// SQL for SQLite.
+    pub sqlite: Option<str>,
+    /// SQL for libSQL.
+    pub libsql: Option<str>,
+    /// SQL for Cloudflare D1.
+    pub d1: Option<str>,
+    /// SQL for PostgreSQL.
+    pub postgres: Option<str>,
+    /// SQL for MySQL.
+    pub mysql: Option<str>,
+    /// SQL for Microsoft SQL Server (`GO` batches are split when
+    /// the SQL is executed by a runner/seeder).
+    pub mssql: Option<str>,
+    /// SQL for ClickHouse.
+    pub clickhouse: Option<str>,
+    /// Fallback SQL for any dialect without a branch.
+    pub default_sql: Option<str>,
+}
+
+/// Builds empty dialect SQL (every branch unset).
+pub fn DialectSql.new() -> DialectSql {
+    DialectSql {
+        sqlite_family: .None,
+        sqlite: .None,
+        libsql: .None,
+        d1: .None,
+        postgres: .None,
+        mysql: .None,
+        mssql: .None,
+        clickhouse: .None,
+        default_sql: .None,
+    }
+}
+
+/// Sets the SQLite-family branch (SQLite, libSQL, D1).
+pub fn DialectSql.sqlite_family(move s: DialectSql, sql: str) -> DialectSql {
+    s.sqlite_family = .Some(sql.clone())
+    s
+}
+
+/// Sets the SQLite branch.
+pub fn DialectSql.sqlite(move s: DialectSql, sql: str) -> DialectSql {
+    s.sqlite = .Some(sql.clone())
+    s
+}
+
+/// Sets the libSQL branch.
+pub fn DialectSql.libsql(move s: DialectSql, sql: str) -> DialectSql {
+    s.libsql = .Some(sql.clone())
+    s
+}
+
+/// Sets the D1 branch.
+pub fn DialectSql.d1(move s: DialectSql, sql: str) -> DialectSql {
+    s.d1 = .Some(sql.clone())
+    s
+}
+
+/// Sets the PostgreSQL branch.
+pub fn DialectSql.postgres(move s: DialectSql, sql: str) -> DialectSql {
+    s.postgres = .Some(sql.clone())
+    s
+}
+
+/// Sets the MySQL branch.
+pub fn DialectSql.mysql(move s: DialectSql, sql: str) -> DialectSql {
+    s.mysql = .Some(sql.clone())
+    s
+}
+
+/// Sets the SQL Server branch.
+pub fn DialectSql.mssql(move s: DialectSql, sql: str) -> DialectSql {
+    s.mssql = .Some(sql.clone())
+    s
+}
+
+/// Sets the ClickHouse branch.
+pub fn DialectSql.clickhouse(move s: DialectSql, sql: str) -> DialectSql {
+    s.clickhouse = .Some(sql.clone())
+    s
+}
+
+/// Sets the fallback branch used when no dialect branch matches.
+pub fn DialectSql.default(move s: DialectSql, sql: str) -> DialectSql {
+    s.default_sql = .Some(sql.clone())
+    s
+}
+
+/// Sets the fallback branch (alias of `DialectSql.default`).
+pub fn DialectSql.default_sql(move s: DialectSql, sql: str) -> DialectSql {
+    s.default_sql = .Some(sql.clone())
+    s
+}
+
+/// The first present value in `opts`, if any.
+priv fn first_present(opts: Vec<Option<str>>) -> Option<str> {
+    for opt in opts {
+        match opt {
+            .Some(sql) => return .Some(sql.clone()),
+            .None => (),
+        }
+    }
+    .None
+}
+
+/// Resolves this SQL for `dialect`: exact branch, then (SQLite
+/// family only) `sqlite_family`, then `default_sql`. Fails with
+/// `Migration` when no branch applies.
+pub fn DialectSql.resolve(s: DialectSql, dialect: Dialect) -> str fails { DbError } {
+    let picked: Option<str> = match dialect {
+        .Sqlite => first_present([s.sqlite.clone(), s.sqlite_family.clone(), s.default_sql.clone()]),
+        .Libsql => first_present([s.libsql.clone(), s.sqlite_family.clone(), s.default_sql.clone()]),
+        .D1 => first_present([s.d1.clone(), s.sqlite_family.clone(), s.default_sql.clone()]),
+        .Postgres => first_present([s.postgres.clone(), s.default_sql.clone()]),
+        .Mysql => first_present([s.mysql.clone(), s.default_sql.clone()]),
+        .Mssql => first_present([s.mssql.clone(), s.default_sql.clone()]),
+        .Clickhouse => first_present([s.clickhouse.clone(), s.default_sql.clone()]),
+    }
+    match picked {
+        .Some(sql) => sql.clone(),
+        .None => fail DbError.Migration { message: "no SQL provided for dialect ${dialect.name()}" },
+    }
+}
+
+/// The value of `opt`, or `""` when absent (checksum inputs).
+priv fn opt_or_empty(opt: Option<str>) -> str {
+    match opt {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+}
+
+/// A stable fingerprint of every branch of `s` (checksum input).
+priv fn dialect_sql_fingerprint(s: DialectSql) -> str {
+    "${opt_or_empty(s.sqlite_family)}\n${opt_or_empty(s.sqlite)}\n${opt_or_empty(s.libsql)}\n${opt_or_empty(s.d1)}\n${opt_or_empty(s.postgres)}\n${opt_or_empty(s.mysql)}\n${opt_or_empty(s.mssql)}\n${opt_or_empty(s.clickhouse)}\n${opt_or_empty(s.default_sql)}"
+}
+
+/// One dialect-aware migration: `up` moves forward, `down` (when
+/// present) rolls back. `irreversible` marks migrations that must
+/// never be rolled back (`rollback_module` refuses them).
+pub struct DialectMigration {
+    /// The version string (zero-padded; sorts lexicographically).
+    /// Versions must be unique across every module applied through
+    /// one ledger.
+    pub version: str,
+    /// A human-readable name.
+    pub name: str,
+    /// The forward, dialect-aware SQL.
+    pub up: DialectSql,
+    /// The rollback, dialect-aware SQL, if any.
+    pub down: Option<DialectSql>,
+    /// Whether this migration can never be rolled back.
+    pub irreversible: bool,
+}
+
+/// Builds a dialect migration from all of its parts.
+pub fn DialectMigration.new(version: str, name: str, up: DialectSql, down: Option<DialectSql>, irreversible: bool) -> DialectMigration {
+    DialectMigration { version: version.clone(), name: name.clone(), up: up.clone(), down: down.clone(), irreversible }
+}
+
+/// Builds a forward-only, reversible-by-omission dialect migration
+/// (no `down`, not irreversible).
+pub fn DialectMigration.simple(version: str, name: str, up: DialectSql) -> DialectMigration {
+    DialectMigration { version: version.clone(), name: name.clone(), up: up.clone(), down: .None, irreversible: false }
+}
+
+/// The SHA-256 checksum (lowercase hex) of this migration over its
+/// version, name, every dialect branch of `up` and `down`, and the
+/// irreversible flag. Editing any branch changes the checksum on
+/// every dialect, which is how drift is detected.
+pub fn DialectMigration.checksum(m: DialectMigration) -> str {
+    let down_fp: str = match m.down.clone() {
+        .Some(down) => dialect_sql_fingerprint(down),
+        .None => "",
+    }
+    let input: str = "${m.version}\n${m.name}\n${dialect_sql_fingerprint(m.up)}\n${down_fp}\n${m.irreversible}"
+    let digest = std.crypto.sha256(std.bytes.of_str(input))
+    std.enc.hex_str(digest)
+}
+
+/// A named bundle of dialect migrations with a caller-supplied
+/// fingerprint (for example a hash of the module's schema files),
+/// recorded in the `{ledger}_modules` table when module ledgers
+/// are enabled.
+pub struct MigrationModule {
+    /// The module name (recorded in the modules table).
+    pub name: str,
+    /// The caller-supplied module fingerprint.
+    pub fingerprint: str,
+    /// The module's migrations, applied in version order.
+    pub migrations: Vec<DialectMigration>,
+}
+
+/// Builds a migration module from its parts.
+pub fn MigrationModule.new(name: str, fingerprint: str, migrations: Vec<DialectMigration>) -> MigrationModule {
+    MigrationModule { name: name.clone(), fingerprint: fingerprint.clone(), migrations: migrations.clone() }
+}
+
+/// The outcome of planning or applying migration modules: version
+/// strings (plain versions; versions are unique across modules
+/// sharing one ledger) in each bucket.
+///
+/// - `pending`: not yet applied (empty after a successful apply).
+/// - `applied`: already applied before a plan, newly applied
+///   after an apply.
+/// - `drifted`: applied, but the recorded checksum no longer
+///   matches the migration code.
+/// - `missing`: recorded in the ledger but absent from the modules.
+/// - `skipped`: already-applied migrations not re-run by an apply
+///   (always empty in a dry-run plan).
+/// - `irreversible`: module migrations flagged irreversible
+///   (regardless of status), so callers can warn before applying.
+pub struct MigrationReport {
+    /// Versions not yet applied.
+    pub pending: Vec<str>,
+    /// Versions applied (before a plan; by the run after an apply).
+    pub applied: Vec<str>,
+    /// Versions whose recorded checksum drifted.
+    pub drifted: Vec<str>,
+    /// Applied versions absent from the modules.
+    pub missing: Vec<str>,
+    /// Already-applied versions skipped by an apply.
+    pub skipped: Vec<str>,
+    /// Versions flagged irreversible.
+    pub irreversible: Vec<str>,
+    /// Whether this report is a dry-run preview (`plan`).
+    pub dry_run: bool,
+}
+
+/// Builds an empty report for `dry_run` previews.
+pub fn MigrationReport.new(dry_run: bool) -> MigrationReport {
+    MigrationReport { pending: [], applied: [], drifted: [], missing: [], skipped: [], irreversible: [], dry_run }
+}
+
+/// Splits a SQL Server script on standalone `GO` lines (a line
+/// whose trimmed text is `GO`, case-insensitive). Batches that are
+/// empty after trimming are dropped; a script with no `GO` line
+/// yields one batch (or none, when the script is blank).
+pub fn split_mssql_batches(sql: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines: Vec<str> = []
+    for line in sql.split("\n") {
+        if line.trim().lower() == "go" {
+            let batch = join_strs(lines, "\n")
+            if !batch.trim().is_empty() {
+                out.push(batch.clone())
+            }
+            lines.clear()
+        } else {
+            lines.push(line.clone())
+        }
+    }
+    let batch = join_strs(lines, "\n")
+    if !batch.trim().is_empty() {
+        out.push(batch.clone())
+    }
+    out
+}
+
+/// Executes `sql` on the provided `Db`: SQL Server scripts are
+/// split on `GO` batches first; an empty/blank script is a no-op.
+priv fn execute_dialect_sql(sql: str, dialect: Dialect) -> () needs { Db } fails { DbError } {
+    if dialect == .Mssql {
+        for batch in split_mssql_batches(sql) {
+            if !batch.trim().is_empty() {
+                let _ = Db.execute(batch, [])?
+            }
+        }
+    } else if !sql.trim().is_empty() {
+        let _ = Db.execute(sql, [])?
+    }
+}
+
+/// The qualified (and quoted) `table` name under `config`'s schema
+/// for `dialect`: `"schema"."table"` when a schema is set, the
+/// quoted table alone otherwise.
+priv fn qualified_table_name(dialect: Dialect, config: MigrationConfig, table: str) -> str fails { DbError } {
+    match config.schema.clone() {
+        .Some(schema) => "${dialect.quote_ident(schema)?}.${dialect.quote_ident(table)?}",
+        .None => dialect.quote_ident(table)?,
+    }
+}
+
+/// The `CREATE TABLE IF NOT EXISTS` for the configured ledger.
+/// The default config (ledger `_neotales_migrations`, no schema)
+/// returns exactly `migration_table_sql`.
+priv fn ledger_table_sql(dialect: Dialect, config: MigrationConfig) -> str fails { DbError } {
+    match config.schema.clone() {
+        .None => {
+            if config.ledger == MIGRATION_TABLE {
+                return migration_table_sql(dialect)
+            }
+        }
+        .Some(_) => (),
+    }
+    let q = qualified_table_name(dialect, config, config.ledger)?
+    let schema_prefix: str = match config.schema.clone() {
+        .Some(schema) => schema.clone(),
+        .None => "dbo",
+    }
+    match dialect {
+        .Sqlite | .D1 | .Libsql => "CREATE TABLE IF NOT EXISTS ${q} (${dialect.quote_ident("version")?} TEXT PRIMARY KEY, ${dialect.quote_ident("name")?} TEXT NOT NULL, ${dialect.quote_ident("checksum")?} TEXT NOT NULL, ${dialect.quote_ident("applied_order")?} INTEGER NOT NULL DEFAULT 0)",
+        .Postgres => "CREATE TABLE IF NOT EXISTS ${q} (${dialect.quote_ident("version")?} TEXT PRIMARY KEY, ${dialect.quote_ident("name")?} TEXT NOT NULL, ${dialect.quote_ident("checksum")?} TEXT NOT NULL, ${dialect.quote_ident("applied_order")?} BIGINT NOT NULL DEFAULT 0)",
+        .Mysql => "CREATE TABLE IF NOT EXISTS ${q} (${dialect.quote_ident("version")?} VARCHAR(255) PRIMARY KEY, ${dialect.quote_ident("name")?} TEXT NOT NULL, ${dialect.quote_ident("checksum")?} VARCHAR(255) NOT NULL, ${dialect.quote_ident("applied_order")?} BIGINT NOT NULL DEFAULT 0) ENGINE=InnoDB",
+        .Mssql => "IF OBJECT_ID(N'${schema_prefix}.${config.ledger}', N'U') IS NULL CREATE TABLE ${q} (${dialect.quote_ident("version")?} NVARCHAR(255) PRIMARY KEY, ${dialect.quote_ident("name")?} NVARCHAR(MAX) NOT NULL, ${dialect.quote_ident("checksum")?} NVARCHAR(255) NOT NULL, ${dialect.quote_ident("applied_order")?} BIGINT NOT NULL DEFAULT 0)",
+        .Clickhouse => "CREATE TABLE IF NOT EXISTS ${q} (${dialect.quote_ident("version")?} String, ${dialect.quote_ident("name")?} String, ${dialect.quote_ident("checksum")?} String, ${dialect.quote_ident("applied_order")?} Int64 DEFAULT 0) ENGINE = MergeTree() ORDER BY (${dialect.quote_ident("applied_order")?}, ${dialect.quote_ident("version")?})",
+    }
+}
+
+/// The `CREATE TABLE IF NOT EXISTS` for one two-column aux ledger
+/// table (`first` primary key, `second` text), under `config`.
+priv fn aux_table_sql(dialect: Dialect, config: MigrationConfig, table: str, first: str, second: str) -> str fails { DbError } {
+    let q = qualified_table_name(dialect, config, table)?
+    let schema_prefix: str = match config.schema.clone() {
+        .Some(schema) => schema.clone(),
+        .None => "dbo",
+    }
+    match dialect {
+        .Sqlite | .D1 | .Libsql | .Postgres => "CREATE TABLE IF NOT EXISTS ${q} (${dialect.quote_ident(first)?} TEXT PRIMARY KEY, ${dialect.quote_ident(second)?} TEXT NOT NULL)",
+        .Mysql => "CREATE TABLE IF NOT EXISTS ${q} (${dialect.quote_ident(first)?} VARCHAR(255) PRIMARY KEY, ${dialect.quote_ident(second)?} TEXT NOT NULL) ENGINE=InnoDB",
+        .Mssql => "IF OBJECT_ID(N'${schema_prefix}.${table}', N'U') IS NULL CREATE TABLE ${q} (${dialect.quote_ident(first)?} NVARCHAR(255) PRIMARY KEY, ${dialect.quote_ident(second)?} NVARCHAR(MAX) NOT NULL)",
+        .Clickhouse => "CREATE TABLE IF NOT EXISTS ${q} (${dialect.quote_ident(first)?} String, ${dialect.quote_ident(second)?} String) ENGINE = MergeTree() ORDER BY (${dialect.quote_ident(first)?})",
+    }
+}
+
+/// Whether `xs` contains `value`.
+priv fn contains_str(xs: Vec<str>, value: str) -> bool {
+    for x in xs {
+        if x == value {
+            return true
+        }
+    }
+    false
+}
+
+/// Inserts one row into a configured ledger/aux `table`.
+priv fn insert_ledger_record(dialect: Dialect, config: MigrationConfig, table: str, columns: Vec<str>, values: Vec<Value>) -> () needs { Db } fails { DbError } {
+    let q = qualified_table_name(dialect, config, table)?
+    let col_parts: Vec<str> = []
+    for col in columns {
+        col_parts.push(dialect.quote_ident(col)?)
+    }
+    let marks: Vec<str> = []
+    let i = 1u64
+    while i <= values.len() {
+        marks.push(dialect.placeholder(i))
+        i += 1u64
+    }
+    let _ = Db.execute("INSERT INTO ${q} (${join_strs(col_parts, ", ")}) VALUES (${join_strs(marks, ", ")})", values)?
+}
+
+/// Deletes the row of a configured ledger/aux `table` whose
+/// `column` equals `value`.
+priv fn delete_ledger_record(dialect: Dialect, config: MigrationConfig, table: str, column: str, value: Value) -> () needs { Db } fails { DbError } {
+    let q = qualified_table_name(dialect, config, table)?
+    let sql: str = "DELETE FROM ${q} WHERE ${dialect.quote_ident(column)?} = ${dialect.placeholder(1u64)}"
+    let _ = Db.execute(sql, [value.clone()])?
+}
+
+/// The SQL acquiring the cross-process migration lock for
+/// `dialect`/`config`, or `.None` where no advisory lock exists
+/// (SQLite family and ClickHouse serialize through their single
+/// writer instead). Assumes a validated config (the ledger name
+/// is embedded in a string literal, which identifier validation
+/// makes safe).
+pub fn migration_lock_sql(dialect: Dialect, config: MigrationConfig) -> Option<str> {
+    match dialect {
+        .Postgres => .Some("SELECT pg_advisory_lock(hashtext('${config.ledger}'))"),
+        .Mysql => {
+            let secs = (config.lock_timeout_ms + 999u64) / 1000u64
+            .Some("SELECT GET_LOCK('${config.ledger}', ${secs})")
+        }
+        .Mssql => .Some("EXEC sp_getapplock @Resource = N'${config.ledger}', @LockTimeout = ${config.lock_timeout_ms}, @LockMode = N'Exclusive', @LockOwner = N'Session'"),
+        _ => .None,
+    }
+}
+
+/// The SQL releasing the lock from `migration_lock_sql`.
+pub fn migration_unlock_sql(dialect: Dialect, config: MigrationConfig) -> Option<str> {
+    match dialect {
+        .Postgres => .Some("SELECT pg_advisory_unlock(hashtext('${config.ledger}'))"),
+        .Mysql => .Some("SELECT RELEASE_LOCK('${config.ledger}')"),
+        .Mssql => .Some("EXEC sp_releaseapplock @Resource = N'${config.ledger}', @LockOwner = N'Session'"),
+        _ => .None,
+    }
+}
+
+/// Acquires the migration lock, when the dialect has one.
+priv fn acquire_migration_lock(runner: MigrationRunner) -> () needs { Db } fails { DbError } {
+    match migration_lock_sql(runner.dialect, runner.config) {
+        .Some(sql) => {
+            let _ = Db.execute(sql, [])?
+        }
+        .None => (),
+    }
+}
+
+/// Releases the migration lock, reporting whether it was
+/// released (or not needed). Release is best-effort at release
+/// time: a failed unlock must not mask the apply outcome, so the
+/// caller discards this flag — but it stays observable for tests
+/// and diagnostics instead of being silently swallowed.
+priv fn release_migration_lock(runner: MigrationRunner) -> bool needs { Db } {
+    match migration_unlock_sql(runner.dialect, runner.config) {
+        .Some(sql) => try { Db.execute(sql, [])?; true } catch {
+            DbError.Connection { .. } | DbError.Query { .. } | DbError.Schema { .. } | DbError.Migration { .. } | DbError.TypeMismatch { .. } | DbError.NotFound { .. } | DbError.ConstraintViolation { .. } | DbError.UnsupportedDialect { .. } | DbError.InvalidConfig { .. } => false,
+        },
+        .None => true,
+    }
+}
+
+/// Flattens `modules` into (module, migration) pairs in module
+/// order, validating non-empty module names/versions and versions
+/// unique across all modules.
+priv fn flatten_modules(modules: Vec<MigrationModule>) -> Vec<(MigrationModule, DialectMigration)> fails { DbError } {
+    let out: Vec<(MigrationModule, DialectMigration)> = []
+    for module in modules {
+        if module.name.is_empty() {
+            fail DbError.Migration { message: "migration module with empty name" }
+        }
+        for migration in module.migrations {
+            if migration.version.is_empty() {
+                fail DbError.Migration { message: "migration with empty version in module ${module.name}" }
+            }
+            for pair in out.clone() {
+                if pair.1.version == migration.version {
+                    fail DbError.Migration { message: "duplicate migration version ${migration.version}" }
+                }
+            }
+            out.push((module.clone(), migration.clone()))
+        }
+    }
+    out
+}
+
+/// The flattened migration for `version`, if any.
+priv fn find_dialect_migration(flat: Vec<(MigrationModule, DialectMigration)>, version: str) -> Option<DialectMigration> {
+    for pair in flat {
+        if pair.1.version == version {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// The applied record for `version`, if any.
+priv fn find_applied_record(applied: Vec<AppliedMigration>, version: str) -> Option<AppliedMigration> {
+    for record in applied {
+        if record.version == version {
+            return .Some(record.clone())
+        }
+    }
+    .None
+}
+
+/// Classifies every flattened migration (and stray applied
+/// record) into a `MigrationReport` — the pure core shared by
+/// `MigrationRunner.plan` and `apply_modules`.
+priv fn build_module_report(flat: Vec<(MigrationModule, DialectMigration)>, applied: Vec<AppliedMigration>, dry_run: bool) -> MigrationReport {
+    let report = MigrationReport.new(dry_run)
+    for pair in flat {
+        let migration = pair.1.clone()
+        if migration.irreversible {
+            report.irreversible.push(migration.version.clone())
+        }
+        match find_applied_record(applied, migration.version) {
+            .Some(record) => {
+                if record.checksum == migration.checksum() {
+                    report.applied.push(migration.version.clone())
+                } else {
+                    report.drifted.push(migration.version.clone())
+                }
+            }
+            .None => report.pending.push(migration.version.clone()),
+        }
+    }
+    for record in applied {
+        match find_dialect_migration(flat, record.version) {
+            .Some(_) => (),
+            .None => report.missing.push(record.version.clone()),
+        }
+    }
+    report
+}
+
+/// Reads the applied records without creating the ledger table:
+/// a missing ledger reads as "nothing applied" (so `plan` stays a
+/// pure preview), while malformed rows still fail.
+priv fn applied_if_present(runner: MigrationRunner) -> Vec<AppliedMigration> needs { Db } fails { DbError } {
+    runner_check(runner)?
+    let d = runner.dialect
+    let table = qualified_table_name(d, runner.config, runner.config.ledger)?
+    let sql: str = "SELECT ${d.quote_ident("version")?}, ${d.quote_ident("name")?}, ${d.quote_ident("checksum")?}, ${d.quote_ident("applied_order")?} FROM ${table} ORDER BY ${d.quote_ident("applied_order")?} ASC"
+    let result = try { Db.query(sql, [])? } catch {
+        DbError.Connection { .. } | DbError.Query { .. } | DbError.Schema { .. } | DbError.Migration { .. } | DbError.TypeMismatch { .. } | DbError.NotFound { .. } | DbError.ConstraintViolation { .. } | DbError.UnsupportedDialect { .. } | DbError.InvalidConfig { .. } => QueryResult.empty(),
+    }
+    let out: Vec<AppliedMigration> = []
+    for row in result.rows {
+        out.push(AppliedMigration {
+            version: row.get_str("version")?,
+            name: row.get_str("name")?,
+            checksum: row.get_str("checksum")?,
+            sequence: row.get_i64("applied_order")?.to_u64(),
+        })
+    }
+    out
+}
+
+/// Computes the dry-run `MigrationReport` for `modules` against
+/// the provided `Db`: pending, applied, drifted, missing, and
+/// irreversible versions. Never executes DDL — the ledger table
+/// is read when present and treated as empty when absent — and
+/// never fails on drift/missing (those are reported, for the
+/// caller to act on).
+pub fn MigrationRunner.plan(runner: MigrationRunner, modules: Vec<MigrationModule>) -> MigrationReport needs { Db } fails { DbError } {
+    runner_check(runner)?
+    runner.config.validate()?
+    let flat = flatten_modules(modules)?
+    let applied = applied_if_present(runner)?
+    build_module_report(flat, applied, true)
+}
+
+/// Applies pending module migrations under the migration lock.
+/// Split out so the lock is released on the failure path too.
+priv fn apply_modules_inner(runner: MigrationRunner, modules: Vec<MigrationModule>) -> MigrationReport needs { Db } fails { DbError } {
+    let flat = flatten_modules(modules)?
+    runner.ensure_table()?
+    if runner.config.module_ledger {
+        Db.execute(aux_table_sql(runner.dialect, runner.config, runner.config.modules_name(), "module", "fingerprint")?, [])?
+        Db.execute(aux_table_sql(runner.dialect, runner.config, runner.config.meta_name(), "key", "value")?, [])?
+    }
+    let applied = runner.applied()?
+    let report = build_module_report(flat, applied, false)
+    if !report.drifted.is_empty() {
+        fail DbError.Migration { message: "checksum drift for migration ${report.drifted[0]}" }
+    }
+    if !report.missing.is_empty() && !runner.config.allow_missing {
+        fail DbError.Migration { message: "applied migration ${report.missing[0]} is missing from the modules" }
+    }
+    let previously_applied: Vec<str> = report.applied.clone()
+    let pending: Vec<str> = report.pending.clone()
+    let newly_applied: Vec<str> = []
+    let sequence: u64 = applied.len()
+    for pair in flat {
+        let migration = pair.1.clone()
+        if contains_str(pending, migration.version) {
+            let up_sql = migration.up.resolve(runner.dialect)?
+            execute_dialect_sql(up_sql, runner.dialect)?
+            sequence += 1u64
+            insert_ledger_record(runner.dialect, runner.config, runner.config.ledger, ["version", "name", "checksum", "applied_order"], [
+                Value.text(migration.version),
+                Value.text(migration.name),
+                Value.text(migration.checksum()),
+                Value.int(sequence.to_i64()),
+            ])?
+            newly_applied.push(migration.version.clone())
+            if runner.config.module_ledger {
+                delete_ledger_record(runner.dialect, runner.config, runner.config.modules_name(), "module", Value.text(pair.0.name))?
+                insert_ledger_record(runner.dialect, runner.config, runner.config.modules_name(), ["module", "fingerprint"], [
+                    Value.text(pair.0.name),
+                    Value.text(pair.0.fingerprint),
+                ])?
+            }
+        }
+    }
+    if runner.config.module_ledger && !newly_applied.is_empty() {
+        let last = newly_applied[newly_applied.len() - 1u64].clone()
+        delete_ledger_record(runner.dialect, runner.config, runner.config.meta_name(), "key", Value.text("last_applied_version"))?
+        insert_ledger_record(runner.dialect, runner.config, runner.config.meta_name(), ["key", "value"], [
+            Value.text("last_applied_version"),
+            Value.text(last),
+        ])?
+    }
+    report.applied = newly_applied.clone()
+    report.pending = []
+    report.skipped = previously_applied
+    report
+}
+
+/// Applies every pending migration in `modules` (module order,
+/// version order within a module) against the provided `Db`:
+/// creates the configured ledger (and, with `module_ledger`, the
+/// `{ledger}_modules` / `{ledger}_meta` tables), acquires the
+/// dialect's advisory/table lock where one exists (released on
+/// success and failure alike), validates checksums against the
+/// ledger (drift, or applied-but-missing without `allow_missing`,
+/// fails with `Migration` before any DDL runs), splits SQL Server
+/// `GO` batches, and records each applied migration. Returns the
+/// `MigrationReport` (`applied` = newly applied, `skipped` =
+/// already applied, `pending` empty on success).
+pub fn MigrationRunner.apply_modules(runner: MigrationRunner, modules: Vec<MigrationModule>) -> MigrationReport needs { Db } fails { DbError } {
+    runner_check(runner)?
+    runner.config.validate()?
+    acquire_migration_lock(runner)?
+    let outcome: Result<MigrationReport, DbError> = try {
+        .Ok(apply_modules_inner(runner, modules)?)
+    } catch {
+        e => .Err(e.clone()),
+    }
+    let _ = release_migration_lock(runner)
+    match move outcome {
+        .Ok(report) => report,
+        .Err(err) => fail err,
+    }
+}
+
+/// Rolls back the `steps` most recently applied migrations of
+/// `module` (in reverse application order), running each `down`
+/// SQL (SQL Server `GO` batches split) and deleting its record.
+/// Returns how many were rolled back. All targeted migrations are
+/// validated before any rollback runs: an `irreversible` migration
+/// or one without (resolvable, non-empty) `down` SQL fails with
+/// `Migration` and nothing is rolled back. `steps == 0` is a
+/// no-op; asking for more than applied rolls back only what
+/// exists. Applied records belonging to other modules are left
+/// alone.
+pub fn MigrationRunner.rollback_module(runner: MigrationRunner, module: MigrationModule, steps: u64) -> u64 needs { Db } fails { DbError } {
+    runner_check(runner)?
+    runner.config.validate()?
+    if steps == 0u64 {
+        return 0u64
+    }
+    let flat = flatten_modules([module.clone()])?
+    let applied = runner.applied()?
+    let targets: Vec<DialectMigration> = []
+    let idx: u64 = applied.len()
+    while idx > 0u64 && targets.len() < steps {
+        idx -= 1u64
+        let record = applied[idx].clone()
+        match find_dialect_migration(flat, record.version) {
+            .Some(migration) => targets.push(migration),
+            .None => (),
+        }
+    }
+    for target in targets.clone() {
+        if target.irreversible {
+            fail DbError.Migration { message: "migration ${target.version} is irreversible" }
+        }
+        match target.down.clone() {
+            .Some(down) => {
+                let down_sql = down.resolve(runner.dialect)?
+                if down_sql.trim().is_empty() {
+                    fail DbError.Migration { message: "migration ${target.version} has no down SQL for this dialect" }
+                }
+            }
+            .None => fail DbError.Migration { message: "migration ${target.version} has no down SQL" },
+        }
+    }
+    let done: u64 = 0u64
+    for target in targets {
+        let down = match target.down.clone() {
+            .Some(d) => d,
+            .None => fail DbError.Migration { message: "migration ${target.version} has no down SQL" },
+        }
+        let down_sql = down.resolve(runner.dialect)?
+        execute_dialect_sql(down_sql, runner.dialect)?
+        delete_ledger_record(runner.dialect, runner.config, runner.config.ledger, "version", Value.text(target.version))?
+        done += 1u64
+    }
+    done
+}
+
+/// One idempotent seed script: a name (for reporting) and its
+/// dialect-aware SQL, run by `run_seeders`.
+pub struct Seeder {
+    /// The seeder name.
+    pub name: str,
+    /// The dialect-aware seed SQL.
+    pub sql: DialectSql,
+}
+
+/// Builds a seeder from its name and SQL.
+pub fn Seeder.new(name: str, sql: DialectSql) -> Seeder {
+    Seeder { name: name.clone(), sql: sql.clone() }
+}
+
+/// Runs every seeder's SQL (resolved for `dialect`, SQL Server
+/// `GO` batches split) against the provided `Db` layer, whose
+/// dialect must match `dialect`. Seed SQL should be idempotent
+/// (for example `INSERT ... ON CONFLICT DO NOTHING`); this runner
+/// executes verbatim and stops at the first failure. Returns how
+/// many seeders ran (blank SQL counts as skipped, not run).
+pub fn run_seeders(dialect: Dialect, seeders: Vec<Seeder>) -> u64 needs { Db } fails { DbError } {
+    let actual = Db.dialect()
+    if actual != dialect {
+        fail DbError.UnsupportedDialect {
+            message: "seeder dialect ${dialect.name()} does not match database dialect ${actual.name()}",
+        }
+    }
+    let count: u64 = 0u64
+    for seeder in seeders {
+        let sql = seeder.sql.resolve(dialect)?
+        if !sql.trim().is_empty() {
+            execute_dialect_sql(sql, dialect)?
+            count += 1u64
+        }
+    }
+    count
 }

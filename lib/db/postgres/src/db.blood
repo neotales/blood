@@ -1,0 +1,238 @@
+namespace neotales.db.postgres
+
+/// Shared state held by the `PgDb` / `PgTxDb` layer channels: the
+/// one live connection plus the next transaction id to hand out.
+priv struct PgLayerState {
+    priv conn: PgConnection,
+    priv next_id: u64,
+}
+
+/// The `neotales.db.Db` layer backed by one core `PgConnection`:
+///
+/// ```blood
+/// provide { std.sys.Host, neotales.db.postgres.PgDb(cfg) } {
+///     neotales.db.Db.execute("INSERT INTO t VALUES ($1)", [neotales.db.Value.int(1i64)])?
+/// }
+/// ```
+///
+/// The connection is checked out of a one-slot channel per
+/// statement and returned afterwards, so a failed statement
+/// leaves the layer usable. Value/row/error conversion happens
+/// at the `PgConnection` boundary, which already speaks
+/// `neotales.db.Value`, `neotales.db.Row`, and
+/// `neotales.db.DbError` (extended-protocol text encoding in
+/// `wire.blood`, type-OID row decoding in `PgMessage.to_row`):
+/// `execute` binds parameters with `execute_params`, `query`
+/// returns rows with `query_params`, and server errors surface
+/// as `DbError.Query` after the pipeline drains. The dialect is
+/// `neotales.db.Dialect.Postgres`, so builders compiled with
+/// `.Postgres` and `neotales.db.MigrationRunner.new(.Postgres)`
+/// work against it directly. The connection is closed when the
+/// `provide` block exits.
+pub layer PgDb(config: PgConfig): neotales.db.Db needs { std.sys.Net, std.sys.Random } fails { neotales.db.DbError } {
+    let ch: std.sync.Channel<PgLayerState> = pg_layer_open_channel(config)?
+    defer pg_layer_close_channel(move ch)
+    fn dialect() -> neotales.db.Dialect {
+        neotales.db.Dialect.Postgres
+    }
+    fn execute(sql: str, params: Vec<neotales.db.Value>) -> neotales.db.QueryResult fails { neotales.db.DbError } {
+        pg_layer_execute(ch, sql, params)?
+    }
+    fn query(sql: str, params: Vec<neotales.db.Value>) -> neotales.db.QueryResult fails { neotales.db.DbError } {
+        pg_layer_query(ch, sql, params)?
+    }
+}
+
+/// The `neotales.db.TxDb` layer over the same one-connection
+/// channel as `PgDb`: `begin` runs `BEGIN ISOLATION LEVEL ...`
+/// (`IsolationLevel.Immediate` degrades to `READ COMMITTED`) and
+/// hands out a linear `neotales.db.DbTx` with a per-layer
+/// sequential id; `commit`/`rollback` consume the handle and run
+/// `COMMIT`/`ROLLBACK` on the layer's connection. Because the
+/// layer owns exactly one connection, statements issued between
+/// `begin` and `commit`/`rollback` run inside the transaction —
+/// provide `PgTxDb` instead of `PgDb` for transactional work
+/// (providing both would open two independent connections).
+pub layer PgTxDb(config: PgConfig): neotales.db.TxDb needs { std.sys.Net, std.sys.Random } fails { neotales.db.DbError } {
+    let ch: std.sync.Channel<PgLayerState> = pg_layer_open_channel(config)?
+    defer pg_layer_close_channel(move ch)
+    fn dialect() -> neotales.db.Dialect {
+        neotales.db.Dialect.Postgres
+    }
+    fn execute(sql: str, params: Vec<neotales.db.Value>) -> neotales.db.QueryResult fails { neotales.db.DbError } {
+        pg_layer_execute(ch, sql, params)?
+    }
+    fn query(sql: str, params: Vec<neotales.db.Value>) -> Vec<neotales.db.Row> fails { neotales.db.DbError } {
+        pg_layer_query_rows(ch, sql, params)?
+    }
+    fn begin(iso: neotales.db.IsolationLevel) -> neotales.db.DbTx fails { neotales.db.DbError } {
+        pg_layer_begin(ch, iso)?
+    }
+    fn commit(move tx: neotales.db.DbTx) fails { neotales.db.DbError } {
+        let parts = tx.into_parts()
+        let _ = parts.0
+        let _ = parts.2
+        if parts.1 != neotales.db.Dialect.Postgres {
+            fail neotales.db.DbError.UnsupportedDialect { message: "postgres transaction used on a non-postgres connection" }
+        }
+        pg_layer_finish(ch, "COMMIT")?
+    }
+    fn rollback(move tx: neotales.db.DbTx) fails { neotales.db.DbError } {
+        let parts = tx.into_parts()
+        let _ = parts.0
+        let _ = parts.2
+        if parts.1 != neotales.db.Dialect.Postgres {
+            fail neotales.db.DbError.UnsupportedDialect { message: "postgres transaction used on a non-postgres connection" }
+        }
+        pg_layer_finish(ch, "ROLLBACK")?
+    }
+}
+
+/// Opens the connection for `config` and creates the one-slot
+/// layer channel holding it. (A layer step cannot hold the
+/// connection value directly across statements, so it holds this
+/// channel instead, matching `SqliteDb`/`MysqlDb`.) Conversion
+/// failures surface here unchanged: `PgConnection.connect`
+/// already raises `neotales.db.DbError`, so no error mapping is
+/// needed beyond propagation.
+priv fn pg_layer_open_channel(config: PgConfig) -> std.sync.Channel<PgLayerState> needs { std.sys.Net, std.sys.Random } fails { neotales.db.DbError } {
+    let conn = PgConnection.connect(config)?
+    pg_layer_channel_new(PgLayerState { conn, next_id: 1u64 })
+}
+
+/// Creates the one-slot layer channel holding `state`.
+priv fn pg_layer_channel_new(move state: PgLayerState) -> std.sync.Channel<PgLayerState> needs { std.sys.Net } {
+    let ch: std.sync.Channel<PgLayerState> = std.sync.Channel.new<PgLayerState>(1u64)
+    match move std.sync.Channel.try_send<PgLayerState>(ch, move state) {
+        std.Result.Ok { .. } => (),
+        std.Result.Err { error } => match move error {
+            std.sync.SendError.Full { item } => {
+                let s = item
+                s.conn.close()
+            }
+            std.sync.SendError.Closed { item } => {
+                let s = item
+                s.conn.close()
+            }
+        },
+    }
+    ch
+}
+
+/// Takes the layer state out of its channel.
+priv fn pg_layer_take(ch: std.sync.Channel<PgLayerState>) -> PgLayerState fails { neotales.db.DbError } {
+    try { std.sync.Channel.recv<PgLayerState>(ch)? } catch {
+        std.sync.ChannelClosed { .. } => fail neotales.db.DbError.Connection { message: "postgres layer connection channel is closed" },
+    }
+}
+
+/// Returns the layer state to its channel, closing the connection
+/// if the channel cannot take it back.
+priv fn pg_layer_put(ch: std.sync.Channel<PgLayerState>, move state: PgLayerState) needs { std.sys.Net } {
+    match move std.sync.Channel.try_send<PgLayerState>(ch, move state) {
+        std.Result.Ok { .. } => (),
+        std.Result.Err { error } => match move error {
+            std.sync.SendError.Full { item } => {
+                let s = item
+                s.conn.close()
+            }
+            std.sync.SendError.Closed { item } => {
+                let s = item
+                s.conn.close()
+            }
+        },
+    }
+}
+
+/// Drains and closes the layer channel's connection (layer exit).
+priv fn pg_layer_close_channel(move ch: std.sync.Channel<PgLayerState>) needs { std.sys.Net } {
+    let states = std.sync.Channel.into_vec<PgLayerState>(move ch)
+    for state in move states {
+        let s = state
+        s.conn.close()
+    }
+}
+
+/// Executes through the checked-out layer connection, returning
+/// the connection even when the statement fails.
+priv fn pg_layer_execute(ch: std.sync.Channel<PgLayerState>, sql: str, params: Vec<neotales.db.Value>) -> neotales.db.QueryResult needs { std.sys.Net } fails { neotales.db.DbError } {
+    let state = pg_layer_take(ch)?
+    let res = try pg_run_execute_conn(mut state.conn, sql, params)
+    pg_layer_put(ch, move state)
+    res?
+}
+
+/// Queries through the checked-out layer connection, returning
+/// the connection even when the statement fails.
+priv fn pg_layer_query(ch: std.sync.Channel<PgLayerState>, sql: str, params: Vec<neotales.db.Value>) -> neotales.db.QueryResult needs { std.sys.Net } fails { neotales.db.DbError } {
+    let rows = pg_layer_query_rows(ch, sql, params)?
+    neotales.db.QueryResult.from_rows(rows)
+}
+
+/// Queries through the checked-out layer connection, returning
+/// only the rows (the `TxDb.query` shape).
+priv fn pg_layer_query_rows(ch: std.sync.Channel<PgLayerState>, sql: str, params: Vec<neotales.db.Value>) -> Vec<neotales.db.Row> needs { std.sys.Net } fails { neotales.db.DbError } {
+    let state = pg_layer_take(ch)?
+    let res = try pg_run_query_conn(mut state.conn, sql, params)
+    pg_layer_put(ch, move state)
+    res?
+}
+
+/// Runs an execute through a borrowed layer connection. The
+/// connection already converts `neotales.db.Value` parameters
+/// and raises `neotales.db.DbError`, so this is a direct fold of
+/// its affected-row count into a `QueryResult`.
+priv fn pg_run_execute_conn(mut c: PgConnection, sql: str, params: Vec<neotales.db.Value>) -> neotales.db.QueryResult needs { std.sys.Net } fails { neotales.db.DbError } {
+    let affected = c.execute_params(sql, params)?
+    neotales.db.QueryResult { rows: [], rows_affected: affected }
+}
+
+/// Runs a query through a borrowed layer connection, returning
+/// its rows.
+priv fn pg_run_query_conn(mut c: PgConnection, sql: str, params: Vec<neotales.db.Value>) -> Vec<neotales.db.Row> needs { std.sys.Net } fails { neotales.db.DbError } {
+    c.query_params(sql, params)?
+}
+
+/// Begins a transaction at `iso` on the layer connection and
+/// returns its handle (sequential per-layer ids from 1). The
+/// connection is returned to the channel either way, so a failed
+/// `BEGIN` leaves the layer usable and consumes no id.
+priv fn pg_layer_begin(ch: std.sync.Channel<PgLayerState>, iso: neotales.db.IsolationLevel) -> neotales.db.DbTx needs { std.sys.Net } fails { neotales.db.DbError } {
+    let sql = iso.begin_sql(neotales.db.Dialect.Postgres)
+    let state = pg_layer_take(ch)?
+    let next_id = state.next_id
+    let outcome: Result<(), neotales.db.DbError> = try {
+        let _ = state.conn.execute(sql)?
+        .Ok(())
+    } catch {
+        e => .Err(e.clone()),
+    }
+    match move outcome {
+        .Ok(()) => {
+            state.next_id = next_id + 1u64
+            pg_layer_put(ch, move state)
+            neotales.db.DbTx.new(next_id, neotales.db.Dialect.Postgres, iso)
+        }
+        .Err(err) => {
+            pg_layer_put(ch, move state)
+            fail err
+        }
+    }
+}
+
+/// Runs `COMMIT`/`ROLLBACK` (`sql`) on the layer connection,
+/// returning it to the channel even when the statement fails.
+priv fn pg_layer_finish(ch: std.sync.Channel<PgLayerState>, sql: str) -> () needs { std.sys.Net } fails { neotales.db.DbError } {
+    let state = pg_layer_take(ch)?
+    let outcome: Result<(), neotales.db.DbError> = try {
+        let _ = state.conn.execute(sql)?
+        .Ok(())
+    } catch {
+        e => .Err(e.clone()),
+    }
+    pg_layer_put(ch, move state)
+    match move outcome {
+        .Ok(()) => (),
+        .Err(err) => fail err,
+    }
+}
