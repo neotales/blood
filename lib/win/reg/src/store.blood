@@ -1,0 +1,362 @@
+namespace neotales.win.reg
+
+/// Mockable Registry store: the operations callers need, abstracted
+/// over the native Windows Registry.
+///
+/// Provide a layer at the root:
+///
+/// - `RegStore.Live` — the native store. Needs `neotales.win.reg.Sys` wired
+///   alongside it: `provide { neotales.win.reg.Sys, neotales.win.reg.RegStore.Live }`.
+///   On Linux/macOS every operation except `is_supported` fails with
+///   `RegError.UnsupportedPlatform`.
+/// - `RegStore.Memory` — a deterministic in-memory store with the
+///   same validation and error shapes. Use it in tests and on any
+///   platform. Key paths and value names match ASCII case-insensitively,
+///   mirroring Registry semantics; the casing first stored is the
+///   casing listed back.
+///
+/// The native free functions in this package (`get_value`, `set_value`,
+/// and friends) talk to `Sys` directly; the service methods below are
+/// the shape application code should use, so one call site works over
+/// either layer.
+pub service RegStore {
+    /// Whether the Registry is usable in this build. Always `true` for
+    /// the `Memory` layer; native semantics on `Live`.
+    fn is_supported() -> bool
+    /// Reads the value `name` of `subkey` under `hive` (empty `name` is
+    /// the default value), failing with `NotFound` when missing.
+    fn get_value(hive: Hive, subkey: str, name: str) -> RegValue fails { RegError }
+    /// Writes `val` as `name` of `subkey` under `hive`, creating the key
+    /// path when missing.
+    fn set_value(hive: Hive, subkey: str, name: str, val: RegValue) fails { RegError }
+    /// Deletes the value `name`, failing with `NotFound` when missing.
+    fn delete_value(hive: Hive, subkey: str, name: str) fails { RegError }
+    /// Deletes `subkey` and its whole subtree, failing with `NotFound`
+    /// when missing and `InvalidKey` for a hive root.
+    fn delete_tree(hive: Hive, subkey: str) fails { RegError }
+    /// Lists the immediate subkey names of `subkey`.
+    fn list_subkeys(hive: Hive, subkey: str) -> Vec<str> fails { RegError }
+    /// Lists every `(name, value)` pair of `subkey`.
+    fn list_values(hive: Hive, subkey: str) -> Vec<(str, RegValue)> fails { RegError }
+}
+
+/// The native layer: every operation forwards to the `Sys` FFI surface
+/// (`RegOpenKeyExW` / `RegCreateKeyExW` / `RegQueryValueExW` /
+/// `RegSetValueExW` / `RegDeleteValueW` / `RegDeleteTreeW` /
+/// `RegEnumKeyExW` / `RegEnumValueW` via `c/win_reg_win.c`, or the
+/// unsupported stub elsewhere).
+pub layer RegStore.Live: RegStore needs { Sys } {
+    fn is_supported() -> bool {
+        neotales.win.reg.is_supported()
+    }
+    fn get_value(hive: Hive, subkey: str, name: str) -> RegValue fails { RegError } {
+        neotales.win.reg.get_value(hive, subkey, name)?
+    }
+    fn set_value(hive: Hive, subkey: str, name: str, val: RegValue) fails { RegError } {
+        neotales.win.reg.set_value(hive, subkey, name, val)?
+    }
+    fn delete_value(hive: Hive, subkey: str, name: str) fails { RegError } {
+        neotales.win.reg.delete_value(hive, subkey, name)?
+    }
+    fn delete_tree(hive: Hive, subkey: str) fails { RegError } {
+        neotales.win.reg.delete_tree(hive, subkey)?
+    }
+    fn list_subkeys(hive: Hive, subkey: str) -> Vec<str> fails { RegError } {
+        neotales.win.reg.list_subkeys(hive, subkey)?
+    }
+    fn list_values(hive: Hive, subkey: str) -> Vec<(str, RegValue)> fails { RegError } {
+        neotales.win.reg.list_values(hive, subkey)?
+    }
+}
+
+/// One remembered key path in the memory layer.
+priv struct MemKey {
+    hive: Hive,
+    path: str,
+}
+
+/// One remembered value in the memory layer.
+priv struct MemEntry {
+    hive: Hive,
+    subkey: str,
+    name: str,
+    value: RegValue,
+}
+
+/// The whole memory-layer state, behind one mutex.
+priv struct MemState {
+    keys: Vec<MemKey>,
+    entries: Vec<MemEntry>,
+}
+
+/// ASCII case-folds text the way Registry key matching does: `A-Z`
+/// become `a-z`, every other byte is kept.
+priv fn fold_ascii(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    for b in bs {
+        out.push(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Whether two paths or names match ignoring ASCII case.
+priv fn same_text(a: str, b: str) -> bool {
+    fold_ascii(a) == fold_ascii(b)
+}
+
+/// The segments of a Registry path (`"Software\\App"` is two segments);
+/// the empty path has none.
+priv fn segments(path: str) -> Vec<str> {
+    if path.is_empty() {
+        return []
+    }
+    path.split("\\")
+}
+
+/// Whether `path` is `ancestor` itself or sits under it (case-insensitive,
+/// segment-aware), within the same hive handled by the caller.
+priv fn same_or_under(path: str, ancestor: str) -> bool {
+    let psegs = segments(path)
+    let asegs = segments(ancestor)
+    if psegs.len() < asegs.len() {
+        return false
+    }
+    let i = 0u64
+    while i < asegs.len() {
+        if !same_text(psegs[i], asegs[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// The immediate child segment of `path` below `parent`, or `None` when
+/// `path` is `parent` itself or lives elsewhere.
+priv fn child_segment(parent: str, path: str) -> Option<str> {
+    let psegs = segments(parent)
+    let segs = segments(path)
+    if segs.len() <= psegs.len() {
+        return .None
+    }
+    let i = 0u64
+    while i < psegs.len() {
+        if !same_text(segs[i], psegs[i]) {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(segs[psegs.len()].clone())
+}
+
+/// Whether `state` knows the key (`hive`, `path`). Hive roots always exist.
+priv fn key_exists(state: MemState, hive: Hive, path: str) -> bool {
+    if path.is_empty() {
+        return true
+    }
+    for key in state.keys {
+        if key.hive == hive && same_text(key.path, path) {
+            return true
+        }
+    }
+    false
+}
+
+/// Adds `path` and every parent of it to `state.keys` when absent
+/// (mutates the borrowed state in place; called inside the mutex).
+priv fn ensure_keys(mut state: MemState, hive: Hive, path: str) {
+    let segs = segments(path)
+    let joined = ""
+    let i = 0u64
+    while i < segs.len() {
+        if i > 0u64 {
+            joined.push("\\")
+        }
+        joined.push(segs[i].clone())
+        if !key_exists(state, hive, joined) {
+            state.keys.push(MemKey { hive, path: joined.clone() })
+        }
+        i += 1u64
+    }
+}
+
+/// Clones the whole memory state out of the mutex.
+priv fn mem_snapshot(state: view std.sync.Shared<std.sync.Mutex<MemState>>) -> MemState {
+    std.sync.Shared.with_mutex(state, { mut v => v.clone() })
+}
+
+priv fn mem_get_value(state: view std.sync.Shared<std.sync.Mutex<MemState>>, hive: Hive, subkey: str, name: str) -> RegValue fails { RegError } {
+    validate_subkey(subkey)?
+    validate_name(name)?
+    let snap = mem_snapshot(state)
+    for entry in snap.entries {
+        if entry.hive == hive && same_text(entry.subkey, subkey) && same_text(entry.name, name) {
+            return entry.value.clone()
+        }
+    }
+    fail .NotFound
+}
+
+priv fn mem_set_value(state: view std.sync.Shared<std.sync.Mutex<MemState>>, hive: Hive, subkey: str, name: str, val: RegValue) -> () fails { RegError } {
+    validate_subkey(subkey)?
+    validate_name(name)?
+    validate_value(val)?
+    let entry = MemEntry { hive, subkey: subkey.clone(), name: name.clone(), value: val.clone() }
+    std.sync.Shared.with_mutex(state, { mut v => {
+        ensure_keys(mut v, hive, subkey.clone())
+        let i = 0u64
+        let replaced = false
+        while i < v.entries.len() {
+            let cur = v.entries[i].clone()
+            if cur.hive == hive && same_text(cur.subkey, entry.subkey) && same_text(cur.name, entry.name) {
+                v.entries[i] = entry.clone()
+                replaced = true
+                break
+            }
+            i += 1u64
+        }
+        if !replaced {
+            v.entries.push(entry.clone())
+        }
+        ()
+    }})
+}
+
+priv fn mem_delete_value(state: view std.sync.Shared<std.sync.Mutex<MemState>>, hive: Hive, subkey: str, name: str) -> () fails { RegError } {
+    validate_subkey(subkey)?
+    validate_name(name)?
+    let existed: bool = std.sync.Shared.with_mutex(state, { mut v => {
+        let found = false
+        let i = 0u64
+        while i < v.entries.len() {
+            let cur = v.entries[i].clone()
+            if cur.hive == hive && same_text(cur.subkey, subkey) && same_text(cur.name, name) {
+                let last = v.entries.len() - 1u64
+                v.entries.swap(i, last)
+                v.entries.truncate(last)
+                found = true
+                break
+            }
+            i += 1u64
+        }
+        found
+    }})
+    if !existed {
+        fail .NotFound
+    }
+}
+
+priv fn mem_delete_tree(state: view std.sync.Shared<std.sync.Mutex<MemState>>, hive: Hive, subkey: str) -> () fails { RegError } {
+    validate_subkey(subkey)?
+    if subkey.is_empty() {
+        fail .InvalidKey
+    }
+    let existed: bool = std.sync.Shared.with_mutex(state, { mut v => {
+        let present = key_exists(v, hive, subkey)
+        if !present {
+            present
+        } else {
+        let keys: Vec<MemKey> = []
+        let i = 0u64
+        while i < v.keys.len() {
+            let key = v.keys[i].clone()
+            if !(key.hive == hive && same_or_under(key.path, subkey.clone())) {
+                keys.push(key)
+            }
+            i += 1u64
+        }
+        v.keys = keys
+        let entries: Vec<MemEntry> = []
+        let j = 0u64
+        while j < v.entries.len() {
+            let entry = v.entries[j].clone()
+            if !(entry.hive == hive && same_or_under(entry.subkey, subkey.clone())) {
+                entries.push(entry)
+            }
+            j += 1u64
+        }
+        v.entries = entries
+        true
+        }
+    }})
+    if !existed {
+        fail .NotFound
+    }
+}
+
+priv fn mem_list_subkeys(state: view std.sync.Shared<std.sync.Mutex<MemState>>, hive: Hive, subkey: str) -> Vec<str> fails { RegError } {
+    validate_subkey(subkey)?
+    let snap = mem_snapshot(state)
+    if !key_exists(snap, hive, subkey) {
+        fail .NotFound
+    }
+    let out: Vec<str> = []
+    for key in snap.keys {
+        if key.hive != hive {
+            continue
+        }
+        let child = child_segment(subkey, key.path)
+        match child {
+            .Some(name) => {
+                let seen = false
+                let j = 0u64
+                while j < out.len() {
+                    if same_text(out[j], name) {
+                        seen = true
+                    }
+                    j += 1u64
+                }
+                if !seen {
+                    out.push(name.clone())
+                }
+            }
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn mem_list_values(state: view std.sync.Shared<std.sync.Mutex<MemState>>, hive: Hive, subkey: str) -> Vec<(str, RegValue)> fails { RegError } {
+    validate_subkey(subkey)?
+    let snap = mem_snapshot(state)
+    if !key_exists(snap, hive, subkey) {
+        fail .NotFound
+    }
+    let out: Vec<(str, RegValue)> = []
+    for entry in snap.entries {
+        if entry.hive == hive && same_text(entry.subkey, subkey) {
+            out.push((entry.name.clone(), entry.value.clone()))
+        }
+    }
+    out
+}
+
+/// The deterministic in-memory layer: same validation and error shapes
+/// as `Live`, stored behind a mutex. Key paths are created implicitly by
+/// `set_value` (including parents, like `RegCreateKeyExW`), and matching
+/// is ASCII case-insensitive with first-stored casing preserved.
+pub layer RegStore.Memory: RegStore {
+    let state: std.sync.Shared<std.sync.Mutex<MemState>> = std.sync.Shared.new_mutex(MemState { keys: [], entries: [] })
+    fn is_supported() -> bool {
+        true
+    }
+    fn get_value(hive: Hive, subkey: str, name: str) -> RegValue fails { RegError } {
+        mem_get_value(state, hive, subkey, name)?
+    }
+    fn set_value(hive: Hive, subkey: str, name: str, val: RegValue) fails { RegError } {
+        mem_set_value(state, hive, subkey, name, val)?
+    }
+    fn delete_value(hive: Hive, subkey: str, name: str) fails { RegError } {
+        mem_delete_value(state, hive, subkey, name)?
+    }
+    fn delete_tree(hive: Hive, subkey: str) fails { RegError } {
+        mem_delete_tree(state, hive, subkey)?
+    }
+    fn list_subkeys(hive: Hive, subkey: str) -> Vec<str> fails { RegError } {
+        mem_list_subkeys(state, hive, subkey)?
+    }
+    fn list_values(hive: Hive, subkey: str) -> Vec<(str, RegValue)> fails { RegError } {
+        mem_list_values(state, hive, subkey)?
+    }
+}
