@@ -231,12 +231,12 @@ pub fn AuthEngine.sign_in(engine: AuthEngine, tenant_id: str, email: str, passwo
     let user = match found.clone() {
         .Some(u) => u.clone(),
         .None => {
-            let _ = verify_dummy_password(std.bytes.of_str(password))
+            let _ = verify_dummy_password_with(engine.hasher, std.bytes.of_str(password))
             fail .InvalidCredentials
         }
     }
     if user.disabled {
-        let _ = verify_dummy_password(std.bytes.of_str(password))
+        let _ = verify_dummy_password_with(engine.hasher, std.bytes.of_str(password))
         fail .InvalidCredentials
     }
     let cred = AuthStore.password(user.id.clone())?
@@ -272,12 +272,37 @@ pub fn AuthEngine.sign_in(engine: AuthEngine, tenant_id: str, email: str, passwo
     .Session(issued)
 }
 
+/// Validates (without consuming) a step-up challenge + user before
+/// any single-use credential is spent: purpose, consumption,
+/// expiry, attempt budget, and disabled-user gate. This ordering
+/// keeps an expired/wrong-purpose/rate-limited challenge from
+/// burning a valid recovery code or TOTP step.
+priv fn check_stepup(engine: AuthEngine, proof: OneTime, user: User, now: u64) -> () fails { AuthError } {
+    if proof.purpose != .StepUp {
+        fail .InvalidToken
+    }
+    if proof.consumed_at.is_some() {
+        fail .InvalidToken
+    }
+    if now >= proof.expires_at {
+        fail .Expired
+    }
+    if proof.attempts >= engine.policy.max_proof_attempts {
+        fail .RateLimited
+    }
+    if user.disabled {
+        fail .InvalidCredentials
+    }
+    ()
+}
+
 /// Completes an MFA challenge with a TOTP code (1-step skew, replay
 /// guarded). On failure the challenge's attempt count advances.
 pub fn AuthEngine.verify_mfa(engine: AuthEngine, challenge_raw: str, code: str, now: u64) -> IssuedSession needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
     let digest = one_time_digest(engine.digest_key.clone(), .StepUp, challenge_raw.clone())
     let proof = AuthStore.one_time_by_digest(digest.clone())?
     let user = AuthStore.user_by_id(proof.user_id.clone())?
+    check_stepup(engine.clone(), proof.clone(), user.clone(), now)?
     let factor = AuthStore.load_mfa(user.id.clone())?
     if factor.enabled_at.is_none() {
         fail .InvalidToken
@@ -303,13 +328,27 @@ pub fn AuthEngine.verify_mfa(engine: AuthEngine, challenge_raw: str, code: str, 
 }
 
 /// Completes an MFA challenge with a single-use recovery code.
+/// The challenge and user are fully validated BEFORE the recovery
+/// code is spent, and a wrong recovery code records a challenge
+/// attempt (so `max_proof_attempts` bounds recovery-code guessing
+/// exactly like TOTP guessing).
 pub fn AuthEngine.verify_recovery_code(engine: AuthEngine, challenge_raw: str, code: str, now: u64) -> IssuedSession needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
     let digest = one_time_digest(engine.digest_key.clone(), .StepUp, challenge_raw.clone())
     let proof = AuthStore.one_time_by_digest(digest.clone())?
     let user = AuthStore.user_by_id(proof.user_id.clone())?
+    check_stepup(engine.clone(), proof.clone(), user.clone(), now)?
     let rdigest = recovery_digest(engine.digest_key.clone(), user.id.clone(), code.clone())
-    let consumed = try { AuthStore.consume_recovery_code(user.id.clone(), rdigest.clone(), now)? } catch { e => fail e }
-    let _ = consumed
+    let consumed_r: Result<(), AuthError> = try { AuthStore.consume_recovery_code(user.id.clone(), rdigest.clone(), now)?; Result.Ok(()) } catch { e => Result.Err(e) }
+    match consumed_r {
+        Result.Ok(_) => (),
+        Result.Err(e) => {
+            AuthStore.record_one_time_attempt(proof.id.clone())?
+            if proof.attempts + 1u64 >= engine.policy.max_proof_attempts {
+                fail .RateLimited
+            }
+            fail e
+        }
+    }
     let _ = AuthStore.consume_one_time(.StepUp, digest.clone(), now, engine.policy.max_proof_attempts)?
     let issued = engine_issue_session(engine.clone(), user.clone(), now)?
     emit(engine.clone(), audit_event("auth.mfa.recovery_used", "ok", now, .Some(user.tenant_id.clone()), .Some(user.id.clone()), .Some(user.email.clone())), now)?
@@ -474,9 +513,21 @@ pub fn AuthEngine.request_password_reset(engine: AuthEngine, tenant_id: str, ema
 /// lockout, and revokes every session of the account.
 pub fn AuthEngine.reset_password(engine: AuthEngine, raw_token: str, new_password: str, now: u64) -> () needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
     let digest = one_time_digest(engine.digest_key.clone(), .ResetPassword, raw_token.clone())
-    let consumed = AuthStore.consume_one_time(.ResetPassword, digest.clone(), now, engine.policy.max_proof_attempts)?
-    let user = AuthStore.user_by_id(consumed.user_id.clone())?
+    // Validate everything recoverable BEFORE consuming the proof:
+    // peek at the proof/user (unknown token -> `InvalidToken`),
+    // reject disabled accounts, and hash the new password first so
+    // an empty/oversized password cannot burn a valid reset token.
+    let peeked: Option<OneTime> = try { .Some(AuthStore.one_time_by_digest(digest.clone())?) } catch { AuthError.NotFound => .None, _ => ? }
+    let proof = match peeked.clone() {
+        .Some(p) => p,
+        .None => fail .InvalidToken,
+    }
+    let user = AuthStore.user_by_id(proof.user_id.clone())?
+    if user.disabled {
+        fail .InvalidCredentials
+    }
     let hash = engine.hasher.hash(std.bytes.of_str(new_password.clone()))?
+    let _ = AuthStore.consume_one_time(.ResetPassword, digest.clone(), now, engine.policy.max_proof_attempts)?
     AuthStore.set_password(PasswordCredential { user_id: user.id.clone(), password_hash: hash.clone(), failed_attempts: 0u64, locked_until: .None })?
     AuthStore.revoke_all_sessions(user.id.clone(), .None, now)?
     emit(engine.clone(), audit_event("auth.password.reset", "ok", now, .Some(user.tenant_id.clone()), .Some(user.id.clone()), .Some(user.email.clone())), now)?
@@ -574,9 +625,11 @@ pub fn AuthEngine.verify_api_key(engine: AuthEngine, presented: str, now: u64) -
     ApiKeyPrincipal { key_id: key.id.clone(), tenant_id: key.tenant_id.clone(), user_id: key.user_id.clone(), service_account_id: key.service_account_id.clone(), scopes: key.scopes.clone() }
 }
 
-/// Revokes an API key by id.
+/// Revokes an API key by id, scoped to `tenant_id`: a key belonging
+/// to another tenant (or unknown) fails `.NotFound` and emits no
+/// audit event under the caller's tenant.
 pub fn AuthEngine.revoke_api_key(engine: AuthEngine, tenant_id: str, key_id: str, now: u64) -> () needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
-    AuthStore.revoke_api_key(key_id.clone(), now)?
+    AuthStore.revoke_api_key(tenant_id.clone(), key_id.clone(), now)?
     emit(engine.clone(), audit_event("auth.api_key.revoked", "ok", now, .Some(tenant_id.clone()), .None, .None), now)?
 }
 
