@@ -1,0 +1,161 @@
+namespace neotales.libsql
+
+/// Builds a client for `cfg` and probes it with `SELECT 1`, retrying
+/// briefly while a just-started container finishes booting (the TCP
+/// readiness wait can pass before the HTTP pipeline serves).
+priv fn client_when_ready(cfg: LibsqlConfig) -> LibsqlClient needs { std.sys.Net, std.sys.Clock } fails { LibsqlError } {
+    let client = LibsqlClient.new(cfg)?
+    let ready: bool = false
+    let tries: u64 = 0u64
+    while !ready && tries < 100u64 {
+        tries += 1u64
+        let attempt: Option<HranaResult> = try {
+            .Some(client.query("SELECT 1 AS one", [])?)
+        } catch {
+            LibsqlError.Connection { .. } => .None,
+            _ => ?,
+        }
+        match attempt {
+            .Some(_) => ready = true,
+            .None => std.sys.Clock.sleep(std.time.millis(200)),
+        }
+    }
+    if !ready {
+        fail LibsqlError.Connection { message: "libsql did not become ready in time" }
+    }
+    client
+}
+
+/// The endpoint config for a running libsql container.
+priv fn container_config(c: neotales.test_containers_lite.RunningContainer) -> LibsqlConfig needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { LibsqlError, neotales.test_containers_lite.ContainerError } {
+    let host_port = c.mapped_port(8080u16)?
+    LibsqlConfig.from_url("http://${c.host()}:${host_port}")?
+}
+
+test "live libsql crud batch and baton transactions" {
+    provide { std.sys.Host } {
+        if neotales.test_containers_lite.is_available() {
+            let container = neotales.test_containers_lite.libsql_request().start()?
+            defer container.stop()
+            let client = client_when_ready(container_config(container)?)?
+
+            // SELECT 1 over the pipeline.
+            let one = client.query("SELECT 1 AS one", [])?
+            assert one.rows.len() == 1u64
+            assert one.rows[0u64].clone().get_i64("one")? == 1i64
+
+            // DDL, then a parameterized INSERT covering every Value type.
+            let created = client.execute("CREATE TABLE \"items\" (\"id\" INTEGER PRIMARY KEY, \"name\" TEXT NOT NULL, \"flag\" INTEGER, \"score\" REAL, \"payload\" BLOB, \"note\" TEXT)", [])?
+            assert created.affected_row_count == 0u64
+            let inserted = client.execute(
+                "INSERT INTO \"items\" (\"id\", \"name\", \"flag\", \"score\", \"payload\", \"note\") VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    HranaValue.int(1i64),
+                    HranaValue.text("widget"),
+                    HranaValue.bool(true),
+                    HranaValue.float(2.5),
+                    HranaValue.Blob([222u8, 173u8, 190u8, 239u8]),
+                    HranaValue.Null,
+                ],
+            )?
+            assert inserted.affected_row_count == 1u64
+
+            // Booleans store as integers 1/0 and read back as Int.
+            let selected = client.query("SELECT \"id\", \"name\", \"flag\", \"score\", \"payload\", \"note\" FROM \"items\" WHERE \"id\" = ?", [HranaValue.int(1i64)])?
+            assert selected.rows.len() == 1u64
+            let row = selected.rows[0u64].clone()
+            assert row.get_i64("id")? == 1i64
+            assert row.get_str("name")? == "widget"
+            assert row.get_i64("flag")? == 1i64
+            assert row.get_f64("score")? == 2.5
+            assert row.get_blob("payload")? == [222u8, 173u8, 190u8, 239u8]
+            assert row.is_null("note")?
+
+            // RETURNING rows come back through query.
+            let returning = client.query(
+                "INSERT INTO \"items\" (\"id\", \"name\") VALUES (?, ?) RETURNING \"id\", \"name\"",
+                [HranaValue.int(2i64), HranaValue.text("returned")],
+            )?
+            assert returning.rows.len() == 1u64
+            assert returning.rows[0u64].clone().get_i64("id")? == 2i64
+            assert returning.rows[0u64].clone().get_str("name")? == "returned"
+
+            // A constraint violation maps to ConstraintViolation and
+            // the client keeps working afterwards.
+            let dup_tag = try {
+                client.execute("INSERT INTO \"items\" (\"id\", \"name\") VALUES (?, ?)", [HranaValue.int(1i64), HranaValue.text("dupe")])?
+                "ran"
+            } catch {
+                LibsqlError.ConstraintViolation { .. } => "constraint",
+                _ => ?,
+            }
+            assert dup_tag == "constraint"
+
+            // The server-side batch applies every statement.
+            let batched = client.batch([
+                HranaStatement.new("INSERT INTO \"items\" (\"id\", \"name\") VALUES (?, ?)", [HranaValue.int(10i64), HranaValue.text("b1")]),
+                HranaStatement.new("INSERT INTO \"items\" (\"id\", \"name\") VALUES (?, ?)", [HranaValue.int(11i64), HranaValue.text("b2")]),
+            ])?
+            assert batched.len() == 2u64
+            assert batched[0u64].affected_row_count == 1u64
+            assert batched[1u64].affected_row_count == 1u64
+            let pair = client.query("SELECT \"id\" FROM \"items\" WHERE \"id\" >= ? ORDER BY \"id\" ASC", [HranaValue.int(10i64)])?
+            assert pair.rows.len() == 2u64
+
+            // A failing step rolls the whole batch back.
+            let batch_tag = try {
+                client.batch([
+                    HranaStatement.new("INSERT INTO \"items\" (\"id\", \"name\") VALUES (?, ?)", [HranaValue.int(10i64), HranaValue.text("dupe")]),
+                    HranaStatement.new("INSERT INTO \"items\" (\"id\", \"name\") VALUES (?, ?)", [HranaValue.int(12i64), HranaValue.text("ghost")]),
+                ])?
+                "ran"
+            } catch {
+                LibsqlError.ConstraintViolation { .. } => "constraint",
+                _ => ?,
+            }
+            assert batch_tag == "constraint"
+            let ghost = client.query("SELECT \"id\" FROM \"items\" WHERE \"id\" = ?", [HranaValue.int(12i64)])?
+            assert ghost.rows.is_empty()
+
+            // Baton transaction: begin + insert + commit keeps the row.
+            let tx = client.begin()?
+            assert !tx.is_closed()
+            let tx_insert = tx.execute(
+                "INSERT INTO \"items\" (\"id\", \"name\") VALUES (?, ?)",
+                [HranaValue.int(20i64), HranaValue.text("committed")],
+            )?
+            assert tx_insert.affected_row_count == 1u64
+            let tx_seen = tx.query("SELECT \"name\" FROM \"items\" WHERE \"id\" = ?", [HranaValue.int(20i64)])?
+            assert tx_seen.rows.len() == 1u64
+            assert tx_seen.rows[0u64].clone().get_str("name")? == "committed"
+            tx.commit()?
+            assert tx.is_closed()
+            let after_commit = client.query("SELECT \"id\" FROM \"items\" WHERE \"id\" = ?", [HranaValue.int(20i64)])?
+            assert after_commit.rows.len() == 1u64
+
+            // Using the closed transaction fails cleanly.
+            let closed_tag = try {
+                tx.execute("SELECT 1", [])?
+                "ran"
+            } catch {
+                LibsqlError.Connection { .. } => "connection",
+                _ => ?,
+            }
+            assert closed_tag == "connection"
+
+            // Baton transaction: begin + insert + rollback discards it.
+            let tx2 = client.begin()?
+            tx2.execute(
+                "INSERT INTO \"items\" (\"id\", \"name\") VALUES (?, ?)",
+                [HranaValue.int(21i64), HranaValue.text("ghost")],
+            )?
+            tx2.rollback()?
+            assert tx2.is_closed()
+            let after_rollback = client.query("SELECT \"id\" FROM \"items\" WHERE \"id\" = ?", [HranaValue.int(21i64)])?
+            assert after_rollback.rows.is_empty()
+        } else {
+            assert !neotales.test_containers_lite.is_available()
+        }
+    }
+}
+
