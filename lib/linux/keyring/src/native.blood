@@ -1,0 +1,238 @@
+namespace neotales.linux.keyring
+
+/// Native kernel-keyring entry points (see `c/keyring.c`), declared
+/// as a `shareable extern service` because the underlying
+/// `add_key` / `request_key` / `keyctl` syscalls are thread-safe.
+/// On Linux the shim invokes `SYS_add_key` / `SYS_request_key` /
+/// `SYS_keyctl` via `<sys/syscall.h>` with no `libkeyutils` link;
+/// elsewhere every entry point returns `-ENOSYS`.
+///
+/// Return convention: success values are `>= 0` (a key serial for
+/// `add_key` / `request_key` / `search`, a byte count for `read` /
+/// `describe`, `0` for the void `keyctl` operations); failures are
+/// `-errno`. A zero-length output buffer is the kernel size probe
+/// for `read` / `describe`. Wire it at an authorized root:
+/// `provide { neotales.linux.keyring.Sys, ... }`. External consumers
+/// need `Dep { name: "neotales.linux.keyring", allow_ffi: true }`.
+/// Prefer `KernelKeyring` unless you need the native surface directly.
+pub shareable extern service Sys {
+    priv fn blood_keyring_available() -> i32 = "blood_keyring_available";
+    priv fn blood_keyring_add_key(key_type: [u8], description: [u8], payload: [u8], keyring: i32) -> i32 = "blood_keyring_add_key";
+    priv fn blood_keyring_request_key(key_type: [u8], description: [u8], callout: [u8], dest_keyring: i32) -> i32 = "blood_keyring_request_key";
+    priv fn blood_keyring_keyctl_read(key_id: i32, mut buf: [u8]) -> i64 = "blood_keyring_keyctl_read";
+    priv fn blood_keyring_keyctl_update(key_id: i32, payload: [u8]) -> i64 = "blood_keyring_keyctl_update";
+    priv fn blood_keyring_keyctl_unlink(key_id: i32, keyring: i32) -> i64 = "blood_keyring_keyctl_unlink";
+    priv fn blood_keyring_keyctl_revoke(key_id: i32) -> i64 = "blood_keyring_keyctl_revoke";
+    priv fn blood_keyring_keyctl_invalidate(key_id: i32) -> i64 = "blood_keyring_keyctl_invalidate";
+    priv fn blood_keyring_keyctl_set_timeout(key_id: i32, seconds: u32) -> i64 = "blood_keyring_keyctl_set_timeout";
+    priv fn blood_keyring_keyctl_describe(key_id: i32, mut buf: [u8]) -> i64 = "blood_keyring_keyctl_describe";
+    priv fn blood_keyring_keyctl_search(keyring: i32, key_type: [u8], description: [u8], dest_keyring: i32) -> i64 = "blood_keyring_keyctl_search";
+}
+
+/// Largest payload / listing / describe buffer a single native retry
+/// may grow to.
+priv const MAX_NATIVE_BYTES: u64 = 16777216u64
+
+/// Fails with the mapped error when a native `i64` return is negative
+/// (`-errno`); otherwise returns the success value.
+priv fn check_rc(rc: i64) -> i64 fails { KeyringError } {
+    if rc < 0i64 {
+        fail error_of_errno(rc)
+    }
+    rc
+}
+
+/// Void variant of `check_rc` for the `()`-returning operations.
+priv fn check_void_rc(rc: i64) -> () fails { KeyringError } {
+    check_rc(rc)?
+    ()
+}
+
+/// Narrows a native serial (`i64`) to the `i32` key serial, failing
+/// with `Syscall` on overflow (defensive; serials are positive).
+priv fn serial_of(rc: i64) -> i32 fails { KeyringError } {
+    check_rc(rc)?
+    if rc > 2147483647i64 {
+        fail .Syscall { errno: 22i32, message: "kernel keyring syscall failed" }
+    }
+    rc.to_i32()
+}
+
+/// Whether the kernel keyring syscalls are usable here. Probes with
+/// `KEYCTL_GET_KEYRING_ID` for the process/session/user keyrings;
+/// always `false` off Linux. Needs `Sys` wired:
+/// `provide { neotales.linux.keyring.Sys, ... }`.
+pub fn is_available() -> bool needs { Sys } {
+    Sys.blood_keyring_available() != 0i32
+}
+
+/// Adds (or updates, when a key with the same type and description
+/// already lives in `keyring`) a key holding `payload`, returning
+/// its kernel serial. `keyring` may be a `KEY_SPEC_*` special or a
+/// real keyring serial. On non-Linux: `Unsupported`.
+pub fn add_key(key_type: str, description: str, payload: [u8], keyring: KeyringSpec) -> i32 needs { Sys } fails { KeyringError } {
+    validate_type_desc(key_type, description)?
+    let rc = Sys.blood_keyring_add_key(std.bytes.of_str(key_type), std.bytes.of_str(description), payload, keyring.raw())
+    serial_of(rc.to_i64())?
+}
+
+/// Looks up (or, with a kernel callout program, constructs) the key
+/// named by (`key_type`, `description`), links it into
+/// `dest_keyring`, and returns its serial. This package passes no
+/// callout string, so a key that does not already exist fails with
+/// `NotFound` (`ENOKEY`) instead of running a `/sbin/keyctl` upcall.
+/// On non-Linux: `Unsupported`.
+pub fn request_key(key_type: str, description: str, dest_keyring: KeyringSpec) -> i32 needs { Sys } fails { KeyringError } {
+    validate_type_desc(key_type, description)?
+    let empty: Vec<u8> = []
+    let rc = Sys.blood_keyring_request_key(std.bytes.of_str(key_type), std.bytes.of_str(description), empty, dest_keyring.raw())
+    serial_of(rc.to_i64())?
+}
+
+/// Reads the payload of `key_id` (`KEYCTL_READ`): first a size probe
+/// with an empty buffer, then a right-sized read, retrying when the
+/// payload grows between probe and read. On non-Linux: `Unsupported`.
+pub fn read_key(key_id: i32) -> Vec<u8> needs { Sys } fails { KeyringError } {
+    let empty: Vec<u8> = []
+    let size = check_rc(Sys.blood_keyring_keyctl_read(key_id, mut empty))?
+    if size == 0i64 {
+        return []
+    }
+    if size < 0i64 || size.to_u64() > MAX_NATIVE_BYTES {
+        fail .QuotaExceeded
+    }
+    let cap0 = size.to_u64()
+    let attempts = 0u64
+    while attempts < 4u64 {
+        attempts += 1u64
+        let buf: Vec<u8> = Vec.zeroed_u8(cap0)
+        let got = check_rc(Sys.blood_keyring_keyctl_read(key_id, mut buf))?
+        if got < 0i64 || got.to_u64() > MAX_NATIVE_BYTES {
+            fail .QuotaExceeded
+        }
+        let n = got.to_u64()
+        if n <= cap0 {
+            return buf[0u64..n].to_vec()
+        }
+        cap0 = n
+    }
+    fail .QuotaExceeded
+}
+
+/// Replaces the payload of `key_id` (`KEYCTL_UPDATE`).
+pub fn update_key(key_id: i32, payload: [u8]) -> () needs { Sys } fails { KeyringError } {
+    check_void_rc(Sys.blood_keyring_keyctl_update(key_id, payload))?
+}
+
+/// Unlinks `key_id` from `keyring` (`KEYCTL_UNLINK`). The key itself
+/// is not revoked; revoke it first (`revoke_key`) when destroying
+/// key material, since an unlinked key may no longer be possessed.
+pub fn unlink_key(key_id: i32, keyring: KeyringSpec) -> () needs { Sys } fails { KeyringError } {
+    check_void_rc(Sys.blood_keyring_keyctl_unlink(key_id, keyring.raw()))?
+}
+
+/// Revokes `key_id` (`KEYCTL_REVOKE`): its payload becomes
+/// permanently unreadable (`Revoked` on later reads).
+pub fn revoke_key(key_id: i32) -> () needs { Sys } fails { KeyringError } {
+    check_void_rc(Sys.blood_keyring_keyctl_revoke(key_id))?
+}
+
+/// Invalidates `key_id` (`KEYCTL_INVALIDATE`): later reads fail
+/// instead of returning the payload.
+pub fn invalidate_key(key_id: i32) -> () needs { Sys } fails { KeyringError } {
+    check_void_rc(Sys.blood_keyring_keyctl_invalidate(key_id))?
+}
+
+/// Sets (or, with `seconds == 0`, clears) the timeout on `key_id`
+/// (`KEYCTL_SET_TIMEOUT`).
+pub fn set_timeout(key_id: i32, seconds: u32) -> () needs { Sys } fails { KeyringError } {
+    check_void_rc(Sys.blood_keyring_keyctl_set_timeout(key_id, seconds))?
+}
+
+/// Describes `key_id` (`KEYCTL_DESCRIBE`) and parses the kernel's
+/// `type;uid;gid;perm;description` string. The kernel reports the
+/// length it needs when the buffer is too small; this retries with
+/// a right-sized buffer. Never returns payload bytes.
+pub fn describe_key(key_id: i32) -> KeyDescription needs { Sys } fails { KeyringError } {
+    let cap0 = 8192u64
+    let attempts = 0u64
+    while attempts < 6u64 {
+        attempts += 1u64
+        let buf: Vec<u8> = Vec.zeroed_u8(cap0)
+        let rc = Sys.blood_keyring_keyctl_describe(key_id, mut buf)
+        if rc < 0i64 {
+            fail error_of_errno(rc)
+        }
+        let n = rc.to_u64()
+        if n <= cap0 {
+            let text = std.text.from_utf8_lossy(buf[0u64..n].to_vec())
+            return parse_key_description(text)?
+        }
+        if n > MAX_NATIVE_BYTES {
+            fail .QuotaExceeded
+        }
+        cap0 = n + 1u64
+    }
+    fail .QuotaExceeded
+}
+
+/// Searches `keyring` for a key of `key_type` with `description`
+/// (`KEYCTL_SEARCH`), links a found key into `keyring` itself
+/// (dest == source), and returns its serial. `ENOKEY` surfaces as
+/// `NotFound`.
+pub fn search_keyring(keyring: KeyringSpec, key_type: str, description: str) -> i32 needs { Sys } fails { KeyringError } {
+    validate_type_desc(key_type, description)?
+    let rc = Sys.blood_keyring_keyctl_search(keyring.raw(), std.bytes.of_str(key_type), std.bytes.of_str(description), keyring.raw())
+    serial_of(rc)?
+}
+
+/// Lists the kernel serials linked directly in `keyring`
+/// (`KEYCTL_READ` on the keyring itself): a size probe, then a
+/// right-sized read of little-endian `i32` serials. A keyring that
+/// has not been created yet (`ENOKEY`) lists as empty, matching the
+/// kernel's absent-session-keyring behavior. Never reads payloads.
+pub fn list_keyring(keyring: KeyringSpec) -> Vec<i32> needs { Sys } fails { KeyringError } {
+    let empty: Vec<u8> = []
+    let probe = Sys.blood_keyring_keyctl_read(keyring.raw(), mut empty)
+    if probe < 0i64 {
+        if is_enokey(probe) {
+            return []
+        }
+        fail error_of_errno(probe)
+    }
+    if probe == 0i64 {
+        return []
+    }
+    if probe.to_u64() > MAX_NATIVE_BYTES {
+        fail .QuotaExceeded
+    }
+    let cap0 = probe.to_u64()
+    let attempts = 0u64
+    while attempts < 4u64 {
+        attempts += 1u64
+        let buf: Vec<u8> = Vec.zeroed_u8(cap0)
+        let got = Sys.blood_keyring_keyctl_read(keyring.raw(), mut buf)
+        if got < 0i64 {
+            if is_enokey(got) {
+                return []
+            }
+            fail error_of_errno(got)
+        }
+        if got.to_u64() > MAX_NATIVE_BYTES {
+            fail .QuotaExceeded
+        }
+        let n = got.to_u64()
+        if n <= cap0 {
+            let out: Vec<i32> = []
+            let at = 0u64
+            while at + 4u64 <= n {
+                let serial = buf[at].to_u64() | (buf[at + 1u64].to_u64() << 8u64) | (buf[at + 2u64].to_u64() << 16u64) | (buf[at + 3u64].to_u64() << 24u64)
+                out.push(serial.to_i32())
+                at += 4u64
+            }
+            return out
+        }
+        cap0 = got.to_u64()
+    }
+    fail .QuotaExceeded
+}
