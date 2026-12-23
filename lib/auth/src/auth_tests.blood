@@ -1,0 +1,635 @@
+namespace neotales.auth
+
+// Comprehensive tests: password PHC/PBKDF2, token digests, RFC
+// 4226/6238 OTP vectors + replay, AES-GCM sealing, privacy masking,
+// tenant-isolated RBAC, JWT verification (HS/EdDSA/ES256/ES384 +
+// alg:none/downgrade rejection), and Memory + Db (Sqlite :memory:)
+// store/engine conformance with DDL snapshots.
+
+priv fn byte_vec(b: u8, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < n {
+        out.push(b)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn arr_vec(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < bytes.len() {
+        out.push(bytes[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn test_engine() -> AuthEngine {
+    let engine = AuthEngine.new(byte_vec(7u8, 32u64), byte_vec(9u8, 32u64), "test-key-1")
+    engine.hasher = PasswordHasher.fast_for_tests()
+    engine.policy = AuthPolicy { session_ttl: 3600u64, failure_limit: 5u64, lockout_secs: 900u64, proof_ttl: 1800u64, max_proof_attempts: 5u64, require_verified: false }
+    engine
+}
+
+
+priv fn sign_in_tag(engine: AuthEngine, tenant_id: str, email: str, password: str, now: u64) -> str needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } {
+    let r = try {
+        engine.sign_in(tenant_id.clone(), email.clone(), password.clone(), now)?
+        "ok"
+    } catch {
+        AuthError.InvalidCredentials => "invalid",
+        AuthError.Locked => "locked",
+        AuthError.Unverified => "unverified",
+        AuthError.Expired => "expired",
+        AuthError.Revoked => "revoked",
+        AuthError.MfaRequired => "mfa",
+        AuthError.Forbidden => "forbidden",
+        AuthError.NotFound => "notfound",
+        AuthError.Conflict => "conflict",
+        AuthError.RateLimited => "limited",
+        AuthError.InvalidToken => "token",
+        AuthError.UnsupportedAlg => "alg",
+        AuthError.Crypto => "crypto",
+        AuthError.Db => "db",
+    }
+    r
+}
+
+priv fn otp_secret() -> Vec<u8> {
+    std.bytes.of_str("12345678901234567890")
+}
+
+test "argon2id PHC roundtrip and rehash detection" {
+    provide { std.sys.Random.Live } {
+        let hasher = PasswordHasher.fast_for_tests()
+        let encoded = hasher.hash(std.bytes.of_str("correct horse battery staple"))?
+        assert encoded.starts_with("$$argon2id$$v=19$$m=64,t=1,p=1$$")
+        assert hasher.verify(std.bytes.of_str("correct horse battery staple"), encoded.clone())?
+        assert !hasher.verify(std.bytes.of_str("wrong"), encoded.clone())?
+        assert PasswordHasher.default().needs_rehash(encoded.clone())
+        assert !hasher.needs_rehash(encoded.clone())
+        assert !verify_dummy_password(std.bytes.of_str("anything"))
+    }
+}
+
+test "pbkdf2 fallback roundtrip" {
+    provide { std.sys.Random.Live } {
+        let pb = PasswordHasher { memory_kib: 19456u32, iterations: 1000u32, parallelism: 1u32, salt_len: 16u64, out_len: 32u64 }
+        let encoded = pb.hash_pbkdf2(std.bytes.of_str("hunter2"))?
+        assert encoded.starts_with("$$pbkdf2-sha256$$i=1000$$")
+        assert pb.verify(std.bytes.of_str("hunter2"), encoded.clone())?
+        assert !pb.verify(std.bytes.of_str("hunter3"), encoded.clone())?
+        assert PasswordHasher.fast_for_tests().needs_rehash(encoded.clone())
+    }
+}
+
+test "malformed password hash fails closed" {
+    let tag = try {
+        PasswordHasher.fast_for_tests().verify(std.bytes.of_str("x"), "not-a-hash")?
+        "ran"
+    } catch {
+        AuthError.Crypto => "crypto",
+        _ => ?,
+    }
+    assert tag == "crypto"
+}
+
+test "token digests are domain separated and api keys bind prefix" {
+    provide { std.sys.Random.Live } {
+        let key = byte_vec(3u8, 32u64)
+        let issued = issue_api_key(key.clone(), "nak")?
+        assert issued.presented.starts_with("nak_")
+        assert api_key_prefix_of(issued.presented.clone()) == .Some("nak")
+        assert api_key_matches(key.clone(), issued.presented.clone(), "nak", issued.digest.clone())
+        assert !api_key_matches(key.clone(), issued.presented.clone(), "other", issued.digest.clone())
+        let session_digest1 = token_digest(key.clone(), "session", issued.presented.clone())
+        assert session_digest1 != issued.digest
+        assert token_digest_hex(key.clone(), "api_key", issued.presented.clone()) == std.enc.hex_str(issued.digest.clone())
+        assert !valid_api_key_prefix("bad prefix!")
+        assert valid_api_key_prefix("lv_1".replace("_", "-"))
+    }
+}
+
+test "rfc4226 hotp vectors" {
+    let secret = otp_secret()
+    assert hotp(secret.clone(), 0u64, 6u32)? == "755224"
+    assert hotp(secret.clone(), 1u64, 6u32)? == "287082"
+    assert hotp(secret.clone(), 2u64, 6u32)? == "359152"
+    assert hotp(secret.clone(), 3u64, 6u32)? == "969429"
+    assert hotp(secret.clone(), 9u64, 6u32)? == "520489"
+}
+
+test "rfc6238 totp vectors skew and replay" {
+    let secret = otp_secret()
+    assert totp(secret.clone(), 59u64)? == "287082"
+    assert totp(secret.clone(), 1111111109u64)? == "081804"
+    assert totp(secret.clone(), 1111111111u64)? == "050471"
+    assert totp(secret.clone(), 1234567890u64)? == "005924"
+    assert totp(secret.clone(), 2000000000u64)? == "279037"
+    assert verify_totp(secret.clone(), "287082", 59u64, 0u64, 0u64) == .Some(1u64)
+    // replay: counter 1 already accepted
+    assert verify_totp(secret.clone(), "287082", 59u64, 1u64, 1u64) == .None
+    // one-step skew accepts the next counter once
+    assert verify_totp(secret.clone(), "359152", 59u64, 1u64, 0u64) == .Some(2u64)
+    assert verify_totp(secret.clone(), "287082", 60u64, 0u64, 0u64) == .None
+    assert verify_totp(secret.clone(), "x87082", 59u64, 1u64, 0u64) == .None
+}
+
+test "aes-gcm secret sealing binds owner and key" {
+    provide { std.sys.Random.Live } {
+        let key = byte_vec(42u8, 32u64)
+        let sealed = seal_secret(key.clone(), "k1", "user-1", otp_secret())?
+        assert sealed.key_id == "k1"
+        assert sealed.crypt.len() == 12u64 + 20u64 + 16u64
+        assert open_secret(key.clone(), "user-1", sealed.crypt.clone())? == otp_secret()
+        let wrong_user = try {
+            open_secret(key.clone(), "user-2", sealed.crypt.clone())?
+            "ran"
+        } catch {
+            AuthError.Crypto => "crypto",
+            _ => ?,
+        }
+        assert wrong_user == "crypto"
+        let wrong_key = try {
+            open_secret(byte_vec(43u8, 32u64), "user-1", sealed.crypt.clone())?
+            "ran"
+        } catch {
+            AuthError.Crypto => "crypto",
+            _ => ?,
+        }
+        assert wrong_key == "crypto"
+    }
+}
+
+test "recovery codes normalize and digest" {
+    provide { std.sys.Random.Live } {
+        let codes = new_recovery_codes(3u64)?
+        assert codes.len() == 3u64
+        assert codes[0u64].len() == 14u64
+        assert normalize_recovery_code("ab12-cd34 ef56") == "AB12CD34EF56"
+        let key = byte_vec(5u8, 32u64)
+        assert recovery_digest(key.clone(), "u1", "ab12-cd34-ef56") == recovery_digest(key.clone(), "u1", "AB12CD34EF56")
+        assert recovery_digest(key.clone(), "u1", "AB12CD34EF56") != recovery_digest(key.clone(), "u2", "AB12CD34EF56")
+    }
+}
+
+test "privacy masking matches rust vectors" {
+    assert redact_email("wfischer@domain.com") == "wf******@domain.com"
+    assert redact_email("alice@example.org") == "al***@example.org"
+    assert redact_email("bob@example.org") == "b**@example.org"
+    assert redact_email("a@example.org") == "*@example.org"
+    assert redact_email("not-an-email") == "[redacted]"
+    assert redact_user_name("alice smith") == "al*** sm***"
+    assert redact_user_name("wf******@domain.com") == "wf******@domain.com"
+    assert format_email_for_log("wfischer@domain.com", .IdOnly) == "[redacted]"
+    assert format_email_for_log("wfischer@domain.com", .Full) == "wfischer@domain.com"
+    assert truncate_ip("203.0.113.42") == "203.0.113.0/24"
+    assert truncate_ip("2001:db8:abcd:1234:5678::1") == "2001:db8:abcd::/48"
+    assert truncate_ip("garbage") == "[redacted]"
+    assert format_ip_for_audit(.Some("203.0.113.42"), .Omitted) == .None
+    assert mask_api_key("nak") == "nak_***"
+    assert mask_password_hash("$$argon2id$$...") == "[redacted]"
+    assert erased_email_for_user("u-1") == "erased-u-1@deleted.invalid"
+}
+
+test "rbac evaluation is fail closed and tenant isolated" {
+    let tenant = "t1"
+    let memberships: Vec<Membership> = [Membership { id: "m1", tenant_id: tenant.clone(), user_id: "u1", status: .Active }]
+    let direct: Vec<(str, str)> = [("u1", "editor")]
+    let ugroups: Vec<(str, str)> = [("u1", "ops")]
+    let groles: Vec<(str, str)> = [("ops", "viewer")]
+    let rperms: Vec<(str, str)> = [("editor", "docs.write"), ("viewer", "docs.read")]
+    let access = evaluate_access(tenant.clone(), "u1", memberships.clone(), direct.clone(), ugroups.clone(), groles.clone(), rperms.clone())
+    assert access.has_permission("docs.write")
+    assert access.has_permission("docs.read")
+    assert access.has_role("editor")
+    assert access.roles == ["editor", "viewer"]
+    // wrong tenant: no authority at all
+    let other = evaluate_access("t2", "u1", memberships.clone(), direct.clone(), ugroups.clone(), groles.clone(), rperms.clone())
+    assert other.permissions.is_empty()
+    // invited membership: no authority
+    let invited: Vec<Membership> = [Membership { id: "m2", tenant_id: tenant.clone(), user_id: "u1", status: .Invited }]
+    let pending = evaluate_access(tenant.clone(), "u1", invited, direct.clone(), ugroups.clone(), groles.clone(), rperms.clone())
+    assert pending.permissions.is_empty()
+    assert is_seeded_role("owner")
+    assert seeded_roles().len() == 3u64
+    let denied = try {
+        require_permission(access.clone(), "billing.admin")?
+        "ran"
+    } catch {
+        AuthError.Forbidden => "forbidden",
+        _ => ?,
+    }
+    assert denied == "forbidden"
+}
+
+priv fn jwt_payload() -> str {
+    "{\"sub\":\"user-1\",\"iss\":\"https://auth.example.test\",\"aud\":\"api\",\"exp\":2000000000,\"iat\":1000,\"jti\":\"j1\",\"tenant_id\":\"t1\",\"scope\":\"read write\"}"
+}
+
+test "jwt hs256 verify exp and alg none rejection" {
+    let secret = byte_vec(11u8, 32u64)
+    let token = sign_hs256(secret.clone(), "hs1", jwt_payload())?
+    let verifier = JwtVerifier.only([VerifierKey { kid: "hs1", alg: .HS256, material: secret.clone() }], .HS256)
+    let verified = verifier.verify(token.clone(), 2000u64)?
+    assert verified.sub == .Some("user-1")
+    assert verified.tenant_id == .Some("t1")
+    assert verified.has_scope("read")
+    assert !verified.has_scope("admin")
+    let expired = try {
+        verifier.verify(token.clone(), 2000000000u64)?
+        "ran"
+    } catch {
+        AuthError.Expired => "expired",
+        _ => ?,
+    }
+    assert expired == "expired"
+    // alg:none handcrafted token is refused by the allowlist parse
+    let none_token: str = "${b64url(std.bytes.of_str("{\"alg\":\"none\",\"typ\":\"JWT\"}"))}.${b64url(std.bytes.of_str(jwt_payload()))}.x"
+    let none_tag = try {
+        verifier.verify(none_token, 2000u64)?
+        "ran"
+    } catch {
+        AuthError.UnsupportedAlg => "unsupported",
+        _ => ?,
+    }
+    assert none_tag == "unsupported"
+    // tampered payload fails signature verification
+    let parts: Vec<str> = []
+    let start = 0u64
+    let i = 0u64
+    while i < token.len() {
+        if token.byte(i) == 46u8 {
+            parts.push(token[start..i].clone())
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    parts.push(token[start..token.len()].clone())
+    let tampered: str = "${parts[0u64]}.${b64url(std.bytes.of_str("{\"sub\":\"mallory\",\"exp\":2000000000}"))}.${parts[2u64]}"
+    let tamper_tag = try {
+        verifier.verify(tampered, 2000u64)?
+        "ran"
+    } catch {
+        AuthError.InvalidToken => "invalid",
+        _ => ?,
+    }
+    assert tamper_tag == "invalid"
+}
+
+test "jwt eddsa verify and hs downgrade rejection" {
+    let seed: [u8; 32] = [0x9du8, 0x61u8, 0xb1u8, 0x9du8, 0xefu8, 0xfdu8, 0x5au8, 0x60u8, 0xbau8, 0x84u8, 0x4au8, 0xf4u8, 0x92u8, 0xecu8, 0x2cu8, 0xc4u8, 0x44u8, 0x49u8, 0xc5u8, 0x69u8, 0x7bu8, 0x32u8, 0x69u8, 0x7bu8, 0x32u8, 0x69u8, 0x7bu8, 0x32u8, 0x69u8, 0x7bu8, 0x32u8, 0x69u8]
+    let token = sign_eddsa(seed, "ed1", jwt_payload())?
+    let verifier = JwtVerifier.only([VerifierKey { kid: "ed1", alg: .EdDSA, material: eddsa_public_material(seed) }], .EdDSA)
+    let verified = verifier.verify(token.clone(), 2000u64)?
+    assert verified.alg == .EdDSA
+    assert verified.sub == .Some("user-1")
+    // same token against an HS256-only verifier: downgrade refused
+    let hs_only = JwtVerifier.only([VerifierKey { kid: "ed1", alg: .HS256, material: byte_vec(11u8, 32u64) }], .HS256)
+    let tag = try {
+        hs_only.verify(token.clone(), 2000u64)?
+        "ran"
+    } catch {
+        AuthError.UnsupportedAlg => "unsupported",
+        _ => ?,
+    }
+    assert tag == "unsupported"
+}
+
+test "jwt es256 and es384 verify" {
+    let secret256: Vec<u8> = byte_vec(0u8, 32u64)
+    secret256[31u64] = 1u8
+    let sk256 = neotales.crypto.P256SecretKey.from_bytes(secret256.clone())?
+    let pk256 = arr_vec(sk256.public_key().to_sec1_uncompressed())
+    let token256 = sign_es256(secret256.clone(), "ec256", jwt_payload())?
+    let v256 = JwtVerifier.only([VerifierKey { kid: "ec256", alg: .ES256, material: pk256.clone() }], .ES256)
+    let verified256 = v256.verify(token256.clone(), 2000u64)?
+    assert verified256.sub == .Some("user-1")
+    assert verified256.exp == 2000000000u64
+    let secret384: Vec<u8> = byte_vec(0u8, 48u64)
+    secret384[47u64] = 1u8
+    let sk384 = neotales.crypto.P384SecretKey.from_bytes(secret384.clone())?
+    let pk384 = arr_vec(sk384.public_key().to_sec1_uncompressed())
+    let token384 = sign_es384(secret384.clone(), "ec384", jwt_payload())?
+    let v384 = JwtVerifier.only([VerifierKey { kid: "ec384", alg: .ES384, material: pk384.clone() }], .ES384)
+    let verified384 = v384.verify(token384.clone(), 2000u64)?
+    assert verified384.alg == .ES384
+    // ES256 token against ES384-only verifier: downgrade refused
+    let wrong = JwtVerifier.only([VerifierKey { kid: "ec384", alg: .ES384, material: pk384.clone() }], .ES384)
+    let tag = try {
+        wrong.verify(token256.clone(), 2000u64)?
+        "ran"
+    } catch {
+        AuthError.UnsupportedAlg => "unsupported",
+        _ => ?,
+    }
+    assert tag == "unsupported"
+}
+
+test "schema ddl snapshots across dialects" {
+    let sqlite = auth_schema_sql(.Sqlite)
+    assert sqlite.contains("\"auth_user\"")
+    assert sqlite.contains("auth_audit_no_update")
+    assert sqlite.contains("auth_tenant")
+    let pg = auth_schema_sql(.Postgres)
+    assert pg.contains("\"auth_api_key\"")
+    assert pg.contains("auth_audit_append_only")
+    let mysql = auth_schema_sql(.Mysql)
+    assert mysql.contains("`auth_session`")
+    assert mysql.contains("SIGNAL SQLSTATE")
+    let mssql = auth_schema_sql(.Mssql)
+    assert mssql.contains("[auth_user]")
+    assert mssql.contains("OBJECT_ID")
+    assert mssql.contains("RAISERROR")
+    let module = auth_migration_module()
+    assert module.name == "vaelx_auth"
+    assert module.migrations.len() == 1u64
+    let resolved = module.migrations[0u64].up.resolve(.Mysql)?
+    assert resolved.contains("auth_invitation_role")
+}
+
+test "memory engine sign-in lockout sessions and proofs" {
+    provide { MemoryAuthStore, AuditHook.None, std.sys.Random.Live, std.sys.Clock.Live } {
+        let engine = test_engine()
+        let tenant = engine.create_tenant("Acme", 1000u64)?
+        assert AuthStore.list_roles(tenant.id.clone())?.len() == 3u64
+        let user = engine.register(tenant.id.clone(), "Ada@Example.COM", "s3cret-password", 1010u64)?
+        assert user.email == "ada@example.com"
+        // duplicate registration conflicts
+        let dup = try {
+            engine.register(tenant.id.clone(), "ada@example.com", "x-password-123", 1011u64)?
+            "ran"
+        } catch {
+            AuthError.Conflict => "conflict",
+            _ => ?,
+        }
+        assert dup == "conflict"
+        // four wrong passwords: invalid credentials; fifth locks
+        let wrong1 = try {
+            engine.sign_in(tenant.id.clone(), "ada@example.com", "nope", 1020u64)?
+            "ran"
+        } catch {
+            AuthError.InvalidCredentials => "invalid",
+            _ => ?,
+        }
+        assert wrong1 == "invalid"
+        assert sign_in_tag(engine.clone(), tenant.id.clone(), "ada@example.com", "nope", 1021u64) == "invalid"
+        assert sign_in_tag(engine.clone(), tenant.id.clone(), "ada@example.com", "nope", 1022u64) == "invalid"
+        assert sign_in_tag(engine.clone(), tenant.id.clone(), "ada@example.com", "nope", 1023u64) == "invalid"
+        let locked = try {
+            engine.sign_in(tenant.id.clone(), "ada@example.com", "nope", 1024u64)?
+            "ran"
+        } catch {
+            AuthError.Locked => "locked",
+            _ => ?,
+        }
+        assert locked == "locked"
+        let still_locked = try {
+            engine.sign_in(tenant.id.clone(), "ada@example.com", "s3cret-password", 1100u64)?
+            "ran"
+        } catch {
+            AuthError.Locked => "locked",
+            _ => ?,
+        }
+        assert still_locked == "locked"
+        // unknown user: indistinguishable invalid credentials
+        let unknown = try {
+            engine.sign_in(tenant.id.clone(), "ghost@example.com", "whatever", 2000u64)?
+            "ran"
+        } catch {
+            AuthError.InvalidCredentials => "invalid",
+            _ => ?,
+        }
+        assert unknown == "invalid"
+        // after lockout expires (1024+900=1924) sign-in succeeds
+        let outcome = engine.sign_in(tenant.id.clone(), "ada@example.com", "s3cret-password", 2000u64)?
+        let issued = match outcome.clone() {
+            .Session(s) => s.clone(),
+            .MfaRequired(_) => IssuedSession { token: "", session: Session { id: "", user_id: "", tenant_id: "", token_digest: [], expires_at: 0u64, revoked_at: .None, created_at: 0u64, last_seen_at: .None } },
+        }
+        assert !issued.token.is_empty()
+        let resolved = engine.resolve_session(issued.token.clone(), 2010u64)?
+        assert resolved.user_id == user.id
+        // rotation revokes the old token
+        let rotated = engine.rotate_session(issued.token.clone(), 2020u64)?
+        assert rotated.token != issued.token
+        let old_tag = try {
+            engine.resolve_session(issued.token.clone(), 2030u64)?
+            "ran"
+        } catch {
+            AuthError.Revoked => "revoked",
+            _ => ?,
+        }
+        assert old_tag == "revoked"
+        engine.sign_out(rotated.token.clone(), 2040u64)?
+        // verify-email proof is single-use
+        let raw = engine.issue_verify_email(user.id.clone(), 2100u64)?
+        let verified_user = engine.verify_email(raw.clone(), 2110u64)?
+        assert verified_user.email_verified
+        let reuse = try {
+            engine.verify_email(raw.clone(), 2120u64)?
+            "ran"
+        } catch {
+            AuthError.InvalidToken => "invalid",
+            _ => ?,
+        }
+        assert reuse == "invalid"
+        // magic link sign-in
+        let mraw = engine.magic_link(tenant.id.clone(), "ada@example.com", 2200u64)?
+        let min = engine.sign_in_with_magic_link(mraw.clone(), 2210u64)?
+        assert !min.token.is_empty()
+        // password reset revokes sessions and swaps the password
+        let rraw = engine.request_password_reset(tenant.id.clone(), "ada@example.com", 2300u64)?
+        engine.reset_password(rraw.clone(), "new-password-456", 2310u64)?
+        let revoked_tag = try {
+            engine.resolve_session(min.token.clone(), 2320u64)?
+            "ran"
+        } catch {
+            AuthError.Revoked => "revoked",
+            _ => ?,
+        }
+        assert revoked_tag == "revoked"
+        let old_pw = try {
+            engine.sign_in(tenant.id.clone(), "ada@example.com", "s3cret-password", 2330u64)?
+            "ran"
+        } catch {
+            AuthError.InvalidCredentials => "invalid",
+            _ => ?,
+        }
+        assert old_pw == "invalid"
+        let new_outcome = engine.sign_in(tenant.id.clone(), "ada@example.com", "new-password-456", 2340u64)?
+        match new_outcome.clone() {
+            .Session(_) => (),
+            .MfaRequired(_) => assert false,
+        }
+        let events = AuthStore.audit_events(.Some(tenant.id.clone()), 100u64)?
+        assert !events.is_empty()
+    }
+}
+
+test "memory engine mfa enroll challenge replay and recovery" {
+    provide { MemoryAuthStore, AuditHook.None, std.sys.Random.Live, std.sys.Clock.Live } {
+        let engine = test_engine()
+        let tenant = engine.create_tenant("MfaCo", 1000u64)?
+        let user = engine.register(tenant.id.clone(), "mfa@example.com", "mfa-password-1", 1001u64)?
+        let enrollment = engine.enroll_mfa(user.id.clone(), 1010u64)?
+        let secret_bytes = std.enc.base32_decode_vec(std.bytes.of_str(enrollment.secret_base32.clone()), std.enc.Base32.StandardNoPad)?
+        let code = totp(secret_bytes.clone(), 1020u64)?
+        let recovery_codes = engine.confirm_mfa(user.id.clone(), code.clone(), 1020u64)?
+        assert recovery_codes.len() == 10u64
+        assert AuthStore.recovery_code_count(user.id.clone())? == 10u64
+        let outcome = engine.sign_in(tenant.id.clone(), "mfa@example.com", "mfa-password-1", 2000u64)?
+        let challenge = match outcome.clone() {
+            .MfaRequired(raw) => raw.clone(),
+            .Session(_) => "",
+        }
+        assert !challenge.is_empty()
+        let bad_code = try {
+            engine.verify_mfa(challenge.clone(), "000000", 2010u64)?
+            "ran"
+        } catch {
+            AuthError.InvalidCredentials => "invalid",
+            _ => ?,
+        }
+        assert bad_code == "invalid"
+        let live_code = totp(secret_bytes.clone(), 2010u64)?
+        let issued = engine.verify_mfa(challenge.clone(), live_code.clone(), 2010u64)?
+        assert !issued.token.is_empty()
+        // replaying the same TOTP step against a fresh challenge fails
+        let outcome2 = engine.sign_in(tenant.id.clone(), "mfa@example.com", "mfa-password-1", 2011u64)?
+        let challenge2 = match outcome2.clone() {
+            .MfaRequired(raw) => raw.clone(),
+            .Session(_) => "",
+        }
+        let replay = try {
+            engine.verify_mfa(challenge2.clone(), live_code.clone(), 2011u64)?
+            "ran"
+        } catch {
+            AuthError.InvalidCredentials => "invalid",
+            _ => ?,
+        }
+        assert replay == "invalid"
+        // recovery code works once
+        let issued2 = engine.verify_recovery_code(challenge2.clone(), recovery_codes[0u64].clone(), 2020u64)?
+        assert !issued2.token.is_empty()
+        assert AuthStore.recovery_code_count(user.id.clone())? == 9u64
+    }
+}
+
+test "memory engine api keys invitations and rbac" {
+    provide { MemoryAuthStore, AuditHook.None, std.sys.Random.Live, std.sys.Clock.Live } {
+        let engine = test_engine()
+        let tenant = engine.create_tenant("KeysCo", 1000u64)?
+        let user = engine.register(tenant.id.clone(), "keys@example.com", "keys-password-1", 1001u64)?
+        let (summary, presented) = engine.create_api_key(tenant.id.clone(), user.id.clone(), "", "ci", "nak", ["docs.read"], 3600u64, 1010u64)?
+        assert summary.prefix == "nak"
+        assert presented.starts_with("nak_")
+        let principal = engine.verify_api_key(presented.clone(), 1020u64)?
+        assert principal.user_id == .Some(user.id.clone())
+        assert principal.scopes == ["docs.read"]
+        let tampered_tag = try {
+            engine.verify_api_key("${presented}tamper".clone(), 1021u64)?
+            "ran"
+        } catch {
+            AuthError.NotFound => "notfound",
+            AuthError.InvalidToken => "invalid",
+            _ => ?,
+        }
+        assert tampered_tag == "notfound" || tampered_tag == "invalid"
+        engine.revoke_api_key(tenant.id.clone(), summary.id.clone(), 1030u64)?
+        let revoked_tag = try {
+            engine.verify_api_key(presented.clone(), 1040u64)?
+            "ran"
+        } catch {
+            AuthError.Revoked => "revoked",
+            _ => ?,
+        }
+        assert revoked_tag == "revoked"
+        // service-account key
+        let sa = engine.create_service_account(tenant.id.clone(), "deploy-bot", 1050u64)?
+        let (_sa_summary, sa_presented) = engine.create_api_key(tenant.id.clone(), "", sa.id.clone(), "deploy", "svc", ["deploy"], 0u64, 1051u64)?
+        let sa_principal = engine.verify_api_key(sa_presented.clone(), 1060u64)?
+        assert sa_principal.service_account_id == .Some(sa.id.clone())
+        // RBAC: editor role + docs.write permission via invitation
+        let editor_id = new_id()?
+        AuthStore.create_role(Role { id: editor_id.clone(), tenant_id: tenant.id.clone(), name: "editor" })?
+        let perm_id = new_id()?
+        AuthStore.create_permission(Permission { id: perm_id.clone(), tenant_id: tenant.id.clone(), name: "docs.write" })?
+        AuthStore.grant_role_permission(tenant.id.clone(), editor_id.clone(), perm_id.clone())?
+        assert !engine.check_permission(tenant.id.clone(), user.id.clone(), "docs.write")?
+        let invitee = engine.register(tenant.id.clone(), "invitee@example.com", "invitee-pass-1", 1070u64)?
+        let (_inv, raw) = engine.invite(tenant.id.clone(), "invitee@example.com", [editor_id.clone()], 1080u64)?
+        let membership = engine.accept_invitation(raw.clone(), invitee.id.clone(), 1090u64)?
+        assert membership.status == .Active
+        assert engine.check_permission(tenant.id.clone(), invitee.id.clone(), "docs.write")?
+        assert engine.check_role(tenant.id.clone(), invitee.id.clone(), "editor")?
+        assert !engine.check_permission(tenant.id.clone(), user.id.clone(), "docs.write")?
+        // group inheritance: second user joins a group carrying editor
+        let plain = engine.register(tenant.id.clone(), "plain@example.com", "plain-pass-123", 1100u64)?
+        let (_inv2, raw2) = engine.invite(tenant.id.clone(), "plain@example.com", [], 1101u64)?
+        let _ = engine.accept_invitation(raw2.clone(), plain.id.clone(), 1102u64)?
+        assert !engine.check_permission(tenant.id.clone(), plain.id.clone(), "docs.write")?
+        let group_id = new_id()?
+        AuthStore.create_group(Group { id: group_id.clone(), tenant_id: tenant.id.clone(), name: "writers", created_at: 1110u64 })?
+        AuthStore.add_group_member(tenant.id.clone(), group_id.clone(), plain.id.clone())?
+        AuthStore.grant_group_role(tenant.id.clone(), group_id.clone(), editor_id.clone())?
+        assert engine.check_permission(tenant.id.clone(), plain.id.clone(), "docs.write")?
+        // suspended membership loses authority (fail closed)
+        AuthStore.set_membership_status(tenant.id.clone(), plain.id.clone(), .Suspended)?
+        assert !engine.check_permission(tenant.id.clone(), plain.id.clone(), "docs.write")?
+    }
+}
+
+test "db store conformance on sqlite memory" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()), DbAuthStore, AuditHook.None, std.sys.Random.Live } {
+        apply_auth_schema()?
+        let engine = test_engine()
+        let tenant = engine.create_tenant("DbCo", 1000u64)?
+        let user = engine.register(tenant.id.clone(), "db@example.com", "db-password-123", 1001u64)?
+        let outcome = engine.sign_in(tenant.id.clone(), "db@example.com", "db-password-123", 1010u64)?
+        let issued = match outcome.clone() {
+            .Session(s) => s.clone(),
+            .MfaRequired(_) => IssuedSession { token: "", session: Session { id: "", user_id: "", tenant_id: "", token_digest: [], expires_at: 0u64, revoked_at: .None, created_at: 0u64, last_seen_at: .None } },
+        }
+        assert !issued.token.is_empty()
+        engine.sign_out(issued.token.clone(), 1020u64)?
+        let (_summary, presented) = engine.create_api_key(tenant.id.clone(), user.id.clone(), "", "db-key", "nak", ["docs.read"], 3600u64, 1030u64)?
+        let principal = engine.verify_api_key(presented.clone(), 1040u64)?
+        assert principal.user_id == .Some(user.id.clone())
+        // RBAC over SQL relations
+        let editor_id = new_id()?
+        AuthStore.create_role(Role { id: editor_id.clone(), tenant_id: tenant.id.clone(), name: "editor" })?
+        let perm_id = new_id()?
+        AuthStore.create_permission(Permission { id: perm_id.clone(), tenant_id: tenant.id.clone(), name: "docs.write" })?
+        AuthStore.grant_role_permission(tenant.id.clone(), editor_id.clone(), perm_id.clone())?
+        let invitee = engine.register(tenant.id.clone(), "db2@example.com", "db2-password-1", 1050u64)?
+        let (_inv, raw) = engine.invite(tenant.id.clone(), "db2@example.com", [editor_id.clone()], 1060u64)?
+        let _ = engine.accept_invitation(raw.clone(), invitee.id.clone(), 1070u64)?
+        assert engine.check_permission(tenant.id.clone(), invitee.id.clone(), "docs.write")?
+        // append-only audit trigger rejects UPDATE
+        let events = AuthStore.audit_events(.Some(tenant.id.clone()), 100u64)?
+        assert !events.is_empty()
+        let upd = try {
+            neotales.db.Db.execute("UPDATE \"auth_audit\" SET \"outcome\" = 'tampered'", [])?
+            "ran"
+        } catch {
+            neotales.db.DbError.Query { .. } => "rejected",
+            neotales.db.DbError.Schema { .. } => "rejected",
+            neotales.db.DbError.ConstraintViolation { .. } => "rejected",
+            _ => ?,
+        }
+        assert upd == "rejected"
+        let del = try {
+            neotales.db.Db.execute("DELETE FROM \"auth_audit\"", [])?
+            "ran"
+        } catch {
+            neotales.db.DbError.Query { .. } => "rejected",
+            neotales.db.DbError.Schema { .. } => "rejected",
+            neotales.db.DbError.ConstraintViolation { .. } => "rejected",
+            _ => ?,
+        }
+        assert del == "rejected"
+    }
+}
