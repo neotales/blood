@@ -1,0 +1,475 @@
+namespace neotales.db.d1
+
+// A local Cloudflare D1 v4 HTTP emulator over real TCP: a
+// `std.sys.Net` listener on an ephemeral loopback port whose
+// requests are served from a real in-memory SQLite database
+// (`neotales.db.sqlite.SqliteConnection.open_memory()`). The
+// server task owns the (linear) SQLite connection and the
+// listener descriptor (borrowed as its raw integer); the test
+// body drives it with the real client over `std.sys.Net`.
+
+/// The upper-cased first word of `sql` (empty for punctuation-led SQL).
+priv fn emu_first_word(sql: str) -> str {
+    let bytes = std.bytes.of_str(sql)
+    let i = 0u64
+    while i < bytes.len() && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 10u8 || bytes[i] == 13u8) {
+        i += 1u64
+    }
+    let start = i
+    while i < bytes.len() {
+        let b = bytes[i]
+        let is_word = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+        if !is_word {
+            break
+        }
+        i += 1u64
+    }
+    sql[start..i].clone().upper()
+}
+
+/// Whether `sql` reads rows back (select-ish or `RETURNING`).
+priv fn emu_is_read(sql: str) -> bool {
+    let word = emu_first_word(sql)
+    if word == "SELECT" || word == "VALUES" || word == "WITH" || word == "PRAGMA" {
+        return true
+    }
+    sql.clone().upper().contains("RETURNING")
+}
+
+/// `(changes(), last_insert_rowid())` of the SQLite connection.
+priv fn emu_tail(mut conn: neotales.db.sqlite.SqliteConnection) -> (i64, i64) needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
+    let rows = conn.query_params("SELECT changes() AS \"c\", last_insert_rowid() AS \"l\"", [])?
+    if rows.is_empty() {
+        (0i64, 0i64)
+    } else {
+        (rows[0].clone().get_i64("c")?, rows[0].clone().get_i64("l")?)
+    }
+}
+
+/// Runs one statement against the emulator database, returning
+/// `(rows, changes, last_row_id)`.
+priv fn emu_run(mut conn: neotales.db.sqlite.SqliteConnection, stmt: neotales.d1.D1Statement) -> (Vec<neotales.db.Row>, u64, i64) needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
+    let word = emu_first_word(stmt.sql)
+    if emu_is_read(stmt.sql) {
+        let rows = conn.query_params(stmt.sql, d1_params_to_db(stmt.params.clone()))?
+        let tail = emu_tail(mut conn)?
+        // Plain reads report 0 changes; RETURNING writes report
+        // the true `changes()` count.
+        let changes: u64 = if word == "SELECT" || word == "VALUES" || word == "WITH" || word == "PRAGMA" { 0u64 } else { tail.0.to_u64() }
+        (rows, changes, tail.1)
+    } else {
+        let changes = conn.execute_params(stmt.sql, d1_params_to_db(stmt.params.clone()))?
+        let tail = emu_tail(mut conn)?
+        ([], changes, tail.1)
+    }
+}
+
+/// One statement JSON value (`{"sql":...,"params":[...]}`) to a statement.
+priv fn emu_stmt_from_json(v: std.json.Value) -> neotales.d1.D1Statement {
+    let params: Vec<neotales.d1.D1Value> = []
+    match neotales.d1.jfield(v.clone(), "params") {
+        .Some(p) => {
+            for cell in neotales.d1.jlist(p) {
+                params.push(neotales.d1.json_to_value(cell))
+            }
+        }
+        .None => (),
+    }
+    neotales.d1.D1Statement { sql: neotales.d1.jstr_field(v.clone(), "sql"), params }
+}
+
+/// The `meta` object for one emulator statement.
+priv fn emu_meta(changes: u64, last_row_id: i64, rows_read: u64, bookmark: str) -> std.json.Value {
+    let builder = std.json.object()
+    builder.push("changes", std.json.Value.from_u64(changes))
+    builder.push("last_row_id", std.json.Value.from_i64(last_row_id))
+    builder.push("rows_read", std.json.Value.from_u64(rows_read))
+    builder.push("rows_written", std.json.Value.from_u64(changes))
+    builder.push("duration", std.json.Value.from_f64(0.25))
+    builder.push("served_by_region", std.json.Value.Str { value: "local" })
+    builder.push("bookmark", std.json.Value.Str { value: bookmark.clone() })
+    builder.push("changed_db", std.json.Value.Bool { value: changes > 0u64 })
+    builder.push("size_after", std.json.Value.from_u64(8192u64))
+    builder.finish()
+}
+
+/// One `result[]` item for `/query` (rows as objects) or `/raw`
+/// (`{columns, rows}`), selected by `raw`.
+priv fn emu_item(rows: Vec<neotales.db.Row>, raw: bool, meta: std.json.Value) -> std.json.Value {
+    let builder = std.json.object()
+    if raw {
+        let columns: Vec<str> = if rows.is_empty() { [] } else { rows[0].clone().columns.clone() }
+        let cols: buf<std.json.Value> = std.buf.new()
+        for c in columns.clone() {
+            cols.push(std.json.Value.Str { value: c.clone() })
+        }
+        let row_list: buf<std.json.Value> = std.buf.new()
+        for row in rows.clone() {
+            let cells: buf<std.json.Value> = std.buf.new()
+            for v in row.values.clone() {
+                cells.push(neotales.d1.value_to_json(db_value_to_d1(v.clone())))
+            }
+            row_list.push(std.json.Value.List { items: cells })
+        }
+        let results = std.json.object()
+        results.push("columns", std.json.Value.List { items: cols })
+        results.push("rows", std.json.Value.List { items: row_list })
+        builder.push("results", results.finish())
+    } else {
+        let objs: buf<std.json.Value> = std.buf.new()
+        for row in rows.clone() {
+            let obj = std.json.object()
+            let i = 0u64
+            while i < row.columns.len() {
+                let cell = if i < row.values.len() { neotales.d1.value_to_json(db_value_to_d1(row.values[i].clone())) } else { std.json.Value.Null }
+                obj.push(row.columns[i].clone(), cell)
+                i += 1u64
+            }
+            objs.push(obj.finish())
+        }
+        builder.push("results", std.json.Value.List { items: objs })
+    }
+    builder.push("success", std.json.Value.Bool { value: true })
+    builder.push("meta", meta)
+    builder.finish()
+}
+
+/// Serves one parsed emulator request: auth check, path routing,
+/// then single/batch execution against `conn`.
+priv fn emu_handle(mut conn: neotales.db.sqlite.SqliteConnection, req: neotales.d1.D1HttpRequest, expected_token: str, account: str, database: str, mut counter: u64) -> (neotales.d1.D1HttpResponse, u64) needs { std.sys.Fs, std.sys.Clock } {
+    if req.header("Authorization") != "Bearer ${expected_token}" {
+        return (neotales.d1.D1HttpResponse.json(401u64, neotales.d1.error_envelope_body(9109i64, "Invalid access token")), counter)
+    }
+    let raw = req.path.ends_with("/raw")
+    let tail = if raw {
+        "/accounts/${account}/d1/database/${database}/raw"
+    } else {
+        "/accounts/${account}/d1/database/${database}/query"
+    }
+    if !req.path.ends_with(tail) {
+        return (neotales.d1.D1HttpResponse.json(404u64, neotales.d1.error_envelope_body(7003i64, "database not found")), counter)
+    }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(req.body_text())?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed.clone() {
+        .None => (neotales.d1.D1HttpResponse.json(400u64, neotales.d1.error_envelope_body(7001i64, "invalid JSON body")), counter),
+        .Some(root) => {
+            let stmt_jsons: Vec<std.json.Value> = match root.clone() {
+                .List { .. } => neotales.d1.jlist(root.clone()),
+                _ => [root.clone()],
+            }
+            let items: buf<std.json.Value> = std.buf.new()
+            let failure: Option<neotales.d1.D1HttpResponse> = .None
+            for stmt_json in stmt_jsons {
+                if failure.is_none() {
+                    counter += 1u64
+                    let bookmark: str = "bm-${counter}"
+                    let stmt = emu_stmt_from_json(stmt_json)
+                    let outcome: Result<(Vec<neotales.db.Row>, u64, i64), neotales.db.DbError> = try {
+                        .Ok(emu_run(mut conn, stmt)?)
+                    } catch {
+                        e => .Err(e.clone()),
+                    }
+                    match outcome {
+                        .Err(err) => failure = .Some(neotales.d1.D1HttpResponse.json(400u64, neotales.d1.error_envelope_body(7001i64, err.describe()))),
+                        .Ok(done) => {
+                            let (rows, changes, last_row_id) = done
+                            let rows_read: u64 = rows.len()
+                            let meta = emu_meta(changes, last_row_id, rows_read, bookmark.clone())
+                            items.push(emu_item(rows.clone(), raw, meta))
+                        }
+                    }
+                }
+            }
+            match failure.clone() {
+                .Some(resp) => (resp, counter),
+                .None => {
+                    let builder = std.json.object()
+                    builder.push("success", std.json.Value.Bool { value: true })
+                    let errors: buf<std.json.Value> = std.buf.new()
+                    builder.push("errors", std.json.Value.List { items: errors })
+                    let messages: buf<std.json.Value> = std.buf.new()
+                    builder.push("messages", std.json.Value.List { items: messages })
+                    builder.push("result", std.json.Value.List { items })
+                    (neotales.d1.D1HttpResponse.json(200u64, builder.finish().encode()), counter)
+                }
+            }
+        }
+    }
+}
+
+/// Reads one complete HTTP request from `fd` (header plus
+/// `Content-Length` body), or `.None` on EOF/I/O failure.
+priv fn emu_read_request(fd: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let rounds: u64 = 0u64
+    while rounds < 1000u64 {
+        rounds += 1u64
+        if neotales.d1.request_complete(buf.view_of()) {
+            break
+        }
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut buf, 65536u64)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match got {
+            .None => break,
+            .Some(0u64) => break,
+            .Some(_) => (),
+        }
+    }
+    if buf.view_of().is_empty() {
+        .None
+    } else {
+        .Some(buf.view_of().to_vec())
+    }
+}
+
+/// Accepts and answers emulator connections until `tok` cancels;
+/// owns the SQLite connection for the server's whole lifetime.
+priv fn emu_serve_with_conn(raw_listener: i32, expected_token: str, account: str, database: str, move conn: neotales.db.sqlite.SqliteConnection) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let counter: u64 = 0u64
+    while !std.tasks.scope_cancelled() {
+        let lfd = std.os.from_raw(raw_listener)
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(lfd)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move lfd)
+        match next {
+            .Some(client_fd) => {
+                match emu_read_request(client_fd) {
+                    .Some(bytes) => {
+                        let parsed: Option<neotales.d1.D1HttpRequest> = try { .Some(neotales.d1.parse_request(bytes)?) } catch {
+                            neotales.d1.D1Error.Connection { .. } | neotales.d1.D1Error.Auth { .. } | neotales.d1.D1Error.Query { .. } | neotales.d1.D1Error.NotFound { .. } | neotales.d1.D1Error.ConstraintViolation { .. } | neotales.d1.D1Error.InvalidConfig { .. } | neotales.d1.D1Error.TypeMismatch { .. } | neotales.d1.D1Error.Protocol { .. } => .None,
+                        }
+                        let handled = match parsed {
+                            .Some(req) => emu_handle(mut conn, req, expected_token, account, database, mut counter),
+                            .None => (neotales.d1.D1HttpResponse.json(400u64, neotales.d1.error_envelope_body(7001i64, "malformed HTTP request")), counter),
+                        }
+                        counter = handled.1
+                        let sent_ok: bool = try {
+                            std.sys.Net.send(client_fd, handled.0.to_bytes())?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        let _ = sent_ok
+                    }
+                    .None => (),
+                }
+                std.sys.Net.close_quiet(move client_fd)
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(2)),
+        }
+    }
+    neotales.db.sqlite.SqliteConnection.close(move conn)
+    counter
+}
+
+/// Server entry run in the forked task: sets the listener
+/// non-blocking, opens the in-memory database, and serves.
+priv fn emu_serve(listener: std.os.Fd, expected_token: str, account: str, database: str) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let borrowed = listener.borrow()
+    let raw_listener = borrowed.raw_fd()
+    let ready: Option<bool> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .Some(true)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match ready {
+        .None => 0u64,
+        .Some(_) => {
+            let opened: Option<neotales.db.sqlite.SqliteConnection> = try { .Some(neotales.db.sqlite.SqliteConnection.open_memory()?) } catch {
+                neotales.db.DbError.Connection { .. } | neotales.db.DbError.Query { .. } | neotales.db.DbError.Schema { .. } | neotales.db.DbError.Migration { .. } | neotales.db.DbError.TypeMismatch { .. } | neotales.db.DbError.NotFound { .. } | neotales.db.DbError.ConstraintViolation { .. } | neotales.db.DbError.UnsupportedDialect { .. } | neotales.db.DbError.InvalidConfig { .. } => .None,
+            }
+            match opened {
+                .Some(conn) => emu_serve_with_conn(raw_listener, expected_token.clone(), account.clone(), database.clone(), move conn),
+                .None => 0u64,
+            }
+        }
+    }
+}
+
+/// All adapter flows of the main scenario against the emulator at
+/// `port` (runs while the server task serves in the background):
+/// `Db.D1` with the fluent builders, `SchemaBuilder` DDL, and
+/// `MigrationRunner.new(.D1)`.
+priv fn emu_main_work(port: u16) -> u64 needs { std.sys.Net, std.test.Asserts } fails { neotales.db.DbError } {
+    let cfg = neotales.d1.D1Config.new("acct-emu", "db-emu", "emu-token-1")
+        .with_endpoint("http://127.0.0.1:${port}/client/v4")
+    provide { Db.D1(cfg.clone()) } {
+        assert neotales.db.Db.dialect() == .D1
+
+        // DDL through SchemaBuilder for the D1 dialect.
+        let plan = neotales.db.SchemaBuilder.new()
+            .create_table(neotales.db.TableBuilder.new("items").id().integer("n").real("x").text("s").blob("b").integer("flag").text("note").string("email").unique())
+            .build()
+        for stmt in plan.statements(.D1)? {
+            neotales.db.Db.execute(stmt, [])?
+        }
+
+        // INSERT ... RETURNING through the fluent builder.
+        let ins = neotales.db.insert_into(.D1, "items", ["n", "x", "s", "b", "flag", "note", "email"])
+            .row([
+                neotales.db.Value.int(-42i64),
+                neotales.db.Value.float(2.5),
+                neotales.db.Value.text("héllo"),
+                neotales.db.Value.blob([0u8, 255u8, 10u8]),
+                neotales.db.Value.bool(true),
+                neotales.db.Value.Null,
+                neotales.db.Value.text("a@x.io"),
+            ])
+            .returning(["id", "email"])
+            .build()?
+        let inserted = neotales.db.query_compiled(ins)?
+        assert inserted.rows.len() == 1u64
+        assert inserted.rows[0].clone().get_i64("id")? == 1i64
+        assert inserted.rows[0].clone().get_str("email")? == "a@x.io"
+
+        // SELECT through the fluent builder, verifying every type.
+        let sel = neotales.db.select(.D1, "items").columns(["n", "x", "s", "b", "flag", "note"]).where_eq("email", neotales.db.Value.text("a@x.io")).build()?
+        let rows = neotales.db.query_compiled(sel)?
+        assert rows.rows.len() == 1u64
+        let row = rows.rows[0].clone()
+        assert row.get_i64("n")? == -42i64
+        assert row.get_f64("x")? == 2.5
+        assert row.get_str("s")? == "héllo"
+        assert row.get_blob("b")? == [0u8, 255u8, 10u8]
+        assert row.get_i64("flag")? == 1i64
+        assert row.is_null("note")?
+
+        // UPDATE ... RETURNING through the fluent builder.
+        let upd = neotales.db.update(.D1, "items").set("n", neotales.db.Value.int(100i64)).where_eq("email", neotales.db.Value.text("a@x.io")).returning(["id", "n"]).build()?
+        let updated = neotales.db.query_compiled(upd)?
+        assert updated.rows.len() == 1u64
+        assert updated.rows[0].clone().get_i64("n")? == 100i64
+
+        // DELETE ... RETURNING through the fluent builder.
+        let del = neotales.db.delete_from(.D1, "items").where_eq("email", neotales.db.Value.text("a@x.io")).returning(["id"]).build()?
+        let deleted = neotales.db.query_compiled(del)?
+        assert deleted.rows.len() == 1u64
+
+        // INSERT again (for the error checks below).
+        let ins2 = neotales.db.insert_into(.D1, "items", ["email"]).row([neotales.db.Value.text("a@x.io")]).build()?
+        neotales.db.execute_compiled(ins2)?
+
+        // SQL and constraint errors map onto DbError kinds.
+        let sql_tag = try {
+            neotales.db.Db.query("SELEC oops", [])?
+            "ran"
+        } catch {
+            neotales.db.DbError.Query { .. } => "query",
+            _ => ?,
+        }
+        assert sql_tag == "query"
+        let dup_tag = try {
+            let dup = neotales.db.insert_into(.D1, "items", ["email"]).row([neotales.db.Value.text("a@x.io")]).build()?
+            neotales.db.execute_compiled(dup)?
+            "ran"
+        } catch {
+            neotales.db.DbError.ConstraintViolation { .. } => "constraint",
+            _ => ?,
+        }
+        assert dup_tag == "constraint"
+
+        // MigrationRunner.new(.D1) over Db.D1.
+        let mig1 = neotales.db.Migration.new(neotales.db.MigrationParts { version: "0001", name: "create_notes", up_sql: "CREATE TABLE \"notes\" (\"id\" INTEGER PRIMARY KEY, \"body\" TEXT NOT NULL); INSERT INTO \"notes\" (\"body\") VALUES ('first');", down_sql: "DROP TABLE \"notes\";" })
+        let mig2 = neotales.db.Migration.new(neotales.db.MigrationParts { version: "0002", name: "add_tag", up_sql: "ALTER TABLE \"notes\" ADD COLUMN \"tag\" TEXT;", down_sql: "ALTER TABLE \"notes\" DROP COLUMN \"tag\";" })
+        let runner = neotales.db.MigrationRunner.new(.D1)
+        assert runner.apply_all([mig2.clone(), mig1.clone()])? == 2u64
+        assert runner.apply_all([mig1.clone(), mig2.clone()])? == 0u64
+        let applied = runner.applied()?
+        assert applied.len() == 2u64
+        assert applied[0].version == "0001"
+        assert applied[1].sequence == 2u64
+        let notes = neotales.db.Db.query("SELECT \"body\" FROM \"notes\"", [])?
+        assert notes.rows.len() == 1u64
+        assert notes.rows[0].clone().get_str("body")? == "first"
+        assert runner.rollback([mig1.clone(), mig2.clone()], 1u64)? == 1u64
+        assert runner.applied()?.len() == 1u64
+    }
+
+    // Auth failure: wrong token -> 401 Auth -> DbError.Connection.
+    let wrong = neotales.d1.D1Config.new("acct-emu", "db-emu", "wrong-token").with_endpoint("http://127.0.0.1:${port}/client/v4")
+    provide { Db.D1(wrong) } {
+        let auth_tag = try {
+            neotales.db.Db.query("SELECT 1 AS one", [])?
+            "ran"
+        } catch {
+            neotales.db.DbError.Connection { message } => message.clone(),
+            _ => ?,
+        }
+        assert auth_tag.contains("9109")
+        assert !auth_tag.contains("wrong-token")
+    }
+    1u64
+}
+
+/// The main live scenario (see the test below): listener, server
+/// task, and every adapter flow against the emulator.
+priv fn emu_main_scenario() -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { neotales.db.DbError, std.sys.IoError } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert port != 0u16
+        scope {
+            let tok = std.tasks.scope_token()
+            let server = fork { emu_serve(listener, "emu-token-1", "acct-emu", "db-emu") }
+            let outcome: Result<u64, neotales.db.DbError> = try { .Ok(emu_main_work(port)?) } catch { e => .Err(e.clone()) }
+            tok.cancel()
+            assert server.join().is_ok()
+            match outcome {
+                .Ok(_) => (),
+                .Err(err) => fail err,
+            }
+        }
+        1u64
+}
+
+test "live db.d1 emulator builders schema and migrations" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert emu_main_scenario()? == 1u64
+    }
+}
+
+/// Adapter flows of the transport-layer scenario against the
+/// emulator at `port` (`Db.D1WithTransport` over `D1Transport.Tcp`).
+priv fn emu_tcp_work(port: u16) -> u64 needs { std.sys.Net, std.test.Asserts } fails { neotales.db.DbError } {
+    provide { neotales.d1.D1Transport.Tcp("127.0.0.1:${port}"), Db.D1WithTransport(neotales.d1.D1Config.new("acct-2", "db-2", "emu-token-2").with_endpoint("http://127.0.0.1:${port}/client/v4")) } {
+        neotales.db.Db.execute("CREATE TABLE \"t\" (\"id\" INTEGER PRIMARY KEY, \"v\" TEXT)", [])?
+        let ins = neotales.db.insert_into(.D1, "t", ["v"]).row([neotales.db.Value.text("via-tcp")]).returning(["id", "v"]).build()?
+        let inserted = neotales.db.query_compiled(ins)?
+        assert inserted.rows[0].clone().get_str("v")? == "via-tcp"
+        let sel = neotales.db.select(.D1, "t").columns(["v"]).build()?
+        let rows = neotales.db.query_compiled(sel)?
+        assert rows.rows[0].clone().get_str("v")? == "via-tcp"
+        assert neotales.d1.D1Transport.recorded().is_empty()
+    }
+    1u64
+}
+
+/// The transport-layer live scenario (see the test below).
+priv fn emu_tcp_scenario() -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { neotales.db.DbError, std.sys.IoError } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let tok = std.tasks.scope_token()
+            let server = fork { emu_serve(listener, "emu-token-2", "acct-2", "db-2") }
+            let outcome: Result<u64, neotales.db.DbError> = try { .Ok(emu_tcp_work(port)?) } catch { e => .Err(e.clone()) }
+            tok.cancel()
+            assert server.join().is_ok()
+            match outcome {
+                .Ok(_) => (),
+                .Err(err) => fail err,
+            }
+        }
+        1u64
+}
+
+test "live db.d1 emulator through the tcp transport layer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert emu_tcp_scenario()? == 1u64
+    }
+}
