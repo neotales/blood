@@ -140,10 +140,25 @@ assert lenient.render(Value.Map([]))? == "local"
 ```
 
 `ParseOptions` caps source bytes (1 MiB) and nesting depth (100).
-`RenderOptions` caps output bytes (4 MiB), evaluations, iterations,
-function calls, and template expansions. Exceeding any cap is
-`ResourceLimitExceeded`. Set the template's policy with
-`with_missing_key`, or per render with `render_with_options`.
+`RenderOptions` caps output bytes (`max_output_bytes`, 4 MiB), evaluation
+steps (`max_steps`, 1,000,000), nesting depth (`max_depth`, 100), range
+iterations (`max_range_iterations`, 100,000), function calls, and
+template expansions. All defaults are nonzero, and every cap is enforced
+during evaluation. Exceeding any cap is `ResourceLimitExceeded`. Set the
+template's policy with `with_missing_key`, or per render with
+`render_with_options`:
+
+```blood
+let opts = RenderOptions.new()
+    .with_max_output_bytes(65536u64)
+    .with_max_steps(10000u64)
+    .with_max_depth(32u64)
+    .with_max_range_iterations(1000u64)
+assert template.render_with_options(data, opts)? == "..."
+```
+
+`with_max_evaluations` and `with_max_iterations` remain as the original
+spellings of the step and range budgets.
 
 ## Custom delimiters
 
