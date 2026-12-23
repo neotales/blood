@@ -1,0 +1,189 @@
+# neotales.darwin.launchd
+
+macOS launchd management for Blood: build LaunchAgent/LaunchDaemon
+job configurations, render them as property lists through
+`neotales.darwin.plist`, install them, and drive `launchctl` —
+behind a mockable service so the same code runs and is tested
+deterministically on Linux, macOS, and Windows.
+
+| Platform | Behavior |
+| --- | --- |
+| macOS | `Launchd.Live` runs `/bin/launchctl` via `neotales.exec` (argv only, never a shell); plist files are written through `std.sys.Fs` |
+| Linux / Windows | `Launchd.Live` reports `LaunchdError.Unsupported` for every operation except `is_available()` (which is `false`) |
+
+## Install
+
+This package lives at `lib/darwin/launchd` in the `neotales/blood`
+workspace (`package.blood` declares `neotales.darwin.launchd` 0.1.0,
+depending on `neotales.darwin.plist` and `neotales.exec`). Consume it
+from another Blood project with:
+
+```sh
+blood pkg add github:neotales/blood@v0.1.0 --path lib/darwin/launchd
+```
+
+All symbols live in the `neotales.darwin.launchd` namespace. Examples
+below are written as a consumer in another namespace would write them.
+
+## Wiring a service
+
+Operations go through the `Launchd` service. Provide one layer at
+the root (typically `main` or a test):
+
+```blood
+// Native launchctl. On Linux/Windows this layer reports
+// LaunchdError.Unsupported instead of running anything.
+provide { std.sys.Host, neotales.darwin.launchd.Launchd.Live } { ... }
+
+// Deterministic in-memory launchd: identical validation and error
+// shapes. Use it in tests and on any platform.
+provide { neotales.darwin.launchd.Launchd.Memory } { ... }
+```
+
+## Examples
+
+### 1. Build a job config and render its plist
+
+`program_arguments` holds the arguments after `program`; when
+`program` is `""`, `program_arguments` is the whole argv (its first
+element is the executable). Optional fields are omitted from the
+plist when `None`.
+
+```blood
+pub fn worker_config() -> neotales.darwin.launchd.LaunchdJobConfig {
+    let cfg = neotales.darwin.launchd.LaunchdJobConfig.new("com.example.worker", "/usr/local/bin/worker")
+    cfg.program_arguments = ["--serve"]
+    cfg.run_at_load = .Some(true)
+    cfg.keep_alive = .Some(true)
+    cfg.standard_out_path = .Some("/var/log/worker.out")
+    cfg
+}
+// cfg.to_plist()?  -- a neotales.darwin.plist.PlistValue dictionary
+// cfg.to_xml()?    -- the XML plist document, ready to write out
+```
+
+### 2. Install, inspect, and remove a job
+
+`install_plist` writes `<label>.plist` under
+`/Library/LaunchDaemons` (System) or `/Library/LaunchAgents`
+(per-user domains) and bootstraps it, returning the written path.
+`remove_plist` boots the job out (when loaded) and removes the
+installed entry/file.
+
+```blood
+pub fn install_worker() -> str needs { neotales.darwin.launchd.Launchd } fails { neotales.darwin.launchd.LaunchdError } {
+    neotales.darwin.launchd.Launchd.install_plist(.System, worker_config())
+}
+
+pub fn worker_status() -> neotales.darwin.launchd.LaunchdJobStatus needs { neotales.darwin.launchd.Launchd } fails { neotales.darwin.launchd.LaunchdError } {
+    neotales.darwin.launchd.Launchd.status(.System, "com.example.worker")
+}
+```
+
+### 3. Parse a plist back into a config
+
+`LaunchdJobConfig.from_plist` reads a `neotales.darwin.plist` value
+back into a validated config (`ProgramArguments[0]` becomes
+`program`). Unknown keys are ignored; wrongly-typed known keys fail
+with `InvalidInput`.
+
+```blood
+pub fn reload(xml: str) -> neotales.darwin.launchd.LaunchdJobConfig fails { neotales.darwin.launchd.LaunchdError } {
+    let value: Result<neotales.darwin.plist.PlistValue, neotales.darwin.launchd.LaunchdError> = try {
+        .Ok(neotales.darwin.plist.parse_xml(xml)?)
+    } catch {
+        e => .Err(.Plist(e)),
+    }
+    match value {
+        .Ok(v) => neotales.darwin.launchd.LaunchdJobConfig.from_plist(v)?,
+        .Err(e) => fail e,
+    }
+}
+```
+
+### 4. Parse `launchctl` output directly
+
+```blood
+pub fn listed() -> Vec<neotales.darwin.launchd.LaunchdJob> {
+    neotales.darwin.launchd.parse_launchctl_list("PID  Status  Label\n4242  0  com.example.worker\n")
+}
+```
+
+`parse_launchctl_list` parses `launchctl list` rows,
+`parse_launchctl_domain_services` parses the `services = { ... }`
+section of `launchctl print <domain>`, and
+`parse_launchctl_print(label, text)` parses one service's print
+output into a `LaunchdJobStatus` (top-level keys only; nested blocks
+such as `environment = { ... }` are ignored).
+
+## Domains and labels
+
+`LaunchdDomain` is `System` (`system`), `Gui(uid)` (`gui/<uid>`),
+and `UserAgent` (the symbolic per-user agent target, `"useragent"`).
+`launchctl` accepts concrete `system` / `gui/<uid>` / `user/<uid>`
+targets, so pass `Gui(uid)` when a uid is known.
+
+Labels are validated everywhere (`validate_label`): non-empty, at
+most 256 bytes, `[A-Za-z0-9._-]` only, never starting with `-` or
+`.`, never ending with `.`, never containing `..`. This rejects
+`/`, whitespace, NUL, and any other character unsafe in a plist file
+name or a `launchctl` target, with `LaunchdError.InvalidLabel`.
+
+## Memory layer semantics
+
+`Launchd.Memory` keeps jobs in a mutex-guarded list keyed by
+(domain, label), applying the same validation as `Live`:
+
+- `install_plist` upserts and bootstraps; a job with
+  `RunAtLoad true` (or one later `kickstart`ed) reports running with
+  pid `4242`; other loaded jobs report pid `None` / state `"waiting"`.
+- `bootstrap(domain, path)` loads by the label derived from the
+  plist file name, creating a placeholder job when none is installed;
+  bootstrapping an already-loaded job fails with `CommandFailed`.
+- `kickstart` on a disabled job fails with `CommandFailed`;
+  `bootout`/`status` on a job that is not loaded, and
+  `remove_plist` on a job that is not installed, fail with
+  `NotFound` (as does `list` filtering by domain simply returning
+  only that domain's loaded jobs).
+
+## Errors
+
+Every failure is a `LaunchdError` (`Unsupported`, `NotFound`,
+`PermissionDenied`, `InvalidLabel`, `InvalidInput(str)`,
+`CommandFailed(str)`, `Io(str)`, `Plist(PlistError)`). Messages are
+fixed generic reasons — labels, paths, arguments, and captured
+output are never echoed (only an exit code) — so an error value is
+safe to log. `LaunchdError.describe()` renders a short message.
+`Live` classifies `launchctl` stderr containing permission phrases
+as `PermissionDenied` and not-found phrases as `NotFound`.
+
+## Testing
+
+```sh
+blood test lib/darwin/launchd
+blood check
+blood lint lib/darwin/launchd
+```
+
+The suite in `src/launchd_tests.blood` covers label validation,
+domain targets and plist paths, config rendering and XML/binary
+round-trips through `neotales.darwin.plist`, malformed-config and
+malformed-plist rejections, all three `launchctl` output parsers,
+the `Memory` layer end to end (install/status/list/enable/disable/
+kickstart/bootout/bootstrap/remove, domain isolation), and asserts
+that the `Live` layer reports `Unsupported` off macOS.
+
+## API summary
+
+| Symbol | Kind | Notes |
+| --- | --- | --- |
+| `LaunchdError` | enum | `Unsupported`, `NotFound`, `PermissionDenied`, `InvalidLabel`, `InvalidInput`, `CommandFailed`, `Io`, `Plist`; `describe()` |
+| `LaunchdDomain` | enum | `System`, `UserAgent`, `Gui(u32)`; `as_target()`, `service_target()` |
+| `LaunchdJobConfig` | struct | `label`, `program`, `program_arguments`, optional paths/env/flags/intervals/calendar/process type; `new`, `effective_argv()`, `program_name()`, `environment()`, `to_plist()`, `to_xml()`, `from_plist()` |
+| `LaunchdCalendarInterval` / `ProcessType` | struct / enum | `StartCalendarInterval` entry; `ProcessType` plist names |
+| `LaunchdJob` / `LaunchdJobStatus` | struct | `list` rows; `label`, `pid`, `last_exit_status`, `running` (+ raw `state`) |
+| `validate_label` / `plist_path_for` | fn | Label rules; install path per domain |
+| `parse_launchctl_list` / `parse_launchctl_domain_services` / `parse_launchctl_print` | fn | `launchctl` output parsers |
+| `Launchd` | service | `is_available`, `bootstrap`, `bootout`, `kickstart`, `enable`, `disable`, `list`, `status`, `install_plist`, `remove_plist` |
+| `Launchd.Live` / `Launchd.Memory` | layers | Native `launchctl` (macOS) / deterministic in-memory |
+| `is_macos` | fn | Compile-time target check behind `Live` |

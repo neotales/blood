@@ -1,0 +1,700 @@
+namespace neotales.darwin.launchd
+
+/// Maximum accepted launchd label length, in bytes.
+pub const MAX_LABEL_BYTES: u64 = 256u64
+
+/// Failure of a launchd operation.
+///
+/// Messages are fixed generic reasons: they never echo labels, paths,
+/// arguments, or captured `launchctl` output beyond an exit code, so an
+/// error value is always safe to log or print.
+@derive(Eq)
+pub enum LaunchdError {
+    /// This platform has no launchd (Linux/Windows), or `launchctl` is
+    /// not reachable. Every `Live` operation except `is_available`
+    /// fails with this off macOS, before any command is built.
+    Unsupported,
+    /// No job with the requested label is loaded (or installed, for
+    /// `remove_plist`) in the requested domain.
+    NotFound,
+    /// The caller lacks permission to manage services in the domain.
+    PermissionDenied,
+    /// The label is empty, overlong, or contains characters outside
+    /// `[A-Za-z0-9._-]` (including `/`, whitespace, or NUL), starts
+    /// with `-` or `.`, ends with `.`, or contains `..`.
+    InvalidLabel,
+    /// A job configuration, plist path, or plist value is invalid. The
+    /// payload is a short fixed reason.
+    InvalidInput(str),
+    /// `launchctl` ran and failed, or the service state forbids the
+    /// operation (for example bootstrapping an already-loaded job).
+    /// The payload is a short generic reason.
+    CommandFailed(str),
+    /// Reading, writing, or removing the installed plist file failed.
+    Io(str),
+    /// The underlying `neotales.darwin.plist` operation failed.
+    Plist(neotales.darwin.plist.PlistError),
+}
+
+/// Returns a short, secret-free description of this error, safe to log.
+pub fn LaunchdError.describe(err: LaunchdError) -> str {
+    match err {
+        .Unsupported => "launchd is not supported on this platform",
+        .NotFound => "launchd service not found",
+        .PermissionDenied => "launchd operation not permitted",
+        .InvalidLabel => "launchd label is invalid",
+        .InvalidInput(reason) => "invalid launchd input: ${reason}",
+        .CommandFailed(reason) => "launchctl command failed: ${reason}",
+        .Io(reason) => "launchd plist file i/o failed: ${reason}",
+        .Plist(e) => e.describe(),
+    }
+}
+
+/// Target `launchd` service domain, as named in `launchctl` targets.
+///
+/// `System` is `"system"`; `Gui(uid)` is `"gui/<uid>"` (the per-user
+/// GUI session LaunchAgents run in). `UserAgent` is the symbolic
+/// per-user agent domain (`"useragent"`): pass `Gui(uid)` when a
+/// concrete uid is known, which is what `launchctl` accepts directly.
+@derive(Copy, Eq)
+pub enum LaunchdDomain {
+    /// System-wide domain (`system`): `/Library/LaunchDaemons`.
+    System,
+    /// Per-user agent domain (symbolic `useragent` target; prefer
+    /// `Gui(uid)` for a concrete `launchctl` target).
+    UserAgent,
+    /// Per-user GUI session domain carrying the uid (`gui/<uid>`).
+    Gui(u32),
+}
+
+/// Formats the `launchctl` domain target string for this domain
+/// (`"system"`, `"useragent"`, or `"gui/<uid>"`).
+pub fn LaunchdDomain.as_target(domain: LaunchdDomain) -> str {
+    match domain {
+        .System => "system",
+        .UserAgent => "useragent",
+        .Gui(uid) => "gui/${uid}",
+    }
+}
+
+/// Formats the `launchctl` service target `<domain>/<label>`.
+pub fn LaunchdDomain.service_target(domain: LaunchdDomain, label: str) -> str {
+    "${domain.as_target()}/${label}"
+}
+
+/// Validates a launchd label: non-empty, at most `MAX_LABEL_BYTES`
+/// bytes, characters drawn from `[A-Za-z0-9._-]`, never starting with
+/// `-` or `.`, never ending with `.`, and never containing `..`.
+///
+/// This rejects `/`, whitespace, NUL, and every other character a
+/// reverse-DNS job label must not carry, so a validated label is safe
+/// to use as a plist file name and as a `launchctl` target component.
+pub fn validate_label(label: str) -> () fails { LaunchdError } {
+    if label.is_empty() || label.len() > MAX_LABEL_BYTES {
+        fail .InvalidLabel
+    }
+    if label.starts_with("-") || label.starts_with(".") || label.ends_with(".") {
+        fail .InvalidLabel
+    }
+    if label.contains("..") {
+        fail .InvalidLabel
+    }
+    for b in std.bytes.of_str(label) {
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 95u8 || b == 45u8
+        if !ok {
+            fail .InvalidLabel
+        }
+    }
+}
+
+/// Where `install_plist` writes a job's plist file for `domain`:
+/// `/Library/LaunchDaemons/<label>.plist` for `System`, and
+/// `/Library/LaunchAgents/<label>.plist` for the per-user domains.
+pub fn plist_path_for(domain: LaunchdDomain, label: str) -> str fails { LaunchdError } {
+    validate_label(label)?
+    let dir = match domain {
+        .System => "/Library/LaunchDaemons",
+        _ => "/Library/LaunchAgents",
+    }
+    "${dir}/${label}.plist"
+}
+
+/// A `StartCalendarInterval` entry: the calendar fields a job may be
+/// scheduled by. `None` fields are omitted from the plist. Ranges are
+/// validated by `to_plist` / `from_plist` (minute `0..=59`, hour
+/// `0..=23`, day `1..=31`, weekday `0..=7`, month `1..=12`).
+@derive(Copy, Eq)
+pub struct LaunchdCalendarInterval {
+    /// Minute of the hour.
+    pub minute: Option<u32> = .None,
+    /// Hour of the day.
+    pub hour: Option<u32> = .None,
+    /// Day of the month.
+    pub day: Option<u32> = .None,
+    /// Day of the week (`0` and `7` are both Sunday to `launchd`).
+    pub weekday: Option<u32> = .None,
+    /// Month of the year.
+    pub month: Option<u32> = .None,
+}
+
+/// Process type of a launchd job (`ProcessType` in the plist).
+@derive(Copy, Eq)
+pub enum ProcessType {
+    /// `Standard`: the default process type.
+    Standard,
+    /// `Background`: background, non-interactive work.
+    Background,
+    /// `LimitedInteractive`.
+    LimitedInteractive,
+    /// `InteractiveAdaptive`.
+    InteractiveAdaptive,
+    /// `Interactive`.
+    Interactive,
+    /// `Adaptive`.
+    Adaptive,
+}
+
+/// Returns the plist `ProcessType` string for this process type.
+pub fn ProcessType.plist_name(t: ProcessType) -> str {
+    match t {
+        .Standard => "Standard",
+        .Background => "Background",
+        .LimitedInteractive => "LimitedInteractive",
+        .InteractiveAdaptive => "InteractiveAdaptive",
+        .Interactive => "Interactive",
+        .Adaptive => "Adaptive",
+    }
+}
+
+/// Parses a plist `ProcessType` string, or `None` when unknown.
+pub fn ProcessType.from_plist_name(name: str) -> Option<ProcessType> {
+    match name {
+        "Standard" => .Some(.Standard),
+        "Background" => .Some(.Background),
+        "LimitedInteractive" => .Some(.LimitedInteractive),
+        "InteractiveAdaptive" => .Some(.InteractiveAdaptive),
+        "Interactive" => .Some(.Interactive),
+        "Adaptive" => .Some(.Adaptive),
+        _ => .None,
+    }
+}
+
+/// Full specification of a launchd job: the input to `install_plist`,
+/// `to_plist`, and `to_xml`.
+///
+/// The executable is `program` plus `program_arguments` (the arguments
+/// after the program). When `program` is `""`, `program_arguments`
+/// itself is the argv vector and its first element is the executable.
+/// Optional fields are omitted from the plist when `None` (or empty,
+/// for `environment_variables` and `start_calendar_interval`).
+@derive(Eq)
+pub struct LaunchdJobConfig {
+    /// Reverse-DNS job label, e.g. `"com.example.worker"`.
+    pub label: str = "",
+    /// Executable to run, e.g. `"/usr/local/bin/worker"`. `""` means
+    /// `program_arguments[0]` is the executable.
+    pub program: str = "",
+    /// Arguments after the program (or the whole argv when `program`
+    /// is `""`).
+    pub program_arguments: Vec<str> = [],
+    /// Working directory (`WorkingDirectory`).
+    pub working_directory: Option<str> = .None,
+    /// Environment variables (`EnvironmentVariables`), in order.
+    pub environment_variables: Vec<(str, str)> = [],
+    /// Start the job immediately upon load (`RunAtLoad`).
+    pub run_at_load: Option<bool> = .None,
+    /// Restart the job whenever it exits (`KeepAlive`).
+    pub keep_alive: Option<bool> = .None,
+    /// Seconds between launches (`StartInterval`; must be at least 1).
+    pub start_interval: Option<u64> = .None,
+    /// Calendar schedule (`StartCalendarInterval`): one entry renders
+    /// as a dictionary, several as an array of dictionaries.
+    pub start_calendar_interval: Vec<LaunchdCalendarInterval> = [],
+    /// Stdout log file path (`StandardOutPath`).
+    pub standard_out_path: Option<str> = .None,
+    /// Stderr log file path (`StandardErrorPath`).
+    pub standard_error_path: Option<str> = .None,
+    /// User account to run as (`UserName`).
+    pub user_name: Option<str> = .None,
+    /// Group to run as (`GroupName`).
+    pub group_name: Option<str> = .None,
+    /// Whether the job starts disabled (`Disabled`).
+    pub disabled: Option<bool> = .None,
+    /// Minimum seconds between launches (`ThrottleInterval`).
+    pub throttle_interval: Option<u64> = .None,
+    /// Process type (`ProcessType`).
+    pub process_type: Option<ProcessType> = .None,
+}
+
+/// Builds a minimal job configuration with empty options: label and
+/// program set, everything else unset.
+pub fn LaunchdJobConfig.new(label: str, program: str) -> LaunchdJobConfig {
+    LaunchdJobConfig {
+        label: label.clone(),
+        program: program.clone(),
+        program_arguments: [],
+        working_directory: .None,
+        environment_variables: [],
+        run_at_load: .None,
+        keep_alive: .None,
+        start_interval: .None,
+        start_calendar_interval: [],
+        standard_out_path: .None,
+        standard_error_path: .None,
+        user_name: .None,
+        group_name: .None,
+        disabled: .None,
+        throttle_interval: .None,
+        process_type: .None,
+    }
+}
+
+/// The effective argv vector: `[program] ++ program_arguments`, or
+/// `program_arguments` alone when `program` is `""`.
+pub fn LaunchdJobConfig.effective_argv(cfg: LaunchdJobConfig) -> Vec<str> {
+    if cfg.program.is_empty() {
+        return cfg.program_arguments.clone()
+    }
+    let argv: Vec<str> = [cfg.program.clone()]
+    for a in cfg.program_arguments.clone() {
+        argv.push(a.clone())
+    }
+    argv
+}
+
+/// The executable this config runs: `program`, or the first program
+/// argument when `program` is `""`.
+pub fn LaunchdJobConfig.program_name(cfg: LaunchdJobConfig) -> str {
+    let argv = cfg.effective_argv()
+    if argv.is_empty() {
+        ""
+    } else {
+        argv[0].clone()
+    }
+}
+
+/// Returns the environment value for `key`, if set (last pair wins,
+/// matching plist dictionary semantics).
+pub fn LaunchdJobConfig.environment(cfg: LaunchdJobConfig, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for (k, v) in cfg.environment_variables.clone() {
+        if k == key {
+            found = .Some(v.clone())
+        }
+    }
+    found
+}
+
+/// One loaded-job row, as reported by `launchctl list` (or by the
+/// memory layer's `list`).
+@derive(Eq)
+pub struct LaunchdJob {
+    /// Job reverse-DNS label.
+    pub label: str = "",
+    /// Running process ID, or `None` when the job is not running.
+    pub pid: Option<u32> = .None,
+    /// Last exit status reported by `launchd`.
+    pub last_exit_status: i32 = 0i32,
+}
+
+/// Detailed status of one job, as reported by `launchctl print`
+/// (or by the memory layer's `status`).
+@derive(Eq)
+pub struct LaunchdJobStatus {
+    /// Job reverse-DNS label.
+    pub label: str = "",
+    /// Running process ID, or `None` when not running.
+    pub pid: Option<u32> = .None,
+    /// Last exit status when reported.
+    pub last_exit_status: Option<i32> = .None,
+    /// Whether the job is currently running.
+    pub running: bool = false,
+    /// Raw `state` text from `launchctl print` (for example
+    /// `"running"` or `"waiting"`), or `""` when unknown.
+    pub state: str = "",
+}
+
+/// Checks one optional string field for XML-plist validity.
+priv fn check_plist_string(s: str) -> () fails { LaunchdError } {
+    let result: Result<(), neotales.darwin.plist.PlistError> = try {
+        neotales.darwin.plist.validate_plist_string(s)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match result {
+        .Ok(()) => {}
+        .Err(_) => fail .InvalidInput("string contains an XML-forbidden character"),
+    }
+}
+
+/// Checks an optional path-like field: valid XML text, and non-empty
+/// when present.
+priv fn check_optional_path(field: Option<str>) -> () fails { LaunchdError } {
+    match field {
+        .Some(s) => {
+            if s.is_empty() {
+                fail .InvalidInput("path field must not be empty")
+            }
+            check_plist_string(s)?
+        },
+        .None => {}
+    }
+}
+
+/// Checks a `u64` field for the plist integer range.
+priv fn check_u64_field(n: u64) -> () fails { LaunchdError } {
+    if n > 9223372036854775807u64 {
+        fail .InvalidInput("integer field out of range")
+    }
+}
+
+/// Validates a full job configuration before plist rendering or
+/// storage: label rules, a non-empty argv, XML-safe strings,
+/// non-empty environment keys, a positive `start_interval`, and
+/// in-range calendar fields.
+priv fn validate_config(cfg: LaunchdJobConfig) -> () fails { LaunchdError } {
+    validate_label(cfg.label)?
+    if cfg.effective_argv().is_empty() {
+        fail .InvalidInput("program arguments must not be empty")
+    }
+    check_plist_string(cfg.program)?
+    for a in cfg.program_arguments.clone() {
+        check_plist_string(a)?
+    }
+    check_optional_path(cfg.working_directory)?
+    check_optional_path(cfg.standard_out_path)?
+    check_optional_path(cfg.standard_error_path)?
+    check_optional_path(cfg.user_name)?
+    check_optional_path(cfg.group_name)?
+    for (k, v) in cfg.environment_variables.clone() {
+        if k.is_empty() {
+            fail .InvalidInput("environment variable name must not be empty")
+        }
+        check_plist_string(k)?
+        check_plist_string(v)?
+    }
+    match cfg.start_interval {
+        .Some(0u64) => fail .InvalidInput("start interval must be at least 1"),
+        .Some(n) => check_u64_field(n)?,
+        .None => {}
+    }
+    match cfg.throttle_interval {
+        .Some(n) => check_u64_field(n)?,
+        .None => {}
+    }
+    for cal in cfg.start_calendar_interval.clone() {
+        match cal.minute {
+            .Some(n) => {
+                if n > 59u32 {
+                    fail .InvalidInput("calendar minute out of range")
+                }
+            },
+            .None => {}
+        }
+        match cal.hour {
+            .Some(n) => {
+                if n > 23u32 {
+                    fail .InvalidInput("calendar hour out of range")
+                }
+            },
+            .None => {}
+        }
+        match cal.day {
+            .Some(n) => {
+                if n < 1u32 || n > 31u32 {
+                    fail .InvalidInput("calendar day out of range")
+                }
+            },
+            .None => {}
+        }
+        match cal.weekday {
+            .Some(n) => {
+                if n > 7u32 {
+                    fail .InvalidInput("calendar weekday out of range")
+                }
+            },
+            .None => {}
+        }
+        match cal.month {
+            .Some(n) => {
+                if n < 1u32 || n > 12u32 {
+                    fail .InvalidInput("calendar month out of range")
+                }
+            },
+            .None => {}
+        }
+    }
+}
+
+/// Renders this configuration as a `neotales.darwin.plist` dictionary
+/// value (`Label`, `ProgramArguments`, and every set optional key).
+///
+/// Fails with `InvalidLabel` for a bad label or `InvalidInput` for an
+/// empty argv, an empty path or environment name, an out-of-range
+/// integer or calendar field, or an XML-forbidden character.
+pub fn LaunchdJobConfig.to_plist(cfg: LaunchdJobConfig) -> neotales.darwin.plist.PlistValue fails { LaunchdError } {
+    validate_config(cfg)?
+    let map: Map<str, neotales.darwin.plist.PlistValue> = Map.new<str, neotales.darwin.plist.PlistValue>()
+    map.insert("Label", .String(cfg.label.clone()))
+    let argv: Vec<neotales.darwin.plist.PlistValue> = []
+    for a in cfg.effective_argv() {
+        argv.push(.String(a.clone()))
+    }
+    map.insert("ProgramArguments", .Array(argv.clone()))
+    match cfg.working_directory.clone() {
+        .Some(s) => map.insert("WorkingDirectory", .String(s.clone())),
+        .None => {}
+    }
+    if !cfg.environment_variables.is_empty() {
+        let env: Map<str, neotales.darwin.plist.PlistValue> = Map.new<str, neotales.darwin.plist.PlistValue>()
+        for (k, v) in cfg.environment_variables.clone() {
+            env.insert(k.clone(), .String(v.clone()))
+        }
+        map.insert("EnvironmentVariables", .Dict(env))
+    }
+    match cfg.run_at_load {
+        .Some(b) => map.insert("RunAtLoad", .Bool(b)),
+        .None => {}
+    }
+    match cfg.keep_alive {
+        .Some(b) => map.insert("KeepAlive", .Bool(b)),
+        .None => {}
+    }
+    match cfg.start_interval {
+        .Some(n) => map.insert("StartInterval", .Integer(n.to_i64())),
+        .None => {}
+    }
+    if cfg.start_calendar_interval.len() == 1u64 {
+        map.insert("StartCalendarInterval", calendar_to_plist(cfg.start_calendar_interval[0]))
+    } else if cfg.start_calendar_interval.len() > 1u64 {
+        let items: Vec<neotales.darwin.plist.PlistValue> = []
+        for cal in cfg.start_calendar_interval.clone() {
+            items.push(calendar_to_plist(cal))
+        }
+        map.insert("StartCalendarInterval", .Array(items.clone()))
+    }
+    match cfg.standard_out_path.clone() {
+        .Some(s) => map.insert("StandardOutPath", .String(s.clone())),
+        .None => {}
+    }
+    match cfg.standard_error_path.clone() {
+        .Some(s) => map.insert("StandardErrorPath", .String(s.clone())),
+        .None => {}
+    }
+    match cfg.user_name.clone() {
+        .Some(s) => map.insert("UserName", .String(s.clone())),
+        .None => {}
+    }
+    match cfg.group_name.clone() {
+        .Some(s) => map.insert("GroupName", .String(s.clone())),
+        .None => {}
+    }
+    match cfg.disabled {
+        .Some(b) => map.insert("Disabled", .Bool(b)),
+        .None => {}
+    }
+    match cfg.throttle_interval {
+        .Some(n) => map.insert("ThrottleInterval", .Integer(n.to_i64())),
+        .None => {}
+    }
+    match cfg.process_type {
+        .Some(t) => map.insert("ProcessType", .String(t.plist_name())),
+        .None => {}
+    }
+    .Dict(map)
+}
+
+/// Renders one calendar interval as a plist dictionary.
+priv fn calendar_to_plist(cal: LaunchdCalendarInterval) -> neotales.darwin.plist.PlistValue {
+    let map: Map<str, neotales.darwin.plist.PlistValue> = Map.new<str, neotales.darwin.plist.PlistValue>()
+    match cal.minute {
+        .Some(n) => map.insert("Minute", .Integer(n.to_i64())),
+        .None => {}
+    }
+    match cal.hour {
+        .Some(n) => map.insert("Hour", .Integer(n.to_i64())),
+        .None => {}
+    }
+    match cal.day {
+        .Some(n) => map.insert("Day", .Integer(n.to_i64())),
+        .None => {}
+    }
+    match cal.weekday {
+        .Some(n) => map.insert("Weekday", .Integer(n.to_i64())),
+        .None => {}
+    }
+    match cal.month {
+        .Some(n) => map.insert("Month", .Integer(n.to_i64())),
+        .None => {}
+    }
+    .Dict(map)
+}
+
+/// Serializes this configuration as an XML property list document.
+///
+/// Fails with the same errors as `to_plist`, plus `Plist` for a
+/// serialization failure.
+pub fn LaunchdJobConfig.to_xml(cfg: LaunchdJobConfig) -> str fails { LaunchdError } {
+    let plist = cfg.to_plist()?
+    let xml: Result<str, LaunchdError> = try {
+        .Ok(neotales.darwin.plist.to_xml(plist)?)
+    } catch {
+        e => .Err(.Plist(e)),
+    }
+    match xml {
+        .Ok(s) => s,
+        .Err(e) => fail e,
+    }
+}
+
+/// Reads one required string key from a job dictionary.
+priv fn required_string(map: Map<str, neotales.darwin.plist.PlistValue>, key: str) -> str fails { LaunchdError } {
+    match map.lookup(key.clone()) {
+        .Some(.String(s)) => s.clone(),
+        .Some(_) => fail .InvalidInput("plist key has the wrong type"),
+        .None => fail .InvalidInput("plist is missing a required key"),
+    }
+}
+
+/// Reads one optional string key from a job dictionary.
+priv fn optional_string(map: Map<str, neotales.darwin.plist.PlistValue>, key: str) -> Option<str> fails { LaunchdError } {
+    match map.lookup(key.clone()) {
+        .Some(.String(s)) => .Some(s.clone()),
+        .Some(_) => fail .InvalidInput("plist key has the wrong type"),
+        .None => .None,
+    }
+}
+
+/// Reads one optional boolean key from a job dictionary.
+priv fn optional_bool(map: Map<str, neotales.darwin.plist.PlistValue>, key: str) -> Option<bool> fails { LaunchdError } {
+    match map.lookup(key.clone()) {
+        .Some(.Bool(b)) => .Some(b),
+        .Some(_) => fail .InvalidInput("plist key has the wrong type"),
+        .None => .None,
+    }
+}
+
+/// Reads one optional non-negative integer key.
+priv fn optional_u64(map: Map<str, neotales.darwin.plist.PlistValue>, key: str) -> Option<u64> fails { LaunchdError } {
+    match map.lookup(key.clone()) {
+        .Some(.Integer(n)) => {
+            if n < 0i64 {
+                fail .InvalidInput("plist integer must not be negative")
+            }
+            .Some(n.to_u64())
+        },
+        .Some(_) => fail .InvalidInput("plist key has the wrong type"),
+        .None => .None,
+    }
+}
+
+/// Reads one optional calendar integer field.
+priv fn optional_u32(map: Map<str, neotales.darwin.plist.PlistValue>, key: str) -> Option<u32> fails { LaunchdError } {
+    match optional_u64(map, key)? {
+        .Some(n) => .Some(n.to_u32()),
+        .None => .None,
+    }
+}
+
+/// Reads a calendar interval dictionary.
+priv fn calendar_from_plist(value: neotales.darwin.plist.PlistValue) -> LaunchdCalendarInterval fails { LaunchdError } {
+    match value {
+        .Dict(m) => LaunchdCalendarInterval {
+            minute: optional_u32(m, "Minute")?,
+            hour: optional_u32(m, "Hour")?,
+            day: optional_u32(m, "Day")?,
+            weekday: optional_u32(m, "Weekday")?,
+            month: optional_u32(m, "Month")?,
+        },
+        _ => fail .InvalidInput("start calendar interval must be a dictionary"),
+    }
+}
+
+/// Builds a job configuration from a `neotales.darwin.plist` value, as
+/// produced by `to_plist` (or parsed from a launchd plist file).
+/// Unknown keys are ignored.
+///
+/// `ProgramArguments[0]` becomes `program` and the rest become
+/// `program_arguments`. Fails with `InvalidInput` when the value is
+/// not a dictionary, `Label` or `ProgramArguments` is missing or has
+/// the wrong type, or any typed key carries the wrong type; a bad
+/// label fails with `InvalidLabel`.
+pub fn LaunchdJobConfig.from_plist(value: neotales.darwin.plist.PlistValue) -> LaunchdJobConfig fails { LaunchdError } {
+    let map: Map<str, neotales.darwin.plist.PlistValue> = match value.clone() {
+        .Dict(m) => m.clone(),
+        _ => fail .InvalidInput("launchd plist must be a dictionary"),
+    }
+    let cfg = LaunchdJobConfig {
+        label: required_string(map, "Label")?,
+        program: "",
+        program_arguments: [],
+        working_directory: optional_string(map, "WorkingDirectory")?,
+        environment_variables: [],
+        run_at_load: optional_bool(map, "RunAtLoad")?,
+        keep_alive: optional_bool(map, "KeepAlive")?,
+        start_interval: optional_u64(map, "StartInterval")?,
+        start_calendar_interval: [],
+        standard_out_path: optional_string(map, "StandardOutPath")?,
+        standard_error_path: optional_string(map, "StandardErrorPath")?,
+        user_name: optional_string(map, "UserName")?,
+        group_name: optional_string(map, "GroupName")?,
+        disabled: optional_bool(map, "Disabled")?,
+        throttle_interval: optional_u64(map, "ThrottleInterval")?,
+        process_type: .None,
+    }
+    match map.lookup("ProgramArguments") {
+        .Some(.Array(items)) => {
+            if items.is_empty() {
+                fail .InvalidInput("program arguments must not be empty")
+            }
+            let argv: Vec<str> = []
+            for item in items.clone() {
+                match item {
+                    .String(s) => argv.push(s.clone()),
+                    _ => fail .InvalidInput("program arguments must be strings"),
+                }
+            }
+            cfg.program = argv[0].clone()
+            cfg.program_arguments = argv.slice(1u64, argv.len())
+        },
+        .Some(_) => fail .InvalidInput("program arguments must be an array"),
+        .None => fail .InvalidInput("plist is missing a required key"),
+    }
+    match map.lookup("EnvironmentVariables") {
+        .Some(.Dict(env)) => {
+            for k in env.keys_view() {
+                match env.lookup(k) {
+                    .Some(.String(v)) => cfg.environment_variables.push((k.clone(), v.clone())),
+                    .Some(_) => fail .InvalidInput("environment values must be strings"),
+                    .None => {}
+                }
+            }
+        },
+        .Some(_) => fail .InvalidInput("environment variables must be a dictionary"),
+        .None => {}
+    }
+    match map.lookup("StartCalendarInterval") {
+        .Some(.Dict(_)) => {
+            cfg.start_calendar_interval.push(calendar_from_plist(map.lookup("StartCalendarInterval") ?? .String(""))?)
+        },
+        .Some(.Array(items)) => {
+            for item in items.clone() {
+                cfg.start_calendar_interval.push(calendar_from_plist(item)?)
+            }
+        },
+        .Some(_) => fail .InvalidInput("start calendar interval has the wrong type"),
+        .None => {}
+    }
+    match optional_string(map, "ProcessType")? {
+        .Some(name) => {
+            match ProcessType.from_plist_name(name) {
+                .Some(t) => cfg.process_type = .Some(t),
+                .None => fail .InvalidInput("unknown process type"),
+            }
+        },
+        .None => {}
+    }
+    validate_config(cfg)?
+    cfg
+}

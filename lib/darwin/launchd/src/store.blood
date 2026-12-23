@@ -1,0 +1,561 @@
+namespace neotales.darwin.launchd
+
+/// Mockable launchd service: bootstrap, bootout, kickstart,
+/// enable/disable, list, status, and plist installation, abstracted
+/// over `launchctl`.
+///
+/// Provide a layer at the root:
+///
+/// - `Launchd.Live` — the native service. Needs `std.sys.Process` and
+///   `std.sys.Fs` wired alongside it:
+///   `provide { std.sys.Host, neotales.darwin.launchd.Launchd.Live }`
+///   (Host supplies both). On Linux/Windows `is_available()` is
+///   `false` and every other operation fails with
+///   `LaunchdError.Unsupported` before any command is built.
+/// - `Launchd.Memory` — a deterministic in-memory launchd with the
+///   same validation and error shapes. Use it in tests and on any
+///   platform; it never runs `launchctl`.
+///
+/// `install_plist` writes the job's plist file (at `plist_path_for`)
+/// and bootstraps it, returning the file path. `remove_plist` boots
+/// the job out (when loaded) and removes its installed entry/file.
+/// The memory layer reports a bootstrapped job with `RunAtLoad` (or
+/// after `kickstart`) as running with pid `4242`, and other loaded
+/// jobs as loaded-but-not-running.
+pub service Launchd {
+    /// Whether a usable launchd is present in this session. Always
+    /// `true` for the `Memory` layer; on `Live` this is a macOS target
+    /// check plus a `/bin/launchctl` existence probe.
+    fn is_available() -> bool
+    /// Bootstraps (loads) the plist file at `plist_path` into
+    /// `domain` (`launchctl bootstrap`).
+    fn bootstrap(domain: LaunchdDomain, plist_path: str) fails { LaunchdError }
+    /// Boots out (unloads) `label` from `domain`
+    /// (`launchctl bootout`); fails with `NotFound` when not loaded.
+    fn bootout(domain: LaunchdDomain, label: str) fails { LaunchdError }
+    /// Kickstarts `label` in `domain`, killing any running instance
+    /// first when `kill` is set (`launchctl kickstart [-k]`).
+    fn kickstart(domain: LaunchdDomain, label: str, kill: bool) fails { LaunchdError }
+    /// Enables `label` in `domain` (`launchctl enable`).
+    fn enable(domain: LaunchdDomain, label: str) fails { LaunchdError }
+    /// Disables `label` in `domain` (`launchctl disable`).
+    fn disable(domain: LaunchdDomain, label: str) fails { LaunchdError }
+    /// Lists the jobs loaded in `domain`.
+    fn list(domain: LaunchdDomain) -> Vec<LaunchdJob> fails { LaunchdError }
+    /// Reads one loaded job's status; fails with `NotFound` when no
+    /// such job is loaded in `domain`.
+    fn status(domain: LaunchdDomain, label: str) -> LaunchdJobStatus fails { LaunchdError }
+    /// Writes `cfg`'s plist file for `domain` and bootstraps it,
+    /// returning the written path.
+    fn install_plist(domain: LaunchdDomain, cfg: LaunchdJobConfig) -> str fails { LaunchdError }
+    /// Boots `label` out of `domain` (when loaded) and removes its
+    /// installed plist; fails with `NotFound` when nothing is
+    /// installed for it.
+    fn remove_plist(domain: LaunchdDomain, label: str) fails { LaunchdError }
+}
+
+/// Whether this build targets macOS, where `launchctl` lives. Pure
+/// compile-time target check, no wiring needed.
+pub fn is_macos() -> bool {
+    std.os.target() is .MacOs
+}
+
+/// Fails with `Unsupported` off macOS, before any other check. Every
+/// `Live` operation (except `is_available`) starts here.
+priv fn check_supported() -> () fails { LaunchdError } {
+    if !is_macos() {
+        fail .Unsupported
+    }
+}
+
+/// Validates a plist path before passing it to `launchctl`: non-empty,
+/// never leading with `-`, and free of NUL and control characters.
+priv fn validate_plist_path(path: str) -> () fails { LaunchdError } {
+    if path.is_empty() || path.starts_with("-") {
+        fail .InvalidInput("plist path is invalid")
+    }
+    for b in std.bytes.of_str(path) {
+        if b < 32u8 || b == 127u8 {
+            fail .InvalidInput("plist path contains control characters")
+        }
+    }
+}
+
+/// Runs `/bin/launchctl` with `args` (argv only, never a shell) and
+/// returns its captured output. A spawn failure becomes
+/// `CommandFailed` with a fixed reason; a non-zero exit is data for
+/// `check_launchctl_output` to classify.
+priv fn run_launchctl(args: Vec<str>) -> neotales.exec.Output needs { std.sys.Process } fails { LaunchdError } {
+    let cmd = neotales.exec.Command.new("/bin/launchctl").args(args)
+    let result: Result<neotales.exec.Output, LaunchdError> = try {
+        .Ok(cmd.output()?)
+    } catch {
+        neotales.exec.ExecError.NotFound { .. } => .Err(.CommandFailed("launchctl not found")),
+        _ => .Err(.CommandFailed("launchctl failed to run")),
+    }
+    match result {
+        .Ok(o) => o,
+        .Err(e) => fail e,
+    }
+}
+
+/// Classifies a finished `launchctl` run: success passes, a
+/// permission message is `PermissionDenied`, a not-found message is
+/// `NotFound`, and anything else is `CommandFailed` with the exit
+/// code. Captured output text is inspected but never echoed into the
+/// error value.
+priv fn check_launchctl_output(out: neotales.exec.Output) -> () fails { LaunchdError } {
+    if out.is_ok() {
+        return ()
+    }
+    let lowered = std.text.ascii_lower_str("${out.text()} ${out.error_text()}")
+    if lowered.contains("permission denied") || lowered.contains("operation not permitted") {
+        fail .PermissionDenied
+    }
+    if lowered.contains("could not find") || lowered.contains("service not found") || lowered.contains("job not found") || lowered.contains("no such") {
+        fail .NotFound
+    }
+    fail .CommandFailed("launchctl exited with code ${out.code}")
+}
+
+/// Runs `launchctl` with `args` and fails on a non-zero exit.
+priv fn run_launchctl_checked(args: Vec<str>) -> neotales.exec.Output needs { std.sys.Process } fails { LaunchdError } {
+    let out = run_launchctl(args)?
+    check_launchctl_output(out)?
+    out
+}
+
+/// The native layer: `launchctl` via `neotales.exec`, plist files via
+/// `std.sys.Fs`. Off macOS every operation fails with `Unsupported`.
+pub layer Launchd.Live: Launchd needs { std.sys.Process, std.sys.Fs } {
+    fn is_available() -> bool {
+        if !is_macos() {
+            return false
+        }
+        let found: Result<bool, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.exists("/bin/launchctl")?)
+        } catch {
+            e => .Err(e),
+        }
+        match found {
+            .Ok(b) => b,
+            .Err(_) => false,
+        }
+    }
+    fn bootstrap(domain: LaunchdDomain, plist_path: str) fails { LaunchdError } {
+        check_supported()?
+        validate_plist_path(plist_path)?
+        let _ = run_launchctl_checked(["bootstrap", domain.as_target(), plist_path.clone()])?
+    }
+    fn bootout(domain: LaunchdDomain, label: str) fails { LaunchdError } {
+        check_supported()?
+        validate_label(label)?
+        let _ = run_launchctl_checked(["bootout", domain.service_target(label)])?
+    }
+    fn kickstart(domain: LaunchdDomain, label: str, kill: bool) fails { LaunchdError } {
+        check_supported()?
+        validate_label(label)?
+        let args: Vec<str> = if kill {
+            ["kickstart", "-k", domain.service_target(label)]
+        } else {
+            ["kickstart", domain.service_target(label)]
+        }
+        let _ = run_launchctl_checked(args)?
+    }
+    fn enable(domain: LaunchdDomain, label: str) fails { LaunchdError } {
+        check_supported()?
+        validate_label(label)?
+        let _ = run_launchctl_checked(["enable", domain.service_target(label)])?
+    }
+    fn disable(domain: LaunchdDomain, label: str) fails { LaunchdError } {
+        check_supported()?
+        validate_label(label)?
+        let _ = run_launchctl_checked(["disable", domain.service_target(label)])?
+    }
+    fn list(domain: LaunchdDomain) -> Vec<LaunchdJob> fails { LaunchdError } {
+        check_supported()?
+        let out = run_launchctl_checked(["print", domain.as_target()])?
+        parse_launchctl_domain_services(out.text())
+    }
+    fn status(domain: LaunchdDomain, label: str) -> LaunchdJobStatus fails { LaunchdError } {
+        check_supported()?
+        validate_label(label)?
+        let out = run_launchctl_checked(["print", domain.service_target(label)])?
+        parse_launchctl_print(label, out.text())
+    }
+    fn install_plist(domain: LaunchdDomain, cfg: LaunchdJobConfig) -> str fails { LaunchdError } {
+        check_supported()?
+        let xml = cfg.to_xml()?
+        let path = plist_path_for(domain, cfg.label)?
+        write_plist_file(path, xml)?
+        run_launchctl_checked(["bootstrap", domain.as_target(), path.clone()])?
+        path
+    }
+    fn remove_plist(domain: LaunchdDomain, label: str) fails { LaunchdError } {
+        check_supported()?
+        validate_label(label)?
+        let booted: Result<(), LaunchdError> = try {
+            let _ = run_launchctl_checked(["bootout", domain.service_target(label)])?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match booted {
+            .Ok(()) => {}
+            .Err(.NotFound) => {}
+            .Err(e) => fail e,
+        }
+        let path = plist_path_for(domain, label)?
+        remove_plist_file(path)?
+    }
+}
+
+/// Writes `xml` to `path`, creating parent directories. Any I/O
+/// failure becomes a generic `Io` error (the path is never echoed).
+priv fn write_plist_file(path: str, xml: str) -> () needs { std.sys.Fs } fails { LaunchdError } {
+    let parent = plist_parent(path)
+    let made: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.write_text(path, xml)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match made {
+        .Ok(()) => {}
+        .Err(_) => fail .Io("could not write plist file"),
+    }
+}
+
+/// Removes the plist file at `path` when it exists.
+priv fn remove_plist_file(path: str) -> () needs { std.sys.Fs } fails { LaunchdError } {
+    let exists: Result<bool, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.exists(path)?)
+    } catch {
+        e => .Err(e),
+    }
+    let present = match exists {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if !present {
+        return ()
+    }
+    let removed: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.remove(path)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match removed {
+        .Ok(()) => {}
+        .Err(_) => fail .Io("could not remove plist file"),
+    }
+}
+
+/// Parent directory of `path` (`"."` when there is no slash).
+priv fn plist_parent(path: str) -> str {
+    let slash: Option<u64> = .None
+    let i = 0u64
+    while i < path.len() {
+        if path.byte(i) == 47u8 {
+            slash = .Some(i)
+        }
+        i = i + 1u64
+    }
+    match slash {
+        .Some(at) => {
+            if at == 0u64 {
+                "/"
+            } else {
+                path[0..at].clone()
+            }
+        },
+        .None => ".",
+    }
+}
+
+/// One memory-layer entry: an installed job and its runtime state.
+@derive(Eq)
+priv struct MemJob {
+    priv domain: LaunchdDomain,
+    priv label: str = "",
+    priv cfg: LaunchdJobConfig,
+    priv bootstrapped: bool = false,
+    priv enabled: bool = true,
+    priv pid: Option<u32> = .None,
+    priv last_exit_status: i32 = 0i32,
+    priv plist_path: str = "",
+}
+
+/// Clones every stored job out of the mutex.
+priv fn mem_snapshot(state: view std.sync.Shared<std.sync.Mutex<Vec<MemJob>>>) -> Vec<MemJob> {
+    std.sync.Shared.with_mutex(state, { mut v => v.clone() })
+}
+
+/// Finds the index of the entry for (`domain`, `label`), if present.
+priv fn mem_find(entries: Vec<MemJob>, domain: LaunchdDomain, label: str) -> Option<u64> {
+    let i = 0u64
+    while i < entries.len() {
+        if entries[i].domain == domain && entries[i].label == label {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// The pid reported for a memory entry: only while bootstrapped.
+priv fn mem_pid(entry: MemJob) -> Option<u32> {
+    if entry.bootstrapped {
+        entry.pid
+    } else {
+        .None
+    }
+}
+
+/// Derives a job label from a plist path for the memory layer's
+/// `bootstrap`: the file name with any `.plist` suffix stripped.
+priv fn label_from_path(path: str) -> str {
+    let slash: Option<u64> = .None
+    let i = 0u64
+    while i < path.len() {
+        if path.byte(i) == 47u8 {
+            slash = .Some(i)
+        }
+        i = i + 1u64
+    }
+    let base = match slash {
+        .Some(at) => path[at + 1u64..].clone(),
+        .None => path.clone(),
+    }
+    if base.ends_with(".plist") {
+        base[0..base.len() - 6u64].clone()
+    } else {
+        base.clone()
+    }
+}
+
+priv fn mem_bootstrap(state: view std.sync.Shared<std.sync.Mutex<Vec<MemJob>>>, domain: LaunchdDomain, plist_path: str) -> () fails { LaunchdError } {
+    validate_plist_path(plist_path)?
+    let label = label_from_path(plist_path)
+    validate_label(label)?
+    let all = mem_snapshot(state)
+    match mem_find(all, domain, label) {
+        .Some(idx) => {
+            if all[idx].bootstrapped {
+                fail .CommandFailed("service already bootstrapped")
+            }
+            std.sync.Shared.with_mutex(state, { mut v => {
+                v[idx].bootstrapped = true
+                v[idx].enabled = true
+                v[idx].plist_path = plist_path.clone()
+                ()
+            }})
+        },
+        .None => {
+            let entry = MemJob {
+                domain,
+                label: label.clone(),
+                cfg: LaunchdJobConfig.new(label, ""),
+                bootstrapped: true,
+                enabled: true,
+                pid: .None,
+                last_exit_status: 0i32,
+                plist_path: plist_path.clone(),
+            }
+            std.sync.Shared.with_mutex(state, { mut v => {
+                v.push(entry.clone())
+                ()
+            }})
+        },
+    }
+}
+
+priv fn mem_bootout(state: view std.sync.Shared<std.sync.Mutex<Vec<MemJob>>>, domain: LaunchdDomain, label: str) -> () fails { LaunchdError } {
+    validate_label(label)?
+    let all = mem_snapshot(state)
+    let idx = match mem_find(all, domain, label) {
+        .Some(i) => i,
+        .None => fail .NotFound,
+    }
+    if !all[idx].bootstrapped {
+        fail .NotFound
+    }
+    std.sync.Shared.with_mutex(state, { mut v => {
+        v[idx].bootstrapped = false
+        v[idx].pid = .None
+        ()
+    }})
+}
+
+priv fn mem_kickstart(state: view std.sync.Shared<std.sync.Mutex<Vec<MemJob>>>, domain: LaunchdDomain, label: str) -> () fails { LaunchdError } {
+    validate_label(label)?
+    let all = mem_snapshot(state)
+    let idx = match mem_find(all, domain, label) {
+        .Some(i) => i,
+        .None => fail .NotFound,
+    }
+    if !all[idx].bootstrapped {
+        fail .NotFound
+    }
+    if !all[idx].enabled {
+        fail .CommandFailed("service is disabled")
+    }
+    std.sync.Shared.with_mutex(state, { mut v => {
+        v[idx].pid = .Some(4242u32)
+        ()
+    }})
+}
+
+priv fn mem_set_enabled(state: view std.sync.Shared<std.sync.Mutex<Vec<MemJob>>>, domain: LaunchdDomain, label: str, enabled: bool) -> () fails { LaunchdError } {
+    validate_label(label)?
+    let all = mem_snapshot(state)
+    let idx = match mem_find(all, domain, label) {
+        .Some(i) => i,
+        .None => fail .NotFound,
+    }
+    std.sync.Shared.with_mutex(state, { mut v => {
+        v[idx].enabled = enabled
+        if !enabled {
+            v[idx].pid = .None
+        }
+        ()
+    }})
+}
+
+priv fn mem_list(state: view std.sync.Shared<std.sync.Mutex<Vec<MemJob>>>, domain: LaunchdDomain) -> Vec<LaunchdJob> {
+    let all = mem_snapshot(state)
+    let out: Vec<LaunchdJob> = []
+    for entry in all.clone() {
+        if entry.domain == domain && entry.bootstrapped {
+            out.push(LaunchdJob { label: entry.label.clone(), pid: mem_pid(entry), last_exit_status: entry.last_exit_status })
+        }
+    }
+    out
+}
+
+priv fn mem_status(state: view std.sync.Shared<std.sync.Mutex<Vec<MemJob>>>, domain: LaunchdDomain, label: str) -> LaunchdJobStatus fails { LaunchdError } {
+    validate_label(label)?
+    let all = mem_snapshot(state)
+    let idx = match mem_find(all, domain, label) {
+        .Some(i) => i,
+        .None => fail .NotFound,
+    }
+    let entry = all[idx].clone()
+    if !entry.bootstrapped {
+        fail .NotFound
+    }
+    let pid = mem_pid(entry)
+    LaunchdJobStatus {
+        label: entry.label.clone(),
+        pid,
+        last_exit_status: .Some(entry.last_exit_status),
+        running: pid.is_some(),
+        state: if pid.is_some() { "running" } else { "waiting" },
+    }
+}
+
+priv fn mem_install(state: view std.sync.Shared<std.sync.Mutex<Vec<MemJob>>>, domain: LaunchdDomain, cfg: LaunchdJobConfig) -> str fails { LaunchdError } {
+    // Validate through the same rendering path the Live layer uses.
+    cfg.to_xml()?
+    let path = plist_path_for(domain, cfg.label)?
+    let all = mem_snapshot(state)
+    let running_pid: Option<u32> = match cfg.run_at_load {
+        .Some(true) => .Some(4242u32),
+        _ => .None,
+    }
+    let enabled = match cfg.disabled {
+        .Some(true) => false,
+        _ => true,
+    }
+    match mem_find(all, domain, cfg.label) {
+        .Some(idx) => {
+            let last = all[idx].last_exit_status
+            std.sync.Shared.with_mutex(state, { mut v => {
+                v[idx] = MemJob {
+                    domain,
+                    label: cfg.label.clone(),
+                    cfg: cfg.clone(),
+                    bootstrapped: true,
+                    enabled,
+                    pid: running_pid,
+                    last_exit_status: last,
+                    plist_path: path.clone(),
+                }
+                ()
+            }})
+        },
+        .None => {
+            let entry = MemJob {
+                domain,
+                label: cfg.label.clone(),
+                cfg: cfg.clone(),
+                bootstrapped: true,
+                enabled,
+                pid: running_pid,
+                last_exit_status: 0i32,
+                plist_path: path.clone(),
+            }
+            std.sync.Shared.with_mutex(state, { mut v => {
+                v.push(entry.clone())
+                ()
+            }})
+        },
+    }
+    path
+}
+
+priv fn mem_remove(state: view std.sync.Shared<std.sync.Mutex<Vec<MemJob>>>, domain: LaunchdDomain, label: str) -> () fails { LaunchdError } {
+    validate_label(label)?
+    let all = mem_snapshot(state)
+    let idx = match mem_find(all, domain, label) {
+        .Some(i) => i,
+        .None => fail .NotFound,
+    }
+    std.sync.Shared.with_mutex(state, { mut v => {
+        let last = v.len() - 1u64
+        v.swap(idx, last)
+        v.truncate(last)
+        ()
+    }})
+}
+
+/// The deterministic in-memory layer: jobs live in a mutex-guarded
+/// list keyed by (domain, label). `install_plist` upserts and
+/// bootstraps; `bootstrap` loads by plist-path-derived label;
+/// `kickstart` marks the job running with pid `4242`; missing or
+/// unloaded jobs fail with `NotFound`. Never spawns a process.
+pub layer Launchd.Memory: Launchd {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<MemJob>>> = std.sync.Shared.new_mutex(Vec.new<MemJob>())
+    fn is_available() -> bool {
+        true
+    }
+    fn bootstrap(domain: LaunchdDomain, plist_path: str) fails { LaunchdError } {
+        mem_bootstrap(state, domain, plist_path)?
+    }
+    fn bootout(domain: LaunchdDomain, label: str) fails { LaunchdError } {
+        mem_bootout(state, domain, label)?
+    }
+    fn kickstart(domain: LaunchdDomain, label: str, kill: bool) fails { LaunchdError } {
+        mem_kickstart(state, domain, label)?
+    }
+    fn enable(domain: LaunchdDomain, label: str) fails { LaunchdError } {
+        mem_set_enabled(state, domain, label, true)?
+    }
+    fn disable(domain: LaunchdDomain, label: str) fails { LaunchdError } {
+        mem_set_enabled(state, domain, label, false)?
+    }
+    fn list(domain: LaunchdDomain) -> Vec<LaunchdJob> fails { LaunchdError } {
+        mem_list(state, domain)
+    }
+    fn status(domain: LaunchdDomain, label: str) -> LaunchdJobStatus fails { LaunchdError } {
+        mem_status(state, domain, label)?
+    }
+    fn install_plist(domain: LaunchdDomain, cfg: LaunchdJobConfig) -> str fails { LaunchdError } {
+        mem_install(state, domain, cfg)?
+    }
+    fn remove_plist(domain: LaunchdDomain, label: str) fails { LaunchdError } {
+        mem_remove(state, domain, label)?
+    }
+}
