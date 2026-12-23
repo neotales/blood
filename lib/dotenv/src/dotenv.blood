@@ -1,0 +1,1604 @@
+// Source-preserving, policy-free parsing and editing for dotenv documents.
+//
+// This is a Blood port of `neotales-dotenv` (`rs-dotenv`): parse input into
+// an ordered list of nodes (blank lines, comments, assignments, and invalid
+// lines kept verbatim), look keys up with last-assignment-wins, edit the
+// document with checked operations, and render normalized dotenv text.
+// There is no I/O, no `$NAME` interpolation, and no key-naming policy.
+//
+// Unlike the Rust original, decoded strings are owned per node and the
+// original source text is not retained, so there is no `Document.source()`.
+// Spans use the field names `start_col`/`end_col` (1-based, counted in
+// Unicode scalar values, `end_col` exclusive).
+
+/// The quoting syntax used by an assignment value.
+@derive(Copy, Eq)
+pub enum QuoteStyle {
+    /// An unquoted value.
+    Unquoted,
+    /// A single-quoted literal value (`'...'`); escape sequences are never processed.
+    Single,
+    /// A double-quoted value (`"..."`); backslash escapes are processed.
+    Double,
+    /// A backtick-quoted value (`` `...` ``); backslash escape behavior matches `Double`.
+    Raw,
+}
+
+/// Returns the canonical name of a quote style: `"unquoted"`, `"single"`,
+/// `"double"`, or `"backtick"`.
+pub fn QuoteStyle.name(q: QuoteStyle) -> str {
+    match q {
+        QuoteStyle.Unquoted => "unquoted",
+        QuoteStyle.Single => "single",
+        QuoteStyle.Double => "double",
+        QuoteStyle.Raw => "backtick",
+    }
+}
+
+/// Parses a canonical quote-style name (see `QuoteStyle.name`), or `None`.
+pub fn QuoteStyle.from_name(name: str) -> Option<QuoteStyle> {
+    match name {
+        "unquoted" => .Some(.Unquoted),
+        "single" => .Some(.Single),
+        "double" => .Some(.Double),
+        "backtick" => .Some(.Raw),
+        _ => .None,
+    }
+}
+
+/// A one-based source location within a dotenv document.
+///
+/// Lines and columns are 1-based, `end_col` is exclusive, and columns are
+/// counted in Unicode scalar values. Spans record coordinates in the
+/// original input passed to `parse` and are not recomputed after edits.
+/// Nodes added programmatically carry the all-zero synthetic span.
+@derive(Copy, Eq)
+pub struct Span {
+    /// One-based first source line covered by the node, or `0` for synthetic nodes.
+    pub start_line: u64,
+    /// One-based first source column (in Unicode scalar values), or `0` for synthetic nodes.
+    pub start_col: u64,
+    /// One-based last source line covered by the node, or `0` for synthetic nodes.
+    pub end_line: u64,
+    /// Exclusive one-based end column on `end_line`, or `0` for synthetic nodes.
+    pub end_col: u64,
+}
+
+/// Creates a span from one-based coordinates.
+pub fn Span.new(start_line: u64, start_col: u64, end_line: u64, end_col: u64) -> Span {
+    Span { start_line, start_col, end_line, end_col }
+}
+
+/// Returns the all-zero synthetic span used for nodes added programmatically.
+pub fn Span.synthetic() -> Span {
+    Span { start_line: 0, start_col: 0, end_line: 0, end_col: 0 }
+}
+
+/// Returns whether this span is synthetic (all four coordinates are `0`).
+pub fn Span.is_synthetic(s: Span) -> bool {
+    s.start_line == 0u64 && s.start_col == 0u64 && s.end_line == 0u64 && s.end_col == 0u64
+}
+
+/// The kind of syntax error recorded in a `ParseDiagnostic`.
+@derive(Copy, Eq)
+pub enum ParseErrorKind {
+    /// Line lacked a valid `KEY=VALUE` separator or had an invalid key.
+    MissingEquals,
+    /// The assignment key was empty (`=value`).
+    EmptyKey,
+    /// A single-quoted value reached end-of-file without a closing `'`.
+    UnterminatedSingleQuote,
+    /// A double-quoted value reached end-of-file without a closing `"`.
+    UnterminatedDoubleQuote,
+    /// A backtick-quoted value reached end-of-file without a closing `` ` ``.
+    UnterminatedBacktickQuote,
+    /// A quoted value reached end-of-file without a closing delimiter.
+    ///
+    /// The parser emits the specific `Unterminated*Quote` variants above;
+    /// this `rs-dotenv`-canonical name is retained for parity.
+    UnterminatedQuote,
+    /// An invalid escape sequence appeared in a quoted value.
+    ///
+    /// The parser never emits this kind: unknown escapes are preserved
+    /// literally, matching `rs-dotenv`.
+    InvalidEscape,
+    /// Non-comment characters appeared after a closing quote on the same line.
+    TrailingCharacters,
+}
+
+/// Returns the human-readable message for a parse error kind.
+pub fn ParseErrorKind.message(k: ParseErrorKind) -> str {
+    match k {
+        ParseErrorKind.MissingEquals => "expected KEY=VALUE assignment in dotenv file",
+        ParseErrorKind.EmptyKey => "variable key cannot be empty",
+        ParseErrorKind.UnterminatedSingleQuote => "unterminated quoted dotenv value",
+        ParseErrorKind.UnterminatedDoubleQuote => "unterminated quoted dotenv value",
+        ParseErrorKind.UnterminatedBacktickQuote => "unterminated quoted dotenv value",
+        ParseErrorKind.UnterminatedQuote => "unterminated quoted dotenv value",
+        ParseErrorKind.InvalidEscape => "invalid escape sequence in quoted dotenv value",
+        ParseErrorKind.TrailingCharacters => "unexpected characters after a quoted dotenv value",
+    }
+}
+
+/// Returns whether a parse error kind is an unterminated-quote kind.
+pub fn ParseErrorKind.is_unterminated(k: ParseErrorKind) -> bool {
+    match k {
+        ParseErrorKind.UnterminatedSingleQuote => true,
+        ParseErrorKind.UnterminatedDoubleQuote => true,
+        ParseErrorKind.UnterminatedBacktickQuote => true,
+        ParseErrorKind.UnterminatedQuote => true,
+        ParseErrorKind.MissingEquals => false,
+        ParseErrorKind.EmptyKey => false,
+        ParseErrorKind.InvalidEscape => false,
+        ParseErrorKind.TrailingCharacters => false,
+    }
+}
+
+/// A recoverable parse diagnostic preserved inside `Node.Invalid`.
+///
+/// `source` is the offending source without its terminal line ending.
+/// Inspecting it explicitly is the only way to see the raw malformed text.
+@derive(Eq)
+pub struct ParseDiagnostic {
+    /// The diagnostic category.
+    pub kind: ParseErrorKind,
+    /// The offending source without its terminal line ending.
+    pub source: str,
+    /// The source span covered by the malformed input.
+    pub span: Span,
+}
+
+/// Returns a one-line summary such as `line 2:1: expected KEY=VALUE ...`.
+pub fn ParseDiagnostic.summary(d: ParseDiagnostic) -> str {
+    "line ${d.span.start_line}:${d.span.start_col}: ${d.kind.message()}"
+}
+
+/// Error returned when a bounded parse exceeds its `ParseOptions` limits.
+///
+/// Neither variant carries input text, so formatting errors never leaks
+/// values or source material from the rejected input.
+@derive(Copy, Eq)
+pub enum ParseError {
+    /// The input was longer than the `max_input_bytes` limit.
+    InputTooLarge { len: u64, limit: u64 },
+    /// Parsing would have produced more than the `max_nodes` limit.
+    TooManyNodes { limit: u64 },
+}
+
+/// Returns the human-readable message for a parse error.
+pub fn ParseError.message(e: ParseError) -> str {
+    match e {
+        ParseError.InputTooLarge { len, limit } => "input of ${len} bytes exceeds limit of ${limit} bytes",
+        ParseError.TooManyNodes { limit } => "too many nodes: limit is ${limit}",
+    }
+}
+
+/// Bounds applied by `parse_with_options`.
+///
+/// Both limits are optional; unbounded by default. `max_input_bytes` bounds
+/// the input length (checked before parsing); `max_nodes` bounds node
+/// allocation during parsing (checked before each node is added).
+@derive(Copy, Eq)
+pub struct ParseOptions {
+    /// Maximum accepted input length in bytes, if any.
+    pub max_input_bytes: Option<u64>,
+    /// Maximum number of nodes (assignments, comments, blank lines, and
+    /// invalid lines) produced by the parser, if any.
+    pub max_nodes: Option<u64>,
+}
+
+/// Creates unbounded parse options.
+pub fn ParseOptions.new() -> ParseOptions {
+    ParseOptions { max_input_bytes: .None, max_nodes: .None }
+}
+
+/// Returns copy of these options with an input-size limit (fluent builder).
+pub fn ParseOptions.with_max_input_bytes(o: ParseOptions, max: u64) -> ParseOptions {
+    ParseOptions { max_input_bytes: .Some(max), ..o }
+}
+
+/// Returns copy of these options with a node-count limit (fluent builder).
+pub fn ParseOptions.with_max_nodes(o: ParseOptions, max: u64) -> ParseOptions {
+    ParseOptions { max_nodes: .Some(max), ..o }
+}
+
+/// Error returned when a `Document` mutation would produce invalid dotenv syntax.
+@derive(Copy, Eq)
+pub enum EditError {
+    /// The variable key was empty.
+    EmptyKey,
+    /// The variable key contained leading or trailing whitespace, `=`,
+    /// control characters, a leading `#`, an `export` prefix followed by
+    /// whitespace, or a Unicode line separator (U+0085, U+2028, U+2029)
+    /// when supplied through an editing method.
+    InvalidKey,
+    /// A comment contained `\r`, `\n`, `\0`, or a Unicode line separator
+    /// (U+0085, U+2028, U+2029).
+    InvalidComment,
+    /// The value cannot be represented using the requested `QuoteStyle`.
+    UnrepresentableValue,
+}
+
+/// Returns the human-readable message for an edit error.
+pub fn EditError.message(e: EditError) -> str {
+    match e {
+        EditError.EmptyKey => "variable key cannot be empty",
+        EditError.InvalidKey => "variable key contains invalid characters or syntax",
+        EditError.InvalidComment => "comment cannot contain newlines, carriage returns, NUL bytes, or Unicode line separators (U+0085, U+2028, U+2029)",
+        EditError.UnrepresentableValue => "value cannot be represented with the requested quote style",
+    }
+}
+
+/// An environment assignment in a `Document`.
+@derive(Eq)
+pub struct Assignment {
+    /// The assignment key.
+    pub key: str,
+    /// The decoded assignment value.
+    pub value: str,
+    /// The quoting style used for this assignment.
+    pub quote: QuoteStyle,
+    /// Whether this assignment carries an `export ` prefix.
+    pub exported: bool,
+    /// The trailing inline comment text without its leading `#`, if present.
+    pub inline_comment: Option<str>,
+    /// The original source span, or the synthetic span if added programmatically.
+    pub span: Span,
+}
+
+/// One element of a `Document`, in source order.
+@derive(Eq)
+pub enum Node {
+    /// A blank source line.
+    Blank { span: Span },
+    /// A comment-only source line; `text` excludes the leading `#`.
+    Comment { text: str, span: Span },
+    /// An environment assignment; an inline comment belongs to the assignment.
+    Variable(Assignment),
+    /// Source that could not be interpreted as an assignment.
+    Invalid(ParseDiagnostic),
+}
+
+/// Returns the source span of this node.
+pub fn Node.span(n: Node) -> Span {
+    match n {
+        Node.Blank { span } => span,
+        Node.Comment { span, .. } => span,
+        Node.Variable(a) => a.span,
+        Node.Invalid(d) => d.span,
+    }
+}
+
+/// An ordered, source-preserving dotenv document.
+///
+/// The node list retains blank lines, comments, quoting, and invalid lines
+/// in source order. Distinct keys preserve insertion order, with later
+/// duplicate assignments taking precedence in `get` and `entries`.
+/// Edits that add nodes insert them before a terminal unterminated-quote
+/// diagnostic, so reparsing cannot absorb the new lines into the malformed
+/// value. Spans of parsed nodes record original-source coordinates and are
+/// not recomputed after edits.
+///
+/// Upsert semantics (`set`, `add_variable`, `add_exported_variable`,
+/// `add_quoted_variable` update every occurrence of an existing key in
+/// place, keeping its position and inline comment):
+///
+/// | Method | Existing key: `exported` | Existing key: quote | New key |
+/// |---|---|---|---|
+/// | `add_variable` | reset to `false` | recomputed (automatic) | appended, unexported |
+/// | `add_exported_variable` | set to `true` | recomputed (automatic) | appended, exported |
+/// | `add_quoted_variable` | reset to `false` | replaced with the given style | appended, unexported |
+/// | `set` | kept unchanged | kept if representable, else upgraded to double | appended, unexported |
+@derive(Eq)
+pub struct Document {
+    priv nodes: Vec<Node>,
+    priv trailing_newline: bool,
+}
+
+/// Creates an empty document with no nodes and no keys.
+pub fn Document.new() -> Document {
+    Document { nodes: [], trailing_newline: false }
+}
+
+/// Removes every node, returning the document to the empty state of `Document.new()`.
+pub fn Document.clear(mut d: Document) {
+    d.nodes.clear()
+    d.trailing_newline = false
+}
+
+/// Returns the number of elements in the document node list.
+///
+/// This counts all nodes — assignments, comments, blank lines, and invalid
+/// lines — not distinct keys. Use `key_count` for distinct keys.
+pub fn Document.len(d: Document) -> u64 {
+    d.nodes.len()
+}
+
+/// Returns the number of elements in the document node list.
+pub fn Document.node_count(d: Document) -> u64 {
+    d.nodes.len()
+}
+
+/// Returns whether the document has no elements (any node kind).
+pub fn Document.is_empty(d: Document) -> bool {
+    d.nodes.is_empty()
+}
+
+/// Returns the number of distinct variable keys in the document.
+pub fn Document.key_count(d: Document) -> u64 {
+    distinct_keys(d).len()
+}
+
+/// Returns the element at `index`, or `None` when out of range.
+pub fn Document.at(d: Document, index: u64) -> Option<Node> {
+    let i = 0u64
+    for n in d.nodes {
+        if i == index {
+            return .Some(n.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Returns all elements in source order.
+pub fn Document.nodes(d: Document) -> Vec<Node> {
+    d.nodes.clone()
+}
+
+/// Returns assignments in source order, excluding other node kinds.
+pub fn Document.assignments(d: Document) -> Vec<Assignment> {
+    let out: Vec<Assignment> = []
+    for n in d.nodes {
+        if n is .Variable(a) {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+/// Returns every assignment for `key` in source order (empty when absent).
+pub fn Document.assignments_for(d: Document, key: str) -> Vec<Assignment> {
+    let out: Vec<Assignment> = []
+    for n in d.nodes {
+        if n is .Variable(a) {
+            if a.key == key {
+                out.push(a.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Returns comment text in source order, both full-line and inline,
+/// without the leading `#`.
+pub fn Document.comments(d: Document) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in d.nodes {
+        match n {
+            Node.Comment { text, .. } => out.push(text.clone()),
+            Node.Variable(a) => {
+                if a.inline_comment is .Some(c) {
+                    out.push(c.clone())
+                }
+            }
+            Node.Blank { .. } => {}
+            Node.Invalid(_) => {}
+        }
+    }
+    out
+}
+
+/// Returns the effective (last) value assigned to `key`, or `None` if absent.
+pub fn Document.get(d: Document, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for n in d.nodes {
+        if n is .Variable(a) {
+            if a.key == key {
+                found = .Some(a.value.clone())
+            }
+        }
+    }
+    found
+}
+
+/// Returns the effective (last) assignment for `key`, or `None` if absent.
+pub fn Document.get_assignment(d: Document, key: str) -> Option<Assignment> {
+    let found: Option<Assignment> = .None
+    for n in d.nodes {
+        if n is .Variable(a) {
+            if a.key == key {
+                found = .Some(a.clone())
+            }
+        }
+    }
+    found
+}
+
+/// Returns how many assignments of `key` the document holds.
+pub fn Document.occurrence_count(d: Document, key: str) -> u64 {
+    let count = 0u64
+    for n in d.nodes {
+        if n is .Variable(a) {
+            if a.key == key {
+                count = count + 1u64
+            }
+        }
+    }
+    count
+}
+
+/// Returns whether `key` is present in the document.
+pub fn Document.contains_key(d: Document, key: str) -> bool {
+    d.occurrence_count(key) > 0u64
+}
+
+/// Returns every distinct key in insertion order.
+pub fn Document.keys(d: Document) -> Vec<str> {
+    distinct_keys(d)
+}
+
+/// Returns distinct `(key, value)` pairs in insertion order, with the last
+/// assignment winning for duplicate keys.
+pub fn Document.entries(d: Document) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for k in distinct_keys(d) {
+        out.push((k.clone(), d.get(k) ?? ""))
+    }
+    out
+}
+
+/// Returns all recoverable parse diagnostics in source order.
+pub fn Document.invalids(d: Document) -> Vec<ParseDiagnostic> {
+    let out: Vec<ParseDiagnostic> = []
+    for n in d.nodes {
+        if n is .Invalid(diag) {
+            out.push(diag.clone())
+        }
+    }
+    out
+}
+
+/// Returns the first recoverable parse diagnostic, if any.
+pub fn Document.first_invalid(d: Document) -> Option<ParseDiagnostic> {
+    for n in d.nodes {
+        if n is .Invalid(diag) {
+            return .Some(diag.clone())
+        }
+    }
+    .None
+}
+
+/// Returns the current document as normalized dotenv text.
+pub fn Document.render(d: Document) -> str {
+    render_impl(d, false)
+}
+
+/// Returns the normalized dotenv text with `export ` prefixed onto every
+/// variable line.
+///
+/// A variable that already has an `export ` prefix keeps a single prefix.
+/// Comments, blank lines, quoting, and invalid lines stay unchanged.
+///
+/// Security: the output is **not shell-escaped** — it does not validate or
+/// shell-quote keys or values for execution in a shell, so shell
+/// metacharacters pass through verbatim.
+pub fn Document.to_exports(d: Document) -> str {
+    render_impl(d, true)
+}
+
+/// Appends a blank line.
+pub fn Document.add_newline(mut d: Document) {
+    insert_edited_node(mut d, .Blank { span: Span.synthetic() })
+}
+
+/// Appends a comment on its own line.
+///
+/// Leading and trailing whitespace is trimmed. Pass `text` without `#`,
+/// which rendering adds. Fails with `InvalidComment` if `text` contains
+/// `\r`, `\n`, `\0`, or a Unicode line separator (U+0085, U+2028, U+2029).
+pub fn Document.add_comment(mut d: Document, text: str) -> () fails { EditError } {
+    validate_comment(text)?
+    insert_edited_node(mut d, .Comment { text: trim_ws(text), span: Span.synthetic() })
+}
+
+/// Attaches a comment to the end of the preceding variable's line, or appends
+/// a full-line comment if the last element is not an assignment.
+///
+/// Leading and trailing whitespace is trimmed. If an inline comment is
+/// already present, empty trimmed text leaves it unchanged; nonempty text
+/// is joined with a space if needed. Fails with `InvalidComment` like
+/// `add_comment`.
+pub fn Document.add_inline_comment(mut d: Document, text: str) -> () fails { EditError } {
+    validate_comment(text)?
+    let trimmed = trim_ws(text)
+    let total = d.nodes.len()
+    let idx = 0u64
+    let handled = false
+    let kept: Vec<Node> = []
+    for n in d.nodes {
+        let is_last = idx + 1u64 == total
+        idx = idx + 1u64
+        if is_last {
+            match n.clone() {
+                Node.Variable(a) => {
+                    let existing = a.inline_comment.clone()
+                    let updated = a
+                    match existing {
+                        .Some(_) if trimmed.is_empty() => {}
+                        .Some(prev) if !prev.is_empty() => {
+                            let combined = prev.clone()
+                            combined.push(" ")
+                            combined.push(trimmed)
+                            updated.inline_comment = .Some(combined)
+                        }
+                        _ => {
+                            updated.inline_comment = .Some(trimmed.clone())
+                        }
+                    }
+                    kept.push(.Variable(updated))
+                    handled = true
+                }
+                _ => kept.push(n.clone()),
+            }
+        } else {
+            kept.push(n.clone())
+        }
+    }
+    d.nodes = kept
+    if !handled {
+        insert_edited_node(mut d, .Comment { text: trimmed, span: Span.synthetic() })
+    }
+}
+
+/// Appends a variable with automatic quoting for its literal `value`, or
+/// updates all existing occurrences in place (upsert). Values are treated
+/// literally without quote stripping or interpolation.
+///
+/// Fails with `EmptyKey` or `InvalidKey` if `key` is invalid.
+pub fn Document.add_variable(mut d: Document, key: str, value: str) -> () fails { EditError } {
+    validate_key_for_edit(key)?
+    upsert(mut d, key, value, auto_quote(value), false)
+}
+
+/// Appends `export KEY=value` with automatic quoting, or updates all
+/// existing occurrences in place (see `add_variable`).
+///
+/// Fails with `EmptyKey` or `InvalidKey` if `key` is invalid.
+pub fn Document.add_exported_variable(mut d: Document, key: str, value: str) -> () fails { EditError } {
+    validate_key_for_edit(key)?
+    upsert(mut d, key, value, auto_quote(value), true)
+}
+
+/// Appends a variable with an explicit `QuoteStyle`, or updates all existing
+/// occurrences in place (see `add_variable`).
+///
+/// Fails with `EmptyKey`/`InvalidKey` for an invalid key, or
+/// `UnrepresentableValue` if `value` cannot round-trip under `quote`
+/// (unquoted rejects leading/trailing whitespace, a leading quote or
+/// backtick, `#`, and ASCII control characters; single rejects `'`, `\r`,
+/// and `\0`; double and raw accept everything).
+pub fn Document.add_quoted_variable(mut d: Document, key: str, value: str, quote: QuoteStyle) -> () fails { EditError } {
+    validate_key_for_edit(key)?
+    if !representable(value, quote) {
+        fail .UnrepresentableValue
+    }
+    upsert(mut d, key, value, quote, false)
+}
+
+/// Replaces the literal `value` of `key` across all of its assignments in
+/// place (upsert), or appends a new unexported variable with automatic
+/// quoting. Existing assignments keep their position, `exported` flag, and
+/// inline comment; each keeps its current quote style when representable,
+/// otherwise that assignment upgrades to double.
+///
+/// Fails with `EmptyKey` or `InvalidKey` if `key` is invalid.
+pub fn Document.set(mut d: Document, key: str, value: str) -> () fails { EditError } {
+    validate_key_for_edit(key)?
+    set_validated(mut d, key, value)
+}
+
+/// Removes `key` and all of its assignment nodes, returning `true` if present.
+pub fn Document.remove(mut d: Document, key: str) -> bool {
+    if !d.contains_key(key) {
+        return false
+    }
+    let kept: Vec<Node> = []
+    for n in d.nodes {
+        match n {
+            Node.Variable(a) => {
+                if a.key != key {
+                    kept.push(n.clone())
+                }
+            }
+            Node.Blank { .. } => kept.push(n.clone()),
+            Node.Comment { .. } => kept.push(n.clone()),
+            Node.Invalid(_) => kept.push(n.clone()),
+        }
+    }
+    d.nodes = kept
+    true
+}
+
+/// Removes every assignment whose key `keep` rejects.
+///
+/// `keep` is called exactly once per distinct key, in insertion order. All
+/// occurrences of a rejected key are removed; comments, blank lines, and
+/// invalid lines are preserved.
+pub fn Document.retain_keys(mut d: Document, keep: (str) -> bool) {
+    let distinct = distinct_keys(d)
+    let flags: Vec<bool> = []
+    for k in distinct {
+        flags.push(keep(k))
+    }
+    let kept: Vec<Node> = []
+    for n in d.nodes {
+        match n {
+            Node.Variable(a) => {
+                if key_kept(distinct, flags, a.key) {
+                    kept.push(n.clone())
+                }
+            }
+            Node.Blank { .. } => kept.push(n.clone()),
+            Node.Comment { .. } => kept.push(n.clone()),
+            Node.Invalid(_) => kept.push(n.clone()),
+        }
+    }
+    d.nodes = kept
+}
+
+/// Applies every distinct key in `other` in `other`'s insertion order,
+/// updating existing keys in place (`set` semantics) or appending missing
+/// keys. Comments, quoting, and blank lines from `other` are not copied.
+pub fn Document.merge(mut d: Document, other: Document) {
+    for (k, v) in other.entries() {
+        set_validated(mut d, k, v)
+    }
+}
+
+priv fn distinct_keys(d: Document) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in d.nodes {
+        if n is .Variable(a) {
+            if !out.contains(a.key.clone()) {
+                out.push(a.key.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn key_kept(keys: Vec<str>, flags: Vec<bool>, key: str) -> bool {
+    let i = 0u64
+    for k in keys {
+        if k == key {
+            return flags[i]
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn insert_edited_node(mut d: Document, move node: Node) {
+    let total = d.nodes.len()
+    if total > 0u64 {
+        let last = d.nodes[total - 1u64]
+        if last is .Invalid(diag) {
+            if diag.kind.is_unterminated() {
+                let at = total - 1u64
+                d.nodes.insert(at, move node) ?? ()
+                return
+            }
+        }
+    }
+    d.nodes.push(move node)
+}
+
+priv fn insert_new_assignment(mut d: Document, key: str, value: str, quote: QuoteStyle, exported: bool) {
+    insert_edited_node(mut d, .Variable(Assignment {
+        key: key.clone(),
+        value: value.clone(),
+        quote,
+        exported,
+        inline_comment: .None,
+        span: Span.synthetic(),
+    }))
+}
+
+priv fn upsert(mut d: Document, key: str, value: str, quote: QuoteStyle, exported: bool) {
+    if d.contains_key(key) {
+        let kept: Vec<Node> = []
+        for n in d.nodes {
+            match n.clone() {
+                Node.Variable(a) => {
+                    if a.key == key {
+                        let updated = a
+                        updated.value = value.clone()
+                        updated.quote = quote
+                        updated.exported = exported
+                        kept.push(.Variable(updated))
+                    } else {
+                        kept.push(.Variable(a))
+                    }
+                }
+                _ => kept.push(n.clone()),
+            }
+        }
+        d.nodes = kept
+        return
+    }
+    insert_new_assignment(mut d, key, value, quote, exported)
+}
+
+priv fn set_validated(mut d: Document, key: str, value: str) {
+    if d.contains_key(key) {
+        let kept: Vec<Node> = []
+        for n in d.nodes {
+            match n.clone() {
+                Node.Variable(a) => {
+                    if a.key == key {
+                        let updated = a
+                        let q = updated.quote
+                        updated.value = value.clone()
+                        if !representable(value, q) {
+                            updated.quote = .Double
+                        }
+                        kept.push(.Variable(updated))
+                    } else {
+                        kept.push(.Variable(a))
+                    }
+                }
+                _ => kept.push(n.clone()),
+            }
+        }
+        d.nodes = kept
+        return
+    }
+    insert_new_assignment(mut d, key, value, auto_quote(value), false)
+}
+
+/// Editor-facing key validation: parser key rules plus a ban on Unicode
+/// line separators (U+0085 NEL, U+2028 LS, U+2029 PS).
+priv fn validate_key_for_edit(key: str) -> () fails { EditError } {
+    if key.is_empty() {
+        fail .EmptyKey
+    }
+    let bad = trim_ws(key) != key || key.starts_with("#") || starts_export_prefix(key) || has_bad_key_char(key)
+    if bad {
+        fail .InvalidKey
+    }
+}
+
+priv fn starts_export_prefix(key: str) -> bool {
+    if !key.starts_with("export") {
+        return false
+    }
+    let idx = 0u64
+    for c in key.chars() {
+        if idx == 6u64 {
+            return is_unicode_ws(c)
+        }
+        idx = idx + 1u64
+    }
+    false
+}
+
+priv fn has_bad_key_char(key: str) -> bool {
+    for c in key.chars() {
+        if c == 61u32 || c < 32u32 || c == 127u32 || c == 133u32 || c == 8232u32 || c == 8233u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_comment(text: str) -> () fails { EditError } {
+    for c in text.chars() {
+        if c == 13u32 || c == 10u32 || c == 0u32 || c == 133u32 || c == 8232u32 || c == 8233u32 {
+            fail .InvalidComment
+        }
+    }
+}
+
+/// Trims Unicode `Pattern_White_Space` (the set Rust's `str::trim` uses)
+/// from both ends. The parser's byte scanner trims ASCII whitespace only;
+/// editor inputs use this full set.
+priv fn trim_ws(s: str) -> str {
+    let lo = 0u64
+    let hi = 0u64
+    let seen = false
+    let idx = 0u64
+    for c in s.chars() {
+        if !seen && !is_unicode_ws(c) {
+            lo = idx
+            seen = true
+        }
+        if !is_unicode_ws(c) {
+            hi = idx + 1u64
+        }
+        idx = idx + 1u64
+    }
+    let out = ""
+    let i = 0u64
+    for c in s.chars() {
+        if i >= lo && i < hi {
+            out.push_scalar(c)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn is_unicode_ws(c: u32) -> bool {
+    if c == 32u32 || c == 9u32 || c == 10u32 || c == 11u32 || c == 12u32 || c == 13u32 {
+        return true
+    }
+    if c == 133u32 || c == 160u32 || c == 5760u32 || c == 8232u32 || c == 8233u32 || c == 8239u32 || c == 8287u32 || c == 12288u32 {
+        return true
+    }
+    c >= 8192u32 && c <= 8202u32
+}
+
+priv fn representable(value: str, quote: QuoteStyle) -> bool {
+    match quote {
+        QuoteStyle.Double => true,
+        QuoteStyle.Raw => true,
+        QuoteStyle.Single => {
+            for c in value.chars() {
+                if c == 39u32 || c == 13u32 || c == 0u32 {
+                    return false
+                }
+            }
+            true
+        }
+        QuoteStyle.Unquoted => {
+            if trim_ws(value) != value {
+                return false
+            }
+            if value.starts_with("'") || value.starts_with("\"") || value.starts_with("`") {
+                return false
+            }
+            if value.contains("#") {
+                return false
+            }
+            for c in value.chars() {
+                if c < 32u32 || c == 127u32 {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn auto_quote(value: str) -> QuoteStyle {
+    if !representable(value, .Unquoted) || value.contains("\"") || value.contains("'") || value.contains("`") || value.contains("\\") {
+        return .Double
+    }
+    .Unquoted
+}
+
+priv fn starts_with_bom(s: str) -> bool {
+    for c in s.chars() {
+        return c == 65279u32
+    }
+    false
+}
+
+priv fn render_impl(d: Document, export_all: bool) -> str {
+    let out = ""
+    let total = d.nodes.len()
+    if total > 0u64 {
+        let first = d.nodes[0u64]
+        let leading = match first {
+            Node.Variable(a) => {
+                if !export_all && !a.exported {
+                    a.key.clone()
+                } else {
+                    ""
+                }
+            }
+            Node.Invalid(diag) => diag.source.clone(),
+            Node.Blank { .. } => "",
+            Node.Comment { .. } => "",
+        }
+        if starts_with_bom(leading) {
+            out.push_scalar(65279u32)
+        }
+    }
+    let pos = 0u64
+    for n in d.nodes {
+        if pos > 0u64 {
+            out.push("\n")
+        }
+        pos = pos + 1u64
+        match n {
+            Node.Blank { .. } => {}
+            Node.Comment { text, .. } => {
+                out.push("#")
+                if !text.is_empty() {
+                    out.push(" ")
+                    out.push(text)
+                }
+            }
+            Node.Invalid(diag) => {
+                out.push(diag.source)
+            }
+            Node.Variable(a) => {
+                append_assignment(mut out, a, export_all)
+            }
+        }
+    }
+    if total > 0u64 {
+        let last = d.nodes[total - 1u64]
+        let empty_final = match last {
+            Node.Blank { .. } => true,
+            Node.Invalid(diag) => diag.kind.is_unterminated() && diag.source.ends_with("\n"),
+            Node.Comment { .. } => false,
+            Node.Variable(_) => false,
+        }
+        if d.trailing_newline || empty_final {
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn append_assignment(mut out: str, a: Assignment, export_all: bool) {
+    if a.exported || export_all {
+        out.push("export ")
+    }
+    out.push(a.key)
+    out.push("=")
+    match a.quote {
+        QuoteStyle.Unquoted => {
+            out.push(a.value)
+        }
+        QuoteStyle.Single => {
+            out.push("'")
+            out.push(a.value)
+            out.push("'")
+        }
+        QuoteStyle.Double => {
+            out.push("\"")
+            append_quoted(mut out, a.value, 34u32)
+            out.push("\"")
+        }
+        QuoteStyle.Raw => {
+            out.push("`")
+            append_quoted(mut out, a.value, 96u32)
+            out.push("`")
+        }
+    }
+    if a.inline_comment is .Some(text) {
+        out.push(" #")
+        if !text.is_empty() {
+            out.push(" ")
+            out.push(text)
+        }
+    }
+}
+
+/// Escapes the delimiter, backslashes, and ASCII control characters;
+/// `\n`, `\r`, and `\t` use their short forms, other controls use `\uXXXX`.
+priv fn append_quoted(mut out: str, value: str, delim: u32) {
+    for c in value.chars() {
+        if c == delim {
+            if delim == 34u32 {
+                out.push("\\\"")
+            } else {
+                out.push("\\`")
+            }
+        } else if c == 92u32 {
+            out.push("\\\\")
+        } else if c == 10u32 {
+            out.push("\\n")
+        } else if c == 13u32 {
+            out.push("\\r")
+        } else if c == 9u32 {
+            out.push("\\t")
+        } else if c < 32u32 || c == 127u32 {
+            out.push("\\u")
+            push_hex4(mut out, c)
+        } else {
+            out.push_scalar(c)
+        }
+    }
+}
+
+priv fn push_hex4(mut out: str, c: u32) {
+    let shift = 12u32
+    while shift <= 12u32 {
+        let nib = (c >> shift) & 15u32
+        if nib < 10u32 {
+            out.push_scalar(48u32 + nib)
+        } else {
+            out.push_scalar(87u32 + nib)
+        }
+        if shift == 0u32 {
+            break
+        }
+        shift = shift - 4u32
+    }
+}
+
+// Parser (same namespace/file so `priv` internals and `Document` fields stay file-local).
+@derive(Copy)
+priv struct LineSlice {
+    index: u64,
+    line_start: u64,
+    body_end: u64,
+    next_pos: u64,
+    had_cr: bool,
+}
+
+/// Parses `input` into a document without limits. See `parse_with_options`.
+pub fn parse(input: str) -> Document {
+    parse_document_impl(input, .None, .None) ?? Document.new()
+}
+
+/// Parses `input` into a document; an alias for the free `parse` function.
+pub fn Document.parse(input: str) -> Document {
+    parse_document_impl(input, .None, .None) ?? Document.new()
+}
+
+/// Parses `input` under the limits in `options`.
+///
+/// Fails with `InputTooLarge` if the input exceeds `max_input_bytes`
+/// (checked before parsing) or `TooManyNodes` if parsing would produce
+/// more than `max_nodes` nodes.
+pub fn parse_with_options(input: str, options: ParseOptions) -> Document fails { ParseError } {
+    parse_document_impl(input, options.max_input_bytes, options.max_nodes)?
+}
+
+/// Parses `input` under `options`; an alias for the free `parse_with_options`.
+pub fn Document.parse_with_options(input: str, options: ParseOptions) -> Document fails { ParseError } {
+    parse_document_impl(input, options.max_input_bytes, options.max_nodes)?
+}
+
+
+priv fn parse_document_impl(input: str, max_input_bytes: Option<u64>, max_nodes: Option<u64>) -> Document fails { ParseError } {
+    if max_input_bytes is .Some(limit) {
+        if input.len() > limit {
+            fail .InputTooLarge { len: input.len(), limit }
+        }
+    }
+    let bs = std.bytes.of_str(input)
+    let total = bs.len()
+    let start = 0u64
+    if total >= 3u64 && bs.byte(0u64) == 239u8 && bs.byte(1u64) == 187u8 && bs.byte(2u64) == 191u8 {
+        start = 3u64
+    }
+    let trailing = total > start && bs.byte(total - 1u64) == 10u8
+    let nodes: Vec<Node> = []
+    let pos = start
+    let idx = 0u64
+
+    while pos < total {
+        let .Some(line) = next_line(bs, pos, idx) else { break }
+        let (t_start, t_end) = trim_offsets(bs, line.line_start, line.body_end)
+        if t_start == t_end {
+            push_checked(mut nodes, .Blank { span: single_span(bs, line) }, max_nodes)?
+            pos = line.next_pos
+            idx = line.index + 1u64
+            continue
+        }
+        if bs.byte(t_start) == 35u8 {
+            let (c_start, c_end) = trim_offsets(bs, t_start + 1u64, t_end)
+            push_checked(mut nodes, .Comment { text: slice_owned(input, c_start, c_end), span: single_span(bs, line) }, max_nodes)?
+            pos = line.next_pos
+            idx = line.index + 1u64
+            continue
+        }
+
+        let exported = false
+        let body_start = t_start
+        if has_export_prefix(bs, t_start, line.body_end) {
+            exported = true
+            body_start = trim_start_offset(bs, t_start + 6u64, line.body_end)
+        }
+
+        let eq = find_byte(bs, body_start, line.body_end, 61u8)
+        if eq is .None {
+            push_checked(mut nodes, invalid_node(bs, input, line, .MissingEquals), max_nodes)?
+            pos = line.next_pos
+            idx = line.index + 1u64
+            continue
+        }
+        let eq_pos = eq ?? 0u64
+        let (key_start, key_end) = trim_offsets(bs, body_start, eq_pos)
+        if key_start == key_end {
+            push_checked(mut nodes, invalid_node(bs, input, line, .EmptyKey), max_nodes)?
+            pos = line.next_pos
+            idx = line.index + 1u64
+            continue
+        }
+        if !key_valid_for_parse(bs, key_start, key_end) {
+            push_checked(mut nodes, invalid_node(bs, input, line, .MissingEquals), max_nodes)?
+            pos = line.next_pos
+            idx = line.index + 1u64
+            continue
+        }
+
+        let val_start = trim_start_offset(bs, eq_pos + 1u64, line.body_end)
+        if val_start >= line.body_end {
+            push_checked(mut nodes, .Variable(Assignment {
+                key: slice_owned(input, key_start, key_end),
+                value: "",
+                quote: .Unquoted,
+                exported,
+                inline_comment: .None,
+                span: single_span(bs, line),
+            }), max_nodes)?
+            pos = line.next_pos
+            idx = line.index + 1u64
+            continue
+        }
+
+        let fb = bs.byte(val_start)
+        if fb == 39u8 {
+            let (node, next_pos, next_idx) = parse_single_quoted(bs, input, line, val_start + 1u64, key_start, key_end, exported)
+            push_checked(mut nodes, node, max_nodes)?
+            pos = next_pos
+            idx = next_idx
+            continue
+        }
+        if fb == 34u8 || fb == 96u8 {
+            let quote = if fb == 34u8 { QuoteStyle.Double } else { QuoteStyle.Raw }
+            let (node, next_pos, next_idx) = parse_escaped_quoted(bs, input, line, val_start + 1u64, key_start, key_end, exported, quote, fb)
+            push_checked(mut nodes, node, max_nodes)?
+            pos = next_pos
+            idx = next_idx
+            continue
+        }
+
+        let hash = find_byte(bs, val_start, line.body_end, 35u8)
+        let value_range = trim_offsets(bs, val_start, line.body_end)
+        let comment: Option<str> = .None
+        if hash is .Some(h) {
+            value_range = trim_offsets(bs, val_start, h)
+            let (c_start, c_end) = trim_offsets(bs, h + 1u64, line.body_end)
+            comment = .Some(slice_owned(input, c_start, c_end))
+        }
+        push_checked(mut nodes, .Variable(Assignment {
+            key: slice_owned(input, key_start, key_end),
+            value: slice_owned(input, value_range.0, value_range.1),
+            quote: .Unquoted,
+            exported,
+            inline_comment: comment,
+            span: single_span(bs, line),
+        }), max_nodes)?
+        pos = line.next_pos
+        idx = line.index + 1u64
+    }
+
+    Document { nodes, trailing_newline: trailing }
+}
+
+/// Copies a byte range of `input` (must lie on UTF-8 boundaries) into an owned `str`.
+priv fn slice_owned(input: str, start: u64, end: u64) -> str {
+    input[start..end].clone()
+}
+
+priv fn push_checked(mut nodes: Vec<Node>, move node: Node, max_nodes: Option<u64>) -> () fails { ParseError } {
+    if max_nodes is .Some(limit) {
+        if nodes.len() >= limit {
+            fail .TooManyNodes { limit }
+        }
+    }
+    nodes.push(move node)
+}
+
+priv fn invalid_node(bs: Vec<u8>, input: str, line: LineSlice, kind: ParseErrorKind) -> Node {
+    .Invalid(ParseDiagnostic {
+        kind,
+        source: slice_owned(input, line.line_start, strip_trailing_cr(bs, line.line_start, line.body_end)),
+        span: single_span(bs, line),
+    })
+}
+
+priv fn parse_single_quoted(bs: Vec<u8>, input: str, first: LineSlice, content_start: u64, key_start: u64, key_end: u64, exported: bool) -> (Node, u64, u64) {
+    let cur = first
+    let scan_start = content_start
+    while true {
+        let close = find_byte(bs, scan_start, cur.body_end, 39u8)
+        if close is .Some(close_pos) {
+            let span = multi_span(bs, first, cur)
+            let trailing = quoted_trailing(bs, input, close_pos + 1u64, cur.body_end)
+            if trailing is .None {
+                return (.Invalid(ParseDiagnostic {
+                    kind: .TrailingCharacters,
+                    source: malformed_source(bs, input, first, cur),
+                    span,
+                }), cur.next_pos, cur.index + 1u64)
+            }
+            let comment = trailing ?? .None
+            let value = build_value(bs, input, first, content_start, cur.index, cur.line_start, close_pos, true, false)
+            return (.Variable(Assignment {
+                key: slice_owned(input, key_start, key_end),
+                value,
+                quote: .Single,
+                exported,
+                inline_comment: comment,
+                span,
+            }), cur.next_pos, cur.index + 1u64)
+        }
+        let next = next_line(bs, cur.next_pos, cur.index + 1u64)
+        if next is .None {
+            let span = multi_span(bs, first, cur)
+            return (.Invalid(ParseDiagnostic {
+                kind: .UnterminatedSingleQuote,
+                source: malformed_source(bs, input, first, cur),
+                span,
+            }), cur.next_pos, cur.index + 1u64)
+        }
+        cur = next ?? first
+        scan_start = cur.line_start
+    }
+    (.Blank { span: Span.synthetic() }, first.next_pos, first.index + 1u64)
+}
+
+priv fn parse_escaped_quoted(bs: Vec<u8>, input: str, first: LineSlice, content_start: u64, key_start: u64, key_end: u64, exported: bool, quote: QuoteStyle, delim: u8) -> (Node, u64, u64) {
+    let cur = first
+    let scan_start = content_start
+    let has_backslash = false
+    let has_crlf = false
+    let close_found: Option<u64> = .None
+
+    while close_found is .None {
+        let p = scan_start
+        while p < cur.body_end {
+            if close_found is .Some(_) {
+                break
+            }
+            let hit = find_delim_or_backslash(bs, p, cur.body_end, delim)
+            if hit is .None {
+                break
+            }
+            let at = hit ?? p
+            if bs.byte(at) == delim {
+                close_found = .Some(at)
+                break
+            }
+            has_backslash = true
+            let step = at + 1u64
+            if at + 1u64 < cur.body_end {
+                let nb = bs.byte(at + 1u64)
+                if nb == 92u8 || nb == delim {
+                    step = at + 2u64
+                }
+            }
+            p = step
+        }
+        if close_found is .Some(_) {
+            break
+        }
+        let next = next_line(bs, cur.next_pos, cur.index + 1u64)
+        if next is .None {
+            let span = multi_span(bs, first, cur)
+            let kind = if quote == QuoteStyle.Raw { ParseErrorKind.UnterminatedBacktickQuote } else { ParseErrorKind.UnterminatedDoubleQuote }
+            return (.Invalid(ParseDiagnostic {
+                kind,
+                source: malformed_source(bs, input, first, cur),
+                span,
+            }), cur.next_pos, cur.index + 1u64)
+        }
+        if cur.had_cr {
+            has_crlf = true
+        }
+        cur = next ?? first
+        scan_start = cur.line_start
+    }
+
+    let close_pos = close_found ?? content_start
+    let span = multi_span(bs, first, cur)
+    let trailing = quoted_trailing(bs, input, close_pos + 1u64, cur.body_end)
+    if trailing is .None {
+        return (.Invalid(ParseDiagnostic {
+            kind: .TrailingCharacters,
+            source: malformed_source(bs, input, first, cur),
+            span,
+        }), cur.next_pos, cur.index + 1u64)
+    }
+    let comment = trailing ?? .None
+    let value = if !has_backslash && !has_crlf {
+        slice_owned(input, content_start, close_pos)
+    } else if !has_backslash {
+        build_value(bs, input, first, content_start, cur.index, cur.line_start, close_pos, false, false)
+    } else {
+        build_value(bs, input, first, content_start, cur.index, cur.line_start, close_pos, false, true)
+    }
+    (.Variable(Assignment {
+        key: slice_owned(input, key_start, key_end),
+        value,
+        quote,
+        exported,
+        inline_comment: comment,
+        span,
+    }), cur.next_pos, cur.index + 1u64)
+}
+
+/// Builds a (possibly multiline) quoted value from line segments joined by
+/// `\n`. Single-quoted segments also drop any remaining trailing `\r`s per
+/// line (rendering escapes CR there); `decode` processes backslash escapes
+/// segment-wise.
+priv fn build_value(bs: Vec<u8>, input: str, first: LineSlice, content_start: u64, end_index: u64, end_line_start: u64, close_pos: u64, trim_cr: bool, decode: bool) -> str {
+    let out = ""
+    if end_index == first.index {
+        append_segment(mut out, bs, input, content_start, close_pos, decode)
+        return out
+    }
+    let first_end = first.body_end
+    if trim_cr {
+        first_end = strip_trailing_cr(bs, content_start, first_end)
+    }
+    append_segment(mut out, bs, input, content_start, first_end, decode)
+    let seg_pos = first.next_pos
+    let seg_idx = first.index + 1u64
+    while seg_idx < end_index {
+        let .Some(line) = next_line(bs, seg_pos, seg_idx) else { break }
+        let seg_end = line.body_end
+        if trim_cr {
+            seg_end = strip_trailing_cr(bs, line.line_start, seg_end)
+        }
+        out.push("\n")
+        append_segment(mut out, bs, input, line.line_start, seg_end, decode)
+        seg_pos = line.next_pos
+        seg_idx = line.index + 1u64
+    }
+    if end_index > first.index {
+        out.push("\n")
+        append_segment(mut out, bs, input, end_line_start, close_pos, decode)
+    }
+    out
+}
+
+priv fn append_segment(mut out: str, bs: Vec<u8>, input: str, start: u64, end: u64, decode: bool) {
+    if decode {
+        decode_segment(mut out, bs, input, start, end)
+    } else {
+        out.push(input[start..end])
+    }
+}
+
+priv fn decode_segment(mut out: str, bs: Vec<u8>, input: str, start: u64, end: u64) {
+    let i = start
+    while i < end {
+        let slash = find_byte(bs, i, end, 92u8)
+        if slash is .None {
+            out.push(input[i..end])
+            break
+        }
+        let at = slash ?? i
+        if at > i {
+            out.push(input[i..at])
+        }
+        if at + 1u64 >= end {
+            out.push("\\")
+            break
+        }
+        let nb = bs.byte(at + 1u64)
+        if nb == 110u8 {
+            out.push_scalar(10u32)
+            i = at + 2u64
+        } else if nb == 114u8 {
+            out.push_scalar(13u32)
+            i = at + 2u64
+        } else if nb == 116u8 {
+            out.push_scalar(9u32)
+            i = at + 2u64
+        } else if nb == 98u8 {
+            out.push_scalar(8u32)
+            i = at + 2u64
+        } else if nb == 92u8 {
+            out.push("\\")
+            i = at + 2u64
+        } else if nb == 34u8 {
+            out.push("\"")
+            i = at + 2u64
+        } else if nb == 39u8 {
+            out.push("'")
+            i = at + 2u64
+        } else if nb == 96u8 {
+            out.push("`")
+            i = at + 2u64
+        } else if nb == 117u8 {
+            let cp = parse_hex_escape(bs, at + 2u64, 4u64)
+            if cp is .Some(code) {
+                out.push_scalar(code)
+                i = at + 6u64
+            } else {
+                out.push("\\")
+                i = at + 1u64
+            }
+        } else if nb == 85u8 {
+            let cp = parse_hex_escape(bs, at + 2u64, 8u64)
+            if cp is .Some(code) {
+                out.push_scalar(code)
+                i = at + 10u64
+            } else {
+                out.push("\\")
+                i = at + 1u64
+            }
+        } else {
+            out.push("\\")
+            i = at + 1u64
+        }
+    }
+}
+
+priv fn parse_hex_escape(bs: Vec<u8>, start: u64, width: u64) -> Option<u32> {
+    if start + width > bs.len() {
+        return .None
+    }
+    let code = 0u64
+    let i = 0u64
+    while i < width {
+        let b = bs.byte(start + i)
+        let nib = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 97u8).to_u64() + 10u64
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 65u8).to_u64() + 10u64
+        } else {
+            return .None
+        }
+        code = code * 16u64 + nib
+        i = i + 1u64
+    }
+    if code > 1114111u64 || (code >= 55296u64 && code <= 57343u64) {
+        return .None
+    }
+    .Some(code.to_u32())
+}
+
+/// Returns `.Some(.None)` for no trailing comment, `.Some(.Some(text))` for
+/// a `#` comment, and `.None` for trailing garbage after the closing quote.
+priv fn quoted_trailing(bs: Vec<u8>, input: str, after: u64, body_end: u64) -> Option<Option<str>> {
+    let (t_start, t_end) = trim_offsets(bs, after, body_end)
+    if t_start == t_end {
+        return .Some(.None)
+    }
+    if bs.byte(t_start) == 35u8 {
+        let (c_start, c_end) = trim_offsets(bs, t_start + 1u64, t_end)
+        return .Some(.Some(slice_owned(input, c_start, c_end)))
+    }
+    .None
+}
+
+priv fn next_line(bs: Vec<u8>, pos: u64, index: u64) -> Option<LineSlice> {
+    let total = bs.len()
+    if pos >= total {
+        return .None
+    }
+    let lf = find_byte(bs, pos, total, 10u8)
+    if lf is .Some(lf_pos) {
+        let body_end = lf_pos
+        let had_cr = false
+        if lf_pos > pos && bs.byte(lf_pos - 1u64) == 13u8 {
+            body_end = lf_pos - 1u64
+            had_cr = true
+        }
+        return .Some(LineSlice { index, line_start: pos, body_end, next_pos: lf_pos + 1u64, had_cr })
+    }
+    let body_end = total
+    let had_cr = false
+    if total > pos && bs.byte(total - 1u64) == 13u8 {
+        body_end = total - 1u64
+        had_cr = true
+    }
+    .Some(LineSlice { index, line_start: pos, body_end, next_pos: total, had_cr })
+}
+
+priv fn find_byte(bs: Vec<u8>, from: u64, end: u64, target: u8) -> Option<u64> {
+    let i = from
+    while i < end {
+        if bs.byte(i) == target {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn find_delim_or_backslash(bs: Vec<u8>, from: u64, end: u64, delim: u8) -> Option<u64> {
+    let i = from
+    while i < end {
+        let b = bs.byte(i)
+        if b == delim || b == 92u8 {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+}
+
+priv fn trim_start_offset(bs: Vec<u8>, start: u64, end: u64) -> u64 {
+    let s = start
+    while s < end && is_ws_byte(bs.byte(s)) {
+        s = s + 1u64
+    }
+    s
+}
+
+priv fn trim_offsets(bs: Vec<u8>, start: u64, end: u64) -> (u64, u64) {
+    let s = trim_start_offset(bs, start, end)
+    let e = end
+    while e > s && is_ws_byte(bs.byte(e - 1u64)) {
+        e = e - 1u64
+    }
+    (s, e)
+}
+
+priv fn strip_trailing_cr(bs: Vec<u8>, start: u64, end: u64) -> u64 {
+    let e = end
+    while e > start && bs.byte(e - 1u64) == 13u8 {
+        e = e - 1u64
+    }
+    e
+}
+
+priv fn has_export_prefix(bs: Vec<u8>, start: u64, end: u64) -> bool {
+    if start + 6u64 >= end {
+        return false
+    }
+    bs.byte(start) == 101u8 && bs.byte(start + 1u64) == 120u8 && bs.byte(start + 2u64) == 112u8 && bs.byte(start + 3u64) == 111u8 && bs.byte(start + 4u64) == 114u8 && bs.byte(start + 5u64) == 116u8 && is_ws_byte(bs.byte(start + 6u64))
+}
+
+priv fn key_valid_for_parse(bs: Vec<u8>, start: u64, end: u64) -> bool {
+    if bs.byte(start) == 35u8 {
+        return false
+    }
+    if start + 6u64 < end && has_export_prefix(bs, start, end) {
+        return false
+    }
+    let i = start
+    while i < end {
+        let b = bs.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn scalar_len_range(bs: Vec<u8>, start: u64, end: u64) -> u64 {
+    let count = 0u64
+    let i = start
+    while i < end {
+        let b = bs.byte(i)
+        if (b & 192u8) != 128u8 {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+priv fn single_span(bs: Vec<u8>, line: LineSlice) -> Span {
+    Span {
+        start_line: line.index + 1u64,
+        start_col: 1u64,
+        end_line: line.index + 1u64,
+        end_col: scalar_len_range(bs, line.line_start, line.body_end) + 1u64,
+    }
+}
+
+priv fn multi_span(bs: Vec<u8>, first: LineSlice, last: LineSlice) -> Span {
+    Span {
+        start_line: first.index + 1u64,
+        start_col: 1u64,
+        end_line: last.index + 1u64,
+        end_col: scalar_len_range(bs, last.line_start, last.body_end) + 1u64,
+    }
+}
+
+priv fn malformed_source(bs: Vec<u8>, input: str, first: LineSlice, last: LineSlice) -> str {
+    slice_owned(input, first.line_start, strip_trailing_cr(bs, first.line_start, last.body_end))
+}
