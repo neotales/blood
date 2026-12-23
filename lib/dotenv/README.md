@@ -3,69 +3,215 @@
 Parse and edit dotenv documents in memory while preserving comments, blank
 lines, quoting, and key order. A Blood port of
 [`neotales-dotenv`](https://github.com/neotales/rs-dotenv) with identical
-semantics; zero dependencies, pure in-memory (no I/O, no `$NAME`
-interpolation, no key-naming policy).
+semantics. Zero dependencies, pure in-memory (no I/O, no `$NAME`
+interpolation, no key-naming policy), and written for Blood 0.0.19.
+
+## Install
+
+This package lives at `lib/dotenv` in the `neotales/blood` workspace:
 
 ```blood
-namespace dotenv
-
-let document = parse("APP_NAME='neotales' # app label\nDEBUG=true\n")
-assert document.keys() == ["APP_NAME", "DEBUG"]
-assert document.get("DEBUG") == .Some("true")
-assert document.comments() == ["app label"]
-assert document.first_invalid() == .None
+Package { name: "dotenv" }
 ```
 
-## Editing
+Consume it from another Blood project with
+`blood pkg add github:neotales/blood@v0.1.0 --path lib/dotenv`.
+Its entry points are used unqualified (`parse`, `Document`,
+`ParseOptions`), as in the examples below.
+
+Documents are owned values. Read methods such as `get` borrow the
+document and return owned clones, so a document stays usable after a
+lookup. Edit methods take the document as a `mut` receiver (Blood
+passes a dot receiver with `mut` automatically). The snippets assume a
+`test` block or a function that propagates failures with `?`.
+
+## Examples
+
+### 1. Parse and look values up
+
+Parsing never fails and needs no effects. Lookups are
+last-assignment-wins, distinct keys keep insertion order, and both
+full-line and inline comments are collected without the leading `#`.
+
+```blood
+let document = parse("# app\nAPP_NAME='neotales' # label\nDEBUG=true\nDEBUG=false\n")
+assert document.keys() == ["APP_NAME", "DEBUG"]
+assert document.get("DEBUG") == .Some("false")
+assert document.get("MISSING") == .None
+assert document.occurrence_count("DEBUG") == 2u64
+assert document.entries() == [("APP_NAME", "neotales"), ("DEBUG", "false")]
+assert document.comments() == ["app", "label"]
+```
+
+### 2. Read quoting, export, and span details from an assignment
+
+`get_assignment` returns the effective assignment with its decoded
+value, `QuoteStyle`, `exported` flag, inline comment, and source span.
+Single-quoted values are literal, while double- and backtick-quoted
+values decode escapes such as `\n` and `\t`. Unquoted values are
+trimmed.
+
+```blood
+let document = parse("export A='x=#y' # keep\nB=\"p\\nq\"\nC=`r\\ts`\nD= spaced \n")
+if document.get_assignment("A") is .Some(a) {
+    assert a.exported
+    assert a.value == "x=#y"
+    assert a.quote == QuoteStyle.Single
+    assert a.inline_comment == .Some("keep")
+}
+assert document.get("B") == .Some("p\nq")
+assert document.get("C") == .Some("r\ts")
+assert document.get("D") == .Some("spaced")
+```
+
+### 3. Build a document from scratch
+
+`Document.new()` starts empty. The `add_*` methods below fail with
+`EditError` on an invalid key or comment or an unrepresentable value,
+and `add_variable` picks quoting automatically from the literal value.
+`render()` returns normalized text with LF endings.
 
 ```blood
 let document = Document.new()
 document.add_comment("generated config")?
 document.add_variable("APP_NAME", "neotales")?
-document.set("DEBUG", "false")?
-document.add_inline_comment("default")?
-// render() == "# generated config\nAPP_NAME=neotales\nDEBUG=false # default"
+document.add_newline()
+document.add_exported_variable("DEBUG", "true")?
+document.add_quoted_variable("MOTD", "literal # kept", QuoteStyle.Single)?
+document.add_inline_comment("shown in examples")?
+assert document.render() == "# generated config\nAPP_NAME=neotales\n\nexport DEBUG=true\nMOTD='literal # kept' # shown in examples"
+assert document.to_exports() == "# generated config\nexport APP_NAME=neotales\n\nexport DEBUG=true\nexport MOTD='literal # kept' # shown in examples"
 ```
 
-- `parse(input) -> Document`, `parse_with_options(input, opts) -> Document fails { ParseError }`
-  with `ParseOptions { max_input_bytes, max_nodes }` (both optional).
-- Lookups are last-assignment-wins: `get`, `get_assignment`, `contains_key`,
-  `occurrence_count`, `keys`, `entries` (distinct `(key, value)` pairs in
-  insertion order), `comments`, `nodes`, `invalids`, `first_invalid`.
-- Edits are checked (`fails { EditError }`): `set`, `add_variable`,
-  `add_exported_variable`, `add_quoted_variable`, `add_comment`,
-  `add_inline_comment`; infallible: `add_newline`, `remove` (all
-  occurrences), `retain_keys(pred)` (called once per distinct key),
-  `merge(other)` (`set` semantics per entry), `clear`.
-- `render()` returns normalized text; `to_exports()` prefixes every variable
-  line with `export` (single prefix). Output is **not** shell-escaped.
+### 4. Parse under explicit limits
+
+`parse_with_options` fails with `ParseError` when the input exceeds
+`max_input_bytes` (checked before parsing) or when parsing would
+produce more than `max_nodes` nodes. `ParseOptions.new()` is unbounded
+and each `with_*` call returns a copy with one limit set.
+`ParseError` messages never carry input text.
+
+```blood
+let bounded = ParseOptions.new().with_max_input_bytes(3u64)
+let code = try { parse_with_options("APP=1\n", bounded)?; 0u64 } catch { ParseError.InputTooLarge { len, limit } => len + limit, ParseError.TooManyNodes { .. } => 0u64 }
+assert code == 9u64
+let node_bounded = ParseOptions.new().with_max_nodes(1u64)
+let document = parse_with_options("A=1", node_bounded)?
+assert document.get("A") == .Some("1")
+```
+
+### 5. Edit a parsed document in place
+
+These edits are upserts across every occurrence of a key. `set` keeps
+the existing `exported` flag and inline comment and upgrades the quote
+to double only when the old style cannot represent the new value.
+`add_variable` instead resets `exported` to `false` and recomputes the
+quote automatically.
+
+```blood
+let document = parse("export A='x' # keep\nB=plain\n")
+document.set("A", "y")?
+assert document.render() == "export A='y' # keep\nB=plain\n"
+document.set("B", "has # hash")?
+assert document.render() == "export A='y' # keep\nB=\"has # hash\"\n"
+document.add_variable("A", "z")?
+assert document.render() == "A=z # keep\nB=\"has # hash\"\n"
+```
+
+### 6. Merge, remove, and retain keys
+
+`merge(other)` borrows `other` and applies each of its distinct
+entries with `set` semantics, so comments and quote styles from
+`other` are not copied. `remove` deletes every occurrence of a key and
+reports whether it was present. `retain_keys` calls its predicate
+exactly once per distinct key. All three are infallible.
+
+```blood
+let base = parse("export A=1\nB=2\nDEBUG=true\n")
+let overrides = parse("# ignored\nB=20\nC='3'\n")
+base.merge(overrides)
+assert base.render() == "export A=1\nB=20\nDEBUG=true\nC=3\n"
+assert base.remove("DEBUG")
+assert !base.remove("DEBUG")
+base.retain_keys({ key => key == "A" })
+assert base.keys() == ["A"]
+```
+
+### 7. Inspect diagnostics for invalid lines
+
+Malformed lines are preserved as `Node.Invalid` diagnostics instead of
+failing the parse, and they render back verbatim. Good lines around
+them still parse normally.
+
+```blood
+let document = parse("OK=1\nmissing_equals\n")
+assert document.get("OK") == .Some("1")
+if document.first_invalid() is .Some(diag) {
+    assert diag.kind == ParseErrorKind.MissingEquals
+    assert diag.source == "missing_equals"
+    assert diag.span.start_line == 2u64
+    assert diag.summary() == "line 2:1: expected KEY=VALUE assignment in dotenv file"
+}
+assert document.invalids().len() == 1u64
+assert document.render() == "OK=1\nmissing_equals\n"
+```
+
+## API overview
+
+- **Parsing** — `parse(input)` and `Document.parse(input)`
+  return a `Document` with no failures. `parse_with_options(input, options)`
+  and `Document.parse_with_options(...)` fail with
+  `ParseError` (`InputTooLarge { len, limit }` or
+  `TooManyNodes { limit }`). `ParseOptions.new()` plus
+  `with_max_input_bytes(limit)` / `with_max_nodes(limit)`.
+- **Lookups** (borrow the document, return owned clones) — `get(key)`,
+  `get_assignment(key)`, `contains_key(key)`, `occurrence_count(key)`,
+  `keys()`, `entries()`, `assignments()`, `assignments_for(key)`,
+  `comments()`, `nodes()`, `at(index)`, `len()` / `node_count()`,
+  `key_count()`, `is_empty()`, `invalids()`, `first_invalid()`.
+- **Edits** — `set`, `add_variable`, `add_exported_variable`,
+  `add_quoted_variable(key, value, quote)`, `add_comment(text)`, and
+  `add_inline_comment(text)` fail with `EditError` (`EmptyKey`,
+  `InvalidKey`, `InvalidComment`, `UnrepresentableValue`). Infallible:
+  `add_newline()`, `remove(key) -> bool`, `retain_keys(pred)`,
+  `merge(other)`, and `clear()`. Rendering: `render()` and
+  `to_exports()` (a single `export` prefix on every variable line).
+  Output is **not** shell-escaped, so do not execute it in a shell.
+- **Types** — `Assignment { key, value, quote, exported,
+  inline_comment, span }`, `Node` (`Blank`, `Comment`, `Variable`,
+  `Invalid`), `ParseDiagnostic { kind, source, span }` with
+  `summary()`, `ParseErrorKind` with `message()` and `is_unterminated()`,
+  `QuoteStyle` (`Unquoted`, `Single`, `Double`, `Raw`) with `name()` /
+  `from_name()`, and `Span` with `new(...)`, `synthetic()`, and
+  `is_synthetic()`.
 
 ## Semantics notes
 
-- Handles `\n`/`\r\n`, optional `export ` prefix, single-quoted (literal,
-  multiline), double- and backtick-quoted (escapes `\n \r \t \b \\ \" \' \``
-  plus `\uXXXX`/`\UXXXXXXXX`, multiline), unquoted values (trimmed; the
-  first `#` starts an inline comment), blank/comment lines, and invalid
-  lines preserved as `Node.Invalid` diagnostics with 1-based `Span`s
-  (`start_line`/`start_col`/`end_line`/`end_col`, columns in Unicode
-  scalars, `end_col` exclusive).
-- A single leading BOM is stripped on parse; spans of parsed nodes record
-  original-source coordinates and are not recomputed after edits.
-- `ParseErrorKind` emits the specific unterminated kinds
-  (`UnterminatedSingleQuote`/`UnterminatedDoubleQuote`/
-  `UnterminatedBacktickQuote`), `EmptyKey` for `=value`, and
-  `MissingEquals`/`TrailingCharacters` as upstream. Unknown escapes are
-  preserved literally (never `InvalidEscape`).
-- Deviations from the Rust original, by design of the port: decoded strings
-  are owned per node and the original source is not retained (no
-  `source()`); parser whitespace trimming is ASCII-only (editor inputs trim
-  the full Unicode `Pattern_White_Space` set); key lookup is a linear scan
-  rather than a hash index.
+- Handles `\n`/`\r\n`, an optional `export ` prefix, single-quoted
+  (literal, multiline), double- and backtick-quoted (escapes
+  `\n \r \t \b \\ \" \' \`` plus `\uXXXX`/`\UXXXXXXXX`, multiline), and
+  unquoted values (trimmed, with the first `#` starting an inline
+  comment).
+- Spans are 1-based, columns count Unicode scalars, and `end_col` is
+  exclusive. Spans of parsed nodes record original-source coordinates
+  and are not recomputed after edits, while programmatically added
+  nodes carry the all-zero synthetic span.
+- A single leading BOM is stripped on parse. Unknown escapes are
+  preserved literally, so the parser never emits `InvalidEscape`.
+- Deviations from the Rust original, by design of the port: decoded
+  strings are owned per node and the original source is not retained
+  (no `source()`), parser whitespace trimming is ASCII-only (editor
+  inputs trim the full Unicode `Pattern_White_Space` set), and key
+  lookup is a linear scan rather than a hash index.
 
-## Develop
+## Test
 
 ```sh
 blood test lib/dotenv
 blood check lib/dotenv
 blood lint lib/dotenv
 ```
+
+## License
+
+MIT (see repository `LICENSE.md`).

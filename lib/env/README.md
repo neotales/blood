@@ -8,36 +8,68 @@ below.
 
 ## Install
 
-This package lives at `lib/env` in the `neotales/blood` workspace:
+This package lives at `lib/env` in the `neotales/blood` workspace
+(`package.blood` declares `env` 0.1.0). Consume it from another Blood
+project with:
 
-```blood
-Package { name: "env" }
+```sh
+blood pkg add github:neotales/blood@v0.1.0 --path lib/env
 ```
 
-Consume it from another Blood project with
-`blood pkg add github:neotales/blood@v0.1.0 --path lib/env`.
+All symbols live in the `env` namespace. The examples below are written as a
+consumer in another namespace would write them.
 
-## What you can do
+## Examples
 
-**Expand from an explicit lookup.** `expand_with` borrows values from your
-lookup. A missing name expands to an empty string unless the template
-supplies a default.
+### 1. Expand against an explicit `Environment`
+
+Plain `expand` reads its `scope` argument but discards any `:=` assignments
+made while expanding; it never reads the process environment, and `$(...)`
+stays literal (no command execution). A missing name expands to an empty
+string unless the template supplies a default.
 
 ```blood
-let bin = expand_with("$ROOT/bin", { name => if name == "ROOT" { .Some("/opt/demo") } else { .None } })?
-// bin == "/opt/demo/bin"
+pub fn bin_dir() -> str fails { env.EnvError } {
+    let scope = env.Environment.new(.Unix)
+    scope.insert("ROOT", "/opt/demo")?
+    let bin = env.expand(r#"${ROOT}/bin"#, scope)?
+    let fallback = env.expand(r#"${MISSING:-/opt/demo}/bin"#, scope)?
+    let both = "${bin}:${fallback}"
+    both
+}
+// bin_dir()? == "/opt/demo/bin:/opt/demo/bin"
 ```
 
-**Keep assignments in a scope.** Use `ExpandOptions.expand_in` when
-assignments should survive across calls. Plain `expand` reads its `scope`
-argument but discards assignments. Neither reads the process by default,
-and `$(...)` stays literal (no command execution).
+### 2. Expand from an explicit lookup
+
+`expand_with` borrows values from your lookup closure instead of an
+`Environment`. Missing names expand to empty text unless a default applies.
 
 ```blood
-let scope = Environment.new(.Unix)
-let opts = ExpandOptions.new()
-let bin = opts.expand_in("${ROOT:=/opt/demo}/bin", mut scope)?
-// bin == "/opt/demo/bin", scope.get("ROOT") == .Some("/opt/demo")
+pub fn from_lookup() -> str fails { env.EnvError } {
+    env.expand_with(r#"$ROOT/bin"#, { name => if name == "ROOT" { .Some("/opt/demo") } else { .None } })?
+}
+// from_lookup()? == "/opt/demo/bin"
+```
+
+### 3. Keep assignments across calls with `expand_in`
+
+Use `ExpandOptions.expand_in` when `:=`/`=` assignments should survive
+across calls — pass the scope by `mut` reference. Assignments made before a
+later failure in the same template are kept. Options are immutable values:
+chain a `with_*` builder to tighten a limit (`with_max_depth` is capped at
+`MAX_DEPTH`, 128).
+
+```blood
+pub fn persistent() -> (str, Option<str>) fails { env.EnvError } {
+    let scope = env.Environment.new(.Unix)
+    let opts = env.ExpandOptions.new().with_max_depth(4)
+    let bin = opts.expand_in(r#"${ROOT:=/opt/demo}/bin"#, mut scope)?
+    let lib = opts.expand_in(r#"$ROOT/lib"#, mut scope)?
+    bin = "${bin} ${lib}"
+    (bin, scope.get("ROOT"))
+}
+// persistent()? == ("/opt/demo/bin /opt/demo/lib", .Some("/opt/demo"))
 ```
 
 Supported forms: `$VAR`, `${VAR}`, `$$`, `\$` (and the general backslash-run
@@ -51,31 +83,129 @@ supports only the colon forms plus `:`-alone; the plain `-`, `=`, `?`, `+`
 forms and `:+` are additions here, following POSIX shell semantics (colon
 forms trigger on unset *or empty*; plain forms only on unset).
 
-**Preview edits and render a script.** `EnvDiff` applies to the target
-platform of the supplied `Environment` and renders scripts for `sh`, Bash,
-Zsh, Fish, PowerShell 7.5+, and Nushell. `EnvDiff.diff`
-computes the edits that turn one environment into another.
+### 4. Edit PATH on a platform-aware `Environment`
+
+`Environment` is insertion-ordered and platform-aware: on Windows, keys
+compare ASCII case-insensitively (the first spelling of a key is kept) and
+PATH entries separate on `;`; on Unix everything is exact with `:`. The
+`prepend_path`/`append_path` helpers report `false` only when the new entry
+already matches the first/last entry — they are not a general dedup.
 
 ```blood
-let base = Environment.new(.Unix)
-base.insert("PATH", "/usr/bin")?
-let diff = EnvDiff.new()
-diff.path_prepend("PATH", "/opt/demo/bin")?
-diff.apply(base)?.path()   // .Some("/opt/demo/bin:/usr/bin")
-diff.render(.Sh)?          // export PATH='/opt/demo/bin'"${PATH:+:${PATH}}"
+pub fn path_demo() -> Option<str> fails { env.EnvError } {
+    let base = env.Environment.new(.Unix)
+    base.insert("PATH", "/usr/bin")?
+    base.prepend_path("/opt/demo/bin")?
+    base.append_path("/opt/tools")?
+    base.remove_path("/usr/bin")?
+    base.path()
+}
+// path_demo()? == .Some("/opt/demo/bin:/opt/tools")
+```
+
+### 5. Preview edits with `EnvDiff`, then apply or render
+
+`EnvDiff` records checked edits separately, so you can apply them to an
+explicit base environment (the input is unchanged; `apply_to` mutates in
+place and validates all PATH entries before editing anything) or render a
+script for `sh`, Bash, Zsh, Fish, PowerShell 7.5+, or Nushell. `diff`
+records the edits that turn one environment into another.
+
+```blood
+pub fn diff_demo() -> str fails { env.EnvError } {
+    let base = env.Environment.new(.Unix)
+    base.insert("PATH", "/usr/bin")?
+    let diff = env.EnvDiff.new()
+    diff.set("DEMO_HOME", "/opt/demo")?
+    diff.path_prepend("PATH", "/opt/demo/bin")?
+    diff.path_remove("PATH", "/usr/bin")?
+    let applied = diff.apply(base)?
+    assert applied.path() == .Some("/opt/demo/bin")
+    diff.render(.Sh)?
+}
+// diff_demo()? contains "export DEMO_HOME='/opt/demo'" and a PATH prepend
 ```
 
 `EnvChange.PathRemove` / `EnvDiff.path_remove` (an addition over `rs-env`)
 removes every field matching an entry when applied; rendering emits a
 runtime filter over the current value (a POSIX shell loop, a Fish list
 comprehension, or a PowerShell/Nushell split-filter-join pipeline), since
-the current value is not known at render time.
+the current value is not known at render time. Use `render_for(shell,
+platform)` when the receiving platform is known but is not this host.
 
-**Read the process only on request.** `get_var` / `has_var` are the only
-process-environment readers; both need `std.sys.Env` and fail with
-`InvalidKey` for an empty key or one containing `=` or NUL (a deliberate
-difference from `rs-env`, which folds those into `None`/`false`). In tests,
-provide `std.sys.Env.Test` and steer it with `std.sys.Env.Test.set`.
+### 6. Read the process environment only on request
+
+`get_var` / `has_var` are the only process-environment readers; both need
+`std.sys.Env` and fail with `InvalidKey` for an empty key or one containing
+`=` or NUL (a deliberate difference from `rs-env`, which folds those into
+`None`/`false`). In tests, provide `std.sys.Env.Test` and steer it with
+`std.sys.Env.Test.set`. Any other shell name is rejected by
+`parse_shell`/`Shell.parse` without echoing the input.
+
+```blood
+pub fn demo_home() -> Option<str> needs { std.sys.Env } fails { env.EnvError } {
+    env.get_var("DEMO_HOME")?
+}
+
+pub fn shell_for(name: str) -> env.Shell fails { env.ParseShellError } {
+    env.parse_shell(name)?
+}
+
+test "process access goes through env only" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("DEMO_HOME", "/opt/demo")
+        assert demo_home()? == .Some("/opt/demo")
+        assert env.has_var("DEMO_HOME")? == true
+        assert env.get_var("DEMO_MISSING")? == .None
+        assert shell_for("PwSh")? == .PowerShell
+    }
+}
+```
+
+## API overview
+
+- **Expansion** (`expand.blood`): `expand(template, scope)`,
+  `expand_with(template, lookup)`, both `fails { EnvError }`.
+  `ExpandOptions` (Copy): `new()`, `with_max_depth`, `with_max_input_bytes`,
+  `with_max_output_bytes`, `with_max_assignments`, `with_max_assignment_bytes`
+  (each returns adjusted options), `expand(template)`,
+  `expand_in(template, mut scope)`. Defaults: depth 16, 1 MiB in/out,
+  1024 assignments, 1 MiB of assignment bytes. `MAX_DEPTH` is 128.
+- **`Environment`** (`environment.blood`): `new(platform)`, `get`,
+  `get_key_value`, `contains_key`/`has`, `insert` (returns the previous
+  value, `fails { EnvError }`), `remove`, `len`, `is_empty`, `clear`,
+  `entries`, `keys`, `path`, `split_path` (missing/empty PATH yields no
+  entries), `has_path`, `prepend_path`, `append_path`, `remove_path` (the
+  last three `fail { EnvError }` on an invalid entry), and `platform()`.
+- **`Platform`** (`path.blood`): `.Unix`/`.Windows`, `host()`,
+  `path_separator()`, `path_key()` (`PATH` vs `Path`), `text_eq()`,
+  `join_path()`, `split_path()`/`Platform.split_path()` (empty fields are
+  preserved) and `remove_path_platform()`/`Platform.remove_path()`, plus the
+  free helpers `split_path(raw, platform)`, `has_path_platform`,
+  `prepend_path_platform`, `append_path_platform` (the last two
+  `fail { EnvError }`).
+- **`EnvDiff`/`EnvChange`** (`diff.blood`): `EnvDiff.new()`, `set`, `unset`,
+  `path_prepend`, `path_append`, `path_remove` (all `fail { EnvError }` and
+  record nothing on error), `apply(base)` (new environment, input unchanged)
+  and `apply_to(mut env)` (in place, atomic on validation failure),
+  `changes()`, `len()`, `is_empty()`, `clear()`, `extend(other)`,
+  `diff(before, after)`, `render(shell)` (host platform) and
+  `render_for(shell, platform)`. `EnvChange` is `Set`/`Unset`/`PathPrepend`/
+  `PathAppend`/`PathRemove`, each exposing its recorded `key()`.
+- **`Shell`** (`shell.blood`): `.Sh`, `.Bash`, `.Zsh`, `.Fish`,
+  `.PowerShell`, `.Nushell`; `Shell.parse(name)` (ASCII case-insensitive,
+  accepts `pwsh` and `nu`) returns an `Option`, `parse_shell(name)` fails
+  `ParseShellError`, and `as_str()`/`name()` return the canonical name.
+- **Process** (`process.blood`): `get_var(key)`, `has_var(key)`, both
+  `needs { std.sys.Env } fails { EnvError }`. Nothing else in the package
+  reads the process environment.
+- **Errors** (`error.blood`): `EnvError.kind()` returns the structured
+  `EnvErrorKind` (`InvalidKey`, `Syntax`, `Required`, `SetFailed`,
+  `CommandFailed`, `NulValue`, `InvalidPathEntry`, `NushellKeyCollision`,
+  `NonUnicode`, `LimitExceeded`); `EnvError.describe()` and the `describe()`
+  of each reason enum (`InvalidKeyReason`, `InvalidPathEntryReason`,
+  `SyntaxReason`, `LimitKind`, `NonUnicodeTarget`, `ParseShellError`) are
+  redacted one-liners that never echo caller keys, values, or messages.
 
 ## Security notes
 
@@ -101,9 +231,9 @@ provide `std.sys.Env.Test` and steer it with `std.sys.Env.Test.set`.
 ## Test
 
 ```sh
-blood test
-blood check
-blood lint
+blood test lib/env
+blood check lib/env
+blood lint lib/env
 ```
 
 ## Licence

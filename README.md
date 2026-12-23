@@ -4,14 +4,20 @@ Blood workspace monorepo for Neotales libraries under [`lib/`](lib/README.md).
 
 ## Packages
 
-| Package | Description |
-| --- | --- |
-| [`lib/args`](lib/args/README.md) | Split, join, parse, and splat CLI arguments (`neotales/rs-args` port) |
-| [`lib/asn1`](lib/asn1/README.md) | Strict ASN.1 DER reader/writer, OIDs, RFC 5280 time, and RFC 7468 PEM |
-| [`lib/crypto`](lib/crypto/README.md) | AES-128/256 (block/CBC/CTR), PBKDF2-HMAC-SHA256/512, P-256 & P-384 ECDSA (RFC 6979) |
-| [`lib/dotenv`](lib/dotenv/README.md) | Structure-preserving in-memory dotenv parser, editor, and renderer (`neotales/rs-dotenv` port) |
-| [`lib/env`](lib/env/README.md) | Bounded template expansion, `Environment`/PATH, `EnvDiff`, 6-shell rendering (`neotales/rs-env` port) |
-| [`lib/x509`](lib/x509/README.md) | X.509 v3 PKI, `Issuer`, PKCS#10 CSRs, CRLs, plain & encrypted PKCS#8, PKCS#12/PFX, OpenSSH public keys |
+| Package | Tests | Purpose |
+| --- | ---: | --- |
+| [`args`](lib/args/README.md) | 31 | Split/join, parse CLI arguments, edit argument vectors, and splat options |
+| [`asn1`](lib/asn1/README.md) | 11 | Strict DER encoding/decoding and PEM |
+| [`crypto`](lib/crypto/README.md) | 21 | AES, PBKDF2, P-256/P-384 ECDSA |
+| [`dotenv`](lib/dotenv/README.md) | 41 | Parse, edit, diagnose, and render dotenv documents |
+| [`env`](lib/env/README.md) | 47 | Expand templates, manage environments/PATH, render shell diffs |
+| [`exec`](lib/exec/README.md) | 21 | Run commands/pipelines and find executables |
+| [`exec_script`](lib/exec_script/README.md) | 24 | Parse and run a constrained shell-like language |
+| [`run_scripts`](lib/run_scripts/README.md) | 19 | Build runtime commands and manage temporary scripts |
+| [`x509`](lib/x509/README.md) | 11 | Build and inspect certificates, CSRs, CRLs, and key containers |
+
+Counts are the current `test` blocks in package `src/` files; run `blood test`
+for the actual test result.
 
 ## Repository layout
 
@@ -56,5 +62,19 @@ blood check && blood lint
 Blood has no central registry; libraries are consumed directly from Git tags via `--path`:
 
 ```sh
-blood pkg add github:neotales/blood@v0.1.0 --path lib/<name>
+blood pkg add github:neotales/blood@v0.1.0 --path lib/args
 ```
+
+The resulting manifest dependency is `Dep { name: "args" }`. Substitute one of
+the package paths in the table above to add a different library; see its README
+for package-specific dependencies and examples.
+
+For example, add `args` with the command above using `--path lib/args`. The
+package's manifest then contains a dependency such as:
+
+```blood
+Dep { name: "args" }
+```
+
+Then import its package namespace from Blood source and consult the linked
+package README for its API and runnable examples.
