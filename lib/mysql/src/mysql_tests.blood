@@ -1,0 +1,691 @@
+namespace neotales.mysql
+
+test "url parsing and password redaction" {
+    let parsed = MysqlUrl.parse("mysql://alice:s3cr3t@db.internal:3307/shop?ssl_mode=verify-full")?
+    assert parsed.user == "alice"
+    assert parsed.password == "s3cr3t"
+    assert parsed.host == "db.internal"
+    assert parsed.port == 3307u64
+    assert parsed.database == "shop"
+    assert parsed.ssl_mode == .VerifyFull
+    assert parsed.charset == 45u8
+    let described = parsed.describe()
+    assert described.contains("alice@db.internal:3307/shop")
+    assert described.contains("(password redacted)")
+    assert !described.contains("s3cr3t")
+    let cfg = parsed.config()
+    assert !cfg.describe().contains("s3cr3t")
+    cfg.validate()?
+    assert MysqlUrl.parse("mysql://bob@db/app")?.port == 3306u64
+    assert MysqlUrl.parse("mysql://bob@db/app")?.ssl_mode == .Prefer
+    assert MysqlUrl.parse("mysql://bob:p%40ss%3Aword@db/app")?.password == "p@ss:word"
+    assert MysqlUrl.parse("mysql://bob@[::1]:3308/app")?.host == "::1"
+    assert MysqlUrl.parse("mysql://bob@[::1]:3308/app")?.port == 3308u64
+    assert MysqlUrl.parse("mysql://bob@db/app?ssl-mode=require")?.ssl_mode == .Require
+    assert MysqlUrl.parse("mysql://bob@db/app?ssl_mode=verify_ca")?.ssl_mode == .VerifyCa
+    assert MysqlUrl.parse("mysql://bob@db/app?charset=45&collation=utf8mb4_bin")?.collation == "utf8mb4_bin"
+}
+
+test "malformed url errors never echo secrets" {
+    let tag = try {
+        MysqlUrl.parse("mysql://u:topsecretpw@")?
+        "ran"
+    } catch {
+        MysqlError.InvalidConfig { message } => "invalid:${message.contains("topsecretpw")}",
+        _ => ?,
+    }
+    assert tag == "invalid:false"
+    let bad_mode = try {
+        MysqlUrl.parse("mysql://u:pw@db/app?ssl_mode=bogus")?
+        "ran"
+    } catch {
+        MysqlError.InvalidConfig { .. } => "mode",
+        _ => ?,
+    }
+    assert bad_mode == "mode"
+    let bad_scheme = try {
+        MysqlUrl.parse("postgres://u:pw@db/app")?
+        "ran"
+    } catch {
+        MysqlError.InvalidConfig { .. } => "scheme",
+        _ => ?,
+    }
+    assert bad_scheme == "scheme"
+}
+
+test "config validation and ssl mode names" {
+    let cfg = MysqlConfig.for_database("alice", "db.internal", 3306u64, "shop")
+        .with_password("pw")
+        .with_charset(45u8)
+    cfg.validate()?
+    assert cfg.describe().contains("ssl_mode=prefer")
+    assert cfg.describe().contains("(password redacted)")
+    assert !cfg.describe().contains("pw")
+    assert MysqlConfig.new().with_user("bob").with_password("").describe().contains("(no password)")
+    let tag = try {
+        MysqlConfig.new().validate()?
+        "ran"
+    } catch {
+        MysqlError.InvalidConfig { .. } => "invalid",
+        _ => ?,
+    }
+    assert tag == "invalid"
+    assert SslMode.from_name("verify-full") == .Some(.VerifyFull)
+    assert SslMode.from_name("VERIFY_CA") == .Some(.VerifyCa)
+    assert SslMode.Require.name() == "require"
+    assert SslMode.Disable.name() == "disable"
+}
+
+test "tls-required ssl modes fail closed" {
+    provide { std.sys.Host } {
+        for mode in [SslMode.Require, SslMode.VerifyCa, SslMode.VerifyFull] {
+            let cfg = MysqlConfig.for_database("alice", "127.0.0.1", 3306u64, "shop")
+                .with_password("pw")
+                .with_ssl_mode(mode)
+            let tag = try {
+                let conn = MysqlConnection.connect(cfg)?
+                conn.close()
+                "ran"
+            } catch {
+                MysqlError.Connection { message } => "connection:${message}",
+                _ => ?,
+            }
+            assert tag == "connection:TLS upgrade requires tls.io"
+        }
+    }
+}
+
+test "lenenc int and bytes round trip" {
+    for v in [0u64, 1u64, 250u64, 251u64, 65535u64, 65536u64, 16777215u64, 16777216u64, 18446744073709551615u64] {
+        let buf: Vec<u8> = []
+        write_lenenc_int(mut buf, v)
+        let pos = 0u64
+        let back = read_lenenc_int(buf.clone(), mut pos)?
+        assert back == v
+        assert pos == buf.len()
+    }
+    let buf: Vec<u8> = [251u8]
+    let pos = 0u64
+    match read_lenenc_bytes(buf, mut pos)? {
+        .None => (),
+        .Some(_) => assert false,
+    }
+    let buf2: Vec<u8> = []
+    write_lenenc_bytes(mut buf2, [104u8, 105u8])
+    let pos2 = 0u64
+    match read_lenenc_bytes(buf2.clone(), mut pos2)? {
+        .Some(b) => assert b == [104u8, 105u8],
+        .None => assert false,
+    }
+    // First-byte encodings at each width boundary.
+    let b251: Vec<u8> = []
+    write_lenenc_int(mut b251, 251u64)
+    assert b251[0] == 252u8 && b251.len() == 3u64
+    let b_big: Vec<u8> = []
+    write_lenenc_int(mut b_big, 16777216u64)
+    assert b_big[0] == 254u8 && b_big.len() == 9u64
+}
+
+test "packet framing and multi-packet splitting" {
+    let framed = frame_packet([1u8, 2u8, 3u8], 3u8)
+    assert framed.0 == [3u8, 0u8, 0u8, 3u8, 1u8, 2u8, 3u8]
+    assert framed.1 == 4u8
+    match try_decode_logical_packet(framed.0.clone(), 3u8)? {
+        .Some(triple) => {
+            assert triple.0 == [1u8, 2u8, 3u8]
+            assert triple.1 == 4u8
+            assert triple.2 == 7u64
+        }
+        .None => assert false,
+    }
+    match try_decode_logical_packet([1u8, 2u8], 0u8)? {
+        .Some(_) => assert false,
+        .None => (),
+    }
+    // A payload of exactly 0xFFFFFF bytes splits into a full
+    // frame plus a terminating empty frame.
+    let big: Vec<u8> = Vec.filled(16777215u64, 90u8)
+    let framed_big = frame_packet(big.clone(), 0u8)
+    assert framed_big.1 == 2u8
+    assert framed_big.0.len() == 16777215u64 + 4u64 + 4u64
+    assert framed_big.0[0] == 255u8 && framed_big.0[1] == 255u8 && framed_big.0[2] == 255u8 && framed_big.0[3] == 0u8
+    match try_decode_logical_packet(framed_big.0.clone(), 0u8)? {
+        .Some(triple) => {
+            assert triple.0.len() == 16777215u64
+            assert triple.0[16777214u64] == 90u8
+            assert triple.1 == 2u8
+        }
+        .None => assert false,
+    }
+}
+
+priv fn unit_le32_at(bytes: Vec<u8>, at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32) | (bytes[at + 2u64].to_u32() << 16u32) | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn unit_handshake_payload() -> Vec<u8> {
+    let out: Vec<u8> = [10u8]
+    for b in std.bytes.of_str("8.4.0-test") {
+        out.push(b)
+    }
+    out.push(0u8)
+    // Connection id 42 (LE).
+    out.push(42u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    for b in std.bytes.of_str("12345678") {
+        out.push(b)
+    }
+    out.push(0u8)
+    // Capability flags low: LONG_PASSWORD | PROTOCOL_41 | SECURE_CONNECTION.
+    let low: u32 = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION
+    out.push(low.to_u8())
+    out.push((low >> 8u32).to_u8())
+    out.push(33u8)
+    // Status flags 2 (autocommit).
+    out.push(2u8)
+    out.push(0u8)
+    // Capability flags high: PLUGIN_AUTH (bit 19) | DEPRECATE_EOF (bit 24).
+    let high: u32 = 8u32 | 256u32
+    out.push(high.to_u8())
+    out.push((high >> 8u32).to_u8())
+    // Auth-plugin-data length 21, then 10 reserved bytes.
+    out.push(21u8)
+    let r = 0u64
+    while r < 10u64 {
+        out.push(0u8)
+        r += 1u64
+    }
+    for b in std.bytes.of_str("901234567890") {
+        out.push(b)
+    }
+    out.push(0u8)
+    for b in std.bytes.of_str("caching_sha2_password") {
+        out.push(b)
+    }
+    out.push(0u8)
+    out.clone()
+}
+
+test "handshake v10 parsing" {
+    let hs = parse_handshake_v10(unit_handshake_payload())?
+    assert hs.protocol_version == 10u8
+    assert hs.server_version == "8.4.0-test"
+    assert hs.connection_id == 42u32
+    assert hs.character_set == 33u8
+    assert (hs.capability_flags & CLIENT_PROTOCOL_41) != 0u32
+    assert (hs.capability_flags & CLIENT_DEPRECATE_EOF) != 0u32
+    assert hs.auth_plugin_name == "caching_sha2_password"
+    assert std.text.from_utf8_lossy(hs.auth_plugin_data.clone()) == "12345678901234567890"
+}
+
+test "handshake response41 encoding" {
+    let cfg = MysqlConfig.for_database("alice", "db.internal", 3306u64, "shop")
+    let server_caps = CLIENT_DEPRECATE_EOF | CLIENT_PLUGIN_AUTH
+    let bytes = encode_handshake_response41(cfg.clone(), [170u8, 187u8], "caching_sha2_password", server_caps)
+    let caps = unit_le32_at(bytes.clone(), 0u64)
+    assert (caps & CLIENT_PROTOCOL_41) != 0u32
+    assert (caps & CLIENT_SECURE_CONNECTION) != 0u32
+    assert (caps & CLIENT_PLUGIN_AUTH) != 0u32
+    assert (caps & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) != 0u32
+    assert (caps & CLIENT_TRANSACTIONS) != 0u32
+    assert (caps & CLIENT_DEPRECATE_EOF) != 0u32
+    assert (caps & CLIENT_CONNECT_WITH_DB) != 0u32
+    assert unit_le32_at(bytes.clone(), 4u64) == 16777216u32
+    assert bytes[8] == 45u8
+    assert contains_bytes(bytes.clone(), std.bytes.of_str("alice"))
+    assert contains_bytes(bytes.clone(), std.bytes.of_str("shop"))
+    assert contains_bytes(bytes.clone(), std.bytes.of_str("caching_sha2_password"))
+    // No database selected: no CONNECT_WITH_DB flag.
+    let bare = MysqlConfig.new().with_user("alice")
+    let bytes2 = encode_handshake_response41(bare, [1u8], "mysql_native_password", 0u32)
+    let caps2 = unit_le32_at(bytes2.clone(), 0u64)
+    assert (caps2 & CLIENT_CONNECT_WITH_DB) == 0u32
+    assert (caps2 & CLIENT_DEPRECATE_EOF) == 0u32
+}
+
+test "sha1 and password scrambles" {
+    assert std.enc.hex_str(sha1(std.bytes.of_str("abc"))) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert std.enc.hex_str(sha1(std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+    assert scramble_native_password("", [1u8, 2u8]).is_empty()
+    assert scramble_caching_sha2("", [1u8, 2u8]).is_empty()
+    // Native scramble: XOR back with SHA1(pw) to recover the RHS.
+    let seed = std.bytes.of_str("12345678901234567890EXTRA")
+    let scramble = scramble_native_password("secret", seed.clone())
+    assert scramble.len() == 20u64
+    let s1 = sha1(std.bytes.of_str("secret"))
+    let combined: Vec<u8> = []
+    for b in std.bytes.of_str("12345678901234567890") {
+        combined.push(b)
+    }
+    for b in sha1(s1.clone()) {
+        combined.push(b)
+    }
+    let rhs = sha1(combined.clone())
+    let i = 0u64
+    while i < 20u64 {
+        assert (scramble[i] ^ s1[i]) == rhs[i]
+        i += 1u64
+    }
+    // Caching-sha2 scramble: XOR back with SHA256(pw).
+    let seed2 = std.bytes.of_str("abcdefghijklmnopqrst")
+    let scramble2 = scramble_caching_sha2("hunter2", seed2.clone())
+    assert scramble2.len() == 32u64
+    let h1 = std.crypto.sha256(std.bytes.of_str("hunter2")).to_vec()
+    let h2 = std.crypto.sha256(h1.clone()).to_vec()
+    let combined2: Vec<u8> = []
+    for b in h2.clone() {
+        combined2.push(b)
+    }
+    for b in seed2.clone() {
+        combined2.push(b)
+    }
+    let rhs2 = std.crypto.sha256(combined2.clone()).to_vec()
+    let j = 0u64
+    while j < 32u64 {
+        assert (scramble2[j] ^ h1[j]) == rhs2[j]
+        j += 1u64
+    }
+    assert auth_response_for_plugin("mysql_native_password", "pw", seed2.clone())?.len() == 20u64
+    assert auth_response_for_plugin("caching_sha2_password", "pw", seed2.clone())?.len() == 32u64
+    let tag = try {
+        auth_response_for_plugin("mysql_clear_password", "pw", seed2.clone())?
+        "ran"
+    } catch {
+        MysqlError.Auth { .. } => "closed",
+        _ => ?,
+    }
+    assert tag == "closed"
+    let tag2 = try {
+        auth_response_for_plugin("sha256_password", "pw", seed2.clone())?
+        "ran"
+    } catch {
+        MysqlError.Auth { .. } => "unsupported",
+        _ => ?,
+    }
+    assert tag2 == "unsupported"
+}
+
+priv fn unit_test_pem() -> Vec<u8> {
+    let text: str = "-----BEGIN PUBLIC KEY-----\nMIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDrXhxFYVefyQHAyzVM/QLnNLVe\n+F1GEy/e8WAFlr9HK4nRkZ94xJyw671RMJh7Dp3tSwYmZPVVYVqEg97dvYngcNKJ\no4ySfpc8B/dzWl84wJBsw7F2asS0lUzEQ6Tu5ZqFjoAkR+SshORARQTm5NXG+V9t\n083yk0JkQ6q6FdbSQQIDAQAB\n-----END PUBLIC KEY-----\n"
+    std.bytes.of_str(text)
+}
+
+priv fn unit_mgf1_sha1(seed: Vec<u8>, out_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let counter: u32 = 0u32
+    while out.len() < out_len {
+        let buf: Vec<u8> = []
+        for b in seed {
+            buf.push(b)
+        }
+        buf.push((counter >> 24u32).to_u8())
+        buf.push((counter >> 16u32).to_u8())
+        buf.push((counter >> 8u32).to_u8())
+        buf.push(counter.to_u8())
+        let digest = sha1(buf.clone())
+        let take = if digest.len() > out_len - out.len() { out_len - out.len() } else { digest.len() }
+        let t = 0u64
+        while t < take {
+            out.push(digest[t])
+            t += 1u64
+        }
+        counter += 1u32
+    }
+    out.clone()
+}
+
+priv fn unit_oaep_sha1_decrypt(em: Vec<u8>) -> Vec<u8> {
+    assert em[0] == 0u8
+    let masked_seed: Vec<u8> = em[1u64..21u64].to_vec()
+    let masked_db: Vec<u8> = em[21u64..em.len()].to_vec()
+    let seed_mask = unit_mgf1_sha1(masked_db.clone(), 20u64)
+    let seed: Vec<u8> = []
+    let i = 0u64
+    while i < 20u64 {
+        seed.push(masked_seed[i] ^ seed_mask[i])
+        i += 1u64
+    }
+    let db_mask = unit_mgf1_sha1(seed.clone(), masked_db.len())
+    let db: Vec<u8> = []
+    let j = 0u64
+    while j < masked_db.len() {
+        db.push(masked_db[j] ^ db_mask[j])
+        j += 1u64
+    }
+    let l_hash = sha1([])
+    let k = 0u64
+    while k < 20u64 {
+        assert db[k] == l_hash[k]
+        k += 1u64
+    }
+    let sep_at: u64 = 20u64
+    while sep_at < db.len() && db[sep_at] == 0u8 {
+        sep_at += 1u64
+    }
+    assert sep_at < db.len() && db[sep_at] == 1u8
+    db[sep_at + 1u64..db.len()].to_vec()
+}
+
+test "caching sha2 rsa oaep round trip" {
+    provide { std.sys.Random.Fixed } {
+        let seed = std.bytes.of_str("0123456789abcdefghij")
+        let password = "my-secret-password"
+        let cipher = encrypt_caching_sha2_rsa(unit_test_pem(), password, seed.clone())?
+        assert cipher.len() == 128u64
+        let n_hex = "eb5e1c4561579fc901c0cb354cfd02e734b55ef85d46132fdef1600596bf472b89d1919f78c49cb0ebbd5130987b0e9ded4b062664f555615a8483deddbd89e070d289a38c927e973c07f7735a5f38c0906cc3b1766ac4b4954cc443a4eee59a858e802447e4ac84e4404504e6e4d5c6f95f6dd3cdf293426443aaba15d6d241"
+        let d_hex = "31425d0058431279eb18026f8151628e2905dc7e7666f81508bfd3acd7c3e88d4026d027640b22101506663b996e07bd1db099f4e724415e42a78141df7e8fa036aaccc73ea69ea3f721f5404dd6367ed3553f61d215d835f92f4a52a58a356881ca374875a5985f4761d359797a6d8a13523c38946891c826bab57df07911c1"
+        let n_bytes = try { std.enc.hex_decode_vec(n_hex)? } catch {
+            std.Malformed { .. } => fail MysqlError.Protocol { message: "bad test n hex" },
+        }
+        let d_bytes = try { std.enc.hex_decode_vec(d_hex)? } catch {
+            std.Malformed { .. } => fail MysqlError.Protocol { message: "bad test d hex" },
+        }
+        let em = neotales.crypto.BigUint.from_bytes_be(cipher.clone()).mod_pow(neotales.crypto.BigUint.from_bytes_be(d_bytes.clone()), neotales.crypto.BigUint.from_bytes_be(n_bytes.clone())).to_bytes_be_padded(128u64)
+        let recovered = unit_oaep_sha1_decrypt(em)
+        let expected: Vec<u8> = []
+        let pw = std.bytes.of_str(password)
+        let i = 0u64
+        while i < pw.len() + 1u64 {
+            let b = if i < pw.len() { pw[i] } else { 0u8 }
+            expected.push(b ^ seed[i % seed.len()])
+            i += 1u64
+        }
+        assert recovered == expected
+        // Malformed PEM, empty seed, and over-long password fail.
+        let tag = try {
+            encrypt_caching_sha2_rsa(std.bytes.of_str("not a pem"), "pw", seed.clone())?
+            "ran"
+        } catch {
+            MysqlError.Connection { .. } => "conn",
+            _ => ?,
+        }
+        assert tag == "conn"
+        let tag2 = try {
+            encrypt_caching_sha2_rsa(unit_test_pem(), "pw", [])?
+            "ran"
+        } catch {
+            MysqlError.Connection { .. } => "conn",
+            _ => ?,
+        }
+        assert tag2 == "conn"
+        let long_pw: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let tag3 = try {
+            encrypt_caching_sha2_rsa(unit_test_pem(), long_pw, seed.clone())?
+            "ran"
+        } catch {
+            MysqlError.Connection { .. } => "conn",
+            _ => ?,
+        }
+        assert tag3 == "conn"
+    }
+}
+
+priv fn unit_err_payload(code: u64, state: str, message: str) -> Vec<u8> {
+    let out: Vec<u8> = [255u8, code.to_u8(), ((code >> 8u64) & 255u64).to_u8(), 35u8]
+    for b in std.bytes.of_str(state) {
+        out.push(b)
+    }
+    for b in std.bytes.of_str(message) {
+        out.push(b)
+    }
+    out.clone()
+}
+
+test "ok err eof auth-switch and auth-more-data decoding" {
+    let ok = parse_ok_packet([0u8, 1u8, 3u8, 2u8, 0u8, 0u8, 0u8])?
+    assert ok.affected_rows == 1u64 && ok.last_insert_id == 3u64 && ok.status_flags == 2u16 && ok.warnings == 0u16
+    assert is_ok_packet([0u8, 0u8], false)
+    assert is_ok_packet([254u8, 1u8, 0u8, 0u8, 2u8, 0u8, 0u8], true)
+    assert !is_ok_packet([254u8, 1u8, 0u8], true)
+    let eof = parse_eof_packet([254u8, 0u8, 0u8, 2u8, 0u8])?
+    assert eof.status_flags == 2u16
+    assert is_eof_packet([254u8, 0u8, 0u8, 2u8, 0u8])
+    assert !is_eof_packet([254u8, 1u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8])
+    let err = parse_err_packet(unit_err_payload(1062u64, "23000", "Duplicate entry 'x' for key"))?
+    assert err.code == 1062u16
+    assert err.sql_state == .Some("23000")
+    match err.to_mysql_error() {
+        .Server { code, sql_state, .. } => {
+            assert code == 1062u16
+            assert sql_state == "23000"
+        }
+        _ => assert false,
+    }
+    assert err.to_mysql_error().is_constraint_violation()
+    for code in [1452u64, 1451u64, 1048u64, 3819u64] {
+        let e = parse_err_packet(unit_err_payload(code, "23000", "constraint failed"))?
+        assert e.to_mysql_error().is_constraint_violation()
+    }
+    let plain = parse_err_packet(unit_err_payload(1146u64, "42S02", "table does not exist"))?
+    match plain.to_mysql_error() {
+        .Server { code, .. } => assert code == 1146u16,
+        _ => assert false,
+    }
+    assert !plain.to_mysql_error().is_constraint_violation()
+    let switch: Vec<u8> = [254u8]
+    for b in std.bytes.of_str("mysql_native_password") {
+        switch.push(b)
+    }
+    switch.push(0u8)
+    for b in std.bytes.of_str("12345678901234567890") {
+        switch.push(b)
+    }
+    switch.push(0u8)
+    let pair = parse_auth_switch_request(switch.clone())?
+    assert pair.0 == "mysql_native_password"
+    assert std.text.from_utf8_lossy(pair.1.clone()) == "12345678901234567890"
+    assert parse_auth_more_data([1u8, 3u8]) == .Some(3u8)
+    assert parse_auth_more_data([1u8, 4u8]) == .Some(4u8)
+    assert parse_auth_more_data([0u8, 3u8]) == .None
+}
+
+priv fn unit_column_def_payload(name: str, column_type: u8, flags: u64, charset: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    write_lenenc_bytes(mut out, std.bytes.of_str("def"))
+    write_lenenc_bytes(mut out, std.bytes.of_str("shop"))
+    write_lenenc_bytes(mut out, std.bytes.of_str("items"))
+    write_lenenc_bytes(mut out, std.bytes.of_str("items"))
+    write_lenenc_bytes(mut out, std.bytes.of_str(name))
+    write_lenenc_bytes(mut out, std.bytes.of_str(name))
+    write_lenenc_int(mut out, 12u64)
+    out.push(charset.to_u8())
+    out.push(((charset >> 8u64) & 255u64).to_u8())
+    out.push(11u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(column_type)
+    out.push(flags.to_u8())
+    out.push(((flags >> 8u64) & 255u64).to_u8())
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.clone()
+}
+
+test "column definition parsing" {
+    let col = parse_column_definition(unit_column_def_payload("id", 8u8, 32u64, 63u64))?
+    assert col.name == "id"
+    assert col.column_type == 8u8
+    assert col.charset == 63u16
+    assert col.is_unsigned()
+    assert col.is_binary_charset()
+    let text_col = parse_column_definition(unit_column_def_payload("name", 253u8, 0u64, 45u64))?
+    assert !text_col.is_binary_charset()
+    assert !text_col.is_unsigned()
+}
+
+priv fn unit_text_columns() -> Vec<ColumnDef> {
+    [
+        ColumnDef { name: "i8", charset: 63u16, column_length: 4u64, column_type: 1u8, flags: 0u16, decimals: 0u8 },
+        ColumnDef { name: "u", charset: 63u16, column_length: 20u64, column_type: 8u8, flags: 32u16, decimals: 0u8 },
+        ColumnDef { name: "f", charset: 63u16, column_length: 22u64, column_type: 5u8, flags: 0u16, decimals: 0u8 },
+        ColumnDef { name: "txt", charset: 45u16, column_length: 255u64, column_type: 253u8, flags: 0u16, decimals: 0u8 },
+        ColumnDef { name: "bin", charset: 63u16, column_length: 255u64, column_type: 252u8, flags: 0u16, decimals: 0u8 },
+        ColumnDef { name: "bit_col", charset: 63u16, column_length: 8u64, column_type: 16u8, flags: 32u16, decimals: 0u8 },
+        ColumnDef { name: "dec", charset: 45u16, column_length: 22u64, column_type: 246u8, flags: 0u16, decimals: 2u8 },
+        ColumnDef { name: "nul", charset: 63u16, column_length: 20u64, column_type: 8u8, flags: 0u16, decimals: 0u8 },
+    ]
+}
+
+test "text resultset decoding" {
+    let payload: Vec<u8> = []
+    write_lenenc_bytes(mut payload, std.bytes.of_str("-5"))
+    write_lenenc_bytes(mut payload, std.bytes.of_str("42"))
+    write_lenenc_bytes(mut payload, std.bytes.of_str("1.5"))
+    write_lenenc_bytes(mut payload, std.bytes.of_str("hello"))
+    write_lenenc_bytes(mut payload, [1u8, 2u8, 3u8])
+    write_lenenc_bytes(mut payload, [10u8])
+    write_lenenc_bytes(mut payload, std.bytes.of_str("1.25"))
+    payload.push(251u8)
+    let row = decode_text_row(payload.clone(), unit_text_columns())?
+    assert row.get_i64("i8")? == -5i64
+    assert row.get_i64("u")? == 42i64
+    assert row.get_f64("f")? == 1.5
+    assert row.get_str("txt")? == "hello"
+    let bin = row.get_blob("bin")?
+    assert bin == [1u8, 2u8, 3u8]
+    assert row.get_i64("bit_col")? == 10i64
+    assert row.get_str("dec")? == "1.25"
+    assert row.is_null("nul")?
+}
+
+priv fn unit_binary_columns() -> Vec<ColumnDef> {
+    [
+        ColumnDef { name: "i8", charset: 63u16, column_length: 4u64, column_type: 1u8, flags: 0u16, decimals: 0u8 },
+        ColumnDef { name: "u", charset: 63u16, column_length: 20u64, column_type: 8u8, flags: 32u16, decimals: 0u8 },
+        ColumnDef { name: "f", charset: 63u16, column_length: 22u64, column_type: 5u8, flags: 0u16, decimals: 0u8 },
+        ColumnDef { name: "flt", charset: 63u16, column_length: 12u64, column_type: 4u8, flags: 0u16, decimals: 0u8 },
+        ColumnDef { name: "txt", charset: 45u16, column_length: 255u64, column_type: 253u8, flags: 0u16, decimals: 0u8 },
+        ColumnDef { name: "bin", charset: 63u16, column_length: 255u64, column_type: 252u8, flags: 0u16, decimals: 0u8 },
+        ColumnDef { name: "bit_col", charset: 63u16, column_length: 8u64, column_type: 16u8, flags: 32u16, decimals: 0u8 },
+        ColumnDef { name: "dec", charset: 45u16, column_length: 22u64, column_type: 246u8, flags: 0u16, decimals: 2u8 },
+        ColumnDef { name: "nul", charset: 63u16, column_length: 20u64, column_type: 8u8, flags: 0u16, decimals: 0u8 },
+    ]
+}
+
+test "binary resultset decoding" {
+    let payload: Vec<u8> = [0u8, 0u8, 4u8]
+    // Tiny signed -5.
+    payload.push(251u8)
+    // Unsigned LONGLONG 42 (LE).
+    payload.push(42u8)
+    let z = 0u64
+    while z < 7u64 {
+        payload.push(0u8)
+        z += 1u64
+    }
+    // DOUBLE 1.5: 0x3FF8000000000000 LE.
+    payload.push(0u8)
+    payload.push(0u8)
+    payload.push(0u8)
+    payload.push(0u8)
+    payload.push(0u8)
+    payload.push(0u8)
+    payload.push(248u8)
+    payload.push(63u8)
+    // FLOAT 2.5: 0x40200000 LE.
+    payload.push(0u8)
+    payload.push(0u8)
+    payload.push(32u8)
+    payload.push(64u8)
+    write_lenenc_bytes(mut payload, std.bytes.of_str("hello"))
+    write_lenenc_bytes(mut payload, [1u8, 2u8, 3u8])
+    write_lenenc_bytes(mut payload, [10u8])
+    write_lenenc_bytes(mut payload, std.bytes.of_str("1.25"))
+    let row = decode_binary_row(payload.clone(), unit_binary_columns())?
+    assert row.get_i64("i8")? == -5i64
+    assert row.get_i64("u")? == 42i64
+    assert row.get_f64("f")? == 1.5
+    assert row.get_f64("flt")? == 2.5
+    assert row.get_str("txt")? == "hello"
+    assert row.get_blob("bin")? == [1u8, 2u8, 3u8]
+    assert row.get_i64("bit_col")? == 10i64
+    assert row.get_str("dec")? == "1.25"
+    assert row.is_null("nul")?
+    // Column count packet.
+    let count_payload: Vec<u8> = []
+    write_lenenc_int(mut count_payload, 3u64)
+    assert read_column_count(count_payload.clone())? == 3u64
+}
+
+test "prepared statement encodings" {
+    let params: Vec<MysqlValue> = [
+        MysqlValue.Null,
+        MysqlValue.int(-5i64),
+        MysqlValue.float(1.25),
+        MysqlValue.text("hi"),
+        MysqlValue.blob([1u8, 2u8]),
+        MysqlValue.bool(true),
+    ]
+    assert binary_null_bitmap(params.clone()) == [1u8]
+    assert binary_param_types(params.clone()) == [6u8, 0u8, 8u8, 0u8, 5u8, 0u8, 253u8, 0u8, 252u8, 0u8, 8u8, 0u8]
+    assert binary_null_bitmap([MysqlValue.int(1i64), MysqlValue.Null, MysqlValue.Null]) == [6u8]
+    let block = encode_binary_params(params.clone())?
+    assert block[0] == 1u8
+    assert block[1] == 1u8
+    assert block.len() == 1u64 + 1u64 + 12u64 + 8u64 + 8u64 + 3u64 + 3u64 + 8u64
+    // Int -5 little-endian starts the value block (offset 14).
+    assert block[14] == 251u8
+    assert block[15] == 255u8 && block[21] == 255u8
+    let exec = encode_com_stmt_execute(7u32, params.clone())?
+    assert exec[0] == 23u8
+    assert exec[1] == 7u8 && exec[2] == 0u8 && exec[3] == 0u8 && exec[4] == 0u8
+    assert exec[5] == 0u8
+    assert exec[6] == 1u8 && exec[7] == 0u8
+    assert encode_com_stmt_prepare("SELECT ?")[0] == 22u8
+    assert encode_com_stmt_close(7u32) == [25u8, 7u8, 0u8, 0u8, 0u8]
+    assert encode_com_query("SELECT 1") == [3u8, 83u8, 69u8, 76u8, 69u8, 67u8, 84u8, 32u8, 49u8]
+    assert encode_com_ping() == [14u8]
+    assert encode_com_quit() == [1u8]
+    let prep = parse_prepare_ok([0u8, 7u8, 0u8, 0u8, 0u8, 2u8, 0u8, 1u8, 0u8, 0u8, 3u8, 0u8])?
+    assert prep.stmt_id == 7u32 && prep.num_columns == 2u64 && prep.num_params == 1u64 && prep.warning_count == 3u16
+    let param_block_empty = encode_binary_params([])?
+    assert param_block_empty.is_empty()
+}
+
+priv fn contains_bytes(haystack: Vec<u8>, needle: [u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false
+    }
+    let i = 0u64
+    while i + needle.len() <= haystack.len() {
+        let ok = true
+        let j = 0u64
+        while j < needle.len() {
+            if haystack[i + j] != needle[j] {
+                ok = false
+            }
+            j += 1u64
+        }
+        if ok {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "pool config defaults and validation" {
+    let cfg = MysqlConfig.for_database("alice", "db.internal", 3306u64, "shop")
+    let pool_cfg = MysqlPoolConfig.new(cfg)
+    assert pool_cfg.max_size == 4u64
+    assert pool_cfg.validate_on_acquire
+    assert pool_cfg.conn.user == "alice"
+    let pool = MysqlPool.new(pool_cfg)?
+    assert pool.idle_count() == 0u64
+    assert pool.in_use_count() == 0u64
+    assert pool.max_size() == 4u64
+    assert pool.config().max_size == 4u64
+    let bad = MysqlPoolConfig.new(cfg).with_max_size(0u64)
+    let tag = try {
+        MysqlPool.new(bad)?
+        "ran"
+    } catch {
+        MysqlError.InvalidConfig { .. } => "invalid",
+        _ => ?,
+    }
+    assert tag == "invalid"
+}

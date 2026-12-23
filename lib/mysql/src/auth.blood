@@ -1,0 +1,376 @@
+namespace neotales.mysql
+
+/// The RFC 3174 SHA-1 digest of `data` (20 bytes), delegating to
+/// `std.crypto.sha1` (Blood's first-party SHA-1).
+pub fn sha1(data: [u8]) -> Vec<u8> {
+    std.crypto.sha1(data).to_vec()
+}
+
+/// The seed prefix used by the MySQL scrambles: at most the first
+/// 20 bytes of the server-provided seed.
+priv fn seed_prefix(seed: [u8]) -> Vec<u8> {
+    if seed.len() > 20u64 {
+        seed[0u64..20u64].to_vec()
+    } else {
+        seed.to_vec()
+    }
+}
+
+/// The `mysql_native_password` scramble:
+/// `SHA1(pw) XOR SHA1(seed[..20] || SHA1(SHA1(pw)))`.
+/// An empty password produces an empty response.
+pub fn scramble_native_password(password: str, seed: [u8]) -> Vec<u8> {
+    if password.is_empty() {
+        return []
+    }
+    let stage1 = sha1(std.bytes.of_str(password))
+    let stage2 = sha1(stage1.clone())
+    let combined: Vec<u8> = []
+    for b in seed_prefix(seed) {
+        combined.push(b)
+    }
+    for b in stage2 {
+        combined.push(b)
+    }
+    let hash = sha1(combined.clone())
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < 20u64 {
+        out.push(stage1[i] ^ hash[i])
+        i += 1u64
+    }
+    out
+}
+
+/// The `caching_sha2_password` scramble:
+/// `SHA256(pw) XOR SHA256(SHA256(SHA256(pw)) || seed[..20])`.
+/// An empty password produces an empty response.
+pub fn scramble_caching_sha2(password: str, seed: [u8]) -> Vec<u8> {
+    if password.is_empty() {
+        return []
+    }
+    let stage1 = std.crypto.sha256(std.bytes.of_str(password)).to_vec()
+    let stage2 = std.crypto.sha256(stage1.clone()).to_vec()
+    let combined: Vec<u8> = []
+    for b in stage2 {
+        combined.push(b)
+    }
+    for b in seed_prefix(seed) {
+        combined.push(b)
+    }
+    let hash = std.crypto.sha256(combined.clone()).to_vec()
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < 32u64 {
+        out.push(stage1[i] ^ hash[i])
+        i += 1u64
+    }
+    out
+}
+
+/// The authentication response for `plugin` over a plaintext
+/// connection. `mysql_clear_password` fails closed here: this
+/// client never sends a cleartext password without TLS (and it
+/// has no TLS yet). An empty plugin name means
+/// `mysql_native_password` (pre-plugin-auth servers).
+pub fn auth_response_for_plugin(plugin: str, password: str, seed: [u8]) -> Vec<u8> fails { MysqlError } {
+    if plugin == "mysql_native_password" || plugin.is_empty() {
+        scramble_native_password(password, seed)
+    } else if plugin == "caching_sha2_password" {
+        scramble_caching_sha2(password, seed)
+    } else if plugin == "mysql_clear_password" {
+        fail MysqlError.Auth { message: "mysql_clear_password requires TLS" }
+    } else {
+        fail MysqlError.Auth { message: "unsupported mysql authentication plugin" }
+    }
+}
+
+/// Encrypts `password\0 XOR seed` (cyclically) with the server's
+/// RSA public key using RSAES-OAEP-SHA1 (MGF1-SHA1), for the
+/// `caching_sha2_password` full-auth exchange over plaintext TCP:
+/// the client sends `0x02` to request the key, the server answers
+/// with a PEM `SubjectPublicKeyInfo`, and this ciphertext is the
+/// reply. `pem` is the `AuthMoreData` payload after its `0x01`
+/// header. Fails `Connection` on a malformed or out-of-policy key
+/// (1024..=8192-bit odd modulus, odd exponent >= 3) — the PEM and
+/// password are never echoed into an error.
+pub fn encrypt_caching_sha2_rsa(pem: [u8], password: str, seed: [u8]) -> Vec<u8> needs { std.sys.Random } fails { MysqlError } {
+    if seed.is_empty() {
+        fail MysqlError.Connection { message: "mysql caching_sha2 seed is empty" }
+    }
+    let der = parse_pem_public_key(pem)?
+    let parts = parse_spki_rsa_public_key(der)?
+    let n_bytes = parts.0.clone()
+    let e_bytes = parts.1.clone()
+    let k = n_bytes.len()
+    if k < 128u64 || k > 1024u64 {
+        fail MysqlError.Connection { message: "unsupported mysql RSA key size" }
+    }
+    if (n_bytes[k - 1u64] & 1u8) == 0u8 {
+        fail MysqlError.Connection { message: "unsupported mysql RSA modulus" }
+    }
+    if e_bytes.is_empty() || e_bytes.len() > 8u64 || (e_bytes[e_bytes.len() - 1u64] & 1u8) == 0u8 {
+        fail MysqlError.Connection { message: "unsupported mysql RSA exponent" }
+    }
+    let e_val = u64_from_be(e_bytes.clone())
+    if e_val < 3u64 {
+        fail MysqlError.Connection { message: "unsupported mysql RSA exponent" }
+    }
+    // (password || NUL) XOR seed, cyclically.
+    let xored: Vec<u8> = []
+    let pw = std.bytes.of_str(password)
+    let i = 0u64
+    while i < pw.len() + 1u64 {
+        let b = if i < pw.len() { pw[i] } else { 0u8 }
+        xored.push(b ^ seed[i % seed.len()])
+        i += 1u64
+    }
+    let em = oaep_sha1_encode(xored.clone(), k)?
+    let c = neotales.crypto.BigUint.from_bytes_be(em.clone()).mod_pow(neotales.crypto.BigUint.from_u64(e_val), neotales.crypto.BigUint.from_bytes_be(n_bytes.clone()))
+    c.to_bytes_be_padded(k)
+}
+
+/// Extracts and base64-decodes the SPKI DER inside a PEM
+/// `PUBLIC KEY` block (a trailing NUL, as sent by the server, is
+/// tolerated).
+priv fn parse_pem_public_key(pem: [u8]) -> Vec<u8> fails { MysqlError } {
+    let bytes = pem.to_vec()
+    let trimmed_len = if !bytes.is_empty() && bytes[bytes.len() - 1u64] == 0u8 {
+        bytes.len() - 1u64
+    } else {
+        bytes.len()
+    }
+    let text = std.text.from_utf8_lossy(bytes[0u64..trimmed_len].to_vec())
+    let begin = "-----BEGIN PUBLIC KEY-----"
+    let end = "-----END PUBLIC KEY-----"
+    let start = match find_substr(text.clone(), begin) {
+        .Some(at) => at + begin.len(),
+        .None => fail MysqlError.Connection { message: "malformed mysql RSA public key" },
+    }
+    let end_at = match find_substr(text.clone(), end) {
+        .Some(at) => at,
+        .None => fail MysqlError.Connection { message: "malformed mysql RSA public key" },
+    }
+    if end_at < start {
+        fail MysqlError.Connection { message: "malformed mysql RSA public key" }
+    }
+    let body: str = text[start..end_at].clone()
+    let cleaned: Vec<u8> = []
+    for b in std.bytes.of_str(body) {
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            cleaned.push(b)
+        }
+    }
+    if cleaned.is_empty() {
+        fail MysqlError.Connection { message: "malformed mysql RSA public key" }
+    }
+    let der = try { std.enc.base64_decode_vec(cleaned.clone(), std.enc.Base64.Standard)? } catch {
+        std.Malformed { .. } => fail MysqlError.Connection { message: "malformed mysql RSA public key" },
+    }
+    der
+}
+
+/// The byte index of the first occurrence of `needle` in
+/// `haystack`, if any.
+priv fn find_substr(haystack: str, needle: str) -> Option<u64> {
+    let h = std.bytes.of_str(haystack)
+    let n = std.bytes.of_str(needle)
+    if n.is_empty() || h.len() < n.len() {
+        return .None
+    }
+    let i = 0u64
+    while i + n.len() <= h.len() {
+        let ok = true
+        let j = 0u64
+        while j < n.len() {
+            if h[i + j] != n[j] {
+                ok = false
+            }
+            j += 1u64
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Reads one DER TLV at `pos` expecting `tag`, returning its
+/// content bytes and the position just past the TLV.
+priv fn read_tlv(bytes: [u8], pos: u64, tag: u8) -> (Vec<u8>, u64) fails { MysqlError } {
+    if pos + 2u64 > bytes.len() || bytes[pos] != tag {
+        fail MysqlError.Connection { message: "malformed mysql RSA public key" }
+    }
+    let len_byte = bytes[pos + 1u64]
+    let content_start: u64 = 0u64
+    let length: u64 = 0u64
+    if len_byte < 128u8 {
+        length = len_byte.to_u64()
+        content_start = pos + 2u64
+    } else {
+        let count = (len_byte & 127u8).to_u64()
+        if count == 0u64 || count > 4u64 || pos + 2u64 + count > bytes.len() {
+            fail MysqlError.Connection { message: "malformed mysql RSA public key" }
+        }
+        if bytes[pos + 2u64] == 0u8 {
+            fail MysqlError.Connection { message: "malformed mysql RSA public key" }
+        }
+        let len: u64 = 0u64
+        let i = 0u64
+        while i < count {
+            len = (len << 8u64) | bytes[pos + 2u64 + i].to_u64()
+            i += 1u64
+        }
+        if len < 128u64 {
+            fail MysqlError.Connection { message: "malformed mysql RSA public key" }
+        }
+        length = len
+        content_start = pos + 2u64 + count
+    }
+    if content_start + length > bytes.len() {
+        fail MysqlError.Connection { message: "malformed mysql RSA public key" }
+    }
+    (bytes[content_start..content_start + length].to_vec(), content_start + length)
+}
+
+/// Reads a TLV that must span all of `bytes`.
+priv fn expect_exact_tlv(bytes: [u8], tag: u8) -> Vec<u8> fails { MysqlError } {
+    let pair = read_tlv(bytes, 0u64, tag)?
+    if pair.1 != bytes.len() {
+        fail MysqlError.Connection { message: "malformed mysql RSA public key" }
+    }
+    pair.0.clone()
+}
+
+/// Trims a DER positive INTEGER's sign byte, when present.
+priv fn trim_positive_int(raw: Vec<u8>) -> Vec<u8> fails { MysqlError } {
+    if raw.is_empty() || (raw[0] & 128u8) != 0u8 {
+        fail MysqlError.Connection { message: "malformed mysql RSA public key" }
+    }
+    let trimmed = if raw.len() > 1u64 && raw[0] == 0u8 {
+        if (raw[1] & 128u8) == 0u8 {
+            fail MysqlError.Connection { message: "malformed mysql RSA public key" }
+        }
+        raw[1u64..raw.len()].to_vec()
+    } else {
+        raw.clone()
+    }
+    if trimmed.is_empty() || trimmed[0] == 0u8 {
+        fail MysqlError.Connection { message: "malformed mysql RSA public key" }
+    }
+    trimmed
+}
+
+/// Parses an SPKI DER blob into the RSA `(modulus, exponent)`
+/// big-endian byte strings.
+priv fn parse_spki_rsa_public_key(der: Vec<u8>) -> (Vec<u8>, Vec<u8>) fails { MysqlError } {
+    let spki = expect_exact_tlv(der.clone(), 48u8)?
+    let alg_pair = read_tlv(spki.clone(), 0u64, 48u8)?
+    let alg = alg_pair.0.clone()
+    let rest_pos = alg_pair.1
+    let oid_pair = read_tlv(alg.clone(), 0u64, 6u8)?
+    let oid = oid_pair.0.clone()
+    let expected_oid: Vec<u8> = [42u8, 134u8, 72u8, 134u8, 247u8, 13u8, 1u8, 1u8, 1u8]
+    if oid != expected_oid {
+        fail MysqlError.Connection { message: "unsupported mysql RSA key algorithm" }
+    }
+    if oid_pair.1 < alg.len() {
+        let null_pair = read_tlv(alg.clone(), oid_pair.1, 5u8)?
+        if !null_pair.0.is_empty() || null_pair.1 != alg.len() {
+            fail MysqlError.Connection { message: "malformed mysql RSA public key" }
+        }
+    }
+    let bit_pair = read_tlv(spki.clone(), rest_pos, 3u8)?
+    if bit_pair.1 != spki.len() {
+        fail MysqlError.Connection { message: "malformed mysql RSA public key" }
+    }
+    let bit_string = bit_pair.0.clone()
+    if bit_string.is_empty() || bit_string[0] != 0u8 {
+        fail MysqlError.Connection { message: "malformed mysql RSA public key" }
+    }
+    let inner: Vec<u8> = bit_string[1u64..bit_string.len()].to_vec()
+    let rsa_pub = expect_exact_tlv(inner.clone(), 48u8)?
+    let n_pair = read_tlv(rsa_pub.clone(), 0u64, 2u8)?
+    let e_bytes = expect_exact_tlv(rsa_pub[n_pair.1..rsa_pub.len()].to_vec(), 2u8)?
+    let n = trim_positive_int(n_pair.0.clone())?
+    let e = trim_positive_int(e_bytes)?
+    (n, e)
+}
+
+/// Interprets up to 8 big-endian bytes as a `u64`.
+priv fn u64_from_be(bytes: [u8]) -> u64 {
+    let v: u64 = 0u64
+    for b in bytes {
+        v = (v << 8u64) | b.to_u64()
+    }
+    v
+}
+
+/// RSAES-OAEP-SHA1 encoding (EME-OAEP with empty label, MGF1-SHA1)
+/// of `msg` into a `k`-byte encoded message.
+priv fn oaep_sha1_encode(msg: Vec<u8>, k: u64) -> Vec<u8> needs { std.sys.Random } fails { MysqlError } {
+    let h_len: u64 = 20u64
+    if k < 2u64 * h_len + 2u64 || msg.len() > k - 2u64 * h_len - 2u64 {
+        fail MysqlError.Connection { message: "mysql RSA message too long" }
+    }
+    let db_len = k - h_len - 1u64
+    let db: Vec<u8> = []
+    for b in sha1([]) {
+        db.push(b)
+    }
+    let ps_len = db_len - msg.len() - 1u64
+    while db.len() < ps_len {
+        db.push(0u8)
+    }
+    db.push(1u8)
+    for b in msg.clone() {
+        db.push(b)
+    }
+    let seed = try { std.sys.Random.bytes(20u64)? } catch {
+        std.os.Errno { .. } => fail MysqlError.Connection { message: "random source unavailable for mysql RSA encryption" },
+    }
+    let db_mask = mgf1_sha1(seed.clone(), db.len())
+    let masked_db: Vec<u8> = []
+    let i = 0u64
+    while i < db.len() {
+        masked_db.push(db[i] ^ db_mask[i])
+        i += 1u64
+    }
+    let seed_mask = mgf1_sha1(masked_db.clone(), 20u64)
+    let out: Vec<u8> = [0u8]
+    let j = 0u64
+    while j < 20u64 {
+        out.push(seed[j] ^ seed_mask[j])
+        j += 1u64
+    }
+    for b in masked_db {
+        out.push(b)
+    }
+    out
+}
+
+/// MGF1 with SHA-1: `out_len` mask bytes from `seed`.
+priv fn mgf1_sha1(seed: [u8], out_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let counter: u32 = 0u32
+    while out.len() < out_len {
+        let buf: Vec<u8> = []
+        for b in seed {
+            buf.push(b)
+        }
+        buf.push((counter >> 24u32).to_u8())
+        buf.push((counter >> 16u32).to_u8())
+        buf.push((counter >> 8u32).to_u8())
+        buf.push(counter.to_u8())
+        let digest = sha1(buf.clone())
+        let take = if digest.len() > out_len - out.len() { out_len - out.len() } else { digest.len() }
+        let t = 0u64
+        while t < take {
+            out.push(digest[t])
+            t += 1u64
+        }
+        counter += 1u32
+    }
+    out
+}

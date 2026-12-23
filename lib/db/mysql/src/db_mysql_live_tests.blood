@@ -1,0 +1,207 @@
+namespace neotales.db.mysql
+
+/// A ready-to-start `mysql:8.4` container, mirroring
+/// `neotales.test_containers_lite.mysql_request` (same image,
+/// env, and published 3306) with two test-local adjustments:
+///
+/// - No `wait_log`: mysqld writes "ready for connections" to
+///   stderr, but the harness's log wait reads container stdout
+///   only, so the recipe's log wait can never fire and `start()`
+///   would always time out. `wait_tcp` plus this file's
+///   `connect_when_ready` retry loop is the readiness signal
+///   instead (the temporary init server does not listen on TCP,
+///   so a successful TCP connect means the real server is up).
+/// - A tmpfs data directory and a few mysqld switches that only
+///   speed up first boot, keeping each live test inside the
+///   default 30s test timeout.
+priv fn mysql_container_request(root_password: str, user: str, password: str, db: str) -> neotales.test_containers_lite.ContainerRequest {
+    neotales.test_containers_lite.ContainerRequest.new("mysql:8.4")
+        .env("MYSQL_ROOT_PASSWORD", root_password)
+        .env("MYSQL_USER", user)
+        .env("MYSQL_PASSWORD", password)
+        .env("MYSQL_DATABASE", db)
+        .publish(3306u16)
+        .tmpfs("/var/lib/mysql:rw,size=1024m")
+        .args(["--performance-schema=OFF", "--mysqlx=OFF", "--skip-name-resolve", "--innodb-buffer-pool-size=64M"])
+        .wait_tcp(3306u16, 60000u64)
+}
+
+
+/// Connects a core client to a just-started `mysql:8.4`
+/// container, retrying briefly while it finishes booting. The
+/// image's entrypoint runs a temporary init server that also
+/// listens on TCP and prints the same ready log line as the real
+/// server, so the first connection attempt can race that
+/// temporary server shutting down (the socket closes
+/// mid-handshake). Retrying the whole connect absorbs the race;
+/// a genuinely wrong config still surfaces as a failure once
+/// the budget runs out.
+priv fn connect_when_ready(cfg: neotales.mysql.MysqlConfig) -> neotales.mysql.MysqlConnection needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { neotales.db.DbError } {
+    let conn: Option<neotales.mysql.MysqlConnection> = .None
+    let tries: u64 = 0u64
+    while conn.is_none() && tries < 150u64 {
+        tries += 1u64
+        let attempt: Option<neotales.mysql.MysqlConnection> = try {
+            .Some(neotales.mysql.MysqlConnection.connect(cfg)?)
+        } catch {
+            neotales.mysql.MysqlError.Connection { .. } | neotales.mysql.MysqlError.Auth { .. } | neotales.mysql.MysqlError.Protocol { .. } => .None,
+            e => fail from_mysql_error(e.clone()),
+        }
+        match attempt {
+            .Some(ready) => conn = .Some(ready),
+            .None => std.sys.Clock.sleep(std.time.millis(200)),
+        }
+    }
+    match conn {
+        .Some(ready) => ready,
+        .None => fail neotales.db.DbError.Connection { message: "mysql did not become ready in time" },
+    }
+}
+
+priv fn live_m1() -> neotales.db.Migration {
+    neotales.db.Migration.new(neotales.db.MigrationParts { version: "0001", name: "create_users", up_sql: "CREATE TABLE users (id BIGINT PRIMARY KEY, email VARCHAR(255) NOT NULL);", down_sql: "DROP TABLE users;" })
+}
+
+priv fn live_m2() -> neotales.db.Migration {
+    neotales.db.Migration.new(neotales.db.MigrationParts { version: "0002", name: "add_name", up_sql: "ALTER TABLE users ADD COLUMN name VARCHAR(255);", down_sql: "ALTER TABLE users DROP COLUMN name;" })
+}
+
+test "live mysql db layer migrations and query builders" {
+    provide { std.sys.Host } {
+        if neotales.test_containers_lite.is_available() {
+            let container = mysql_container_request("rootsecret", "blood", "bloodpass", "blooddb").start()?
+            defer container.stop()
+            let host_port = container.mapped_port(3306u16)?
+            let cfg = neotales.mysql.MysqlConfig.for_database("blood", container.host(), host_port.to_u64(), "blooddb")
+                .with_password("bloodpass")
+            // Warm up with a retrying direct connection so the
+            // layer's single connect does not race the image's
+            // temporary init server.
+            let warm = connect_when_ready(cfg)?
+            warm.ping()?
+            let warm_rows = warm.query("SELECT 1 AS one")?
+            assert warm_rows.rows[0u64].clone().get_i64("one")? == 1i64
+            warm.close()
+            std.sys.Clock.sleep(std.time.millis(1000))
+            provide { MysqlDb(cfg) } {
+                assert neotales.db.dialect() == .Mysql
+                assert dialect() == .Mysql
+
+                // Migrations apply once, then idempotently report
+                // nothing pending; status shows both applied.
+                let runner = migration_runner()
+                assert runner.dialect == neotales.db.Dialect.Mysql
+                let recorded = runner.apply_all([live_m2(), live_m1()])?
+                assert recorded == 2u64
+                let recorded_again = runner.apply_all([live_m1(), live_m2()])?
+                assert recorded_again == 0u64
+                let statuses = runner.status([live_m1(), live_m2()])?
+                assert statuses.len() == 2u64
+                for planned in statuses.clone() {
+                    match planned.status {
+                        .Applied => (),
+                        _ => assert false,
+                    }
+                }
+                let applied = runner.applied()?
+                assert applied.len() == 2u64
+                assert applied[0u64].clone().version == "0001"
+                assert applied[1u64].clone().version == "0002"
+
+                // The layer serves parameterized writes and reads.
+                let inserted = neotales.db.execute(
+                    "INSERT INTO users (id, email, name) VALUES (?, ?, ?)",
+                    [
+                        neotales.db.Value.int(1i64),
+                        neotales.db.Value.text("alice@example.com"),
+                        neotales.db.Value.text("Alice"),
+                    ],
+                )?
+                assert inserted.rows_affected == 1u64
+                let found = neotales.db.query(
+                    "SELECT email, name FROM users WHERE id = ?",
+                    [neotales.db.Value.int(1i64)],
+                )?
+                assert found.rows.len() == 1u64
+                assert found.rows[0u64].clone().get_str("email")? == "alice@example.com"
+                assert found.rows[0u64].clone().get_str("name")? == "Alice"
+
+                // Fluent builders compiled with .Mysql over a
+                // table covering every neotales.db.Value type.
+                let _ = neotales.db.execute("CREATE TABLE items (id INT PRIMARY KEY, name VARCHAR(255) NOT NULL, active TINYINT(1) NOT NULL, score DOUBLE, payload BLOB, note TEXT)", [])?
+                let insert = neotales.db.insert_into(.Mysql, "items", ["id", "name", "active", "score", "payload", "note"])
+                    .row([
+                        neotales.db.Value.int(1i64),
+                        neotales.db.Value.text("widget"),
+                        neotales.db.Value.bool(true),
+                        neotales.db.Value.float(2.5),
+                        neotales.db.Value.blob([222u8, 173u8, 190u8, 239u8]),
+                        neotales.db.Value.Null,
+                    ])
+                    .build()?
+                let inserted_item = neotales.db.execute_compiled(insert)?
+                assert inserted_item.rows_affected == 1u64
+
+                let select = neotales.db.select(.Mysql, "items")
+                    .columns(["id", "name", "active", "score", "payload", "note"])
+                    .where_eq("id", neotales.db.Value.int(1i64))
+                    .build()?
+                let selected = neotales.db.query_compiled(select)?
+                assert selected.rows.len() == 1u64
+                let row = selected.rows[0u64].clone()
+                assert row.get_i64("id")? == 1i64
+                assert row.get_str("name")? == "widget"
+                // MySQL BOOLEAN is TINYINT(1): Bool(true) was
+                // sent, Int(1) comes back.
+                assert row.get_i64("active")? == 1i64
+                assert row.get_f64("score")? == 2.5
+                assert row.get_blob("payload")? == [222u8, 173u8, 190u8, 239u8]
+                assert row.is_null("note")?
+
+                let update = neotales.db.update(.Mysql, "items")
+                    .set("name", neotales.db.Value.text("gadget"))
+                    .where_eq("id", neotales.db.Value.int(1i64))
+                    .build()?
+                let updated = neotales.db.execute_compiled(update)?
+                assert updated.rows_affected == 1u64
+                let after_update = neotales.db.query_compiled(
+                    neotales.db.select(.Mysql, "items").columns(["name"]).where_eq("id", neotales.db.Value.int(1i64)).build()?,
+                )?
+                assert after_update.rows[0u64].clone().get_str("name")? == "gadget"
+
+                // A duplicate primary key through the layer is a
+                // mapped constraint violation.
+                let dupe = neotales.db.insert_into(.Mysql, "items", ["id", "name", "active", "score", "payload", "note"])
+                    .row([
+                        neotales.db.Value.int(1i64),
+                        neotales.db.Value.text("dupe"),
+                        neotales.db.Value.bool(true),
+                        neotales.db.Value.float(1.0),
+                        neotales.db.Value.blob([0u8]),
+                        neotales.db.Value.Null,
+                    ])
+                    .build()?
+                let tag = try {
+                    neotales.db.execute_compiled(dupe)?
+                    "ran"
+                } catch {
+                    neotales.db.DbError.ConstraintViolation { .. } => "constraint",
+                    _ => ?,
+                }
+                assert tag == "constraint"
+
+                let delete = neotales.db.delete_from(.Mysql, "items")
+                    .where_eq("id", neotales.db.Value.int(1i64))
+                    .build()?
+                let deleted = neotales.db.execute_compiled(delete)?
+                assert deleted.rows_affected == 1u64
+                let after_delete = neotales.db.query_compiled(
+                    neotales.db.select(.Mysql, "items").columns(["id"]).where_eq("id", neotales.db.Value.int(1i64)).build()?,
+                )?
+                assert after_delete.rows.is_empty()
+            }
+        } else {
+            assert !neotales.test_containers_lite.is_available()
+        }
+    }
+}
