@@ -2,7 +2,8 @@
 
 Classical X.509 PKI for Blood: issue and inspect Ed25519, ECDSA P-256, and
 ECDSA P-384 certificates, PKCS#10 certificate signing requests, X.509 v2
-CRLs, and PKCS#12 (PFX) bundles, plus OpenSSH public-key conversion.
+CRLs, encrypted PKCS#8 private keys, and PKCS#12 (PFX) bundles, plus
+OpenSSH public-key conversion.
 
 Built on the workspace `asn1` (strict DER/PEM) and `crypto` (AES-CBC,
 PBKDF2, P-256/P-384) packages and the `std.crypto` Ed25519/SHA-2 primitives.
@@ -52,6 +53,15 @@ test "hierarchy" {
 - `PrivateKey.generate_ed25519()`, `generate_p256()`, `generate_p384()`
   (each `needs { std.sys.Random }`)
 - PKCS#8 DER/PEM import and export (`from_pkcs8_der`, `to_pkcs8_pem`, …)
+- Encrypted PKCS#8 (RFC 5958 `EncryptedPrivateKeyInfo`, PEM label
+  `ENCRYPTED PRIVATE KEY`): `to_encrypted_pkcs8_der` /
+  `to_encrypted_pkcs8_pem` export with PBES2 (PBKDF2-HMAC-SHA256 +
+  AES-256-CBC, `ENCRYPTED_PKCS8_ITERATIONS` iterations by default; use
+  the `*_with_iterations` variants to choose the count);
+  `from_encrypted_pkcs8_der` / `from_encrypted_pkcs8_pem` import PBES2
+  with PBKDF2-HMAC-SHA-256 or HMAC-SHA-512 and AES-256-CBC or
+  AES-128-CBC, so keys produced by OpenSSL (`openssl pkcs8 -topk8`)
+  load. A wrong passphrase fails with `X509Error`.
 - `sign(msg)` returns raw Ed25519 signatures and DER `Ecdsa-Sig-Value`
   signatures for ECDSA; `PublicKey.verify(msg, sig)` checks them.
 - SPKI DER/PEM import and export (`from_spki_der`, `to_spki_pem`, …)
