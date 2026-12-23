@@ -137,3 +137,9 @@ override and rejection, group/named-context expansion with execution order,
 group deduplication, glob selection, inheritance/group/dependency cycle
 traces, unknown fields and shapes, both group spellings, declaration vs
 execution order, literal `${` handling, and the document size bound.
+Edge coverage adds `VariableValues.insert` replace-in-place ordering,
+expansion across contexts/labels/args/platforms/stage (but not
+description), diamond named-context graphs, invalid vs missing
+`target:` references, the 64-level inheritance depth limit (declared
+leaf-first so resolution actually recurses), the 256-byte name bound,
+and error messages that name fields without echoing variable values.

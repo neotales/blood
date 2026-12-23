@@ -151,3 +151,11 @@ cache validation, event terminality/redaction, capabilities, fixture
 recording and queue order, builder mismatch without fallback, context
 limits, the checked-in JSON status plan (queued → preparing → solving →
 exporting → completed), invalid fixture plans, and unpinned fixtures.
+Edge coverage adds transport classification (`BuilderEndpoint.transport()`:
+cleartext/TLS TCP and Unix socket) with scheme-case and bracketed-IPv6
+normalization, path-bearing network endpoints and percent-escaped Unix
+paths, label length (128-byte) and control-character bounds, cache
+importer/exporter/mode contracts, `SecretSource.kind_name()` and
+secret/SSH mount validation (including `check()` naming the invalid
+field), and deterministic replay of failed and cancelled fixture plans
+plus exhausted-queue failure.

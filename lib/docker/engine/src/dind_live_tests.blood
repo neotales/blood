@@ -1,0 +1,153 @@
+namespace neotales.docker
+
+/// Waits until the daemon answers `GET /_ping` with `OK`.
+///
+/// DinD accepts TCP connections on 2375 before its daemon has
+/// finished initialising, so `test_containers_lite`'s TCP readiness
+/// wait is not enough on its own: poll the ping for up to ~60 s
+/// (120 attempts at 500 ms) instead of assuming the first dial means
+/// the API is ready.
+priv fn wait_for_dind(client: DockerClient) -> bool needs { DockerTransport, std.sys.Clock } {
+    let attempt = 0u64
+    while attempt < 120u64 {
+        let ok: bool = try { client.ping()? == "OK" } catch {
+            DockerError.Http { .. } | DockerError.Transport { .. } | DockerError.Malformed { .. } | DockerError.Invalid { .. } => false,
+        }
+        if ok {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(500))
+        attempt = attempt + 1u64
+    }
+    false
+}
+
+/// Whether `networks` contains one named `name`.
+priv fn network_present(networks: Vec<NetworkInfo>, name: str) -> bool {
+    for network in networks {
+        if network.name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `volumes` contains one named `name`.
+priv fn volume_present(volumes: Vec<VolumeInfo>, name: str) -> bool {
+    for volume in volumes {
+        if volume.name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `images` carries the exact `reference` tag.
+priv fn image_present(images: Vec<ImageSummary>, reference: str) -> bool {
+    for image in images {
+        if image.repo_tags.contains(reference) {
+            return true
+        }
+    }
+    false
+}
+
+/// Concatenates encoded log frames back into one raw stream body for
+/// `demux_docker_stream`.
+priv fn frames_to_raw(frames: Vec<LogFrame>) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    for frame in frames {
+        buf.push_bytes(frame.encode())
+    }
+    buf.into_vec()
+}
+
+test "live dind engine lifecycle over tcp" {
+    // Unconditional probe: this test must check something even on a
+    // Docker-less host where the live body below is skipped.
+    let probe = LogFrame { stream: .Stdout, payload: std.bytes.of_str("probe\n") }
+    assert demux_docker_stream_text(probe.encode())? == "probe\n"
+    provide { std.sys.Host } {
+        if neotales.test_containers_lite.is_available() {
+            // Start from the `dind_request()` recipe (privileged,
+            // `DOCKER_TLS_CERTDIR=""`, ephemeral 2375, TCP wait), but
+            // run `dockerd` directly instead of the image entrypoint
+            // wrapper: measured on this host the wrapper delays the
+            // daemon by ~15 s before containerd starts, which blows
+            // the 30 s per-case test timeout before any assertion
+            // runs; direct `dockerd` answers `_ping` in ~2 s.
+            let dind = neotales.test_containers_lite.dind_request()
+                .entrypoint("dockerd")
+                .args(["--host=tcp://0.0.0.0:2375", "--host=unix:///var/run/docker.sock", "--tls=false"])
+                .start()?
+            defer dind.stop()
+            let port = dind.mapped_port(2375u16)?
+            assert port != 0u16
+            provide { DockerTransport.Tcp("127.0.0.1:${port}") } {
+                let client = DockerClient.new()
+                assert wait_for_dind(client)
+                assert client.ping()? == "OK"
+
+                let version = client.version()?
+                assert !version.version.is_empty()
+                assert !version.api_version.is_empty()
+                let info = client.info()?
+                assert !info.driver.is_empty()
+
+                // Network lifecycle: create -> list contains -> remove.
+                let network_name = "blood-parity-net"
+                let network_id = client.create_network(CreateNetworkRequest.new(network_name))?
+                assert !network_id.is_empty()
+                assert network_present(client.list_networks()?, network_name)
+                client.remove_network(network_id)?
+                assert !network_present(client.list_networks()?, network_name)
+
+                // Volume lifecycle: create -> list contains -> remove.
+                let volume_name = "blood-parity-vol"
+                let volume_req = CreateVolumeRequest.new(volume_name)
+                let volume = client.create_volume(volume_req)?
+                assert volume.name == volume_name
+                assert volume_present(client.list_volumes()?, volume_name)
+                client.remove_volume(volume_name, false)?
+                assert !volume_present(client.list_volumes()?, volume_name)
+
+                // Image lifecycle: pull (chunked JSON-lines stream),
+                // then the tag shows up in the image list.
+                client.pull_image("alpine:3.21")?
+                assert image_present(client.list_images()?, "alpine:3.21")
+
+                // Container lifecycle: create, start, wait, logs, remove.
+                let echo_req = CreateContainerRequest.new("alpine:3.21")
+                echo_req.name = "blood-parity-echo"
+                echo_req.command = ["echo", "hello-dind"]
+                let container_id = client.create_container(echo_req)?
+                client.start_container(container_id)?
+                let waited = client.wait_container(container_id)?
+                assert waited.status_code == 0i64
+                let inspected = client.inspect_container(container_id)?
+                assert inspected.exit_code == 0i64
+                let frames = client.container_logs(container_id, ContainerLogsOptions { stdout: true, stderr: true })?
+                let parts = demux_docker_stream(frames_to_raw(frames))?
+                assert std.text.from_utf8_lossy(parts.0.clone()).contains("hello-dind")
+                client.remove_container(container_id, RemoveContainerOptions { force: true, remove_volumes: false })?
+
+                // Exec lifecycle against a long-running container.
+                let sleep_req = CreateContainerRequest.new("alpine:3.21")
+                sleep_req.name = "blood-parity-sleep"
+                sleep_req.command = ["sleep", "30"]
+                let sleeper_id = client.create_container(sleep_req)?
+                client.start_container(sleeper_id)?
+                let exec_id = client.exec_create(sleeper_id, ExecConfig.new(["echo", "hello-exec"]))?
+                let exec_parts = client.exec_start_demuxed(exec_id)?
+                assert std.text.from_utf8_lossy(exec_parts.0.clone()).contains("hello-exec")
+                let exec_state = client.exec_inspect(exec_id)?
+                assert !exec_state.running
+                assert exec_state.exit_code == 0i64
+                client.remove_container(sleeper_id, RemoveContainerOptions { force: true, remove_volumes: false })?
+
+                client.remove_image("alpine:3.21", true)?
+                assert !image_present(client.list_images()?, "alpine:3.21")
+            }
+        }
+    }
+}

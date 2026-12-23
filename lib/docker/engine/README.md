@@ -74,9 +74,18 @@ redacted body text.
 | `remove_container(id, opts)` | `DELETE /containers/{id}?force=…&v=…` | `()` |
 | `list_images()` | `GET /images/json` | `Vec<ImageSummary>` |
 | `list_volumes()` | `GET /volumes` | `Vec<VolumeInfo>` (unwraps `Volumes`) |
+| `create_volume(req)` | `POST /volumes/create` | `VolumeInfo` |
+| `remove_volume(name, force)` | `DELETE /volumes/{name}?force=…` | `()` |
 | `list_networks()` | `GET /networks` | `Vec<NetworkInfo>` |
+| `create_network(req)` / `create_network_full(req)` | `POST /networks/create` | id / `CreateNetworkResult` |
+| `remove_network(id)` | `DELETE /networks/{id}` | `()` |
+| `wait_container(id)` | `POST /containers/{id}/wait?condition=not-running` | `ContainerWaitResult` |
+| `pull_image(ref)` | `POST /images/create?fromImage=…&tag=…` | `()` (stream errors surface as `Http`) |
+| `remove_image(name, force)` | `DELETE /images/{name}?force=…` | `()` |
 | `container_logs(id, opts)` | `GET /containers/{id}/logs` | decoded `Vec<LogFrame>` |
 | `exec_create(id, cfg)` | `POST /containers/{id}/exec` | exec id |
+| `exec_start(id)` / `exec_start_demuxed(id)` | `POST /exec/{id}/start` | frames / `(stdout, stderr)` |
+| `exec_inspect(id)` | `GET /exec/{id}/json` | `ExecInspect` |
 
 Boolean-flag parameters are grouped into option structs:
 `RemoveContainerOptions { force, remove_volumes }` and
@@ -105,7 +114,9 @@ decode.
   `ContainerPort`), `ContainerInspect`, `CreateContainerRequest`
   (`to_json()` emits the create body, omitting empty members),
   `CreateContainerResult`, `ImageSummary`, `VolumeInfo`,
-  `NetworkInfo`, `ExecConfig` + `ExecCreated`.
+  `NetworkInfo`, `CreateVolumeRequest`, `CreateNetworkRequest` +
+  `CreateNetworkResult`, `ContainerWaitResult`, `ExecConfig` +
+  `ExecCreated`, `ExecStartBody`, `ExecInspect`.
 - Every model has `from_value(std.json.Value)`; `parse_json_value` /
   `parse_json_bytes` map JSON syntax failures to `DockerError.Malformed`
   without echoing the input.
@@ -154,6 +165,11 @@ unknown stream bytes, and over-long lengths fail `Malformed`.
 fixtures), `LogFrame.text()` is lossy UTF-8 payload text, and
 `LogStream.byte()` / `.name()` give the wire byte and canonical name.
 
+`demux_docker_stream(raw) -> (Vec<u8>, Vec<u8>)` splits a raw
+multiplexed body into `(stdout, stderr)` payloads (stdin frames are
+dropped), and `demux_docker_stream_text(raw)` returns both streams'
+lossy text concatenated — the form most assertions want.
+
 ## Tar build contexts
 
 `TarBuilder` writes classic POSIX USTAR archives in memory for
@@ -188,8 +204,10 @@ API version `v1.47` paths only; the TCP layer is plain HTTP (no TLS,
 no Unix socket, no SSH); one request per connection; container/image
 ids are interpolated into paths as supplied (pass daemon ids, not
 untrusted text, or percent-encode them first). Streaming endpoints
-(events, stats follow, attach) and image transfer/pull/push are
-outside this slice — responses are whole bodies.
+(events, stats follow, attach) and image push/build transfer are
+outside this slice — responses are whole bodies (`pull_image`
+consumes the whole chunked progress stream and surfaces in-stream
+errors as `Http`).
 
 ## Test
 
@@ -198,6 +216,20 @@ blood test lib/docker/engine
 blood check lib/docker/engine
 blood lint lib/docker/engine
 ```
+
+The fixture suite covers the wire codec, redaction, log framing and
+demux, and every client method's route and decoding. `package.blood`
+declares `neotales.test_containers_lite` under `test_deps`, and
+`src/dind_live_tests.blood` adds one live test gated on
+`neotales.test_containers_lite.is_available()`: it starts a
+`docker:27-dind` daemon (via `dind_request()`, running `dockerd`
+directly — the image entrypoint wrapper's ~15 s start-up delay on
+this host would blow the per-case test timeout), waits for `_ping`,
+then exercises ping/version/info, network and volume lifecycles,
+an `alpine:3.21` pull, a create/start/wait/logs/remove container
+cycle, and an exec cycle — all over `DockerTransport.Tcp` — and
+removes everything it created. On a Docker-less host the live body
+skips cleanly.
 
 ## Licence
 
