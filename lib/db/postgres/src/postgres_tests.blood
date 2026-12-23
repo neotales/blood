@@ -1,0 +1,337 @@
+namespace neotales.db.postgres
+
+test "url parsing and password redaction" {
+    let parsed = PgUrl.parse("postgres://alice:s3cr3t@db.internal:5433/shop?sslmode=verify-full&application_name=checkout")?
+    assert parsed.user == "alice"
+    assert parsed.password == "s3cr3t"
+    assert parsed.host == "db.internal"
+    assert parsed.port == 5433u64
+    assert parsed.database == "shop"
+    assert parsed.ssl_mode == .VerifyFull
+    assert parsed.application_name == "checkout"
+    let described = parsed.describe()
+    assert described.contains("alice@db.internal:5433/shop")
+    assert described.contains("(password redacted)")
+    assert !described.contains("s3cr3t")
+    let cfg = parsed.config()
+    assert !cfg.describe().contains("s3cr3t")
+    cfg.validate()?
+    assert PgUrl.parse("postgresql://bob@db/app")?.ssl_mode == .Prefer
+    assert PgUrl.parse("postgres://bob:p%40ss%3Aword@db/app")?.password == "p@ss:word"
+    assert PgUrl.parse("postgres://bob@[::1]:5444/app")?.host == "::1"
+    assert PgUrl.parse("postgres://bob@[::1]:5444/app")?.port == 5444u64
+    assert PgUrl.parse("postgres://bob@db/app?dbname=other")?.database == "other"
+}
+
+test "malformed url errors never echo secrets" {
+    let tag = try {
+        PgUrl.parse("postgres://u:topsecretpw@")?
+        "ran"
+    } catch {
+        neotales.db.DbError.InvalidConfig { message } => "invalid:${message.contains("topsecretpw")}",
+        _ => ?,
+    }
+    assert tag == "invalid:false"
+    let bad_mode = try {
+        PgUrl.parse("postgres://u:pw@db/app?sslmode=bogus")?
+        "ran"
+    } catch {
+        neotales.db.DbError.InvalidConfig { .. } => "mode",
+        _ => ?,
+    }
+    assert bad_mode == "mode"
+    let bad_scheme = try {
+        PgUrl.parse("mysql://u:pw@db/app")?
+        "ran"
+    } catch {
+        neotales.db.DbError.InvalidConfig { .. } => "scheme",
+        _ => ?,
+    }
+    assert bad_scheme == "scheme"
+}
+
+test "config validation and startup params" {
+    let cfg = PgConfig.for_database("alice", "db.internal", 5432u64, "shop")
+        .with_password("pw")
+        .with_application_name("checkout")
+    cfg.validate()?
+    assert cfg.startup_params() == [("user", "alice"), ("database", "shop"), ("application_name", "checkout")]
+    assert cfg.describe().contains("sslmode=prefer")
+    assert !cfg.describe().contains("pw")
+    let tag = try {
+        PgConfig.new().validate()?
+        "ran"
+    } catch {
+        neotales.db.DbError.InvalidConfig { .. } => "invalid",
+        _ => ?,
+    }
+    assert tag == "invalid"
+    assert SslMode.from_name("verify-full") == .Some(.VerifyFull)
+    assert SslMode.Require.name() == "require"
+}
+
+test "startup and simple frame encodings" {
+    let startup = encode_startup([("user", "alice"), ("database", "shop")])
+    assert startup[1] == 0u8 && startup[2] == 0u8 && startup[3].to_u64() == startup.len()
+    assert startup[4] == 0u8 && startup[5] == 3u8 && startup[6] == 0u8 && startup[7] == 0u8
+    let client = PgClient.new(PgConfig.for_database("alice", "localhost", 5432u64, "shop"))
+    assert client.startup_bytes() == encode_startup([("user", "alice"), ("database", "shop")])
+    let query = encode_query("SELECT 1")
+    assert query[0] == 81u8
+    assert encode_sync() == [83u8, 0u8, 0u8, 0u8, 4u8]
+    assert encode_terminate() == [88u8, 0u8, 0u8, 0u8, 4u8]
+    assert encode_password("pw")[0] == 112u8
+    let cancel = encode_cancel_request(42i32, -7i32)
+    assert cancel.len() == 16u64
+    assert cancel[4] == 4u8 && cancel[5] == 210u8
+}
+
+test "extended query encodings" {
+    let bytes = encode_extended_query("SELECT $1", [neotales.db.Value.Null, neotales.db.Value.int(5i64), neotales.db.Value.text("hi")])
+    assert bytes[0] == 80u8
+    assert contains_bytes(bytes, std.bytes.of_str("SELECT $1"))
+    assert encode_bind("", "", [neotales.db.Value.Null])[0] == 66u8
+    assert contains_bytes(encode_bind("", "", [neotales.db.Value.Null]), [255u8, 255u8, 255u8, 255u8])
+    assert encode_parse("", "SELECT 1", [])[0] == 80u8
+    assert encode_execute("", 0u32)[0] == 69u8
+    assert encode_describe(80u8, "")[0] == 68u8
+    let client = PgClient.new(PgConfig.new())
+    assert client.extended_query_bytes("SELECT 1", [])[0] == 80u8
+    assert client.terminate_bytes()[0] == 88u8
+}
+
+priv fn contains_bytes(haystack: Vec<u8>, needle: [u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false
+    }
+    let i = 0u64
+    while i + needle.len() <= haystack.len() {
+        let ok = true
+        let j = 0u64
+        while j < needle.len() {
+            if haystack[i + j] != needle[j] {
+                ok = false
+            }
+            j += 1u64
+        }
+        if ok {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cstr_payload(parts: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts {
+        for b in std.bytes.of_str(part) {
+            out.push(b)
+        }
+        out.push(0u8)
+    }
+    out
+}
+
+test "backend message decoding" {
+    let auth_ok = frame_message(82u8, [0u8, 0u8, 0u8, 0u8])
+    let decoded = decode_message(auth_ok.clone())?
+    match decoded {
+        .Some(pair) => {
+            assert pair.1 == 9u64
+            match pair.0.clone() {
+                .Authentication { kind, .. } => assert kind == 0i32,
+                _ => assert false,
+            }
+        }
+        .None => assert false,
+    }
+    let param = frame_message(83u8, cstr_payload(["server_version", "16.1"]))
+    match decode_message(param.clone())? {
+        .Some(pair) => match pair.0.clone() {
+            .ParameterStatus { name, value } => assert name == "server_version" && value == "16.1",
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+    let key_payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    key_payload.push_u32_be(1234u32)
+    key_payload.push_u32_be(4294967295u32)
+    let key_msg = frame_message(75u8, key_payload.view_of().to_vec())
+    match decode_message(key_msg.clone())? {
+        .Some(pair) => match pair.0.clone() {
+            .BackendKeyData { pid, secret_key } => assert pid == 1234i32 && secret_key == -1i32,
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+    let err = frame_message(69u8, error_payload())
+    match decode_message(err.clone())? {
+        .Some(pair) => {
+            assert pair.0.message() == "relation \"nope\" does not exist"
+            assert pair.0.sqlstate() == .Some("42P01")
+        }
+        .None => assert false,
+    }
+    let unknown = frame_message(65u8, [1u8, 2u8, 3u8])
+    match decode_message(unknown.clone())? {
+        .Some(pair) => match pair.0.clone() {
+            .Unknown { type_byte, .. } => assert type_byte == 65u8,
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+    match decode_message([82u8, 0u8, 0u8])? {
+        .None => (),
+        .Some(_) => assert false,
+    }
+}
+
+priv fn error_payload() -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_field(mut out, 83u8, "ERROR")
+    push_field(mut out, 67u8, "42P01")
+    push_field(mut out, 77u8, "relation \"nope\" does not exist")
+    out.push(0u8)
+    out
+}
+
+priv fn push_field(mut out: Vec<u8>, code: u8, value: str) -> () {
+    out.push(code)
+    for b in std.bytes.of_str(value) {
+        out.push(b)
+    }
+    out.push(0u8)
+}
+
+priv fn row_description_frame() -> Vec<u8> {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    payload.push_u16_be(2u16)
+    push_pg_field(mut payload, "id", 20u32)
+    push_pg_field(mut payload, "name", 25u32)
+    frame_message(84u8, payload.view_of().to_vec())
+}
+
+priv fn push_pg_field(mut payload: std.bytes.Bytes, name: str, type_oid: u32) -> () {
+    payload.push_str(name)
+    payload.push_byte(0u8)
+    payload.push_u32_be(0u32)
+    payload.push_u16_be(1u16)
+    payload.push_u32_be(type_oid)
+    payload.push_u32_be(4294967295u32)
+    payload.push_u32_be(4294967295u32)
+    payload.push_u16_be(0u16)
+}
+
+test "row description and data row conversion" {
+    let client = PgClient.new(PgConfig.new())
+    client.feed(row_description_frame().clone())
+    let first = client.next_message()?
+    match first {
+        .Some(.RowDescription { fields }) => {
+            assert fields.len() == 2u64
+            assert fields[0].name == "id" && fields[0].type_oid == 20u32
+            let data: std.bytes.Bytes = std.bytes.Bytes.new()
+            data.push_u16_be(2u16)
+            data.push_u32_be(2u32)
+            data.push_str("42")
+            data.push_u32_be(4294967295u32)
+            client.feed(frame_message(68u8, data.view_of().to_vec()).clone())
+            let second = client.next_message()?
+            match second {
+                .Some(msg) => {
+                    let row = msg.to_row(fields)?
+                    assert row.get_i64("id")? == 42i64
+                    assert row.is_null("name")?
+                }
+                .None => assert false,
+            }
+        }
+        _ => assert false,
+    }
+}
+
+test "partial frames wait for more bytes" {
+    let client = PgClient.new(PgConfig.new())
+    let ready = frame_message(90u8, [73u8])
+    assert ready.len() == 6u64
+    client.feed(ready[0u64..3u64].to_vec())
+    match client.next_message()? {
+        .None => (),
+        .Some(_) => assert false,
+    }
+    assert client.pending_bytes() == 3u64
+    client.feed(ready[3u64..6u64].to_vec())
+    let msg = client.next_message()?
+    match msg {
+        .Some(.ReadyForQuery { status }) => assert status == 73u8,
+        _ => assert false,
+    }
+    assert client.is_ready()
+    let done = frame_message(67u8, cstr_payload(["SELECT 1"]))
+    client.feed(done.clone())
+    let messages = client.drain_messages()?
+    assert messages.len() == 1u64
+    match messages[0].clone() {
+        .CommandComplete { tag } => assert tag == "SELECT 1",
+        _ => assert false,
+    }
+}
+
+test "scram sha256 fixed vector" {
+    // Fixed vector computed independently of this implementation
+    // (Python hashlib/hmac): user "user", password "pencil",
+    // salt bytes 0x00..0x0f, 4096 iterations.
+    let (first_message, state) = scram_client_first("user", "rOprNGfwEbeRWgbNEkqO")
+    assert first_message == "n,,n=user,r=rOprNGfwEbeRWgbNEkqO"
+    let server_first = "r=rOprNGfwEbeRWgbNEkqOSERVERNONCE123,s=AAECAwQFBgcICQoLDA0ODw==,i=4096"
+    let fin = scram_client_final(state, "pencil", server_first)?
+    assert fin.message == "c=biws,r=rOprNGfwEbeRWgbNEkqOSERVERNONCE123,p=IznwrRfbYT62fmgTEyM3dIRNQufODaTayB/4LlpjjH4="
+    assert scram_verify_server_final(fin, "v=eWIHDgmDfdoDDTaln4dfzSJcsBCHaFws8ED7sMN/i0A=")
+    assert !scram_verify_server_final(fin, "v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+    assert !scram_verify_server_final(fin, "e=invalid-proof")
+    let mismatched = try {
+        scram_client_final(state, "pencil", "r=othernonce,s=AAECAwQFBgcICQoLDA0ODw==,i=4096")?
+        "ran"
+    } catch {
+        neotales.db.DbError.Connection { .. } => "mismatch",
+        _ => ?,
+    }
+    assert mismatched == "mismatch"
+    assert scram_initial_response("n,,n=user,r=x")[0] == 83u8
+}
+
+test "scram nonce from random layer" {
+    provide { std.sys.Random.Fixed } {
+        let nonce = scram_generate_nonce()?
+        assert nonce.len() > 0u64
+        let (message, _) = scram_client_first_random("alice")?
+        assert message.starts_with("n,,n=alice,r=")
+    }
+}
+
+
+priv fn pg_m1() -> neotales.db.Migration {
+    neotales.db.Migration.new(neotales.db.MigrationParts { version: "0001", name: "create_users", up_sql: "CREATE TABLE users (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY);", down_sql: "DROP TABLE users;" })
+}
+
+priv fn pg_m2() -> neotales.db.Migration {
+    neotales.db.Migration.new(neotales.db.MigrationParts { version: "0002", name: "add_email", up_sql: "ALTER TABLE users ADD COLUMN email TEXT;", down_sql: "ALTER TABLE users DROP COLUMN email;" })
+}
+
+test "migration runner against mock postgres db" {
+    let state = neotales.db.MemoryState.affected(.Postgres, 1u64)
+    provide { neotales.db.Db.Memory(move state) } {
+        assert neotales.db.Db.dialect() == .Postgres
+        let runner = neotales.db.MigrationRunner.new(.Postgres)
+        let recorded = runner.apply_all([pg_m2(), pg_m1()])?
+        assert recorded == 2u64
+        // The recorded statements use $1..$4 placeholders.
+        let compiled = neotales.db.insert_into(.Postgres, neotales.db.MIGRATION_TABLE, ["version", "name", "checksum", "applied_order"])
+            .row([neotales.db.Value.text("0001"), neotales.db.Value.text("create_users"), neotales.db.Value.text("abc"), neotales.db.Value.int(1i64)])
+            .build()?
+        assert compiled.sql.contains("$1") && compiled.sql.contains("$4")
+        assert !compiled.sql.contains("?")
+    }
+    assert migration_table_sql().contains("\"applied_order\" BIGINT")
+}
