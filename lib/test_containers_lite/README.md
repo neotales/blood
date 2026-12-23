@@ -1,7 +1,8 @@
 # neotales.test_containers_lite (Blood)
 
-Spin up real, ephemeral Docker containers (`postgres`, `docker:dind`,
-`alpine`, `openssh`, anything else) for integration tests, by driving
+Spin up real, ephemeral Docker containers (`postgres`, `mysql`,
+`mssql`, `libsql`, `clickhouse`, `docker:dind`, `alpine`, `openssh`,
+anything else) for integration tests, by driving
 the `docker` CLI through `neotales.exec.Command`. No daemon library,
 no shell: every operation is an argv built and run the same way, with
 deterministic cleanup and graceful skipping on hosts where Docker is
@@ -105,6 +106,22 @@ leaks. The built-in recipes encode sensible waits (30 s):
 - `dind_request()` — `docker:27-dind`, privileged,
   `DOCKER_TLS_CERTDIR=""`, ephemeral 2375, TCP wait.
 - `alpine_cmd_request(args)` — `alpine:3.21` running `args`.
+- `mysql_request(root_password, user, password, db)` — `mysql:8.4`,
+  `MYSQL_ROOT_PASSWORD`/`MYSQL_USER`/`MYSQL_PASSWORD`/`MYSQL_DATABASE`,
+  ephemeral 3306, waits for *"ready for connections"* in the log,
+  then for TCP 3306.
+- `mssql_request(sa_password)` —
+  `mcr.microsoft.com/mssql/server:2022-latest` (Express edition),
+  `ACCEPT_EULA=Y`/`MSSQL_SA_PASSWORD`/`MSSQL_PID=Express`,
+  ephemeral 1433, waits for *"SQL Server is now ready for client
+  connections"* in the log, then for TCP 1433.
+- `libsql_request()` — `ghcr.io/tursodatabase/libsql-server:latest`,
+  ephemeral 8080, TCP wait.
+- `clickhouse_request(user, password, db)` —
+  `clickhouse/clickhouse-server:24.8-alpine`,
+  `CLICKHOUSE_USER`/`CLICKHOUSE_PASSWORD`/`CLICKHOUSE_DB` (plus
+  `CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1`), ephemeral 8123
+  (the HTTP interface), TCP wait.
 
 ### 5. Build the argv without Docker — `run_command()`
 
@@ -175,8 +192,9 @@ daemon. Capture the id from `RunningContainer.id()`; never guess it.
   resolution), `exec(args)` (`docker exec`, non-zero exit is data),
   `logs()` (`docker logs` as lossy text), and the idempotent
   `stop()` (`docker rm -f`, errors ignored).
-- **Recipes** (`recipes.blood`): `postgres_request`,
-  `dind_request`, `alpine_cmd_request` as above.
+- **Recipes** (`recipes.blood`): `postgres_request`, `dind_request`,
+  `alpine_cmd_request`, `mysql_request`, `mssql_request`,
+  `libsql_request`, `clickhouse_request` as above.
 
 All live operations take
 `needs { std.sys.Process, std.sys.Env, std.sys.Fs }` (plus
