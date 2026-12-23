@@ -69,6 +69,28 @@ pub fn rebased() -> args.Args {
 // rebased().to_unix_string() == "--no-pager status --short"
 ```
 
+**Hand raw OS `argv` bytes to a child process.** `to_bytes_vec()`
+(and the consuming `into_bytes_vec()`) turns each argument into an
+owned `std.bytes.Bytes` buffer with every byte preserved verbatim —
+including UTF-8, empty strings, and embedded NUL/control bytes —
+ready to pass straight to `std.sys.RawCommand.new(...)`. This is
+Blood's counterpart to Rust's `Args::into_os_strings` and to
+`neotales-args`'s `into_os_strings` in Rust; unlike the display-only
+`to_unix_string`/`to_windows_string` forms, nothing is quoted,
+escaped, or rewritten.
+
+```blood
+pub fn raw_git_argv() -> Vec<std.bytes.Bytes> {
+    args.Args.from_items(["git", "status", ""]).to_bytes_vec()
+}
+// raw_git_argv().len() == 3u64
+// raw_git_argv()[2].is_empty()   (the empty argument stays empty)
+// std.sys.RawCommand.new(raw_git_argv())  // raw OS argv handoff
+
+let owned = args.Args.from_items(["café"]).into_bytes_vec()
+// owned[0].view_of() == std.bytes.of_str("café")
+```
+
 **Parse with a declared option shape.** Booleans never consume the next
 token, string/number options do (even a dash-leading one), aliases store
 one canonical entry, and defaults fill in absent options.
@@ -161,7 +183,10 @@ Owned `Vec<str>` wrapper: `new`, `from_items`, `from_vec`; in place —
 `push`, `append`, `prepend`, `insert` (→ `bool`), `remove`/`pop`
 (→ `Option<str>`), `clear`; by value — `appended`, `prepended`,
 `without`, `into_vec`; reads — `get`, `len`, `is_empty`,
-`as_slice`/`items`, `to_unix_string`, `to_windows_string`.
+`as_slice`/`items`, `to_unix_string`, `to_windows_string`;
+raw byte conversion — `to_bytes_vec`/`into_bytes_vec`
+(→ `Vec<std.bytes.Bytes>`, each argument's bytes verbatim,
+for `std.sys.RawCommand.new(...)` raw OS `argv` handoff).
 
 ### Parsing
 
