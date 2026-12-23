@@ -1,23 +1,27 @@
 # neotales.db.sqlite
 
-SQLite support for `neotales.db`: configuration and URL parsing,
-`PRAGMA` generation, and a deterministic pure-Blood in-memory
-engine. Depends only on `neotales.db` (and Blood `std`) — no FFI,
-no C SQLite, no external fetches.
+SQLite support for `neotales.db`, backed by Blood's first-party
+pure-Blood SQLite 3 engine, `bsqlite` (v0.0.19): real `.db` files,
+`:memory:` databases, WAL, transactions, and typed `?` parameter
+binding. No FFI and no C SQLite.
 
-> **Scope:** `SqliteMemory` is a test engine, not SQLite. It
-> implements the statement shapes `neotales.db` emits (schema
-> scripts, builders, migrations) with SQLite-dialect semantics
-> for those shapes: `?` placeholders, quoted identifiers,
-> `PRIMARY KEY`/`UNIQUE` enforcement, generated integer ids.
-> There is no file format, locking, type affinity, or query
-> planner. A file-backed engine is future work; `SqliteConfig`
-> already carries everything it would need.
+> **Scope:** `SqliteConnection` wraps one linear `bsqlite.Database`.
+> There is no connection pool here — one connection, used from one
+> place at a time (or through the single-connection `SqliteDb`
+> layer below). Values are bound as typed parameters, never
+> interpolated into SQL text. Booleans bind as SQLite integers
+> `1`/`0` and read back as `Int(1)`/`Int(0)`.
 
 ## Install
 
 ```blood
-Package { name: "neotales.db.sqlite", deps: [Dep { name: "neotales.db" }] }
+Package {
+    name: "neotales.db.sqlite"
+    deps: [
+        Dep { name: "neotales.db" }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
 ```
 
 ## Configuration
@@ -32,44 +36,113 @@ let pragmas = neotales.db.sqlite.pragma_statements(cfg.clone())
 ```
 
 URLs: `sqlite://data/app.db`, `sqlite:///abs/path.db`,
-`sqlite:app.db?mode=wal`, `sqlite://:memory:`, `sqlite::memory:`,
-`:memory:`, or a bare path. `SqliteUrl.parse(url)?.config()`
-builds the matching `SqliteConfig`.
+`sqlite:app.db?mode=wal`, `sqlite:app.db?mode=ro` (read-only),
+`sqlite://:memory:`, `sqlite::memory:`, `:memory:`, or a bare
+path. `SqliteUrl.parse(url)?.config()` builds the matching
+`SqliteConfig`. `migration_table_sql()` returns the
+`_neotales_migrations` DDL for SQLite.
 
-## The in-memory engine
+## Connections
+
+`SqliteConnection` is linear (it owns `bsqlite.Database`): borrow
+it mutably for operations and consume it exactly once with
+`close(move conn)`. Every operation needs `std.sys.Fs` and
+`std.sys.Clock` (the connection clock is stamped from the host
+clock before each statement) and fails with `neotales.db.DbError`.
 
 ```blood
-let e = neotales.db.sqlite.SqliteMemory.in_memory()
-e.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, email TEXT UNIQUE)", [])?
-e.execute("INSERT INTO t (email) VALUES (?)", [neotales.db.Value.text("a@x.io")])?
-let rows = e.query("SELECT id, email FROM t WHERE email = ?", [neotales.db.Value.text("a@x.io")])?
+provide { std.sys.Host } {
+    // File-backed: opens (or creates) app.db read-write, applies
+    // journal_mode = WAL, foreign_keys = ON, busy_timeout = 5000.
+    let conn = neotales.db.sqlite.SqliteConnection.open_file("app.db")?
+    defer neotales.db.sqlite.SqliteConnection.close(move conn)
+
+    conn.execute("CREATE TABLE \"users\" (\"id\" INTEGER PRIMARY KEY, \"email\" TEXT UNIQUE)")?
+    let changed = conn.execute_params(
+        "INSERT INTO \"users\" (\"email\") VALUES (?)",
+        [neotales.db.Value.text("a@x.io")],
+    )?  // changed == 1
+
+    conn.begin()?
+    conn.execute_params("INSERT INTO \"users\" (\"email\") VALUES (?)", [neotales.db.Value.text("b@x.io")])?
+    conn.commit()?
+
+    let rows = conn.query_params(
+        "SELECT \"id\", \"email\" FROM \"users\" WHERE \"email\" = ?",
+        [neotales.db.Value.text("a@x.io")],
+    )?
+    assert rows[0].clone().get_str("email")? == "a@x.io"
+
+    // Writes with RETURNING return their rows through query_params.
+    let inserted = conn.query_params(
+        "INSERT INTO \"users\" (\"email\") VALUES (?) RETURNING \"id\"",
+        [neotales.db.Value.text("c@x.io")],
+    )?
+}
 ```
 
-Supported: `CREATE TABLE` (with `PRIMARY KEY`/`UNIQUE` column
-flags and generated ids), `DROP TABLE [IF EXISTS]`, `CREATE
-INDEX` (validated, then a no-op), `ALTER TABLE … ADD/DROP
-COLUMN`, `PRAGMA` (no-op), multi-row `INSERT … VALUES …
-[RETURNING]`, `SELECT` with `WHERE` (`=`, `<`, `>`, `<=`, `>=`,
-`<>`, `IN`, `IS [NOT] NULL`), `ORDER BY`, `LIMIT`/`OFFSET`,
-`UPDATE … SET … WHERE …`, `DELETE … WHERE …`. Values may be
-placeholders (`?` or `$N`) or literals (numbers, `'text'` with
-`''` escapes, `NULL`, `TRUE`/`FALSE`, `X'hex'` blobs).
-Multi-statement scripts run in order; `rows_affected` sums.
+Committed rows are durable: closing and reopening the same file
+with `open_file` (or `SqliteConnection.open(config)`) sees them.
+`SqliteConfig.new(path).with_read_only(true)` opens the existing
+file through `bsqlite`'s reader instead — reads work and writes
+fail with `DbError.Query`.
 
-Provide it as the `Db` service for migration-runner tests:
+`execute`/`execute_script` take multi-statement scripts when
+unparameterized; `execute_params` and `query_params` take exactly
+one statement with `?` placeholders. `begin`/`commit`/`rollback`
+map to `BEGIN`/`COMMIT`/`ROLLBACK` and fail with `Query` when no
+transaction is open (or one already is).
+
+### In-memory
 
 ```blood
-provide { neotales.db.sqlite.SqliteMemoryDb } {
+provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    let conn = neotales.db.sqlite.SqliteConnection.open_memory()?
+    defer neotales.db.sqlite.SqliteConnection.close(move conn)
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")?
+    conn.execute_params("INSERT INTO t (v) VALUES (?)", [neotales.db.Value.text("hi")])?
+    let rows = conn.query("SELECT v FROM t")?
+}
+```
+
+`SqliteConnection.open(SqliteConfig.in_memory())` is the same
+database with an explicit config. A read-only in-memory config is
+accepted but has nothing to refuse writes on — the file-backed
+read-only path is the meaningful one.
+
+### The `Db` service layer
+
+Provide `SqliteDb(config)` as the `neotales.db.Db` layer for the
+migration runner and compiled builders. It checks its single
+connection out per statement and returns it even on failure, and
+closes it when the `provide` block exits:
+
+```blood
+provide { std.sys.MemFs, std.sys.Clock.Fixed, neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()) } {
+    neotales.db.Db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", [])?
     let runner = neotales.db.MigrationRunner.new(neotales.db.Dialect.Sqlite)
     let n = runner.apply_all([migration])?
 }
 ```
 
-`migration_table_sql()` returns the `_neotales_migrations` DDL
-for SQLite.
+(Swap `SqliteConfig.in_memory()` for `SqliteConfig.new("app.db")`
+and `std.sys.Host` for `MemFs`/`Clock.Fixed` for a file-backed
+layer.)
+
+Per the `Db` service contract, `execute` discards `RETURNING`
+rows; use `query` to keep them.
 
 ## Tests
 
 ```sh
 blood test lib/db/sqlite
 ```
+
+Covers `:memory:` CRUD, typed `Value` round-trips
+(`Null`/`Bool`/`Int`/`Float`/`Text`/`Blob`), parameterized
+queries (including an SQL-injection payload stored literally),
+joins, `GROUP BY` aggregates, transactions, foreign keys,
+migrations through the service layer, typed error recovery, and
+file-backed durability: write to a `TempDir` file, close, reopen,
+and assert the rows persisted in WAL mode — plus read-only
+refusal of writes.
