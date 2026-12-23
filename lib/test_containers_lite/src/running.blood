@@ -1,0 +1,253 @@
+namespace neotales.test_containers_lite
+
+/// A container started by `ContainerRequest.start`.
+///
+/// Cleanup is manual and idempotent: call `stop` (usually via
+/// `defer c.stop()` right after `start`). `stop` ignores every
+/// failure, so a second call, or a call on an already-removed
+/// container, is harmless.
+pub struct RunningContainer {
+    priv container_id: str,
+    priv published_ports: Vec<u16>,
+}
+
+/// Starts the container described by this request with
+/// `docker run -d --rm ...`, captures its id, and polls every
+/// declared readiness wait (`wait_log`/`wait_tcp`) until it is ready.
+///
+/// On any readiness failure the container is force-removed
+/// (`docker rm -f`) before this fails with `Timeout`, so a failed
+/// start never leaks a container. A malformed request fails
+/// `InvalidConfig` before Docker is invoked at all.
+pub fn ContainerRequest.start(move req: ContainerRequest) -> RunningContainer needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { ContainerError } {
+    let stamp = std.sys.Clock.now()
+    if req.name_value.is_empty() {
+        req.name_value = "test-containers-lite-${stamp}"
+    } else {
+        req.name_value = "${req.name_value}-${stamp}"
+    }
+    let cmd = req.run_command()?
+    let out = output_of(move cmd)?
+    if !out.is_ok() {
+        fail ContainerError.StartFailed(failure_message(out))
+    }
+    let container_id = first_line(out.text())
+    if container_id.is_empty() {
+        fail ContainerError.StartFailed("docker run produced no container id")
+    }
+    let container = RunningContainer {
+        container_id,
+        published_ports: req.container_ports(),
+    }
+    for wait in req.log_waits {
+        if !log_ready(container, wait.0, wait.1) {
+            remove_quiet(move container.container_id.clone())
+            fail ContainerError.Timeout("log line '${wait.0}' did not appear within ${wait.1} ms")
+        }
+    }
+    for wait in req.tcp_waits {
+        if !tcp_ready(container, wait.0, wait.1) {
+            remove_quiet(move container.container_id.clone())
+            fail ContainerError.Timeout("container port ${wait.0} did not accept TCP within ${wait.1} ms")
+        }
+    }
+    container
+}
+
+/// Returns the container id (the 64-hex id `docker run -d` printed).
+pub fn RunningContainer.id(c: RunningContainer) -> str {
+    c.container_id.clone()
+}
+
+/// Returns the host published ports are bound to: always loopback.
+pub fn RunningContainer.host(c: RunningContainer) -> str {
+    "127.0.0.1"
+}
+
+/// Returns the host port mapped to `container_port`, resolved live
+/// via `docker port <id> <port>/tcp`. Fails `PortNotMapped` when the
+/// container publishes no such port (or Docker cannot answer).
+pub fn RunningContainer.mapped_port(c: RunningContainer, container_port: u16) -> u16 needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { ContainerError } {
+    let out = run_docker(["port", c.container_id.clone(), "${container_port}/tcp"])?
+    if !out.is_ok() {
+        fail ContainerError.PortNotMapped(container_port)
+    }
+    match parse_docker_port_output(out.text()) {
+        .Some(port) => port,
+        .None => fail ContainerError.PortNotMapped(container_port),
+    }
+}
+
+/// Runs `docker exec <id> <args...>` and returns the captured output.
+///
+/// Like `neotales.exec.Command.output`, a non-zero exit is data:
+/// the returned `Output` carries its code and streams. Only a
+/// failure to run `docker` at all (missing CLI, spawn failure) fails
+/// `ExecFailed`. Empty `cmd_args` is also `ExecFailed`.
+pub fn RunningContainer.exec(c: RunningContainer, cmd_args: Vec<str>) -> neotales.exec.Output needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { ContainerError } {
+    if cmd_args.is_empty() {
+        fail ContainerError.ExecFailed("docker exec needs at least one command argument")
+    }
+    let argv: Vec<str> = ["exec", c.container_id.clone()]
+    for a in cmd_args {
+        argv.push(a.clone())
+    }
+    run_docker(argv)?
+}
+
+/// Returns everything the container has written to its combined
+/// log (`docker logs <id>`), as lossy text.
+pub fn RunningContainer.logs(c: RunningContainer) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { ContainerError } {
+    let out = run_docker(["logs", c.container_id.clone()])?
+    if !out.is_ok() {
+        fail ContainerError.ExecFailed(failure_message(out))
+    }
+    out.text()
+}
+
+/// Force-removes the container (`docker rm -f <id>`), ignoring every
+/// failure: safe in `defer c.stop()` and safe to call twice.
+pub fn RunningContainer.stop(c: RunningContainer) -> () needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    remove_quiet(move c.container_id.clone())
+}
+
+/// The first line of `text`, trimmed (empty for empty text).
+priv fn first_line(text: str) -> str {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let lines = trimmed.lines()
+    if lines.is_empty() {
+        ""
+    } else {
+        lines[0u64].trim()
+    }
+}
+
+/// A short, loggable message for a failed docker invocation:
+/// trimmed stderr, else trimmed stdout, else the exit code.
+priv fn failure_message(out: neotales.exec.Output) -> str {
+    let stderr = out.error_text().trim()
+    if !stderr.is_empty() {
+        return stderr
+    }
+    let stdout = out.text().trim()
+    if !stdout.is_empty() {
+        return stdout
+    }
+    "docker exited with code ${out.code}"
+}
+
+/// Runs a docker command built from `cmd`, mapping `ExecError` onto
+/// `ContainerError` (`NotFound` becomes `DockerUnavailable`).
+priv fn output_of(move cmd: neotales.exec.Command) -> neotales.exec.Output needs { std.sys.Process } fails { ContainerError } {
+    let result: Result<neotales.exec.Output, ContainerError> = try {
+        .Ok(cmd.output()?)
+    } catch {
+        neotales.exec.ExecError.NotFound { program } => .Err(ContainerError.DockerUnavailable),
+        neotales.exec.ExecError.SpawnFailed { program, .. } => .Err(ContainerError.ExecFailed("failed to start docker: ${program}")),
+        neotales.exec.ExecError.NonZeroExit { program, code, .. } => .Err(ContainerError.ExecFailed("docker failed with code ${code}: ${program}")),
+        neotales.exec.ExecError.Timeout { program } => .Err(ContainerError.Timeout("docker command timed out: ${program}")),
+        neotales.exec.ExecError.InvalidCommand { program, reason } => .Err(ContainerError.ExecFailed("invalid docker command ${program}: ${reason}")),
+        neotales.exec.ExecError.IoError { program, .. } => .Err(ContainerError.ExecFailed("i/o error running docker: ${program}")),
+        neotales.exec.ExecError.EmptyPipeline => .Err(ContainerError.ExecFailed("docker command has no stages")),
+        neotales.exec.ExecError.Utf8Error { program } => .Err(ContainerError.ExecFailed("docker output is not valid UTF-8: ${program}")),
+    }
+    match result {
+        .Ok(out) => out,
+        .Err(e) => fail e,
+    }
+}
+
+/// Resolves the `docker` CLI to an absolute path when possible
+/// (falling back to the bare name, which the OS spawn resolves).
+priv fn docker_program() -> str needs { std.sys.Env, std.sys.Fs } {
+    neotales.exec.which("docker") ?? "docker"
+}
+
+/// Runs `docker` with `args` (see `output_of`).
+priv fn run_docker(args: Vec<str>) -> neotales.exec.Output needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { ContainerError } {
+    output_of(move neotales.exec.Command.new(docker_program()).args(args))?
+}
+
+/// Force-removes a container, ignoring every outcome.
+priv fn remove_quiet(move container_id: str) -> () needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let done: bool = try {
+        neotales.exec.Command.new(docker_program()).args(["rm", "-f", container_id]).output()?.is_ok()
+    } catch {
+        neotales.exec.ExecError.NotFound { .. } | neotales.exec.ExecError.SpawnFailed { .. } | neotales.exec.ExecError.NonZeroExit { .. } | neotales.exec.ExecError.Timeout { .. } | neotales.exec.ExecError.InvalidCommand { .. } | neotales.exec.ExecError.IoError { .. } | neotales.exec.ExecError.EmptyPipeline | neotales.exec.ExecError.Utf8Error { .. } => false,
+    }
+    let _ = done
+    ()
+}
+
+/// Whether `needle` has appeared in the container log within
+/// `timeout_ms`, polling every 100 ms.
+priv fn log_ready(c: RunningContainer, needle: str, timeout_ms: u64) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    while elapsed_ms(started) < timeout_ms {
+        let attempt: Result<str, ContainerError> = try { .Ok(c.logs()?) } catch {
+            ContainerError.DockerUnavailable => .Err(ContainerError.DockerUnavailable),
+            ContainerError.StartFailed(message) => .Err(ContainerError.StartFailed(message)),
+            ContainerError.PortNotMapped(port) => .Err(ContainerError.PortNotMapped(port)),
+            ContainerError.Timeout(message) => .Err(ContainerError.Timeout(message)),
+            ContainerError.ExecFailed(message) => .Err(ContainerError.ExecFailed(message)),
+            ContainerError.InvalidConfig(message) => .Err(ContainerError.InvalidConfig(message)),
+        }
+        match attempt {
+            .Ok(text) => {
+                if text.contains(needle) {
+                    return true
+                }
+            }
+            .Err(_) => {}
+        }
+        sleep_poll()
+    }
+    false
+}
+
+/// Whether a TCP connect to the mapped host port for
+/// `container_port` succeeds within `timeout_ms`, polling every
+/// 100 ms (each refused connect returns immediately on loopback).
+priv fn tcp_ready(c: RunningContainer, container_port: u16, timeout_ms: u64) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    while elapsed_ms(started) < timeout_ms {
+        let host_port: Option<u16> = try { .Some(c.mapped_port(container_port)?) } catch {
+            ContainerError.DockerUnavailable | ContainerError.StartFailed(_) | ContainerError.PortNotMapped(_) | ContainerError.Timeout(_) | ContainerError.ExecFailed(_) | ContainerError.InvalidConfig(_) => .None,
+        }
+        match host_port {
+            .Some(port) => {
+                let fd: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?) } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                match fd {
+                    .Some(socket) => {
+                        std.sys.Net.close_quiet(move socket)
+                        return true
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        sleep_poll()
+    }
+    false
+}
+
+/// Milliseconds elapsed since `started` on the monotonic clock.
+priv fn elapsed_ms(started: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now <= started {
+        0u64
+    } else {
+        (now - started) / 1000000u64
+    }
+}
+
+/// Pauses one poll interval (100 ms).
+priv fn sleep_poll() -> () needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(100))
+}
