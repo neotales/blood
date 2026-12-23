@@ -27,7 +27,7 @@ Credential handling reuses `neotales.aws.auth` wholesale: `AwsCredentials`, `Def
 Two ownership notes shaped by the linear chain handle:
 
 - A `S3Config` holding a credential chain is **linear** (the chain's cache mutex cannot be copied), so configs and clients are consumed, not cloned. End them with `defer S3Client.close(move client)` (or `S3Config.close(move cfg)` for a bare config) — replacing a chain via `with_credentials`/`with_credential_chain` releases the old chain for you.
-- `timeout_ms` is stored on the config (default 30000) for callers; the current TCP transport connects without a deadline and relies on socket EOF.
+- `timeout_ms` is stored on the config (default 30000) for callers; the current TCP transport connects without a deadline and relies on socket EOF. Bodies are likewise fully buffered in memory (`Vec<u8>` in both directions) — there is no streaming upload/download, so very large objects cost their full size in RAM.
 
 ## Quick start
 
