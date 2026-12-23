@@ -1,15 +1,23 @@
 # x509
 
-Classical X.509 PKI for Blood: issue and inspect Ed25519, ECDSA P-256, and
-ECDSA P-384 certificates, PKCS#10 certificate signing requests, X.509 v2
-CRLs, encrypted PKCS#8 private keys, and PKCS#12 (PFX) bundles, plus
-OpenSSH public-key conversion.
+X.509 PKI for Blood: issue and inspect Ed25519, ECDSA P-256/P-384/P-521,
+RSA, and post-quantum ML-DSA-44/65/87 (RFC 9881) certificates, PKCS#10
+certificate signing requests, X.509 v2 CRLs, encrypted PKCS#8 private
+keys, PKCS#12 (PFX) bundles, `openssh-key-v1` private keys (plain and
+bcrypt + AES-256-CTR encrypted), and OpenSSH certificates
+(`ssh-ed25519-cert-v01@openssh.com`, `ecdsa-sha2-nistp*-cert-v01@openssh.com`,
+`rsa-sha2-256-cert-v01@openssh.com`, `ssh-mldsa44-cert-v01@openssh.com`, …).
 
-Built on the workspace `asn1` (strict DER/PEM) and `crypto` (AES-CBC,
-PBKDF2, P-256/P-384) packages and the `std.crypto` Ed25519/SHA-2 primitives.
-It is a port of the classical subset of `neotales-x509` (the Rust crate in
-`~/work/rs/x509`); RSA, ML-DSA, and other post-quantum algorithms are not
-included.
+Built on the workspace `asn1` (strict DER/PEM) and `crypto` (AES-CBC/CTR,
+PBKDF2, bcrypt_pbkdf, P-256/P-384/P-521, RSA, ML-DSA) packages and the
+`std.crypto` Ed25519/SHA-2 primitives. It is a port of `neotales-x509`
+(the Rust crate in `~/work/rs/x509`). Issuer and subject keys of any
+supported algorithm can be mixed freely: an ML-DSA-65 root can issue an
+RSA leaf, a P-521 intermediate can sign an Ed25519 leaf, and so on.
+RSA signatures are PKCS#1 v1.5 with SHA-256 (SHA-384/SHA-512
+certificates from other tools also verify); ECDSA uses the
+curve-appropriate hash (P-521 with SHA-512); ML-DSA is pure ML-DSA
+with an empty context.
 
 > **Pre-alpha and unaudited.** Blood is pre-alpha with no compatibility
 > guarantees before 1.0, and this package — like Blood's crypto and TLS
@@ -35,7 +43,7 @@ most operations fail with `X509Error`. In tests, provide
 
 ## Examples
 
-**Generate a key, sign, and verify — all three algorithms.**
+**Generate a key, sign, and verify — classical algorithms.**
 `sign` returns raw Ed25519 signatures and DER `Ecdsa-Sig-Value`
 signatures for ECDSA; `verify` returns `false` (not a failure) for
 a bad signature:
@@ -212,18 +220,141 @@ certificate. The PFX uses PBES2 (PBKDF2-HMAC-SHA256 +
 AES-256-CBC, `PKCS12_ITERATIONS` iterations) safes and an
 HMAC-SHA256 MacData under the passphrase.
 
+**P-521, RSA, and ML-DSA keys** (all usable as CA keys, leaf keys, CSR
+keys, CRL issuers, or PKCS#12 keys; RSA generation accepts 2048, 3072,
+or 4096 bits and stores the canonical PKCS#1 encoding, ML-DSA keys are
+stored as their RFC 9881 32-byte seed):
+
+```blood
+test "p521 rsa and mldsa" {
+    provide { std.sys.Random.Fixed } {
+        // ECDSA P-521 (OID 1.3.132.0.35, ECDSA-with-SHA-512).
+        let p521 = PrivateKey.generate_p521()?
+        assert p521.algorithm() == KeyAlgorithm.EcdsaP521
+        assert p521.public_key().verify(b"hello", p521.sign(b"hello")?)
+        let p521_back = PrivateKey.from_pkcs8_der(p521.to_pkcs8_der()?)?
+        assert p521_back.public_key().same_key(p521.public_key())
+        assert p521.public_key().to_openssh("login").starts_with("ecdsa-sha2-nistp521 ")
+
+        // RSA PKCS#1 v1.5 (SHA-256): PKCS#1 and PKCS#8 both round-trip.
+        let rsa = PrivateKey.generate_rsa(2048u64)?
+        assert rsa.algorithm() == KeyAlgorithm.Rsa
+        assert rsa.public_key().verify(b"hello", rsa.sign(b"hello")?)
+        let rsa_pkcs1 = PrivateKey.from_pkcs1_pem(rsa.to_pkcs1_pem()?)?
+        assert rsa_pkcs1.public_key().same_key(rsa.public_key())
+        let rsa_pkcs8 = PrivateKey.from_pkcs8_der(rsa.to_pkcs8_der()?)?
+        assert rsa_pkcs8.public_key().same_key(rsa.public_key())
+        assert rsa.public_key().to_openssh("login").starts_with("ssh-rsa ")
+
+        // ML-DSA-65 root signing an ML-DSA-44 TLS leaf.
+        let validity = Validity.new(
+            UtcTime.new(2026, 1, 1, 0, 0, 0)?,
+            UtcTime.new(2030, 1, 1, 0, 0, 0)?,
+        )?
+        let pq_ca = PrivateKey.generate_mldsa65()?
+        assert pq_ca.algorithm() == KeyAlgorithm.MlDsa65
+        let pq_root = CertificateBuilder.root_ca(
+            DistinguishedName.new().common_name("PQ Root"),
+            validity,
+        ).self_sign(pq_ca)?
+        pq_root.verify_signature_with(pq_ca.public_key())?
+        let pq_issuer = Issuer.new(pq_root.clone(), pq_ca)?
+        let pq_leaf_key = PrivateKey.generate_mldsa44()?
+        let pq_leaf = pq_issuer.issue(
+            CertificateBuilder.tls_server(
+                DistinguishedName.new().common_name("pq.example"),
+                [SubjectAltName.Dns("pq.example")],
+                validity,
+            ),
+            pq_leaf_key.public_key(),
+        )?
+        pq_leaf.verify_signature_with(pq_issuer.public_key())?
+        // RFC 9881 seed-form PKCS#8 (also ML-DSA-87 via generate_mldsa87()).
+        let pq_back = PrivateKey.from_pkcs8_pem(pq_leaf_key.to_pkcs8_pem()?)?
+        assert pq_back.public_key().same_key(pq_leaf_key.public_key())
+    }
+}
+```
+
+**OpenSSH private keys (`openssh-key-v1`).** Export plain or encrypted
+(bcrypt PBKDF, 16 rounds, `aes256-ctr`); import verifies the check
+integers and the embedded public key, so a wrong passphrase fails
+cleanly. Ed25519, P-256, P-384, P-521, RSA, and ML-DSA-44/65/87 are
+supported both ways:
+
+```blood
+test "openssh private keys" {
+    provide { std.sys.Random.Fixed } {
+        let key = PrivateKey.generate_p256()?
+        let plain = key.to_openssh_pem("laptop", .None)?
+        assert plain.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----")
+        let back = PrivateKey.from_openssh_pem(plain, .None)?
+        assert back.public_key().same_key(key.public_key())
+
+        let encrypted = key.to_openssh_pem("laptop", .Some("correct horse"))?
+        let back2 = PrivateKey.from_openssh_pem(encrypted, .Some("correct horse"))?
+        assert back2.public_key().same_key(key.public_key())
+        let wrong = try PrivateKey.from_openssh_pem(encrypted, .Some("wrong"))
+        assert wrong.is_err()
+    }
+}
+```
+
+For ML-DSA the OpenSSH private section carries the public key and
+`seed || public-key` (the same shape as Ed25519's `seed || public`),
+which is the section layout this package reads and writes.
+
+**OpenSSH certificates.** `SshCertBuilder` certifies a subject public
+key under any supported CA key; options and extensions are encoded in
+strict name order. `SshCertificate.from_openssh` parses without
+trusting; `verify_signature_with` pins the embedded CA key to the
+expected public key and checks the signature:
+
+```blood
+test "openssh certificates" {
+    provide { std.sys.Random.Fixed } {
+        let ca_key = PrivateKey.generate_ed25519()?
+        let subject_key = PrivateKey.generate_p256()?
+        let cert = SshCertBuilder.new(subject_key.public_key())
+            .serial(7u64)
+            .key_id("login-7")
+            .valid_principals(["alice", "ops"])
+            .valid_after(1700000000u64)
+            .valid_before(1800000000u64)
+            .extensions([SshCertificateOption.new("permit-pty", [])])
+            .sign(ca_key)?
+        assert cert.cert_type() == SshCertType.User
+        assert cert.principals() == ["alice", "ops"]
+        cert.verify_signature_with(ca_key.public_key())?
+
+        let line = cert.to_openssh("alice@laptop")
+        assert line.starts_with("ecdsa-sha2-nistp256-cert-v01@openssh.com ")
+        let reparsed = SshCertificate.from_openssh(line)?
+        reparsed.verify_signature_with(ca_key.public_key())?
+    }
+}
+```
+
+
 ## API overview
 
 - **Keys** (`keys.blood`): `PrivateKey.generate_ed25519()` /
-  `generate_p256()` / `generate_p384()` / `generate(alg)` (each
-  `needs { std.sys.Random }`, `fails { X509Error }`);
+  `generate_p256()` / `generate_p384()` / `generate_p521()` /
+  `generate_rsa(bits)` (2048/3072/4096) /
+  `generate_mldsa44()` / `generate_mldsa65()` / `generate_mldsa87()` /
+  `generate(alg)` (each `needs { std.sys.Random }`,
+  `fails { X509Error }`; `generate(KeyAlgorithm.Rsa)` uses 2048 bits);
   `algorithm()`, `public_key()`, `sign(msg)`, `wipe()`;
-  PKCS#8 DER/PEM (`from_pkcs8_der`, `to_pkcs8_pem`, …) and
+  PKCS#8 DER/PEM (`from_pkcs8_der`, `to_pkcs8_pem`, …; RFC 9881 seed
+  form for ML-DSA, PKCS#1-in-OCTET-STRING for RSA) and
   encrypted PKCS#8 (`to_encrypted_pkcs8_der` / `_pem`,
   `*_with_iterations`, `from_encrypted_pkcs8_der` / `_pem`,
-  `ENCRYPTED_PKCS8_ITERATIONS`). `PublicKey`:
-  `verify(msg, sig) -> bool`, SPKI DER/PEM round-trips,
-  `same_key(other)`, `key_id_sha256()`.
+  `ENCRYPTED_PKCS8_ITERATIONS`); RSA PKCS#1 DER/PEM
+  (`to_pkcs1_der` / `_pem`, `from_pkcs1_der` / `_pem`, CRT-validated).
+  `PublicKey`: `verify(msg, sig) -> bool` (the key's default scheme),
+  SPKI DER/PEM round-trips, `same_key(other)`, `key_id_sha256()`.
+  `KeyAlgorithm`: `Ed25519`, `EcdsaP256`, `EcdsaP384`, `EcdsaP521`,
+  `Rsa`, `MlDsa44`, `MlDsa65`, `MlDsa87`..
 - **Names and time** (`name.blood`): `DistinguishedName.new()`
   with `common_name`, `organization`, `organizational_unit`,
   `country`, `state`/`state_or_province`, `locality`, generic
@@ -267,10 +398,33 @@ HMAC-SHA256 MacData under the passphrase.
 - **PKCS#12** (`pkcs12.blood`): `Pkcs12Builder.new(cert, key)`
   with `chain(certs)`, `friendly_name(name)`, `build(passphrase)`
   → PFX DER; `PKCS12_ITERATIONS`.
-- **OpenSSH** (`ssh.blood`): `PublicKey.to_openssh(comment)` →
-  `ssh-ed25519` / `ecdsa-sha2-nistp256` / `ecdsa-sha2-nistp384`
-  authorized-keys lines; `cert_der_to_authorized_key(der,
-  comment)` extracts the subject key from a certificate.
+- **OpenSSH public keys** (`ssh.blood`): `PublicKey.to_openssh(comment)`
+  → `ssh-ed25519` / `ecdsa-sha2-nistp256` / `ecdsa-sha2-nistp384` /
+  `ecdsa-sha2-nistp521` / `ssh-rsa` / `ssh-mldsa-44` / `ssh-mldsa-65` /
+  `ssh-mldsa-87` authorized-keys lines; `PublicKey.from_openssh(line)`
+  parses them back; `cert_der_to_authorized_key(der, comment)`
+  extracts the subject key from a certificate.
+- **OpenSSH private keys** (`ssh_keypair.blood`):
+  `PrivateKey.to_openssh_pem(comment, passphrase)` →
+  `OPENSSH PRIVATE KEY` (`.None` = unencrypted `openssh-key-v1`,
+  `.Some(pw)` = `aes256-ctr` + `bcrypt` KDF, 16 rounds);
+  `PrivateKey.from_openssh_pem(pem, passphrase)` imports Ed25519,
+  P-256, P-384, P-521, RSA, and ML-DSA-44/65/87 keys and rejects a
+  wrong or missing passphrase.
+- **OpenSSH certificates** (`ssh_cert.blood`): `SshCertType`
+  (`User` / `Host`); `SshCertBuilder.new(subject_key)` (also
+  `.user(key)` / `.host(key)`) with `serial`, `key_id`,
+  `valid_principals`, `valid_after`, `valid_before`,
+  `critical_options`, `extensions`, `cert_type`, `with_nonce`, and
+  `.sign(ca_key)` for any supported CA algorithm;
+  `SshCertificateOption.new(name, data)`;
+  `SshCertificate.from_openssh(line)`, `to_openssh(comment)`,
+  `verify_signature_with(ca_pub)`, and getters `algorithm()`,
+  `subject_key()` / `public_key()`, `cert_type()`, `serial()`,
+  `key_id()`, `principals()`, `valid_after()`, `valid_before()`,
+  `nonce()`, `critical_options()`, `extensions()`,
+  `signature_key_blob()`, `to_wire()`. Subject algorithms:
+  Ed25519, P-256, P-384, P-521, RSA, ML-DSA-44/65/87.
 
 `verify_signature_with` checks one signature only — it is not
 RFC 5280 path validation, trust-anchor checking, hostname
