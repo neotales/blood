@@ -1,0 +1,163 @@
+namespace neotales.audit.web
+
+// Handler-side helpers: `record_http_audit` stamps the current
+// request context (client IP, principal, request id, W3C trace,
+// user agent) onto a record and emits it through the bridge, and
+// `WebAuditEventSink` captures the spine events that reach only
+// `EventSink` (rate limiting, host/session errors) without
+// double-recording the events the spine already delivers to
+// `AuditEventHook` (CSRF rejections, access records).
+//
+// Wiring into `neotales.web.AsExchange` is a `provide` recipe, not a
+// wrapper Exchange: replace `AuditEventHook.None` with
+// `WebAuditHook(bridge.share())` and, for rate-limit/error capture,
+// `EventSink.None` with `WebAuditEventSink(bridge.share())`.
+
+/// The W3C trace context for `ctx`: the spine-parsed trace when
+/// present, else a fresh parse of the inbound `traceparent` header
+/// (hand-written layers / `AsApp` stacks may not populate meta).
+priv fn otel_from_ctx(ctx: neotales.web.Ctx, cfg: AuditWebConfig) -> neotales.audit.AuditOtelContext {
+    let from_meta: Option<neotales.audit.AuditOtelContext> = match ctx.trace() {
+        .Some(tc) => neotales.audit.AuditOtelContext.from_traceparent(tc.format(), ctx.header("tracestate")),
+        .None => Option.None,
+    }
+    let base: neotales.audit.AuditOtelContext = match from_meta {
+        .Some(otel) => otel,
+        .None => match ctx.header("traceparent") {
+            .Some(raw) => match neotales.audit.AuditOtelContext.from_traceparent(raw, ctx.header("tracestate")) {
+                .Some(otel) => otel,
+                .None => neotales.audit.AuditOtelContext.new(),
+            },
+            .None => neotales.audit.AuditOtelContext.new(),
+        },
+    }
+    if base.service_name.is_none() && cfg.service_name.len() > 0u64 {
+        base.with_service_name(cfg.service_name)
+    } else {
+        base
+    }
+}
+
+/// Parses caller-supplied metadata JSON: a valid JSON object string
+/// is used as the base object; absent, malformed, or non-object input
+/// yields an empty object (a logging helper must never fail the
+/// handler it observes).
+priv fn metadata_from_json(metadata_json: Option<str>) -> std.json.Value {
+    match metadata_json {
+        .Some(text) => {
+            match (try std.json.Value.parse(text)) {
+                .Ok(v) => {
+                    if v.is_object() {
+                        v
+                    } else {
+                        neotales.audit.empty_json_object()
+                    }
+                },
+                .Err(_) => neotales.audit.empty_json_object(),
+            }
+        },
+        .None => neotales.audit.empty_json_object(),
+    }
+}
+
+/// Sets `key` on `metadata` only when the caller did not supply it.
+priv fn metadata_set_missing(metadata: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    match neotales.audit.json_object_get(metadata, key) {
+        .Some(_) => metadata,
+        .None => neotales.audit.json_object_set(metadata, key, value),
+    }
+}
+
+/// Records one handler-level audit event from the current request
+/// context. `client_ip` (absent when the spine resolved `"unknown"`),
+/// `principal_id`, and `user_agent` are read from `ctx`; the W3C
+/// trace is attached from `ctx.trace()` or the inbound `traceparent`
+/// header; `request_id`, `method`, and `path` are added to metadata
+/// unless the caller's `metadata_json` already carries them.
+///
+/// The record still goes through the full `AuditPipeline`, so the
+/// configured `PrivacyPolicy` masks/truncates after this helper
+/// stamps raw values — and an email-shaped principal lands in
+/// `user_name` (masked), never in `user_id`.
+///
+/// Returns the dispatch report (never fails): inspect
+/// `report.is_ok()` / `bridge.records(0u64)` in tests and diagnostics.
+/// Needs a `neotales.db.Db` layer beside the bridge's pipeline.
+pub fn record_http_audit(bridge: WebAuditBridge, ctx: neotales.web.Ctx, name: str, outcome: neotales.audit.AuditOutcome, metadata_json: Option<str>) -> neotales.audit.DispatchReport needs { neotales.db.Db, std.sys.Clock, std.sys.Random } {
+    record_http_audit_in_tenant(bridge, ctx, "", name, outcome, metadata_json)
+}
+
+/// `record_http_audit` with an explicit tenant (typically the
+/// authenticated principal's tenant; `""`/blank records no tenant).
+pub fn record_http_audit_in_tenant(bridge: WebAuditBridge, ctx: neotales.web.Ctx, tenant_id: str, name: str, outcome: neotales.audit.AuditOutcome, metadata_json: Option<str>) -> neotales.audit.DispatchReport needs { neotales.db.Db, std.sys.Clock, std.sys.Random } {
+    let cfg: AuditWebConfig = bridge.config()
+    let with_outcome: neotales.audit.AuditRecord = fresh_record(name).with_outcome(outcome)
+    let with_tenant: neotales.audit.AuditRecord = if tenant_id.trim().len() > 0u64 {
+        with_outcome.with_tenant_id(tenant_id)
+    } else {
+        with_outcome
+    }
+    let with_principal: neotales.audit.AuditRecord = apply_principal(with_tenant, ctx.principal_id())
+    let client_ip: str = ctx.client_ip()
+    let with_ip: neotales.audit.AuditRecord = if client_ip.len() > 0u64 && client_ip != "unknown" {
+        with_principal.with_ip(client_ip)
+    } else {
+        with_principal
+    }
+    let with_ua: neotales.audit.AuditRecord = match ctx.header("User-Agent") {
+        .Some(ua) => with_ip.with_user_agent(ua),
+        .None => with_ip,
+    }
+    let with_node: neotales.audit.AuditRecord = if with_ua.node.is_none() && cfg.node.len() > 0u64 {
+        with_ua.with_node(cfg.node)
+    } else {
+        with_ua
+    }
+    let meta: std.json.Value = metadata_from_json(metadata_json)
+    meta = metadata_set_missing(meta, "request_id", std.json.Value.Str { value: ctx.request_id() })
+    meta = metadata_set_missing(meta, "method", std.json.Value.Str { value: http.method_name(ctx.method()) })
+    meta = metadata_set_missing(meta, "path", std.json.Value.Str { value: ctx.path() })
+    let record: neotales.audit.AuditRecord = with_node.with_otel(otel_from_ctx(ctx, cfg)).with_metadata_object(meta)
+    bridge.emit_record(record)
+}
+
+/// Whether `event` is one the `AsExchange` spine delivers only to
+/// `EventSink` (`RateLimited`, `Error`). `Access` and `CsrfRejected`
+/// reach `AuditEventHook` from the spine, so the forwarding sink
+/// drops them to avoid double-recording.
+pub fn is_sink_only_event(event: neotales.web.WebEvent) -> bool {
+    match event {
+        neotales.web.WebEvent.RateLimited { .. } => true,
+        neotales.web.WebEvent.Error { .. } => true,
+        _ => false,
+    }
+}
+
+/// Releases the bridge's shared state when the sink layer drops.
+priv fn release_sink_bridge(move bridge: WebAuditBridge) {
+    std.sync.Shared.release_mutex(move bridge.state)
+}
+
+/// The `neotales.web.EventSink` layer capturing spine rate-limit and
+/// error events into the bridged pipeline. Provide it in place of
+/// `EventSink.None` (or `EventSink.Memory` outside tests) alongside
+/// `WebAuditHook`:
+///
+/// ```blood
+/// provide { ..., neotales.web.AsExchange(web_cfg),
+///           neotales.audit.web.WebAuditEventSink(bridge.share()),
+///           neotales.audit.web.WebAuditHook(bridge.share()) } { ... }
+/// ```
+///
+/// Contract: this sink forwards only `RateLimited`/`Error`. Do not
+/// hand-emit those variants with `neotales.web.emit_event` while this
+/// sink is provided (both seams would record them); use
+/// `record_http_audit` for handler-level events instead.
+pub layer WebAuditEventSink(move bridge: WebAuditBridge): neotales.web.EventSink needs { neotales.db.Db, std.sys.Clock, std.sys.Random } {
+    defer release_sink_bridge(move bridge)
+    fn emit(event: neotales.web.WebEvent) {
+        if is_sink_only_event(event) {
+            let _report: neotales.audit.DispatchReport = forward_web_event(bridge, event)
+        }
+    }
+}

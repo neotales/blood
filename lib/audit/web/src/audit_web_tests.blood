@@ -1,0 +1,707 @@
+namespace neotales.audit.web
+
+// Comprehensive zero-socket tests: `WebAuditHook` through the real
+// `AsExchange` spine (CSRF rejection, opt-in access, skip paths,
+// rate-limit/host errors via `WebAuditEventSink`), pure event mapping
+// and privacy redaction on recorded entries, `record_http_audit`
+// context extraction, `parse_audit_query` tenant isolation / limit
+// clamping / 400s, and an end-to-end `GET /audit` over
+// `SqliteDb(":memory:")` with cursor pagination. All HTTP dispatch is
+// in-memory loopback (`TestClient`); no sockets anywhere.
+
+/// Extracts a string field from a flat JSON object body (`""` absent).
+priv fn extract_json_str(body: str, key: str) -> str {
+    let needle: str = "\"${key}\":\""
+    let bytes: [u8] = needle
+    let hay: [u8] = body
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i + bytes.len <= hay.len {
+        let hit: bool = true
+        let j: u64 = 0u64
+        while j < bytes.len {
+            if hay[i + j] != bytes[j] {
+                hit = false
+            }
+            j = j + 1u64
+        }
+        if hit {
+            start = i + bytes.len
+            break
+        }
+        i = i + 1u64
+    }
+    if start == 0u64 {
+        return ""
+    }
+    let end: u64 = start
+    let k: u64 = start
+    while k < hay.len {
+        if hay[k] == 34u8 {
+            end = k
+            break
+        }
+        k = k + 1u64
+    }
+    body[start..end].clone()
+}
+
+/// Counts (possibly overlapping-free) occurrences of `needle` in `body`.
+priv fn count_substr(body: str, needle: str) -> u64 {
+    let n: [u8] = needle
+    let hay: [u8] = body
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i + n.len <= hay.len {
+        let hit: bool = true
+        let j: u64 = 0u64
+        while j < n.len {
+            if hay[i + j] != n[j] {
+                hit = false
+            }
+            j = j + 1u64
+        }
+        if hit {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+/// The first record named `name`, if any.
+priv fn find_by_name(records: Vec<neotales.audit.AuditRecord>, name: str) -> Option<neotales.audit.AuditRecord> {
+    for r in records {
+        if r.name == name {
+            return Option.Some(r.clone())
+        }
+    }
+    Option.None
+}
+
+/// How many records carry `name`.
+priv fn count_by_name(records: Vec<neotales.audit.AuditRecord>, name: str) -> u64 {
+    let count: u64 = 0u64
+    for r in records {
+        if r.name == name {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+/// A string dimension/metadata value by key, or `None`.
+priv fn json_str_field(v: std.json.Value, key: str) -> Option<str> {
+    match neotales.audit.json_object_get(v, key) {
+        .Some(std.json.Value.Str { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+/// The spine config for `AsExchange` in tests (trusted proxy so
+/// `X-Forwarded-For` resolves a client IP under loopback dispatch).
+priv fn web_cfg() -> neotales.web.WebConfig {
+    let trusted: Vec<neotales.web.IpRule> = []
+    match neotales.web.IpRule.parse("203.0.113.0/24") {
+        .Some(rule) => trusted.push(rule),
+        .None => (),
+    }
+    neotales.web.WebConfig {
+        csrf: neotales.web.CsrfConfig { secret: "test-csrf-secret-0123456789" },
+        cookie_secret: "test-cookie-secret-0123456789",
+        proxy: neotales.web.ProxyConfig { trusted },
+    }
+}
+
+/// The audit config every HTTP test uses (masked names, subnet IPs).
+priv fn audit_cfg(emit_access: bool) -> AuditWebConfig {
+    AuditWebConfig {
+        service_name: "audit-web-test",
+        node: "node-1",
+        privacy: neotales.audit.PrivacyPolicy.with_modes(.Masked, .Subnet),
+        emit_access_events: emit_access,
+    }
+}
+
+/// A memory-pipeline bridge under `cfg`.
+priv fn test_bridge(cfg: AuditWebConfig) -> WebAuditBridge fails { neotales.audit.AuditError } {
+    let pipe_cfg: neotales.audit.PipelineConfig = neotales.audit.PipelineConfig.new().with_privacy(cfg.privacy)
+    let pipe: neotales.audit.AuditPipeline = neotales.audit.AuditPipeline.new(Option.None, [neotales.audit.Sink.memory()], [], pipe_cfg)?
+    WebAuditBridge.new(pipe, cfg)
+}
+
+/// Test app: home, a skipped health path, a CSRF-guarded POST, and
+/// probe routes exercising `record_http_audit` / hand-emitted events.
+layer HookTestApp(move bridge: WebAuditBridge): neotales.web.WebApp needs { neotales.db.Db, neotales.web.EventSink, neotales.web.AuditEventHook, std.sys.Clock, std.sys.Random } {
+    defer release_bridge(move bridge)
+    fn register(mut router: neotales.web.WebRouter) {
+        router.get("/", 0u32)
+        router.get("/healthz", 1u32)
+        router.post("/submit", 2u32)
+        router.get("/probe", 3u32)
+        router.get("/probe-events", 4u32)
+    }
+
+    fn handle_ctx(mut ctx: neotales.web.Ctx) -> http.Response {
+        match ctx.route_id() {
+            0u32 => neotales.web.Reply.text(200u16, "home").into_response(),
+            1u32 => neotales.web.Reply.text(200u16, "ok").into_response(),
+            2u32 => neotales.web.Reply.text(200u16, "posted").into_response(),
+            3u32 => {
+                ctx.set_principal("user-42")
+                let mode: str = ctx.query("mode") ?? ""
+                let report: neotales.audit.DispatchReport = if mode == "badmeta" {
+                    record_http_audit(bridge, ctx, "http.probe_bad", .Denied, Option.Some("not json"))
+                } else if mode == "caller" {
+                    record_http_audit_in_tenant(bridge, ctx, "acme", "http.probe_caller", .Ok, Option.Some("{\"request_id\":\"caller-1\"}"))
+                } else {
+                    record_http_audit(bridge, ctx, "http.probe", .Ok, Option.Some("{\"action\":\"probe\"}"))
+                }
+                neotales.web.Reply.text(200u16, "probe ok=${report.is_ok()}").into_response()
+            },
+            4u32 => {
+                neotales.web.emit_event(neotales.web.WebEvent.Access(neotales.web.AccessRecord {
+                    method: "GET",
+                    path: "/probe-events",
+                    status: 200u16,
+                    duration_ms: 3u64,
+                    request_id: "req-manual-1",
+                    client_ip: "198.51.100.23",
+                    trace_id: Option.Some("00-4bf92f3577b34da6a1ce83820fbc9901-00f067aa0ba902b7-01"),
+                    principal_id: Option.Some("ada@example.com"),
+                    route_id: 4u32,
+                }))
+                neotales.web.Reply.text(200u16, "events ok").into_response()
+            },
+            _ => neotales.web.unmatched_ctx_response(ctx),
+        }
+    }
+}
+
+test "config defaults builders clamping skipped paths and from_pairs" {
+    let cfg: AuditWebConfig = AuditWebConfig.new()
+    assert !cfg.emit_access_events
+    assert cfg.audit_route_prefix == "/audit"
+    assert cfg.default_page_limit == 50u64
+    assert cfg.max_page_limit == 200u64
+    assert cfg.is_skipped_path("/healthz")
+    assert cfg.is_skipped_path("/readyz")
+    assert cfg.is_skipped_path("/metrics")
+    assert cfg.is_skipped_path("/healthz/live")
+    assert !cfg.is_skipped_path("/healthz2")
+    assert !cfg.is_skipped_path("/")
+    assert cfg.clamped_limit(Option.None) == 50u64
+    assert cfg.clamped_limit(Option.Some(0u64)) == 1u64
+    assert cfg.clamped_limit(Option.Some(7u64)) == 7u64
+    assert cfg.clamped_limit(Option.Some(9999u64)) == 200u64
+    let uncapped: AuditWebConfig = cfg.clone().with_page_limits(10u64, 0u64)
+    assert uncapped.clamped_limit(Option.None) == 10u64
+    assert uncapped.clamped_limit(Option.Some(99999u64)) == 1000u64
+    let built: AuditWebConfig = AuditWebConfig.new()
+        .with_service_name(" svc ")
+        .with_node("node-9")
+        .with_emit_access_events(true)
+        .with_audit_route_prefix("/internal/audit")
+        .with_skip_paths(["/ping", ""])
+    assert built.service_name == "svc"
+    assert built.node == "node-9"
+    assert built.emit_access_events
+    assert built.audit_route_prefix == "/internal/audit"
+    assert built.skip_paths == ["/ping"]
+    let pairs: Vec<(str, str)> = [
+        ("service_name", "pair-svc"),
+        ("node", "pair-node"),
+        ("emit_access_events", "yes"),
+        ("skip_paths", "/a, /b"),
+        ("audit_route_prefix", "/admin/audit"),
+        ("default_page_limit", "25"),
+        ("max_page_limit", "bogus"),
+        ("privacy.pii_mode", "omitted"),
+        ("ip_mode", "subnet"),
+        ("unknown_key", "ignored"),
+    ]
+    let decoded: AuditWebConfig = AuditWebConfig.from_pairs(pairs)
+    assert decoded.service_name == "pair-svc"
+    assert decoded.node == "pair-node"
+    assert decoded.emit_access_events
+    assert decoded.skip_paths == ["/a", "/b"]
+    assert decoded.audit_route_prefix == "/admin/audit"
+    assert decoded.default_page_limit == 25u64
+    assert decoded.max_page_limit == 200u64
+    assert decoded.privacy.pii_mode == .Omitted
+    assert decoded.privacy.ip_mode == .Subnet
+}
+
+test "pure event mapping rate limited csrf error access" {
+    provide { std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let cfg: AuditWebConfig = audit_cfg(true)
+        // RateLimited: IP key sanitized to /24 under Subnet, other keys pass.
+        let limited: Option<neotales.audit.AuditRecord> = record_from_web_event(neotales.web.WebEvent.RateLimited { key: "203.0.113.87", retry_after_secs: 30u64 }, cfg)
+        match limited.clone() {
+            .Some(r) => {
+                assert r.name == "http.rate_limited"
+                assert r.outcome == .Denied
+                assert json_str_field(r.dimensions, "key") == Option.Some("203.0.113.0/24")
+                assert neotales.audit.canonical_encode(r.dimensions).contains("\"retry_after_secs\":30")
+                assert r.otel.service_name == Option.Some("audit-web-test")
+                assert r.node == Option.Some("node-1")
+            },
+            .None => assert false,
+        }
+        let named_key: Option<neotales.audit.AuditRecord> = record_from_web_event(neotales.web.WebEvent.RateLimited { key: "user-9", retry_after_secs: 1u64 }, cfg)
+        match named_key {
+            .Some(r) => assert json_str_field(r.dimensions, "key") == Option.Some("user-9"),
+            .None => assert false,
+        }
+        // CsrfRejected.
+        let csrf: Option<neotales.audit.AuditRecord> = record_from_web_event(neotales.web.WebEvent.CsrfRejected { method: "POST", path: "/submit" }, cfg)
+        match csrf {
+            .Some(r) => {
+                assert r.name == "http.csrf_rejected"
+                assert r.outcome == .Denied
+                assert json_str_field(r.dimensions, "method") == Option.Some("POST")
+                assert json_str_field(r.dimensions, "path") == Option.Some("/submit")
+            },
+            .None => assert false,
+        }
+        // Error: 5xx -> Error, 401/403 -> Denied, message never copied.
+        let err5: Option<neotales.audit.AuditRecord> = record_from_web_event(neotales.web.WebEvent.Error { status: 500u16, message: "db exploded at /srv/secret/path" }, cfg)
+        match err5 {
+            .Some(r) => {
+                assert r.name == "http.error"
+                assert r.outcome == .Error
+                assert neotales.audit.canonical_encode(r.dimensions).contains("\"status\":500")
+                assert !neotales.audit.canonical_encode(r.metadata).contains("secret")
+                assert !neotales.audit.canonical_encode(r.dimensions).contains("exploded")
+            },
+            .None => assert false,
+        }
+        let err401: Option<neotales.audit.AuditRecord> = record_from_web_event(neotales.web.WebEvent.Error { status: 401u16, message: "nope" }, cfg)
+        match err401 {
+            .Some(r) => assert r.outcome == .Denied,
+            .None => assert false,
+        }
+        assert audit_outcome_for_status(200u16) == .Ok
+        assert audit_outcome_for_status(404u16) == .Denied
+        assert audit_outcome_for_status(503u16) == .Error
+        assert audit_outcome_for_error_status(302u16) == .Error
+        // Access: email principal goes to user_name, unknown IP absent,
+        // traceparent parsed into otel fields.
+        let access: Option<neotales.audit.AuditRecord> = record_from_web_event(neotales.web.WebEvent.Access(neotales.web.AccessRecord {
+            method: "GET",
+            path: "/items",
+            status: 200u16,
+            duration_ms: 9u64,
+            request_id: "req-9",
+            client_ip: "198.51.100.23",
+            trace_id: Option.Some("00-4bf92f3577b34da6a1ce83820fbc9901-00f067aa0ba902b7-01"),
+            principal_id: Option.Some("ada@example.com"),
+            route_id: 0u32,
+        }), cfg)
+        match access {
+            .Some(r) => {
+                assert r.name == "http.request"
+                assert r.outcome == .Ok
+                assert r.user_id == Option.None
+                assert r.user_name == Option.Some("ada@example.com")
+                assert r.ip == Option.Some("198.51.100.23")
+                assert r.otel.trace_id == Option.Some("4bf92f3577b34da6a1ce83820fbc9901")
+                assert r.otel.parent_span_id == Option.Some("00f067aa0ba902b7")
+                assert json_str_field(r.metadata, "request_id") == Option.Some("req-9")
+                assert neotales.audit.canonical_encode(r.metadata).contains("\"duration_ms\":9")
+            },
+            .None => assert false,
+        }
+        // Access dropped when opted out, and when the path is skipped.
+        assert record_from_web_event(neotales.web.WebEvent.Access(neotales.web.AccessRecord { method: "GET", path: "/healthz", status: 200u16, client_ip: "unknown", request_id: "", trace_id: Option.None, principal_id: Option.None, route_id: 0u32 }), audit_cfg(false)).is_none()
+        assert record_from_web_event(neotales.web.WebEvent.Access(neotales.web.AccessRecord { method: "GET", path: "/healthz", status: 200u16, client_ip: "unknown", request_id: "", trace_id: Option.None, principal_id: Option.None, route_id: 0u32 }), cfg).is_none()
+        // Malformed trace text yields an empty otel context, not a failed record.
+        let bad_trace: Option<neotales.audit.AuditRecord> = record_from_web_event(neotales.web.WebEvent.Access(neotales.web.AccessRecord {
+            method: "GET",
+            path: "/items",
+            status: 200u16,
+            client_ip: "unknown",
+            trace_id: Option.Some("not-a-traceparent"),
+            request_id: "", principal_id: Option.None, route_id: 0u32,
+        }), cfg)
+        match bad_trace {
+            .Some(r) => {
+                assert r.otel.trace_id == Option.None
+                assert r.ip == Option.None
+            },
+            .None => assert false,
+        }
+        assert is_sink_only_event(neotales.web.WebEvent.RateLimited { key: "k", retry_after_secs: 1u64 })
+        assert is_sink_only_event(neotales.web.WebEvent.Error { status: 500u16, message: "x" })
+        assert !is_sink_only_event(neotales.web.WebEvent.CsrfRejected { method: "POST", path: "/x" })
+    }
+}
+
+test "hook receives csrf and opt-in access through AsExchange, healthz skipped" {
+    let state: neotales.db.MemoryState = neotales.db.MemoryState.affected(.Sqlite, 1u64)
+    let bridge: WebAuditBridge = test_bridge(audit_cfg(true))?
+    defer bridge.release()
+    let wcfg: neotales.web.WebConfig = web_cfg()
+    provide { neotales.db.Db.Memory(move state), HookTestApp(bridge.share()), neotales.web.AsExchange(move wcfg), neotales.web.SessionStore.Memory, neotales.web.EventSink.None, WebAuditHook(bridge.share()), std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let client: neotales.web.TestClient = neotales.web.TestClient.new()?
+        assert client.get("/").status == 200u16
+        assert client.get("/healthz").status == 200u16
+        let rejected: http.TestRes = client.call(http.TestReq.post("/submit"))
+        assert rejected.status == 419u16
+        let records: Vec<neotales.audit.AuditRecord> = bridge.records(0u64)
+        assert count_by_name(records, "http.csrf_rejected") == 1u64
+        match find_by_name(records, "http.csrf_rejected") {
+            .Some(r) => {
+                assert r.outcome == .Denied
+                assert json_str_field(r.dimensions, "method") == Option.Some("POST")
+                assert json_str_field(r.dimensions, "path") == Option.Some("/submit")
+            },
+            .None => assert false,
+        }
+        // Access: "/" recorded, "/healthz" skipped, CSRF POST also logged.
+        let requests: Vec<neotales.audit.AuditRecord> = []
+        for r in records.clone() {
+            if r.name == "http.request" {
+                requests.push(r.clone())
+            }
+        }
+        assert requests.len() >= 2u64
+        let saw_home: bool = false
+        let saw_healthz: bool = false
+        let saw_submit: bool = false
+        for r in requests {
+            match json_str_field(r.metadata, "path") {
+                .Some(p) => {
+                    if p == "/" {
+                        saw_home = true
+                    }
+                    if p == "/healthz" {
+                        saw_healthz = true
+                    }
+                    if p == "/submit" {
+                        saw_submit = true
+                        assert r.outcome == .Denied
+                    }
+                },
+                .None => (),
+            }
+        }
+        assert saw_home
+        assert !saw_healthz
+        assert saw_submit
+    }
+}
+
+test "access events opted out by default, security events still recorded" {
+    let state: neotales.db.MemoryState = neotales.db.MemoryState.affected(.Sqlite, 1u64)
+    let bridge: WebAuditBridge = test_bridge(audit_cfg(false))?
+    defer bridge.release()
+    let wcfg: neotales.web.WebConfig = web_cfg()
+    provide { neotales.db.Db.Memory(move state), HookTestApp(bridge.share()), neotales.web.AsExchange(move wcfg), neotales.web.SessionStore.Memory, neotales.web.EventSink.None, WebAuditHook(bridge.share()), std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let client: neotales.web.TestClient = neotales.web.TestClient.new()?
+        assert client.get("/").status == 200u16
+        assert client.call(http.TestReq.post("/submit")).status == 419u16
+        let records: Vec<neotales.audit.AuditRecord> = bridge.records(0u64)
+        assert count_by_name(records, "http.request") == 0u64
+        assert count_by_name(records, "http.csrf_rejected") == 1u64
+    }
+}
+
+test "spine rate-limit and host error reach bridge through WebAuditEventSink" {
+    let state: neotales.db.MemoryState = neotales.db.MemoryState.affected(.Sqlite, 1u64)
+    let bridge: WebAuditBridge = test_bridge(audit_cfg(false))?
+    defer bridge.release()
+    let wcfg: neotales.web.WebConfig = web_cfg()
+    wcfg.rate_limit = neotales.web.RateLimitConfig { enabled: true, per_second: 1u64, burst: 2u64 }
+    wcfg.host_allowlist = ["example.com"]
+    provide { neotales.db.Db.Memory(move state), HookTestApp(bridge.share()), neotales.web.AsExchange(move wcfg), neotales.web.SessionStore.Memory, WebAuditEventSink(bridge.share()), WebAuditHook(bridge.share()), std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let client: neotales.web.TestClient = neotales.web.TestClient.new()?
+        assert client.call(http.TestReq.get("/").host("example.com")).status == 200u16
+        assert client.call(http.TestReq.get("/").host("example.com")).status == 200u16
+        let limited: http.TestRes = client.call(http.TestReq.get("/").host("example.com"))
+        assert limited.status == 429u16
+        let records: Vec<neotales.audit.AuditRecord> = bridge.records(0u64)
+        assert count_by_name(records, "http.rate_limited") == 1u64
+        match find_by_name(records, "http.rate_limited") {
+            .Some(r) => {
+                assert r.outcome == .Denied
+                assert neotales.audit.canonical_encode(r.dimensions).contains("\"retry_after_secs\":")
+            },
+            .None => assert false,
+        }
+        // Host allowlist miss: spine answers 421 in check_head and the
+        // Error event reaches only EventSink — our sink forwards it.
+        let misdirected: http.TestRes = client.call(http.TestReq.get("/").host("evil.example"))
+        assert misdirected.status == 421u16
+        let after: Vec<neotales.audit.AuditRecord> = bridge.records(0u64)
+        assert count_by_name(after, "http.error") == 1u64
+        match find_by_name(after, "http.error") {
+            .Some(r) => {
+                assert r.outcome == .Denied
+                assert neotales.audit.canonical_encode(r.dimensions).contains("\"status\":421")
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "privacy redaction on recorded entries masks email and truncates ip" {
+    let state: neotales.db.MemoryState = neotales.db.MemoryState.affected(.Sqlite, 1u64)
+    let bridge: WebAuditBridge = test_bridge(audit_cfg(true))?
+    defer bridge.release()
+    let wcfg: neotales.web.WebConfig = web_cfg()
+    provide { neotales.db.Db.Memory(move state), HookTestApp(bridge.share()), neotales.web.AsExchange(move wcfg), neotales.web.SessionStore.Memory, neotales.web.EventSink.None, WebAuditHook(bridge.share()), std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let client: neotales.web.TestClient = neotales.web.TestClient.new()?
+        assert client.get("/probe-events").status == 200u16
+        let records: Vec<neotales.audit.AuditRecord> = bridge.records(0u64)
+        let manuals: Vec<neotales.audit.AuditRecord> = []
+        for r in records {
+            if json_str_field(r.metadata, "request_id") == Option.Some("req-manual-1") {
+                manuals.push(r.clone())
+            }
+        }
+        assert manuals.len() == 1u64
+        let rec: neotales.audit.AuditRecord = manuals[0].clone()
+        assert rec.user_id == Option.None
+        assert rec.user_name == Option.Some("a**@example.com")
+        assert rec.ip == Option.Some("198.51.100.0/24")
+        assert rec.otel.trace_id == Option.Some("4bf92f3577b34da6a1ce83820fbc9901")
+        assert rec.otel.parent_span_id == Option.Some("00f067aa0ba902b7")
+        assert rec.otel.trace_flags == Option.Some(1u8)
+    }
+}
+
+test "record_http_audit extracts principal ip request id traceparent user agent" {
+    let state: neotales.db.MemoryState = neotales.db.MemoryState.affected(.Sqlite, 1u64)
+    let bridge: WebAuditBridge = test_bridge(audit_cfg(true))?
+    defer bridge.release()
+    let wcfg: neotales.web.WebConfig = web_cfg()
+    provide { neotales.db.Db.Memory(move state), HookTestApp(bridge.share()), neotales.web.AsExchange(move wcfg), neotales.web.SessionStore.Memory, neotales.web.EventSink.None, WebAuditHook(bridge.share()), std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let client: neotales.web.TestClient = neotales.web.TestClient.new()?
+        let res: http.TestRes = client.call(
+            http.TestReq.get("/probe")
+                .header("X-Request-Id", "req-42")
+                .header("X-Forwarded-For", "198.51.100.23, 203.0.113.9")
+                .header("traceparent", "00-4bf92f3577b34da6a1ce83820fbc9901-00f067aa0ba902b7-01")
+                .header("User-Agent", "audit-test-agent/1.0"),
+        )
+        assert res.status == 200u16
+        assert res.body_text()? == "probe ok=true"
+        let records: Vec<neotales.audit.AuditRecord> = bridge.records(0u64)
+        match find_by_name(records, "http.probe") {
+            .Some(r) => {
+                assert r.outcome == .Ok
+                assert r.tenant_id == Option.None
+                assert r.user_id == Option.Some("user-42")
+                assert r.ip == Option.Some("198.51.100.0/24")
+                assert r.user_agent == Option.Some("audit-test-agent/1.0")
+                assert r.otel.trace_id == Option.Some("4bf92f3577b34da6a1ce83820fbc9901")
+                assert r.otel.parent_span_id == Option.Some("00f067aa0ba902b7")
+                assert r.otel.trace_flags == Option.Some(1u8)
+                assert r.otel.service_name == Option.Some("audit-web-test")
+                assert r.node == Option.Some("node-1")
+                assert json_str_field(r.metadata, "request_id") == Option.Some("req-42")
+                assert json_str_field(r.metadata, "method") == Option.Some("GET")
+                assert json_str_field(r.metadata, "path") == Option.Some("/probe")
+                assert json_str_field(r.metadata, "action") == Option.Some("probe")
+            },
+            .None => assert false,
+        }
+        // Malformed metadata JSON falls back to auto keys only.
+        assert client.get("/probe?mode=badmeta").status == 200u16
+        // Caller-supplied request_id wins; tenant variant stamps tenant.
+        assert client.get("/probe?mode=caller").status == 200u16
+        let after: Vec<neotales.audit.AuditRecord> = bridge.records(0u64)
+        match find_by_name(after, "http.probe_bad") {
+            .Some(r) => {
+                assert r.outcome == .Denied
+                assert json_str_field(r.metadata, "action") == Option.None
+                assert json_str_field(r.metadata, "path") == Option.Some("/probe")
+            },
+            .None => assert false,
+        }
+        match find_by_name(after, "http.probe_caller") {
+            .Some(r) => {
+                assert r.tenant_id == Option.Some("acme")
+                assert json_str_field(r.metadata, "request_id") == Option.Some("caller-1")
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "mount allocates route ids and worker mask compiles to Worker plan" {
+    let router: neotales.web.WebRouter = neotales.web.WebRouter.new()
+    let (router2, ids) = mount_audit_routes(mut router, "/audit", true)
+    assert router2.len() == 1u64
+    assert ids.is_list(ids.list_id)
+    assert ids.contains(ids.list_id)
+    assert !ids.contains(ids.next_id)
+    assert ids.next_id == ids.base_id + AUDIT_ROUTE_COUNT
+    match router2.flags_for(ids.list_id) {
+        .Some(flags) => {
+            assert flags.worker
+            assert !flags.csrf
+            assert !flags.session
+        },
+        .None => assert false,
+    }
+    let compiled: http.Router = match (try router2.compile()) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; panic_router() }
+    }
+    match compiled.policy(ids.list_id) {
+        .Some(summary) => assert summary.body_plan is http.BodyPlan.Worker { .. },
+        .None => assert false,
+    }
+    // Explicit-base mount (auth.web style) over a non-worker mask.
+    let router_b: neotales.web.WebRouter = neotales.web.WebRouter.new()
+    let ids_b: AuditRouteIds = mount_audit_routes_at(mut router_b, "/internal/audit", false, 100u32)
+    assert ids_b.base_id == 100u32
+    assert ids_b.list_id == 100u32 + RT_AUDIT_LIST
+    match router_b.flags_for(ids_b.list_id) {
+        .Some(flags) => assert !flags.worker,
+        .None => assert false,
+    }
+    assert !audit_route_mask(false).worker
+    assert audit_route_mask(true).worker
+}
+
+priv fn panic_router() -> http.Router {
+    let builder: http.RouterBuilder = http.RouterBuilder.new()
+    match (try builder.compile()) {
+        .Ok(r) => r,
+        .Err(_) => panic_router(),
+    }
+}
+
+/// Test app serving only the audit list behind a forced tenant, over
+/// the provided `DbAuditSink` prop.
+layer AuditListTestApp(move sink: neotales.audit.DbAuditSink): neotales.web.WebApp needs { neotales.db.Db } {
+    fn register(mut router: neotales.web.WebRouter) {
+        let _ids: AuditRouteIds = mount_audit_routes_at(mut router, "/audit", true, 100u32)
+        router.get("/", 0u32)
+    }
+
+    fn handle_ctx(mut ctx: neotales.web.Ctx) -> http.Response {
+        match dispatch_audit_route(mut ctx, audit_cfg(false), AuditRouteIds.new(100u32, 100u32, 101u32), Option.Some("acme"), sink) {
+            .Some(r) => r,
+            .None => neotales.web.Reply.text(200u16, "home").into_response(),
+        }
+    }
+}
+
+/// One seeded record at a fixed identity/timestamp.
+priv fn seed_at(name: str, id: str, ts: i64, outcome: neotales.audit.AuditOutcome, tenant: str, user: str) -> neotales.audit.AuditRecord fails { neotales.uuid.UuidError } {
+    let parsed: neotales.uuid.Uuid = neotales.uuid.Uuid.parse(id)?
+    neotales.audit.AuditRecord.new_at(name, parsed, ts).with_outcome(outcome).with_tenant_id(tenant).with_user_id(user)
+}
+
+test "GET audit over sqlite tenant isolation filters clamping pagination" {
+    let sink: neotales.audit.DbAuditSink = neotales.audit.DbAuditSink.new(neotales.audit.DEFAULT_AUDIT_TABLE)?
+    let wcfg: neotales.web.WebConfig = web_cfg()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()), AuditListTestApp(sink.clone()), neotales.web.AsExchange(move wcfg), neotales.web.SessionStore.Memory, neotales.web.EventSink.None, neotales.web.AuditEventHook.None, std.sys.Random.Live } {
+        let spec: neotales.audit.AuditMigrationSpec = neotales.audit.AuditMigrationSpec.new(neotales.audit.DEFAULT_AUDIT_TABLE)?
+        let runner: neotales.db.MigrationRunner = neotales.db.MigrationRunner.with_config(.Sqlite, spec.config())?
+        let report = runner.apply_modules([spec.module()?])?
+        assert report.applied == ["0001"]
+        let s1: neotales.audit.AuditRecord = seed_at("http.request", "01890f3a-3c2a-7b1d-8e5f-000000000001", 1700000000000000000i64, .Ok, "acme", "u-1")?
+            .with_ip_mode("203.0.113.87", .Subnet)
+            .with_metadata("status", std.json.Value.from_i64(200i64))
+        let s2: neotales.audit.AuditRecord = seed_at("auth.sign_in", "01890f3a-3c2b-7b1d-8e5f-000000000002", 1700000005000000000i64, .Denied, "acme", "u-2")?
+        let s3: neotales.audit.AuditRecord = seed_at("http.csrf_rejected", "01890f3a-3c2c-7b1d-8e5f-000000000003", 1700000010000000000i64, .Denied, "acme", "u-1")?
+            .with_user_name("ada@example.com")
+        let s4: neotales.audit.AuditRecord = seed_at("http.error", "01890f3a-3c2d-7b1d-8e5f-000000000004", 1700000015000000000i64, .Error, "acme", "u-1")?
+        let other: neotales.audit.AuditRecord = seed_at("http.request", "01890f3a-3c2e-7b1d-8e5f-000000000005", 1700000020000000000i64, .Ok, "other", "u-9")?
+        sink.write_batch([s1, s2, s3, s4, other])?
+        let client: neotales.web.TestClient = neotales.web.TestClient.new()?
+        // Default page: forced tenant acme only, newest first, no foreign rows.
+        let all: http.TestRes = client.get("/audit")
+        assert all.status == 200u16
+        let all_body: str = all.body_text()?
+        assert count_substr(all_body, "\"id\":") == 4u64
+        assert all_body.contains("\"total\":4")
+        assert all_body.contains("\"next_cursor\":null")
+        assert !all_body.contains("000000000005")
+        assert all_body.contains("\"name\":\"http.error\"")
+        // Privacy at rest: seeded email masked by builder, IP truncated.
+        assert all_body.contains("a**@example.com")
+        assert !all_body.contains("ada@example.com")
+        assert all_body.contains("203.0.113.0/24")
+        assert !all_body.contains("203.0.113.87")
+        // Tenant isolation: matching param ok, foreign tenant rejected 403.
+        assert client.get("/audit?tenant_id=acme").status == 200u16
+        let foreign: http.TestRes = client.get("/audit?tenant_id=other")
+        assert foreign.status == 403u16
+        assert foreign.body_text()?.contains("tenant mismatch")
+        // Filters: outcome, user, name.
+        let denied: http.TestRes = client.get("/audit?outcome=denied")
+        assert denied.status == 200u16
+        assert denied.body_text()?.contains("\"total\":2")
+        assert client.get("/audit?outcome=ok").body_text()?.contains("\"total\":1")
+        assert client.get("/audit?user_id=u-1").body_text()?.contains("\"total\":3")
+        let by_name: http.TestRes = client.get("/audit?name=http.error")
+        assert by_name.status == 200u16
+        assert by_name.body_text()?.contains("\"total\":1")
+        assert by_name.body_text()?.contains("000000000004")
+        // Time window in seconds (inclusive since, exclusive until).
+        let window: http.TestRes = client.get("/audit?since=1700000005&until=1700000016")
+        assert window.status == 200u16
+        assert window.body_text()?.contains("\"total\":3")
+        // Nanoseconds above 1e12 pass through unscaled.
+        let window_ns: http.TestRes = client.get("/audit?since=1700000010000000000&until=1700000016000000000")
+        assert window_ns.body_text()?.contains("\"total\":2")
+        // Limit clamping: cfg max 200 wins over a huge request.
+        let clamped: http.TestRes = client.get("/audit?limit=9999")
+        assert clamped.status == 200u16
+        assert clamped.body_text()?.contains("\"limit\":200")
+        // Cursor pagination: page 1 (newest two), page 2 (rest), disjoint.
+        let page1: http.TestRes = client.get("/audit?limit=2")
+        assert page1.status == 200u16
+        let page1_body: str = page1.body_text()?
+        assert count_substr(page1_body, "\"id\":") == 2u64
+        assert page1_body.contains("000000000004")
+        assert page1_body.contains("000000000003")
+        let cursor: str = extract_json_str(page1_body, "next_cursor")
+        assert cursor.len() > 0u64
+        let page2: http.TestRes = client.get("/audit?limit=2&cursor=${cursor}")
+        assert page2.status == 200u16
+        let page2_body: str = page2.body_text()?
+        assert count_substr(page2_body, "\"id\":") == 2u64
+        assert page2_body.contains("\"total\":4")
+        assert page2_body.contains("\"next_cursor\":null")
+        assert !page2_body.contains("000000000004")
+        assert page2_body.contains("000000000002")
+        assert page2_body.contains("000000000001")
+        // Bad inputs are 400 with fixed messages (no values echoed).
+        assert client.get("/audit?outcome=bogus").status == 400u16
+        assert client.get("/audit?since=abc").status == 400u16
+        assert client.get("/audit?limit=abc").status == 400u16
+        assert client.get("/audit?since=1700000010&until=1700000010").status == 400u16
+        assert client.get("/audit?cursor=01890f3a-3c99-7b1d-8e5f-000000000099").status == 400u16
+        let bad_body: str = client.get("/audit?outcome=bogus").body_text()?
+        assert bad_body.contains("invalid outcome")
+        assert !bad_body.contains("bogus")
+    }
+}
+
+test "GET audit over memory sink via Sink dispatch" {
+    let state: neotales.db.MemoryState = neotales.db.MemoryState.affected(.Sqlite, 1u64)
+    let memory: neotales.audit.MemorySink = neotales.audit.MemorySink.new()
+    let seeded: neotales.audit.AuditRecord = seed_at("http.request", "01890f3a-3c2a-7b1d-8e5f-000000000011", 1700000000000000000i64, .Ok, "acme", "u-1")?
+    memory.write(seeded)?
+    let seeded_other: neotales.audit.AuditRecord = seed_at("http.request", "01890f3a-3c2b-7b1d-8e5f-000000000012", 1700000005000000000i64, .Ok, "other", "u-2")?
+    memory.write(seeded_other)?
+    provide { neotales.db.Db.Memory(move state) } {
+        // No forced tenant: the query param decides; unfiltered sees all.
+        let page: neotales.audit.AuditPage = neotales.audit.Sink.memory_of(memory.clone()).query_sink(neotales.audit.AuditQuery.new())?
+        assert page.total == 2u64
+        let acme_only: neotales.audit.AuditPage = neotales.audit.Sink.memory_of(memory).query_sink(neotales.audit.AuditQuery.new().with_tenant_id("acme"))?
+        assert acme_only.total == 1u64
+        assert acme_only.items[0].tenant_id == Option.Some("acme")
+        let body: str = audit_page_json(acme_only)
+        assert body.contains("\"total\":1")
+        assert body.contains("000000000011")
+        assert !body.contains("000000000012")
+    }
+}

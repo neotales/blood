@@ -1,0 +1,313 @@
+namespace neotales.audit.web
+
+// Tenant-scoped audit list endpoint: query parsing with forced-tenant
+// isolation, a `GET <prefix>` mount, and JSON rendering of an
+// `AuditPage`. The handler reads through a queryable sink
+// (`DbAuditSink` in production, `Sink.memory()` in tests) with the
+// provided `neotales.db.Db` layer; it performs no authentication of
+// its own — mount it behind your auth guard and pass the caller's
+// tenant as `forced_tenant`.
+
+/// Route ids allocated by `mount_audit_routes`: one list route.
+@derive(Copy)
+pub struct AuditRouteIds {
+    /// First id of the mount (the list route id).
+    pub base_id: u32,
+    /// Route id of `GET <prefix>` (the audit list).
+    pub list_id: u32,
+    /// Next free id after the mount.
+    pub next_id: u32,
+}
+
+/// Builds route-id allocation values (see `mount_audit_routes`).
+pub fn AuditRouteIds.new(base_id: u32, list_id: u32, next_id: u32) -> AuditRouteIds {
+    AuditRouteIds { base_id, list_id, next_id }
+}
+
+/// Whether `id` is the audit list route.
+pub fn AuditRouteIds.is_list(ids: AuditRouteIds, id: u32) -> bool {
+    id == ids.list_id
+}
+
+/// Whether `id` falls in this mount's range.
+pub fn AuditRouteIds.contains(ids: AuditRouteIds, id: u32) -> bool {
+    id >= ids.base_id && id < ids.next_id
+}
+
+/// Offset of the list route within an audit mount.
+pub const RT_AUDIT_LIST: u32 = 0u32
+
+/// Number of routes in an audit mount.
+pub const AUDIT_ROUTE_COUNT: u32 = 1u32
+
+/// The route mask for the audit list: worker dispatch when `worker`
+/// (the handler runs SQL — blocking work must stay off the reactor;
+/// loopback test dispatch runs it inline), spine session/CSRF off
+/// (a safe `GET` behind the app's own auth guard, not cookie state).
+pub fn audit_route_mask(worker: bool) -> neotales.web.MiddlewareMask {
+    neotales.web.MiddlewareMask { csrf: false, session: false, worker }
+}
+
+/// Mounts `GET prefix` (the audit list) on `router`, allocating the
+/// route id at `router.len()` (the registration count, mirroring
+/// sequential `RouteIds` allocation), and returns the router plus the
+/// allocated ids. Use `mount_audit_routes_at` when the app reserves
+/// explicit id ranges across several mounts.
+pub fn mount_audit_routes(mut router: neotales.web.WebRouter, prefix: str, worker: bool) -> (neotales.web.WebRouter, AuditRouteIds) {
+    let base_id: u32 = router.len().to_u32()
+    let ids: AuditRouteIds = mount_audit_routes_at(mut router, prefix, worker, base_id)
+    (router.clone(), ids)
+}
+
+/// Mounts `GET prefix` at explicit `base_id` (the `neotales.auth.web`
+/// mount style), returning the allocated ids.
+pub fn mount_audit_routes_at(mut router: neotales.web.WebRouter, prefix: str, worker: bool, base_id: u32) -> AuditRouteIds {
+    router.add_with_flags(http.Method.Get, prefix, base_id + RT_AUDIT_LIST, audit_route_mask(worker))
+    AuditRouteIds { base_id, list_id: base_id + RT_AUDIT_LIST, next_id: base_id + AUDIT_ROUTE_COUNT }
+}
+
+/// A JSON string literal for `s` (via `neotales.web`'s one writer).
+priv fn q(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    neotales.web.json_write_string(mut out, s)
+    match (try out.to_str()) {
+        .Ok(text) => text,
+        .Err(_) => "\"\"",
+    }
+}
+
+/// An optional string as a JSON string or `null`.
+priv fn qopt(v: Option<str>) -> str {
+    match v {
+        .Some(s) => q(s),
+        .None => "null",
+    }
+}
+
+/// A JSON response (`application/json`) with a prebuilt body.
+priv fn json_reply(status: u16, body: str) -> http.Response {
+    let resp: http.Response = http.Response.empty(status)
+    let with_type: http.Response = resp.with_content_type("application/json")
+    with_type.body = http.Body.Text(body.clone())
+    with_type
+}
+
+/// A problem response for `e` under the production (redact) policy.
+priv fn err_response(e: neotales.web.WebError) -> http.Response {
+    e.clone().to_response(http.ProblemPolicy.production())
+}
+
+/// Maps an audit query/store failure to a secret-free web error:
+/// cursor/filter validation is the caller's `400`, everything else is
+/// a redacted `500`. Messages are fixed strings — never echo the
+/// rejected cursor, filters, or store detail.
+pub fn audit_error_to_web(e: neotales.audit.AuditError) -> neotales.web.WebError {
+    match e {
+        neotales.audit.AuditError.Validation { .. } => neotales.web.WebError.BadRequest { message: "invalid audit query" },
+        _ => neotales.web.WebError.Internal { message: "audit query failed" },
+    }
+}
+
+/// Converts a Unix-seconds-or-nanoseconds query bound to Unix
+/// nanoseconds. Values above `10^12` are already nanoseconds (a
+/// seconds value that large is year 33658); smaller values are
+/// treated as seconds and scaled. Absent stays absent; a malformed
+/// value fails `400`.
+priv fn time_bound_ns(ctx: neotales.web.Ctx, key: str) -> Option<i64> fails { neotales.web.WebError } {
+    match ctx.query_u64(key)? {
+        .Some(v) => {
+            if v > 1000000000000u64 {
+                Option.Some(v.to_i64())
+            } else {
+                Option.Some((v * 1000000000u64).to_i64())
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+/// A non-blank query value for `key`, or `None` (blank counts absent).
+priv fn query_text(ctx: neotales.web.Ctx, key: str) -> Option<str> {
+    match ctx.query(key) {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            if t.len() > 0u64 {
+                Option.Some(t)
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+/// Parses an `AuditQuery` from the request query string.
+///
+/// Keys: `tenant_id`, `user_id`, `name`, `outcome` (`ok`/`denied`/
+/// `error`), `since`/`until` (Unix seconds, or nanoseconds above
+/// `10^12`; aliases `since_unix`/`until_unix` accepted), `limit`
+/// (clamped per `AuditWebConfig.clamped_limit`), and `cursor`.
+///
+/// Tenant isolation: when `forced_tenant` is present (non-blank),
+/// a `tenant_id` query value naming any other tenant fails `403`
+/// (fail closed — never silently widen or narrow the caller's
+/// scope), and the forced tenant always wins as the filter.
+///
+/// Failures are `400 BadRequest` (invalid outcome/timestamp/limit,
+/// inverted time range) or `403 Forbidden` (foreign tenant), with
+/// fixed messages that never echo the rejected values.
+pub fn parse_audit_query(ctx: neotales.web.Ctx, cfg: AuditWebConfig, forced_tenant: Option<str>) -> neotales.audit.AuditQuery fails { neotales.web.WebError } {
+    let requested_tenant: Option<str> = query_text(ctx, "tenant_id")
+    let forced: Option<str> = match forced_tenant {
+        .Some(f) => {
+            let t: str = f.trim().clone()
+            if t.len() > 0u64 {
+                Option.Some(t)
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.None,
+    }
+    let tenant: Option<str> = match forced.clone() {
+        .Some(f) => {
+            match requested_tenant.clone() {
+                .Some(r) => {
+                    if r != f {
+                        fail neotales.web.WebError.Forbidden { message: "tenant mismatch" }
+                    }
+                },
+                .None => (),
+            }
+            Option.Some(f)
+        },
+        .None => requested_tenant,
+    }
+    let outcome: Option<neotales.audit.AuditOutcome> = match query_text(ctx, "outcome") {
+        .Some(text) => match neotales.audit.AuditOutcome.parse(text) {
+            .Some(o) => Option.Some(o),
+            .None => fail neotales.web.WebError.BadRequest { message: "invalid outcome" },
+        },
+        .None => Option.None,
+    }
+    let since_raw: Option<i64> = match time_bound_ns(ctx, "since")? {
+        .Some(v) => Option.Some(v),
+        .None => time_bound_ns(ctx, "since_unix")?,
+    }
+    let until_raw: Option<i64> = match time_bound_ns(ctx, "until")? {
+        .Some(v) => Option.Some(v),
+        .None => time_bound_ns(ctx, "until_unix")?,
+    }
+    match since_raw {
+        .Some(s) => match until_raw {
+            .Some(u) => {
+                if s >= u {
+                    fail neotales.web.WebError.BadRequest { message: "since must be earlier than until" }
+                }
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    let limit: u64 = cfg.clamped_limit(ctx.query_u64("limit")?)
+    neotales.audit.AuditQuery {
+        tenant_id: tenant,
+        user_id: query_text(ctx, "user_id"),
+        name: query_text(ctx, "name"),
+        outcome,
+        since_unix: since_raw,
+        until_unix: until_raw,
+        limit,
+        cursor: query_text(ctx, "cursor"),
+    }
+}
+
+/// One audit record as a JSON object string. `metadata` and
+/// `dimensions` are embedded as canonical JSON (sorted keys), the
+/// same encoding the sinks store.
+pub fn audit_record_json(record: neotales.audit.AuditRecord) -> str {
+    let flags: str = match record.otel.trace_flags {
+        .Some(f) => "${f.to_u64()}",
+        .None => "null",
+    }
+    "{\"id\":${q(record.id.to_string())},\"name\":${q(record.name)},\"outcome\":${q(record.outcome.as_str())},\"timestamp_unix_ns\":${record.timestamp_unix_ns},\"tenant_id\":${qopt(record.tenant_id)},\"user_id\":${qopt(record.user_id)},\"user_name\":${qopt(record.user_name)},\"ip\":${qopt(record.ip)},\"user_agent\":${qopt(record.user_agent)},\"node\":${qopt(record.node)},\"trace_id\":${qopt(record.otel.trace_id)},\"span_id\":${qopt(record.otel.span_id)},\"parent_span_id\":${qopt(record.otel.parent_span_id)},\"trace_flags\":${flags},\"trace_state\":${qopt(record.otel.trace_state)},\"service_name\":${qopt(record.otel.service_name)},\"metadata\":${neotales.audit.canonical_encode(record.metadata)},\"dimensions\":${neotales.audit.canonical_encode(record.dimensions)}}"
+}
+
+/// One `AuditPage` as the list-endpoint body:
+/// `{"items":[...],"total":N,"limit":N,"next_cursor":str|null}`.
+pub fn audit_page_json(page: neotales.audit.AuditPage) -> str {
+    let mut_hit: str = "{\"items\":["
+    let first: bool = true
+    for record in page.items.clone() {
+        if !first {
+            mut_hit.push(",")
+        }
+        first = false
+        mut_hit.push(audit_record_json(record))
+    }
+    "${mut_hit}],\"total\":${page.total},\"limit\":${page.limit},\"next_cursor\":${qopt(page.next_cursor)}}"
+}
+
+/// The `200` JSON response for one audit page.
+pub fn audit_list_response(page: neotales.audit.AuditPage) -> http.Response {
+    json_reply(200u16, audit_page_json(page))
+}
+
+/// `GET /audit` over a `Sink` (memory or DB): parses the query
+/// (tenant-isolated), runs it against `sink`, and answers the JSON
+/// page. Query failures map per `audit_error_to_web`.
+pub fn handle_audit_list_sink(ctx: neotales.web.Ctx, cfg: AuditWebConfig, forced_tenant: Option<str>, sink: neotales.audit.Sink) -> http.Response needs { neotales.db.Db } {
+    match (try do_handle_audit_list_sink(ctx, cfg, forced_tenant, sink)) {
+        .Ok(r) => r,
+        .Err(e) => err_response(e),
+    }
+}
+
+priv fn do_handle_audit_list_sink(ctx: neotales.web.Ctx, cfg: AuditWebConfig, forced_tenant: Option<str>, sink: neotales.audit.Sink) -> http.Response needs { neotales.db.Db } fails { neotales.web.WebError } {
+    let query: neotales.audit.AuditQuery = parse_audit_query(ctx, cfg, forced_tenant)?
+    let page: neotales.audit.AuditPage = match (try sink.query_sink(query)) {
+        .Ok(p) => p,
+        .Err(e) => fail audit_error_to_web(e),
+    }
+    audit_list_response(page)
+}
+
+/// `GET /audit` over a database sink: the production entry point.
+/// Runs the tenant-isolated query against `sink`'s table (which must
+/// already exist — apply `AuditMigrationSpec` at startup, never DDL
+/// per request) and answers the JSON page.
+pub fn handle_audit_list(ctx: neotales.web.Ctx, cfg: AuditWebConfig, forced_tenant: Option<str>, sink: neotales.audit.DbAuditSink) -> http.Response needs { neotales.db.Db } {
+    match (try do_handle_audit_list(ctx, cfg, forced_tenant, sink)) {
+        .Ok(r) => r,
+        .Err(e) => err_response(e),
+    }
+}
+
+priv fn do_handle_audit_list(ctx: neotales.web.Ctx, cfg: AuditWebConfig, forced_tenant: Option<str>, sink: neotales.audit.DbAuditSink) -> http.Response needs { neotales.db.Db } fails { neotales.web.WebError } {
+    let query: neotales.audit.AuditQuery = parse_audit_query(ctx, cfg, forced_tenant)?
+    let page: neotales.audit.AuditPage = match (try sink.query_sink(query)) {
+        .Ok(p) => p,
+        .Err(e) => fail audit_error_to_web(e),
+    }
+    audit_list_response(page)
+}
+
+/// Dispatches the audit list route by id (the `WebApp.handle_ctx`
+/// mechanism): `Some(response)` for `ids.list_id`, `None` otherwise
+/// so the caller tries its next mount or the unmatched fallback.
+pub fn dispatch_audit_route(mut ctx: neotales.web.Ctx, cfg: AuditWebConfig, ids: AuditRouteIds, forced_tenant: Option<str>, sink: neotales.audit.DbAuditSink) -> Option<http.Response> needs { neotales.db.Db } {
+    if ids.is_list(ctx.route_id()) {
+        Option.Some(handle_audit_list(ctx, cfg, forced_tenant, sink))
+    } else {
+        Option.None
+    }
+}
+
+/// `dispatch_audit_route` over a tagged `Sink` (memory/DB).
+pub fn dispatch_audit_route_sink(mut ctx: neotales.web.Ctx, cfg: AuditWebConfig, ids: AuditRouteIds, forced_tenant: Option<str>, sink: neotales.audit.Sink) -> Option<http.Response> needs { neotales.db.Db } {
+    if ids.is_list(ctx.route_id()) {
+        Option.Some(handle_audit_list_sink(ctx, cfg, forced_tenant, sink))
+    } else {
+        Option.None
+    }
+}
