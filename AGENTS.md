@@ -42,6 +42,7 @@ packages nested under their platform group:
 | `lib/asn1/` | `neotales.asn1` |
 | `lib/age/` | `neotales.age` |
 | `lib/audit/` | `neotales.audit` |
+| `lib/audit/web/` | `neotales.audit.web` |
 | `lib/auth/` | `neotales.auth` |
 | `lib/auth/oidc/` | `neotales.auth.oidc` |
 | `lib/auth/web/` | `neotales.auth.web` |
@@ -49,6 +50,8 @@ packages nested under their platform group:
 | `lib/aws/s3/` | `neotales.aws.s3` |
 | `lib/azure/auth/` | `neotales.azure.auth` |
 | `lib/clickhouse/` | `neotales.clickhouse` |
+| `lib/config/` | `neotales.config` |
+| `lib/config/web/` | `neotales.config.web` |
 | `lib/crypto/` | `neotales.crypto` |
 | `lib/db/api/` | `neotales.db` |
 | `lib/db/postgres/` | `neotales.db.postgres` |

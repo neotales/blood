@@ -13,6 +13,7 @@ declares a `neotales.*` name in `package.blood` and the matching dotted
 | `neotales.asn1` | [`lib/asn1`](asn1/README.md) | none | Strict DER and PEM |
 | `neotales.age` | [`lib/age`](age/README.md) | neotales.crypto | age-encryption v1 file format with X25519, scrypt, and SSH recipients |
 | `neotales.audit` | [`lib/audit`](audit/README.md) | neotales.db, neotales.uuid, neotales.retry | Tamper-evident SHA-256 hash-chained audit pipeline, privacy redaction, and multi-dialect DB sink |
+| `neotales.audit.web` | [`lib/audit/web`](audit/web/README.md) | neotales.audit, neotales.web, neotales.uuid, http | HTTP audit bridge (`WebAuditHook`, `record_http_audit`, tenant-scoped `GET /audit` endpoint) |
 | `neotales.auth` | [`lib/auth`](auth/README.md) | neotales.db, neotales.crypto, neotales.uuid, jwt | Tenant-scoped auth (Argon2id/PBKDF2, BLAKE3 tokens/API keys, TOTP/HOTP MFA, RBAC, offline JWT/JWKS, multi-dialect DB store) |
 | `neotales.auth.oidc` | [`lib/auth/oidc`](auth/oidc/README.md) | neotales.auth, neotales.crypto, neotales.uuid, jwt, http, cache | OIDC/OAuth2 IdP (PKCE S256, PAR, refresh rotation, device grant, DCR) and RP/social client with JWK/JWKS rotation |
 | `neotales.auth.web` | [`lib/auth/web`](auth/web/README.md) | neotales.auth, neotales.web, neotales.audit, neotales.uuid, http | HTTP auth guards, cookie CSRF, RBAC middleware, `VaelxAuditHook` bridge, and relocatable auth/admin routes |
@@ -20,6 +21,8 @@ declares a `neotales.*` name in `package.blood` and the matching dotted
 | `neotales.aws.s3` | [`lib/aws/s3`](aws/s3/README.md) | neotales.aws.auth, neotales.crypto | S3 buckets and objects, multipart upload, copy, batch delete, and presigned URLs |
 | `neotales.azure.auth` | [`lib/azure/auth`](azure/auth/README.md) | neotales.crypto, neotales.os.env, neotales.exec | Azure Entra ID token acquisition (client secret/certificate, workload and managed identity, Azure CLI) with caching |
 | `neotales.clickhouse` | [`lib/clickhouse`](clickhouse/README.md) | none | Standalone ClickHouse HTTP client (JSONCompact/JSONEachRow codec, TCP and pluggable transport) |
+| `neotales.config` | [`lib/config`](config/README.md) | neotales.os.env, neotales.dotenv, neotales.keepass, neotales.vaults | Layered configuration loader (JSON/JSONC, dotenv, INI, env, KeePass, Vaults) with interpolation and secret redaction |
+| `neotales.config.web` | [`lib/config/web`](config/web/README.md) | neotales.config, neotales.web, http | Web config bridge (`neotales.config.Config` -> `neotales.web.WebConfig`), `AppConfig` layer, and non-secret `/config/snapshot` route |
 | `neotales.d1` | [`lib/d1`](d1/README.md) | none | Standalone Cloudflare D1 HTTP API v4 client and codec |
 | `neotales.crypto` | [`lib/crypto`](crypto/README.md) | none | AES, PBKDF2, ECDSA, RSA, and ML-DSA |
 | `neotales.db` | [`lib/db/api`](db/api/README.md) | none | Unified database values, queries, transactions, pools, and service API |
