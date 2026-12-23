@@ -32,6 +32,11 @@ pub const DEFAULT_METADATA_ENDPOINT: str = "http://metadata.google.internal"
 /// The default service account queried on the metadata server.
 pub const DEFAULT_METADATA_ACCOUNT: str = "default"
 
+/// Maximum HTTP response size accepted from a TCP peer (32 MiB).
+/// Reading past this cap fails with `Protocol` instead of buffering
+/// an unbounded response from a malicious or broken server.
+pub const MAX_HTTP_RESPONSE_BYTES: u64 = 33554432u64
+
 /// A parsed Gcp endpoint: scheme, host, port, and base path.
 pub struct GcpEndpoint {
     /// `http` or `https`.
@@ -49,6 +54,9 @@ pub struct GcpEndpoint {
 /// and a non-empty host. Fails with `InvalidConfig` on bad input;
 /// the endpoint text beyond its shape is never echoed.
 pub fn GcpEndpoint.parse(endpoint: str) -> GcpEndpoint fails { GcpAuthError } {
+    if http_contains_crlf(endpoint) {
+        fail GcpAuthError.InvalidConfig { message: "gcp endpoint contains CR/LF" }
+    }
     let scheme: str = ""
     let rest: str = ""
     if endpoint.starts_with("https://") {
@@ -224,7 +232,41 @@ pub fn GcpHttpRequest.header(req: GcpHttpRequest, name: str) -> str {
 /// Whether `name` names a header whose value must never be logged.
 priv fn http_is_sensitive_header(name: str) -> bool {
     let lower = lower_ascii(name)
-    lower == "authorization" || lower == "x-identity-header" || lower == "proxy-authorization" || lower == "cookie"
+    lower == "authorization" || lower == "x-vault-token" || lower == "x-identity-header" ||
+        lower == "x-amz-security-token" || lower == "x-aws-ec2-metadata-token" ||
+        lower == "cookie" || lower == "set-cookie" || lower == "proxy-authorization" ||
+        lower == "x-api-key" || lower == "api-key" || lower == "x-goog-api-key" ||
+        lower == "x-amz-signature" || lower == "ocp-apim-subscription-key"
+}
+
+/// Whether `text` contains a CR or LF byte (HTTP header/request-line
+/// injection guard: such bytes must never reach the wire verbatim).
+priv fn http_contains_crlf(text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 13u8 || bytes[i] == 10u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Fails with `Protocol` when `req` would inject CR/LF through its
+/// method, path, host, or any header name/value. Checked before any
+/// dial/send so a poisoned request never reaches the wire; the
+/// offending text is never echoed into the message.
+priv fn http_validate_outbound(req: GcpHttpRequest) -> () fails { GcpAuthError } {
+    if http_contains_crlf(req.method) || http_contains_crlf(req.path) || http_contains_crlf(req.host) {
+        fail GcpAuthError.Protocol { message: "gcp request has CR/LF in method, path, or host" }
+    }
+    for header in req.headers.clone() {
+        if http_contains_crlf(header.0) || http_contains_crlf(header.1) {
+            fail GcpAuthError.Protocol { message: "gcp request header has CR/LF" }
+        }
+    }
+    ()
 }
 
 /// Returns the request headers with credential-bearing values
@@ -384,6 +426,7 @@ pub fn http_default_reason(status: u64) -> str {
 /// I/O failures map to `Io` with fixed messages (never an echoed
 /// request line, header, or body).
 pub fn tcp_round_trip(address: str, request: GcpHttpRequest) -> GcpHttpResponse needs { std.sys.Net } fails { GcpAuthError } {
+    http_validate_outbound(request)?
     let addr = try { std.sys.SocketAddr.parse(address)? } catch { std.Malformed { .. } => fail GcpAuthError.InvalidConfig { message: "invalid gcp tcp address" } }
     let fd = try { std.sys.Net.connect(addr, .None)? } catch { std.sys.IoError { .. } => fail GcpAuthError.Io { message: "could not connect to gcp endpoint" } }
     defer std.sys.Net.close_quiet(move fd)
@@ -393,6 +436,9 @@ pub fn tcp_round_trip(address: str, request: GcpHttpRequest) -> GcpHttpResponse 
         let got = try { std.sys.Net.recv_upto(fd, mut buf, 65536u64)? } catch { std.sys.IoError { .. } => fail GcpAuthError.Io { message: "could not read gcp response" } }
         if got == 0u64 {
             break total
+        }
+        if total + got > MAX_HTTP_RESPONSE_BYTES {
+            fail GcpAuthError.Protocol { message: "gcp response exceeds maximum size" }
         }
         continue(total + got)
     }
@@ -532,7 +578,10 @@ pub fn decode_chunked(bytes: [u8]) -> Vec<u8> fails { GcpAuthError } {
         let line_end = find_crlf_gchttp(bytes, at) ?? bytes.len()
         let size_text = std.text.from_utf8_lossy(bytes[at..line_end].to_vec())
         let size_part = size_text.split(";")[0u64].trim().clone()
-        let size = parse_hex_gchttp(size_part) ?? 0u64
+        let size = match parse_hex_gchttp(size_part) {
+            .Some(n) => n,
+            .None => fail GcpAuthError.Protocol { message: "gcp response has bad chunk size" },
+        }
         if size_part.is_empty() || (size == 0u64 && !is_zero_hex_gchttp(size_part)) {
             fail GcpAuthError.Protocol { message: "gcp response has bad chunk size" }
         }
@@ -540,7 +589,7 @@ pub fn decode_chunked(bytes: [u8]) -> Vec<u8> fails { GcpAuthError } {
         if size == 0u64 {
             return out.into_vec()
         }
-        if data_start + size > bytes.len() {
+        if data_start > bytes.len() || size > bytes.len() - data_start {
             fail GcpAuthError.Protocol { message: "gcp response has truncated chunk" }
         }
         out.push_bytes(bytes[data_start..data_start + size].to_vec())
@@ -553,12 +602,31 @@ pub fn decode_chunked(bytes: [u8]) -> Vec<u8> fails { GcpAuthError } {
 /// (connection-close framing returns everything that remains).
 priv fn decode_body_gchttp(resp: GcpHttpResponse, rest: Vec<u8>) -> Vec<u8> fails { GcpAuthError } {
     let transfer = lower_ascii(resp.header("Transfer-Encoding"))
-    if transfer.contains("chunked") {
+    let length_text: str = ""
+    let has_length: bool = false
+    for header in resp.headers.clone() {
+        if lower_ascii(header.0) == "content-length" {
+            let value = header.1.trim().clone()
+            has_length = true
+            if length_text.is_empty() {
+                length_text = value.clone()
+            } else if length_text != value {
+                fail GcpAuthError.Protocol { message: "gcp response has conflicting Content-Length headers" }
+            }
+        }
+    }
+    let is_chunked = transfer.contains("chunked")
+    if is_chunked && has_length {
+        fail GcpAuthError.Protocol { message: "gcp response has both Transfer-Encoding and Content-Length" }
+    }
+    if is_chunked {
         return decode_chunked(rest.clone())?
     }
-    let length_text = resp.header("Content-Length")
-    if !length_text.is_empty() {
-        let length = parse_decimal_gchttp(length_text) ?? 0u64
+    if has_length {
+        let length = match parse_decimal_gchttp(length_text) {
+            .Some(n) => n,
+            .None => fail GcpAuthError.Protocol { message: "gcp response has bad Content-Length" },
+        }
         if length > rest.len() {
             fail GcpAuthError.Protocol { message: "gcp response body is truncated" }
         }
@@ -575,19 +643,26 @@ pub fn request_complete(bytes: [u8]) -> bool {
         .Some(at) => {
             let head_text = std.text.from_utf8_lossy(bytes[0u64..at.0].to_vec())
             let length: u64 = 0u64
+            let bad_length: bool = false
             for line in head_text.lines() {
                 let trimmed = line.trim()
                 match find_byte_in_str_gchttp(trimmed, 58u8) {
                     .Some(at_colon) => {
                         let name = lower_ascii(trimmed[0u64..at_colon].trim().clone())
                         if name == "content-length" {
-                            length = parse_decimal_gchttp(trimmed[at_colon + 1u64..trimmed.len()].trim().clone()) ?? 0u64
+                            match parse_decimal_gchttp(trimmed[at_colon + 1u64..trimmed.len()].trim().clone()) {
+                                .Some(n) => length = n,
+                                .None => bad_length = true,
+                            }
                         }
                     }
                     .None => (),
                 }
             }
-            bytes.len() >= at.1 + length
+            if bad_length || at.1 > bytes.len() {
+                return false
+            }
+            length <= bytes.len() - at.1
         }
     }
 }
@@ -693,6 +768,9 @@ priv fn parse_hex_gchttp(text: str) -> Option<u64> {
         } else if b >= 65u8 && b <= 70u8 {
             (b - 65u8).to_u64() + 10u64
         } else {
+            return .None
+        }
+        if value > 1152921504606846975u64 {
             return .None
         }
         value = value * 16u64 + digit
