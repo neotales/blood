@@ -6,8 +6,14 @@ deduplication, a bounded dispatch queue, decorrelated-jitter retries with
 Discord, Teams, Gotify, ntfy, SMS, email) — all testable with zero sockets via
 `http.Client.Stub`.
 
+> Blood and its crypto/TLS are pre-alpha and unaudited (see the repo
+> `AGENTS.md`). Do not use this package in production until the Wave 3
+> security audit decision lands.
+
+## Quick start
+
 ```blood
-namespace app;
+namespace app
 
 test "alerts reach the memory sink" {
     let mem = neotales.notifications.MemorySink.new("audit")
@@ -16,40 +22,13 @@ test "alerts reach the memory sink" {
     let router = neotales.notifications.AlertRouter.new()
         .with_rule(neotales.notifications.SinkRule.new(.Memory(mem)).with_min_severity(.Warn))
     defer neotales.notifications.AlertRouter.close(move router)
-    let ev = neotales.notifications.AlertEvent.new(.Critical, "security.anomaly", "Password spray", "Elevated failures")?
-        .with_source("auth-service")
-        .with_dedupe_key("spray:203.0.113.0/24")
     provide { http.Client.Stub(http.ClientStubConfig.empty()), neotales.notifications.EmailTransport.None, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ev = neotales.notifications.AlertEvent.new(.Critical, "security.anomaly", "Password spray", "Elevated failures")?
+            .with_source("auth-service")
+            .with_dedupe_key("spray:203.0.113.0/24")
         let report = router.dispatch_now(ev, 1700000000u64)?
         assert report.delivered == 1u64
         assert probe.len() == 1u64
-    }
-}
-```
-
-> Blood and its crypto/TLS are pre-alpha and unaudited (see the repo
-> `AGENTS.md`). Do not use this package in production until the Wave 3
-> security audit decision lands.
-
-## Quick start
-
-```blood
-namespace app;
-
-test "alerts reach the memory sink" {
-    let mem = neotales.notifications.MemorySink.new("audit");
-    let probe = mem.shared();
-    defer neotales.notifications.MemorySink.close(move probe);
-    let router = neotales.notifications.AlertRouter.new()
-        .with_rule(neotales.notifications.SinkRule.new(.Memory(mem)).with_min_severity(.Warn));
-    defer neotales.notifications.AlertRouter.close(move router);
-    let ev = neotales.notifications.AlertEvent.new(.Critical, "security.anomaly", "Password spray", "Elevated failures")?
-        .with_source("auth-service")
-        .with_dedupe_key("spray:203.0.113.0/24");
-    provide { http.Client.Stub(http.ClientStubConfig.empty()), neotales.notifications.EmailTransport.None, std.Log.Null } {
-        let report = router.dispatch_now(move ev, 1700000000u64)?;
-        assert report.delivered == 1u64;
-        assert probe.len() == 1u64;
     }
 }
 ```

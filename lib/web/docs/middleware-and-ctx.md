@@ -16,8 +16,9 @@ ones in `src/`.
    Hand layers that prefer UUIDv7 can call `new_request_id_uuid()`
    (needs Clock + Random; fails closed to `WebError.Internal`).
 2. **Extras.** A `RequestExtras` snapshot (request id, client IP —
-   see below — CSP nonce derived from flight+counter via
-   `csp_nonce_for`, cookie secret from config) is stored in the
+   see below — a fresh random CSP nonce from `new_csp_nonce` (16 bytes
+   from `std.sys.Random`; the deprecated deterministic `csp_nonce_for`
+   is not used by the spine), cookie secret from config) is stored in the
    `ExtrasStore` keyed by `meta.request_id`.
 3. **Host allowlist.** `request_host_allowed(req, allowlist)` compares
    registered hosts (port stripped, case-insensitive). Empty list =
