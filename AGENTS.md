@@ -23,11 +23,11 @@ Link to them rather than copying them; a child repo's `AGENTS.md` may add strict
 - Shared documentation lives under `docs/` and shared automation (VaelJS `.vts`/`.ts` scripts) lives under `eng/`.
 - Child repo clones and `.blood/` store directories are ignored; do not stage them.
 
-## Blood workflow
+## Blood skill & workflow
 
-Blood (`anomalyco/blood`) is pre-alpha with no backward compatibility before 1.0. Blood's crypto and TLS packages are unaudited and must not be used in production.
-
+- **Use the `blood` skill** before writing, editing, testing, or debugging Blood code in this workspace or any child repo. If it is not loaded in your agent's skill list, read upstream [`skills/blood/SKILL.md`](https://github.com/anomalyco/blood/blob/HEAD/skills/blood/SKILL.md) (and `blood guide`).
+- Blood (`anomalyco/blood`) is pre-alpha with no backward compatibility before 1.0. Blood's crypto and TLS packages are unaudited and must not be used in production.
 - **Inner loop:** edit `.blood` files, then run `blood test` (incremental; skips unaffected tests).
 - **Finish gate:** run `blood check` and `blood lint` (plus `blood build` for binaries).
 - **Offline reference:** `blood guide [topic|list]`, `blood map --sig <glob>`, and `blood show --docs <sym>`.
-- **Toolchains:** managed under `~/.blood/toolchains` via `blood toolchain` / `blood update`.
+- **Toolchains:** installed in `~/.blood/toolchains` and symlinked into `~/.local/bin/` via `./eng/update-blood.vts` (`vjs update:blood`).
