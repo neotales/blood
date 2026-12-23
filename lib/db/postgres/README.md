@@ -13,10 +13,13 @@ live TCP client (`PgConnection`) verified against a real
 > hashlib/hmac), and `PgConnection` is exercised end-to-end
 > against PostgreSQL 17 over TCP (SCRAM-SHA-256 handshake,
 > simple and extended queries, transactions, error recovery).
-> There is no connection pool and no TLS termination yet:
-> `SslMode` is carried in configuration so deployments pin their
-> requirement (`Require`/`VerifyFull`) explicitly, but the
-> socket helpers speak plaintext. Blood's crypto is pre-alpha
+> `PgConnection.connect` performs `SSLRequest` negotiation for
+> `SslMode.Prefer`, and `PgPool` provides a bounded connection
+> pool (below). There is still no TLS termination: the
+> TLS-required modes (`Require`/`VerifyCa`/`VerifyFull`) fail
+> closed with a `tls.io` error instead of silently downgrading
+> to plaintext, and a server that offers TLS to a `Prefer`
+> connection fails the same way. Blood's crypto is pre-alpha
 > and unaudited — do not use this package with production
 > secrets.
 
@@ -54,7 +57,10 @@ Frontend encoders: `encode_startup`, `encode_password`,
 `encode_query`, `encode_parse`, `encode_bind`,
 `encode_describe`, `encode_execute`, `encode_sync`,
 `encode_flush`, `encode_terminate`, `encode_cancel_request`,
-and `encode_extended_query` (Parse+Bind+Describe+Execute+Sync
+`encode_ssl_request` (length 8 + SSL magic code 80877103; pair
+with `parse_ssl_response(byte) -> bool`, where `S` is `true`,
+`N` is `false`, and anything else fails `Connection`), and
+`encode_extended_query` (Parse+Bind+Describe+Execute+Sync
 with `$1..$N` text-format parameters; `NULL` binds as length
 −1, blobs as `\x` hex bytea).
 
@@ -142,6 +148,65 @@ server, then shuts down, so the first attempt can race it (the
 socket closes mid-handshake). The live test's
 `connect_when_ready` helper shows the pattern.
 
+## SSL negotiation (`SslMode`)
+
+`PgConnection.connect(cfg)` honours `cfg.ssl_mode` before the
+`StartupMessage`:
+
+- `Disable` — connects directly in plaintext (existing
+  behaviour).
+- `Prefer` — sends an `SSLRequest` (`encode_ssl_request()`).
+  A server reply of `N` proceeds cleanly in plaintext; a reply
+  of `S` fails with
+  `Connection("TLS upgrade requires tls.io; use SslMode.Disable for plaintext")`,
+  because this package cannot complete a TLS upgrade yet.
+- `Require`, `VerifyCa`, `VerifyFull` — fail closed before
+  dialing with `Connection("TLS upgrade requires tls.io")`.
+  They never silently downgrade to plaintext.
+
+## Connection pool (`PgPool`)
+
+`PgPool` is an owned, bounded pool: it holds idle
+`PgConnection`s in a `Vec` plus an in-use counter; it is a
+single-owner value, not shared across tasks.
+`PgPoolConfig.new(conn)` defaults to `max_size: 4` and
+`validate_on_acquire: true`; `PgPool.new` rejects `max_size: 0`
+with `InvalidConfig`.
+
+```blood
+provide { std.sys.Host } {
+    let cfg = neotales.db.postgres.PgConfig
+        .for_database("blood", "127.0.0.1", 5432u64, "blooddb")
+        .with_password("bloodpass")
+        .with_ssl_mode(neotales.db.postgres.SslMode.Prefer)
+    let pool = neotales.db.postgres.PgPool.new(
+        neotales.db.postgres.PgPoolConfig.new(cfg).with_max_size(2u64))?
+
+    let conn = pool.acquire()?
+    assert conn.query("SELECT 1 AS one")?[0].clone().get_i64("one")? == 1i64
+    pool.release(move conn)
+    assert pool.idle_count() == 1u64
+
+    // Re-acquire reuses the released connection (validated
+    // with SELECT 1 first); a checkout beyond max_size fails
+    // with Connection("pool exhausted") instead of blocking.
+    let reused = pool.acquire()?
+    assert reused.query("SELECT 42 AS answer")?[0].clone().get_i64("answer")? == 42i64
+    pool.release(move reused)
+    pool.close_all()
+}
+```
+
+`acquire` pops an idle connection when one is available —
+running `SELECT 1` and discarding/reconnecting when the probe
+fails, if `validate_on_acquire` is set — otherwise opens a new
+connection while `in_use_count() < max_size()`, else fails
+with `Connection("pool exhausted")`. `release` returns a
+healthy connection to the idle list (closing it when already
+closed or over capacity) and decrements the in-use count.
+`close_all` closes every idle connection; connections still
+checked out remain the caller's responsibility.
+
 ## SCRAM-SHA-256
 
 ```blood
@@ -183,6 +248,14 @@ port and, over one SCRAM-SHA-256 connection, runs a simple
 parameterized INSERT/SELECT (including `BYTEA` bytes and
 `NULL`), verifies `BEGIN`/`ROLLBACK` and `BEGIN`/`COMMIT`
 visibility, and proves SQL-error recovery on the same
-connection. Off Docker it skips cleanly. The package declares
+connection. The live suite also covers `SslMode.Prefer`
+against the plaintext container (the server replies `N` to the
+`SSLRequest` and the SCRAM handshake proceeds) and `PgPool`
+end-to-end (acquire/release with idle/in-use counts, reuse of
+the released connection by backend pid, `pool exhausted` at
+`max_size: 2`, and `close_all`). Unit tests pin the
+`SSLRequest` encoding, `parse_ssl_response`, the fail-closed
+TLS-required modes, and `PgPoolConfig` validation. Off Docker
+the live tests skip cleanly. The package declares
 `test_deps: [Dep { name: "neotales.test_containers_lite" }]` for
 exactly this.
