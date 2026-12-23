@@ -113,8 +113,8 @@ mask). Two grouping styles:
 
 ```blood
 fn mount_auth(group: neotales.web.RouteGroup, mut router: neotales.web.WebRouter) {
-    group.post(router, "/sign-in", 10u32)
-    group.post(router, "/sign-out", 11u32)
+    group.post(mut router, "/sign-in", 10u32)
+    group.post(mut router, "/sign-out", 11u32)
 }
 // caller: mount_auth(neotales.web.RouteGroup.new("/auth", mask), mut router)
 ```
@@ -268,10 +268,14 @@ to fail loudly instead. The limiter is keyed to `meta.start_ns`
 
 Mount the pure helpers as routes in your app:
 
-- `healthz_response()` → `GET /healthz` = `200 {"status":"ok"}` (no I/O).
+- `healthz_response()` → `GET /healthz` = `200 {"status":"ok"}`
+  (`application/json`, no I/O).
 - `readyz_response(HealthChecks.check(), policy)` → `GET /readyz`:
-  `200` when all probes pass, else redacted `503` problem JSON with
-  per-probe detail.
+  `200 {"status":"ready","checks":[...]}` (`application/json`) when all
+  probes pass, else `503` `application/problem+json` (RFC 9457
+  `type`/`title`/`status`/`detail` members) carrying the per-probe
+  `checks` extension, with per-probe detail redacted under
+  `ProblemPolicy.Redact`.
 - `web_metrics.metrics_response(openmetrics)` → `GET /metrics`
   (Prometheus `0.0.4` or OpenMetrics 1.0.0 text). The spine records
   totals/5xx/429 into a `WebMetrics` set; hand layers can record their
