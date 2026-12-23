@@ -3,9 +3,10 @@
 Pure-Blood symmetric cryptography and NIST elliptic-curve signatures for
 `neotales/blood`: AES-128/256 (FIPS 197), AES-CBC with PKCS#7 padding and
 AES-CTR (NIST SP 800-38A), PBKDF2-HMAC-SHA256/SHA512 (RFC 8018), Blowfish
-and OpenSSH `bcrypt_pbkdf`, SHAKE128/SHAKE256 XOFs (FIPS 202), and
-ECDSA over NIST P-256 (secp256r1), P-384 (secp384r1), and P-521
-(secp521r1) with RFC 6979 deterministic nonces. No FFI and no external
+and OpenSSH `bcrypt_pbkdf`, SHAKE128/SHAKE256 XOFs (FIPS 202), ECDSA over
+NIST P-256 (secp256r1), P-384 (secp384r1), and P-521 (secp521r1) with
+RFC 6979 deterministic nonces, RSA (RFC 8017) with PKCS#1 v1.5 and PSS
+signatures, and ML-DSA-44/65/87 (FIPS 204). No FFI and no external
 dependencies beyond Blood `std` (`std.crypto` HMAC and SHA-2, `std.sys.Random`).
 Written for Blood 0.0.19.
 
@@ -194,6 +195,45 @@ let derived = crypto.bcrypt_pbkdf(b"password", b"salt", 4u32, 32u64)?
 assert derived.len() == 32u64
 ```
 
+### 10. Generate an RSA key and sign
+
+`RsaPrivateKey.generate(bits)` needs `{ std.sys.Random }`, supports 2048,
+3072, and 4096 bits with `e = 65537`, and fails with `RsaError` otherwise.
+Signing is via CRT; `from_crt_components` imports an existing PKCS#1 key
+and validates every CRT relation. PKCS#1 v1.5 signing is deterministic;
+PSS uses a fresh 32-byte salt and MGF1-SHA-256.
+
+```blood
+provide { std.sys.Random.Fixed } {
+    let secret = crypto.RsaPrivateKey.generate(2048u64)?
+    let public = secret.public_key()
+    let signature = secret.sign_pkcs1v15_sha256(b"hello blood")?
+    assert public.verify_pkcs1v15_sha256(b"hello blood", signature)
+    assert !public.verify_pkcs1v15_sha256(b"tampered", signature)
+    let pss = secret.sign_pss_sha256(b"hello blood")?
+    assert public.verify_pss_sha256(b"hello blood", pss)
+}
+```
+
+### 11. Derive an ML-DSA key from a seed and sign
+
+`MlDsaSigningKey.from_seed` is the deterministic FIPS 204
+`KeyGen_internal`; `sign` uses the empty context and `rnd = 0^32`, so the
+same seed and message always produce the same signature. Contexts up to
+255 bytes are accepted by `sign_with_context` / `verify_with_context`.
+`generate` draws a fresh random seed instead.
+
+```blood
+let seed: [u8; 32] = [0u8; 32]
+let secret = crypto.MlDsaSigningKey.from_seed(crypto.MlDsaLevel.MlDsa44, seed)
+let public = secret.verifying_key()
+let signature = secret.sign(b"hello blood")
+assert public.verify(b"hello blood", signature)
+let ctx_sig = secret.sign_with_context(b"hello blood", b"ctx")?
+assert public.verify_with_context(b"hello blood", b"ctx", ctx_sig)
+assert !public.verify(b"hello blood", ctx_sig)
+```
+
 ## API overview
 
 - **Block ciphers** — `Aes128.new(key)` (16-byte key) and
@@ -238,6 +278,28 @@ assert derived.len() == 32u64
   `Fe521`/`Sc521` (add, sub, mul, sqr, inv, sqrt, byte conversions), the
   associated curve constants, and `Rfc6979_256`/`Rfc6979_384`/`Rfc6979_521`
   are also public for advanced use.
+- **RSA** — `BigUint` arbitrary-precision arithmetic (`from_bytes_be`,
+  `to_bytes_be` / `to_bytes_be_padded`, `add`, `sub`, `mul`, `div_rem`,
+  `mod_pow`, `mod_inv`, `gcd`). `RsaPublicKey.from_components(n, e)`
+  (modulus odd, at least 1024 bits; exponent odd, at least 3) with
+  `n_bytes`, `e_bytes`, `bit_len`, `byte_len`, `verify_pkcs1v15_sha256` /
+  `_sha384` / `_sha512`, and `verify_pss_sha256` (all returning `bool`).
+  `RsaPrivateKey.generate(bits)` (2048/3072/4096, `needs { std.sys.Random }`),
+  `from_crt_components(n, e, d, p, q, dp, dq, qinv)` validating all CRT
+  relations, component accessors (`n_bytes` … `qinv_bytes`), `public_key`,
+  `sign_pkcs1v15_sha256` / `_sha384` / `_sha512`, `sign_pss_sha256`, and
+  `wipe`. Failures are `RsaError` (`InvalidKeySize`, `InvalidKey`,
+  `InvalidSignature`, `MessageTooLong`, `RandomError`).
+- **ML-DSA** — `MlDsaLevel` (`MlDsa44`, `MlDsa65`, `MlDsa87`).
+  `MlDsaSigningKey.from_seed(level, seed)` (deterministic), `generate(level)`
+  (`needs { std.sys.Random }`), `from_bytes(level, bytes)` for the expanded
+  key, `level`, `seed` (`Option<[u8; 32]>`), `to_bytes`, `verifying_key`,
+  `sign` (empty context, deterministic), `sign_with_context` (fails with
+  `MlDsaError.InvalidContext` past 255 bytes), and `wipe`.
+  `MlDsaVerifyingKey.from_bytes(level, bytes)`, `level`, `to_bytes`,
+  `verify`, and `verify_with_context`. Failures are `MlDsaError`
+  (`InvalidSeed`, `InvalidKey`, `InvalidSignature`, `InvalidContext`,
+  `RandomError`).
 
 ## Layout
 
@@ -252,11 +314,17 @@ assert derived.len() == 32u64
 - `src/shake.blood` — SHAKE128/SHAKE256 Keccak-f[1600] sponge.
 - `src/blowfish.blood`, `src/bcrypt_pbkdf.blood` — Blowfish/EksBlowfish
   and OpenSSH `bcrypt_pbkdf`.
+- `src/bigint.blood`, `src/rsa.blood` — arbitrary-precision arithmetic and
+  RSA keys/signatures (RFC 8017).
+- `src/mldsa.blood` — ML-DSA-44/65/87 (FIPS 204).
 - `src/cipher_tests.blood`, `src/ecdsa_tests.blood`,
   `src/crypto_parity_tests.blood` — tests using FIPS 197 Appendix C,
   NIST SP 800-38A, RFC 7914, RFC 6979 Appendix A.2.5/A.2.6/A.2.7, FIPS 202,
   and OpenSSH `bcrypt_pbkdf` vectors, plus SEC1, rejection, and
   keygen/sign/verify round-trip tests.
+- `src/rsa_mldsa_tests.blood` — BigUint, RSA PKCS#1 v1.5/PSS (OpenSSL 4.1.1
+  vectors), RSA-2048 keygen, and ML-DSA deterministic from-seed vectors
+  cross-verified with OpenSSL 4.1.1, plus context and rejection tests.
 
 ## Test
 
