@@ -1,0 +1,1040 @@
+namespace neotales.auth.web
+
+// Comprehensive zero-socket end-to-end tests: guard precedence and
+// fail-closed mapping, cookie CSRF vs API-key/Bearer bypass, the
+// full register -> sign-in -> /me -> API key -> sign-out flow, MFA,
+// admin RBAC, relocatable mounts, worker-flag assertions, the
+// audit bridge into `neotales.audit`, and a real `SqliteDb(":memory:")`
+// pass. Everything dispatches through `http.TestServer` in-memory
+// (`neotales.web.TestClient`) — no sockets anywhere.
+
+/// Pinned auth "now" for every test (Unix seconds).
+priv const NOW: u64 = 1700000000u64
+
+priv fn byte_vec(b: u8, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < n {
+        out.push(b)
+        i = i + 1u64
+    }
+    out
+}
+
+/// The engine every test uses (fast hashing; real keys are app-root input).
+priv fn test_engine() -> neotales.auth.AuthEngine {
+    let engine: neotales.auth.AuthEngine = neotales.auth.AuthEngine.new(byte_vec(7u8, 32u64), byte_vec(9u8, 32u64), "test-key-1")
+    engine.hasher = neotales.auth.PasswordHasher.fast_for_tests()
+    engine.policy = neotales.auth.AuthPolicy { session_ttl: 3600u64, failure_limit: 5u64, lockout_secs: 900u64, proof_ttl: 1800u64, max_proof_attempts: 5u64, require_verified: false }
+    engine
+}
+
+/// HS256 test verifier (kid `test-jwt-1`).
+priv fn test_verifier() -> neotales.auth.JwtVerifier {
+    neotales.auth.JwtVerifier.only([neotales.auth.VerifierKey { kid: "test-jwt-1", alg: .HS256, material: std.bytes.of_str("test-jwt-secret-0123456789abcdef") }], .HS256)
+}
+
+/// The auth config every HTTP test mounts with.
+priv fn auth_cfg() -> AuthWebConfig {
+    AuthWebConfig {
+        engine: test_engine(),
+        jwt_verifier: Option.Some(test_verifier()),
+        fixed_now: NOW,
+        csrf: neotales.web.CsrfConfig { secret: "test-csrf-secret-0123456789" },
+        expose_proof_tokens: true,
+    }
+}
+
+/// The spine config for `AsExchange` in tests.
+priv fn web_cfg() -> neotales.web.WebConfig {
+    neotales.web.WebConfig {
+        csrf: neotales.web.CsrfConfig { secret: "test-csrf-secret-0123456789" },
+        cookie_secret: "test-cookie-secret-0123456789",
+    }
+}
+
+/// Test app: auth routes relocatable-mounted at `/auth` (base 100)
+/// and `/api/v1/auth` (base 200), admin at `/admin` (base 300), plus
+/// a spine CSRF-mint route and two hand-guarded probe routes.
+layer AuthTestApp: neotales.web.WebApp needs { neotales.auth.AuthStore, neotales.auth.AuditHook, std.sys.Random, std.sys.Clock } {
+    fn register(mut router: neotales.web.WebRouter) {
+        let cfg: AuthWebConfig = auth_cfg()
+        let g1: neotales.web.RouteGroup = neotales.web.RouteGroup.with_default_mask("/auth")
+        let _n1: u32 = mount_auth_routes(g1, mut router, cfg, 100u32)
+        let g2: neotales.web.RouteGroup = neotales.web.RouteGroup.with_default_mask("/api/v1/auth")
+        let _n2: u32 = mount_auth_routes(g2, mut router, cfg, 200u32)
+        let g3: neotales.web.RouteGroup = neotales.web.RouteGroup.with_default_mask("/admin")
+        let _n3: u32 = mount_admin_routes(g3, mut router, cfg, 300u32)
+        router.get("/csrf-token", 402u32)
+        router.get("/protected/mfa", 400u32)
+        router.get("/protected/admin", 401u32)
+    }
+
+    fn handle_ctx(mut ctx: neotales.web.Ctx) -> http.Response {
+        let cfg: AuthWebConfig = auth_cfg()
+        match dispatch_auth_route(mut ctx, cfg, 100u32) {
+            .Some(r) => r,
+            .None => match dispatch_auth_route(mut ctx, cfg, 200u32) {
+                .Some(r) => r,
+                .None => match dispatch_admin_route(mut ctx, cfg, 300u32) {
+                    .Some(r) => r,
+                    .None => match ctx.route_id() {
+                        402u32 => neotales.web.Reply.text(200u16, ctx.csrf_token()).into_response(),
+                        400u32 => match (try require_mfa_ctx(ctx, cfg)) {
+                            .Ok(p) => neotales.web.Reply.text(200u16, "mfa ok tenant=${p.tenant_id}").into_response(),
+                            .Err(e) => err_response(e),
+                        },
+                        401u32 => match (try require_role_ctx(ctx, cfg, "admin")) {
+                            .Ok(_) => neotales.web.Reply.text(200u16, "admin ok").into_response(),
+                            .Err(e) => err_response(e),
+                        },
+                        _ => neotales.web.unmatched_ctx_response(ctx),
+                    },
+                },
+            },
+        }
+    }
+}
+
+/// Creates a tenant through the engine, returning its id.
+priv fn setup_tenant() -> str needs { neotales.auth.AuthStore, neotales.auth.AuditHook, std.sys.Random, std.sys.Clock } fails { neotales.auth.AuthError } {
+    test_engine().create_tenant("Acme", NOW)?.id.clone()
+}
+
+/// Registers a user through the engine.
+priv fn setup_user(tenant: str, email: str) -> neotales.auth.User needs { neotales.auth.AuthStore, neotales.auth.AuditHook, std.sys.Random, std.sys.Clock } fails { neotales.auth.AuthError } {
+    test_engine().register(tenant, email, "correct horse battery staple", NOW)?
+}
+
+/// Grants `role_name` (seeded) to a user via an active membership.
+priv fn grant_role(tenant: str, user_id: str, role_name: str) -> () needs { neotales.auth.AuthStore, std.sys.Random, std.sys.Clock } fails { neotales.auth.AuthError } {
+    let roles: Vec<neotales.auth.Role> = neotales.auth.AuthStore.list_roles(tenant)?
+    let role_id: str = ""
+    for r in roles {
+        if r.name == role_name {
+            role_id = r.id.clone()
+        }
+    }
+    assert role_id.len() > 0u64
+    let membership: neotales.auth.Membership = neotales.auth.Membership { id: neotales.auth.new_id()?, tenant_id: tenant.clone(), user_id: user_id.clone(), status: .Active }
+    let created: Result<(), neotales.auth.AuthError> = match (try neotales.auth.AuthStore.create_membership(membership)) {
+        .Ok(_) => Result.Ok(()),
+        .Err(e) => Result.Err(e),
+    }
+    match created {
+        .Ok(_) => (),
+        .Err(neotales.auth.AuthError.Conflict) => (),
+        .Err(e) => fail e,
+    }
+    neotales.auth.AuthStore.grant_membership_role(tenant, user_id, role_id)?
+}
+
+/// Extracts a cookie value from `Set-Cookie` response headers.
+priv fn extract_cookie(res: http.TestRes, name: str) -> str {
+    for header in res.headers_all("Set-Cookie") {
+        if header.starts_with("${name}=") {
+            let rest: str = header[name.len + 1u64..header.len].clone()
+            let semi: u64 = 0u64
+            let has_semi: bool = false
+            for i in 0..rest.len {
+                if rest.byte(i) == 59u8 {
+                    semi = i
+                    has_semi = true
+                    break
+                }
+            }
+            if has_semi {
+                return rest[0..semi].clone()
+            }
+            return rest
+        }
+    }
+    ""
+}
+
+/// Extracts a string field from a flat JSON object body (`""` absent).
+priv fn extract_json_str(body: str, key: str) -> str {
+    let needle: str = "\"${key}\":\""
+    let bytes: [u8] = needle
+    let hay: [u8] = body
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i + bytes.len <= hay.len {
+        let hit: bool = true
+        let j: u64 = 0u64
+        while j < bytes.len {
+            if hay[i + j] != bytes[j] {
+                hit = false
+            }
+            j = j + 1u64
+        }
+        if hit {
+            start = i + bytes.len
+            break
+        }
+        i = i + 1u64
+    }
+    if start == 0u64 {
+        return ""
+    }
+    let end: u64 = start
+    let k: u64 = start
+    while k < hay.len {
+        if hay[k] == 34u8 {
+            end = k
+            break
+        }
+        k = k + 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    body[start..end].clone()
+}
+
+/// Fetches a spine CSRF token + cookie pair from `/csrf-token`.
+priv fn fetch_csrf(client: neotales.web.TestClient) -> (str, str) needs { http.Exchange } {
+    let res: http.TestRes = client.get("/csrf-token")
+    let token: str = match (try res.body_text()) {
+        .Ok(t) => t,
+        .Err(_) => "",
+    }
+    let cookie: str = extract_cookie(res, "neotales_csrf")
+    (token, cookie)
+}
+
+/// Mints an HS256 JWT for `sub` in `tenant` (test helper).
+priv fn mint_jwt(sub: str, tenant: str, exp: u64, extra: str) -> str fails { neotales.auth.AuthError } {
+    let payload: str = "{\"sub\":\"${sub}\",\"tenant_id\":\"${tenant}\",\"exp\":${exp},\"scope\":\"docs.read shared\"${extra}}"
+    neotales.auth.sign_hs256(std.bytes.of_str("test-jwt-secret-0123456789abcdef"), "test-jwt-1", payload)?
+}
+
+test "guard precedence api key over jwt over session, fail-closed fallthrough" {
+    provide { neotales.auth.MemoryAuthStore, neotales.auth.AuditHook.None, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let tenant: str = setup_tenant()?
+        let ada: neotales.auth.User = setup_user(tenant, "ada@example.com")?
+        let bob: neotales.auth.User = setup_user(tenant, "bob@example.com")?
+        let engine: neotales.auth.AuthEngine = test_engine()
+        let ada_session: str = match engine.sign_in(tenant, "ada@example.com", "correct horse battery staple", NOW)? {
+            .Session(i) => i.token.clone(),
+            .MfaRequired(_) => { assert false; "" }
+        }
+        let bob_session: str = match engine.sign_in(tenant, "bob@example.com", "correct horse battery staple", NOW)? {
+            .Session(i) => i.token.clone(),
+            .MfaRequired(_) => { assert false; "" }
+        }
+        let issued_key: (neotales.auth.ApiKeySummary, str) = engine.create_api_key(tenant, ada.id, "", "ci", "nak", ["deploy"], 0u64, NOW)?
+        let presented: str = issued_key.1.clone()
+        let jwt_for_bob: str = mint_jwt(bob.id, tenant, NOW + 3600u64, "")?
+        let cfg: AuthWebConfig = auth_cfg()
+        // 1 > 2 > 3: all three present, API key wins (ada).
+        let all: AuthPrincipal = principal_from_credentials(CredentialInput { api_key: Option.Some(presented.clone()), bearer: Option.Some(jwt_for_bob.clone()), session_cookie: Option.Some(bob_session.clone()) }, cfg)?
+        assert all.kind == .ApiKey
+        assert all.user_id == Option.Some(ada.id.clone())
+        assert all.api_key_id == Option.Some(issued_key.0.id.clone())
+        assert all.has_permission("deploy")
+        // Bearer API key shape also resolves as API key.
+        let via_bearer: AuthPrincipal = principal_from_credentials(CredentialInput { bearer: Option.Some(presented.clone()) }, cfg)?
+        assert via_bearer.kind == .ApiKey
+        // 2 > 3: JWT wins over bob's session cookie... jwt is bob too;
+        // mint one for ada to distinguish from the session owner.
+        let jwt_for_ada: str = mint_jwt(ada.id, tenant, NOW + 3600u64, "")?
+        let jwt_first: AuthPrincipal = principal_from_credentials(CredentialInput { bearer: Option.Some(jwt_for_ada.clone()), session_cookie: Option.Some(bob_session.clone()) }, cfg)?
+        assert jwt_first.kind == .BearerJwt
+        assert jwt_first.user_id == Option.Some(ada.id.clone())
+        assert jwt_first.has_permission("docs.read")
+        assert !jwt_first.mfa_verified
+        // 3: session alone.
+        let sess: AuthPrincipal = principal_from_credentials(CredentialInput { session_cookie: Option.Some(ada_session.clone()) }, cfg)?
+        assert sess.kind == .SessionCookie
+        assert sess.user_id == Option.Some(ada.id.clone())
+        assert sess.session_id.is_some()
+        // Fail closed: invalid API key + valid session does NOT fall through.
+        match (try principal_from_credentials(CredentialInput { api_key: Option.Some("nak_deadbeefdeadbeef"), session_cookie: Option.Some(ada_session.clone()) }, cfg)) {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                match e {
+                    neotales.web.WebError.Unauthorized { .. } => (),
+                    _ => assert false,
+                }
+            },
+        }
+        // Fail closed: expired JWT + valid session does NOT fall through.
+        let expired_jwt: str = mint_jwt(ada.id, tenant, NOW - 10u64, "")?
+        match (try principal_from_credentials(CredentialInput { bearer: Option.Some(expired_jwt.clone()), session_cookie: Option.Some(ada_session.clone()) }, cfg)) {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                match e {
+                    neotales.web.WebError.Unauthorized { message } => assert message == "credential expired",
+                    _ => assert false,
+                }
+            },
+        }
+    }
+}
+
+test "guard fail-closed expired revoked locked tenant-mismatch expired-jwt-issuer" {
+    provide { neotales.auth.MemoryAuthStore, neotales.auth.AuditHook.None, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let tenant: str = setup_tenant()?
+        let ada: neotales.auth.User = setup_user(tenant, "ada@example.com")?
+        let engine: neotales.auth.AuthEngine = test_engine()
+        let cfg: AuthWebConfig = auth_cfg()
+        // Expired session (issued 2h before NOW with a 1h TTL).
+        let old_raw: str = match engine.sign_in(tenant, "ada@example.com", "correct horse battery staple", NOW - 7200u64)? {
+            .Session(i) => i.token.clone(),
+            .MfaRequired(_) => { assert false; "" }
+        }
+        match (try principal_from_credentials(CredentialInput { session_cookie: Option.Some(old_raw.clone()) }, cfg)) {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                match e {
+                    neotales.web.WebError.Unauthorized { message } => assert message == "credential expired",
+                    _ => assert false,
+                }
+            },
+        }
+        // Revoked session.
+        let live_raw: str = match engine.sign_in(tenant, "ada@example.com", "correct horse battery staple", NOW)? {
+            .Session(i) => i.token.clone(),
+            .MfaRequired(_) => { assert false; "" }
+        }
+        engine.sign_out(live_raw, NOW)?
+        match (try principal_from_credentials(CredentialInput { session_cookie: Option.Some(live_raw.clone()) }, cfg)) {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                match e {
+                    neotales.web.WebError.Unauthorized { message } => assert message == "credential revoked",
+                    _ => assert false,
+                }
+            },
+        }
+        // Locked account: live session issued, then failures lock it.
+        let lock_raw: str = match engine.sign_in(tenant, "ada@example.com", "correct horse battery staple", NOW)? {
+            .Session(i) => i.token.clone(),
+            .MfaRequired(_) => { assert false; "" }
+        }
+        for _i in 0..5u64 {
+            let _ignored = match (try engine.sign_in(tenant, "ada@example.com", "wrong password", NOW)) {
+                .Ok(_) => "ok",
+                .Err(_) => "err",
+            }
+        }
+        match (try principal_from_credentials(CredentialInput { session_cookie: Option.Some(lock_raw.clone()) }, cfg)) {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                match e {
+                    neotales.web.WebError.Unauthorized { message } => assert message == "account locked",
+                    _ => assert false,
+                }
+            },
+        }
+        // Tenant mismatch against the viewed tenant.
+        let mut_hit: AuthWebConfig = auth_cfg()
+        mut_hit.expected_tenant_id = "some-other-tenant"
+        let fresh: str = match engine.sign_in(tenant, "ada@example.com", "correct horse battery staple", NOW + 1000u64)? {
+            .Session(i) => i.token.clone(),
+            .MfaRequired(_) => { assert false; "" }
+        }
+        // (locked_until is relative to NOW; at NOW+1000 the lock has expired)
+        match (try principal_from_credentials(CredentialInput { session_cookie: Option.Some(fresh.clone()) }, mut_hit)) {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                match e {
+                    neotales.web.WebError.Forbidden { message } => assert message == "tenant mismatch",
+                    _ => assert false,
+                }
+            },
+        }
+        // JWT issuer mismatch.
+        let iss_cfg_in: AuthWebConfig = auth_cfg()
+        iss_cfg_in.expected_issuer = "https://issuer.example"
+        let tok: str = mint_jwt(ada.id, tenant, NOW + 3600u64, ",\"iss\":\"https://other.example\"")?
+        match (try principal_from_credentials(CredentialInput { bearer: Option.Some(tok.clone()) }, iss_cfg_in)) {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                match e {
+                    neotales.web.WebError.Unauthorized { message } => assert message == "invalid token issuer",
+                    _ => assert false,
+                }
+            },
+        }
+        // No credential at all.
+        match (try principal_from_credentials(CredentialInput {}, cfg)) {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                match e {
+                    neotales.web.WebError.Unauthorized { message } => assert message == "authentication required",
+                    _ => assert false,
+                }
+            },
+        }
+        // AuthError -> WebError mapping is secret-free and total.
+        assert web_error_from_auth(.Db).http_status() == 500u16
+        assert web_error_from_auth(.RateLimited).http_status() == 429u16
+        assert web_error_from_auth(.Forbidden).http_status() == 403u16
+        assert web_error_from_auth(.MfaRequired).http_status() == 403u16
+        assert web_error_from_auth(.Conflict).http_status() == 409u16
+    }
+}
+
+test "require_role permission tenant mfa over resolved session principal" {
+    provide { neotales.auth.MemoryAuthStore, neotales.auth.AuditHook.None, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let tenant: str = setup_tenant()?
+        let ada: neotales.auth.User = setup_user(tenant, "ada@example.com")?
+        grant_role(tenant, ada.id, "member")?
+        let perm_id: str = neotales.auth.new_id()?
+        neotales.auth.AuthStore.create_permission(neotales.auth.Permission { id: perm_id.clone(), tenant_id: tenant.clone(), name: "docs.read" })?
+        let member_role: neotales.auth.Role = match neotales.auth.AuthStore.list_roles(tenant)? {
+            rs => {
+                let found: Option<neotales.auth.Role> = Option.None
+                for r in rs {
+                    if r.name == "member" {
+                        found = Option.Some(r.clone())
+                    }
+                }
+                match found {
+                    .Some(r) => r.clone(),
+                    .None => { assert false; neotales.auth.Role { id: "", tenant_id: "", name: "" } }
+                }
+            },
+        }
+        neotales.auth.AuthStore.grant_role_permission(tenant, member_role.id, perm_id)?
+        let engine: neotales.auth.AuthEngine = test_engine()
+        let raw: str = match engine.sign_in(tenant, "ada@example.com", "correct horse battery staple", NOW)? {
+            .Session(i) => i.token.clone(),
+            .MfaRequired(_) => { assert false; "" }
+        }
+        let p: AuthPrincipal = principal_from_credentials(CredentialInput { session_cookie: Option.Some(raw.clone()) }, auth_cfg())?
+        assert p.has_role("member")
+        assert p.has_permission("docs.read")
+        assert (try require_role(p, "member")).is_ok()
+        assert (try require_permission(p, "docs.read")).is_ok()
+        assert (try require_tenant(p, tenant)).is_ok()
+        match (try require_role(p, "admin")) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.http_status() == 403u16,
+        }
+        match (try require_permission(p, "billing.write")) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.http_status() == 403u16,
+        }
+        match (try require_tenant(p, "other-tenant")) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.http_status() == 403u16,
+        }
+        // No MFA factor yet: require_mfa denies.
+        assert !p.mfa_verified
+        match (try require_mfa(p)) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.http_status() == 403u16,
+        }
+        // Enroll + confirm, then a fresh session passes require_mfa.
+        let enrollment: neotales.auth.MfaEnrollment = engine.enroll_mfa(ada.id, NOW)?
+        let secret: Vec<u8> = std.enc.base32_decode_vec(std.bytes.of_str(enrollment.secret_base32), std.enc.Base32.StandardNoPad)?
+        let code: str = neotales.auth.totp(secret.clone(), NOW)?
+        let codes: Vec<str> = engine.confirm_mfa(ada.id, code, NOW)?
+        assert codes.len() == 10u64
+        let challenge: str = match engine.sign_in(tenant, "ada@example.com", "correct horse battery staple", NOW + 30u64)? {
+            .Session(_) => { assert false; "" }
+            .MfaRequired(c) => c.clone(),
+        }
+        let code2: str = neotales.auth.totp(secret.clone(), NOW + 30u64)?
+        let raw2: str = engine.verify_mfa(challenge, code2, NOW + 30u64)?.token.clone()
+        let p2: AuthPrincipal = principal_from_credentials(CredentialInput { session_cookie: Option.Some(raw2) }, auth_cfg())?
+        assert p2.mfa_verified
+        assert (try require_mfa(p2)).is_ok()
+    }
+}
+
+test "cookie helpers format http-only secure samesite clear" {
+    let cfg: AuthWebConfig = auth_cfg()
+    let header: str = auth_cookie_header(cfg, "raw-token-123") ?? ""
+    assert header.starts_with("neotales_auth_session=raw-token-123")
+    assert header.contains("HttpOnly")
+    assert header.contains("Secure")
+    assert header.contains("SameSite=Lax")
+    assert header.contains("Path=/")
+    let mut_hit: AuthWebConfig = cfg.clone()
+    mut_hit.cookie_strict = true
+    mut_hit.cookie_path = "/api"
+    let strict: str = auth_cookie_header(mut_hit, "t") ?? ""
+    assert strict.contains("SameSite=Strict")
+    assert strict.contains("Path=/api")
+    let cleared: str = clear_auth_cookie_header(cfg) ?? ""
+    assert cleared.starts_with("neotales_auth_session=;")
+    assert cleared.contains("Max-Age=0")
+    assert auth_cookie_header(cfg, "") == Option.None
+    assert bearer_is_api_key("nak_abc123", cfg)
+    assert !bearer_is_api_key("aaa.bbb.ccc", cfg)
+    assert route_id_in_range(105u32, 100u32, 13u32)
+    assert !route_id_in_range(113u32, 100u32, 13u32)
+}
+
+test "full http flow register sign-in me api-key csrf-bypass sign-out" {
+    let wcfg: neotales.web.WebConfig = web_cfg()
+    provide { AuthTestApp, neotales.web.AsExchange(move wcfg), neotales.web.SessionStore.Memory, neotales.web.EventSink.None, neotales.web.AuditEventHook.None, neotales.auth.MemoryAuthStore, neotales.auth.AuditHook.None, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let tenant: str = setup_tenant()?
+        let client: neotales.web.TestClient = neotales.web.TestClient.new()?
+        // Register (201).
+        let reg: http.TestRes = client.call(http.TestReq.post("/auth/register").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"ada@example.com\",\"password\":\"correct horse battery staple\"}"))
+        assert reg.status == 201u16
+        let reg_body: str = reg.body_text()?
+        assert reg_body.contains("\"email\":\"ada@example.com\"")
+        assert !reg_body.contains("correct horse")
+        // Wrong password (401), then right password (200 + cookie).
+        let bad: http.TestRes = client.call(http.TestReq.post("/auth/sign-in").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"ada@example.com\",\"password\":\"wrong password\"}"))
+        assert bad.status == 401u16
+        let signin: http.TestRes = client.call(http.TestReq.post("/auth/sign-in").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"ada@example.com\",\"password\":\"correct horse battery staple\"}"))
+        assert signin.status == 200u16
+        let session_cookie: str = extract_cookie(signin, "neotales_auth_session")
+        assert session_cookie.len() > 0u64
+        let set_cookie_header: str = ""
+        for h in signin.headers_all("Set-Cookie") {
+            if h.starts_with("neotales_auth_session=") {
+                set_cookie_header = h.clone()
+            }
+        }
+        assert set_cookie_header.contains("HttpOnly")
+        // /me with cookie (200), without (401).
+        let me: http.TestRes = client.call(http.TestReq.get("/auth/me").header("Cookie", "neotales_auth_session=${session_cookie}"))
+        assert me.status == 200u16
+        let me_body: str = me.body_text()?
+        assert me_body.contains("\"email\":\"ada@example.com\"")
+        assert me_body.contains("\"kind\":\"session_cookie\"")
+        assert client.get("/auth/me").status == 401u16
+        // Cookie mutation without CSRF -> 419.
+        let no_csrf: http.TestRes = client.call(http.TestReq.post("/auth/api-keys").header("Cookie", "neotales_auth_session=${session_cookie}").body_json("{\"name\":\"ci\"}"))
+        assert no_csrf.status == 419u16
+        // With CSRF token + cookie -> 201, presented key shown once.
+        let (csrf_token, csrf_cookie) = fetch_csrf(client)
+        assert csrf_token.len() == 64u64
+        assert csrf_cookie.len() > 0u64
+        let created: http.TestRes = client.call(
+            http.TestReq.post("/auth/api-keys")
+                .header("Cookie", "neotales_auth_session=${session_cookie}; neotales_csrf=${csrf_cookie}")
+                .header("X-CSRF-TOKEN", csrf_token)
+                .body_json("{\"name\":\"ci\",\"scopes\":[\"deploy\"]}"),
+        )
+        assert created.status == 201u16
+        let created_body: str = created.body_text()?
+        let presented: str = extract_json_str(created_body, "api_key")
+        let key_id: str = extract_json_str(created_body, "id")
+        assert presented.starts_with("nak_")
+        assert key_id.len() > 0u64
+        assert !created_body.contains("secret_digest")
+        // API-key principal: /me + mutation with NO csrf/cookies (bypass).
+        let me_key: http.TestRes = client.call(http.TestReq.get("/auth/me").header("X-API-Key", presented))
+        assert me_key.status == 200u16
+        assert me_key.body_text()?.contains("\"kind\":\"api_key\"")
+        let created2: http.TestRes = client.call(http.TestReq.post("/auth/api-keys").header("X-API-Key", presented).body_json("{\"name\":\"second\"}"))
+        assert created2.status == 201u16
+        // Revoke the second key via API-key auth (bypass), then it dies.
+        let second_body: str = created2.body_text()?
+        let second_id: str = extract_json_str(second_body, "id")
+        let second_presented: str = extract_json_str(second_body, "api_key")
+        let deleted: http.TestRes = client.call(http.TestReq.delete("/auth/api-keys/${second_id}").header("X-API-Key", presented))
+        assert deleted.status == 204u16
+        let me_dead: http.TestRes = client.call(http.TestReq.get("/auth/me").header("X-API-Key", second_presented))
+        assert me_dead.status == 401u16
+        // List keys (session cookie): first still live.
+        let list: http.TestRes = client.call(http.TestReq.get("/auth/api-keys").header("Cookie", "neotales_auth_session=${session_cookie}"))
+        assert list.status == 200u16
+        let list_body: str = list.body_text()?
+        assert list_body.contains("\"prefix\":\"nak\"")
+        assert list_body.contains(key_id)
+        // Sign-out: no CSRF -> 419; with CSRF -> 204 + cleared cookie.
+        let out_no: http.TestRes = client.call(http.TestReq.post("/auth/sign-out").header("Cookie", "neotales_auth_session=${session_cookie}"))
+        assert out_no.status == 419u16
+        let out: http.TestRes = client.call(
+            http.TestReq.post("/auth/sign-out")
+                .header("Cookie", "neotales_auth_session=${session_cookie}; neotales_csrf=${csrf_cookie}")
+                .header("X-CSRF-TOKEN", csrf_token),
+        )
+        assert out.status == 204u16
+        let cleared: str = extract_cookie(out, "neotales_auth_session")
+        assert cleared == ""
+        // Old cookie is dead.
+        let after: http.TestRes = client.call(http.TestReq.get("/auth/me").header("Cookie", "neotales_auth_session=${session_cookie}"))
+        assert after.status == 401u16
+    }
+}
+
+test "bearer jwt over http precedence over cookie and csrf bypass" {
+    let wcfg: neotales.web.WebConfig = web_cfg()
+    provide { AuthTestApp, neotales.web.AsExchange(move wcfg), neotales.web.SessionStore.Memory, neotales.web.EventSink.None, neotales.web.AuditEventHook.None, neotales.auth.MemoryAuthStore, neotales.auth.AuditHook.None, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let tenant: str = setup_tenant()?
+        let _ada: neotales.auth.User = setup_user(tenant, "ada@example.com")?
+        let bob: neotales.auth.User = setup_user(tenant, "bob@example.com")?
+        let client: neotales.web.TestClient = neotales.web.TestClient.new()?
+        let signin: http.TestRes = client.call(http.TestReq.post("/auth/sign-in").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"ada@example.com\",\"password\":\"correct horse battery staple\"}"))
+        assert signin.status == 200u16
+        let ada_cookie: str = extract_cookie(signin, "neotales_auth_session")
+        let jwt_bob: str = mint_jwt(bob.id, tenant, NOW + 3600u64, "")?
+        // JWT (bob) beats cookie (ada).
+        let me: http.TestRes = client.call(
+            http.TestReq.get("/auth/me")
+                .header("Cookie", "neotales_auth_session=${ada_cookie}")
+                .bearer(jwt_bob),
+        )
+        assert me.status == 200u16
+        let me_body: str = me.body_text()?
+        assert me_body.contains("\"kind\":\"bearer_jwt\"")
+        assert me_body.contains(bob.id)
+        assert me_body.contains("docs.read")
+        // Bearer mutation bypasses cookie CSRF entirely.
+        let created: http.TestRes = client.call(http.TestReq.post("/auth/api-keys").bearer(jwt_bob).body_json("{\"name\":\"jwt-key\"}"))
+        assert created.status == 201u16
+        // Expired JWT + valid cookie: fail closed (401), no fallthrough.
+        let expired: str = mint_jwt(bob.id, tenant, NOW - 30u64, "")?
+        let me_exp: http.TestRes = client.call(
+            http.TestReq.get("/auth/me")
+                .header("Cookie", "neotales_auth_session=${ada_cookie}")
+                .bearer(expired),
+        )
+        assert me_exp.status == 401u16
+        // Garbage bearer (no verifier match) also fails closed.
+        let me_garbage: http.TestRes = client.call(http.TestReq.get("/auth/me").bearer("not.a.jwt"))
+        assert me_garbage.status == 401u16
+    }
+}
+
+test "session rotate and origin enforcement over http" {
+    let wcfg: neotales.web.WebConfig = web_cfg()
+    provide { AuthTestApp, neotales.web.AsExchange(move wcfg), neotales.web.SessionStore.Memory, neotales.web.EventSink.None, neotales.web.AuditEventHook.None, neotales.auth.MemoryAuthStore, neotales.auth.AuditHook.None, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let tenant: str = setup_tenant()?
+        let client: neotales.web.TestClient = neotales.web.TestClient.new()?
+        let reg: http.TestRes = client.call(http.TestReq.post("/auth/register").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"ada@example.com\",\"password\":\"correct horse battery staple\"}"))
+        assert reg.status == 201u16
+        // Foreign Origin on sign-in -> 419; same-origin -> proceeds.
+        let evil: http.TestRes = client.call(
+            http.TestReq.post("/auth/sign-in")
+                .host("localhost")
+                .header("Origin", "https://evil.example")
+                .body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"ada@example.com\",\"password\":\"correct horse battery staple\"}"),
+        )
+        assert evil.status == 419u16
+        let fetch: http.TestRes = client.call(
+            http.TestReq.post("/auth/sign-in")
+                .host("localhost")
+                .header("Origin", "https://localhost")
+                .header("Sec-Fetch-Site", "same-origin")
+                .body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"ada@example.com\",\"password\":\"correct horse battery staple\"}"),
+        )
+        assert fetch.status == 200u16
+        let cookie1: str = extract_cookie(fetch, "neotales_auth_session")
+        assert cookie1.len() > 0u64
+        let (csrf_token, csrf_cookie) = fetch_csrf(client)
+        // Rotate without CSRF -> 419; with -> 200 and a new cookie.
+        let rot_no: http.TestRes = client.call(http.TestReq.post("/auth/sessions/rotate").header("Cookie", "neotales_auth_session=${cookie1}"))
+        assert rot_no.status == 419u16
+        let rot: http.TestRes = client.call(
+            http.TestReq.post("/auth/sessions/rotate")
+                .header("Cookie", "neotales_auth_session=${cookie1}; neotales_csrf=${csrf_cookie}")
+                .header("X-CSRF-TOKEN", csrf_token),
+        )
+        assert rot.status == 200u16
+        let cookie2: str = extract_cookie(rot, "neotales_auth_session")
+        assert cookie2.len() > 0u64
+        assert cookie2 != cookie1
+        assert client.call(http.TestReq.get("/auth/me").header("Cookie", "neotales_auth_session=${cookie1}")).status == 401u16
+        assert client.call(http.TestReq.get("/auth/me").header("Cookie", "neotales_auth_session=${cookie2}")).status == 200u16
+    }
+}
+
+test "verify-email magic-link and reset-password over http" {
+    let wcfg: neotales.web.WebConfig = web_cfg()
+    provide { AuthTestApp, neotales.web.AsExchange(move wcfg), neotales.web.SessionStore.Memory, neotales.web.EventSink.None, neotales.web.AuditEventHook.None, neotales.auth.MemoryAuthStore, neotales.auth.AuditHook.None, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let tenant: str = setup_tenant()?
+        let ada: neotales.auth.User = setup_user(tenant, "ada@example.com")?
+        let client: neotales.web.TestClient = neotales.web.TestClient.new()?
+        let engine: neotales.auth.AuthEngine = test_engine()
+        // Verify email: engine issues, HTTP redeems exactly once.
+        let verify_raw: str = engine.issue_verify_email(ada.id, NOW)?
+        let ver: http.TestRes = client.call(http.TestReq.post("/auth/verify-email").body_json("{\"token\":\"${verify_raw}\"}"))
+        assert ver.status == 200u16
+        assert ver.body_text()?.contains("\"email_verified\":true")
+        let ver2: http.TestRes = client.call(http.TestReq.post("/auth/verify-email").body_json("{\"token\":\"${verify_raw}\"}"))
+        assert ver2.status == 401u16
+        // Magic link: request (202 + exposed token in tests), redeem via
+        // engine, then /me with the issued session cookie.
+        let magic_req: http.TestRes = client.call(http.TestReq.post("/auth/magic-link").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"ada@example.com\"}"))
+        assert magic_req.status == 202u16
+        let magic_token: str = extract_json_str(magic_req.body_text()?, "token")
+        assert magic_token.len() > 0u64
+        let issued: neotales.auth.IssuedSession = engine.sign_in_with_magic_link(magic_token, NOW)?
+        let me_magic: http.TestRes = client.call(http.TestReq.get("/auth/me").header("Cookie", "neotales_auth_session=${issued.token.clone()}"))
+        assert me_magic.status == 200u16
+        engine.sign_out(issued.token, NOW)?
+        // Reset password: request -> redeem -> old sessions dead, new pw works.
+        let signin: http.TestRes = client.call(http.TestReq.post("/auth/sign-in").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"ada@example.com\",\"password\":\"correct horse battery staple\"}"))
+        assert signin.status == 200u16
+        let live_cookie: str = extract_cookie(signin, "neotales_auth_session")
+        let reset_req: http.TestRes = client.call(http.TestReq.post("/auth/reset-password").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"ada@example.com\"}"))
+        assert reset_req.status == 202u16
+        let reset_token: str = extract_json_str(reset_req.body_text()?, "token")
+        assert reset_token.len() > 0u64
+        let redeemed: http.TestRes = client.call(http.TestReq.post("/auth/reset-password").body_json("{\"token\":\"${reset_token}\",\"new_password\":\"brand new passphrase\"}"))
+        assert redeemed.status == 204u16
+        assert client.call(http.TestReq.get("/auth/me").header("Cookie", "neotales_auth_session=${live_cookie}")).status == 401u16
+        let old_pw: http.TestRes = client.call(http.TestReq.post("/auth/sign-in").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"ada@example.com\",\"password\":\"correct horse battery staple\"}"))
+        assert old_pw.status == 401u16
+        let new_pw: http.TestRes = client.call(http.TestReq.post("/auth/sign-in").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"ada@example.com\",\"password\":\"brand new passphrase\"}"))
+        assert new_pw.status == 200u16
+    }
+}
+
+test "mfa http flow enroll confirm challenge verify and recovery fallback" {
+    let wcfg: neotales.web.WebConfig = web_cfg()
+    provide { AuthTestApp, neotales.web.AsExchange(move wcfg), neotales.web.SessionStore.Memory, neotales.web.EventSink.None, neotales.web.AuditEventHook.None, neotales.auth.MemoryAuthStore, neotales.auth.AuditHook.None, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let tenant: str = setup_tenant()?
+        let client: neotales.web.TestClient = neotales.web.TestClient.new()?
+        let reg: http.TestRes = client.call(http.TestReq.post("/auth/register").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"ada@example.com\",\"password\":\"correct horse battery staple\"}"))
+        assert reg.status == 201u16
+        let signin: http.TestRes = client.call(http.TestReq.post("/auth/sign-in").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"ada@example.com\",\"password\":\"correct horse battery staple\"}"))
+        assert signin.status == 200u16
+        let cookie1: str = extract_cookie(signin, "neotales_auth_session")
+        let (csrf_token, csrf_cookie) = fetch_csrf(client)
+        let cookie_hdr: str = "neotales_auth_session=${cookie1}; neotales_csrf=${csrf_cookie}"
+        // Before enrollment the probe denies the password-only session.
+        assert client.call(http.TestReq.get("/protected/mfa").header("Cookie", "neotales_auth_session=${cookie1}")).status == 403u16
+        // Enroll (cookie + CSRF), confirm with a live TOTP code.
+        let enroll: http.TestRes = client.call(http.TestReq.post("/auth/mfa/enroll").header("Cookie", cookie_hdr).header("X-CSRF-TOKEN", csrf_token).body_json("{}"))
+        assert enroll.status == 200u16
+        let enroll_body: str = enroll.body_text()?
+        let secret_b32: str = extract_json_str(enroll_body, "secret_base32")
+        assert secret_b32.len() > 0u64
+        assert enroll_body.contains("otpauth://totp/")
+        let secret: Vec<u8> = std.enc.base32_decode_vec(std.bytes.of_str(secret_b32), std.enc.Base32.StandardNoPad)?
+        let code_now: str = neotales.auth.totp(secret.clone(), NOW)?
+        let confirm: http.TestRes = client.call(http.TestReq.post("/auth/mfa/verify").header("Cookie", cookie_hdr).header("X-CSRF-TOKEN", csrf_token).body_json("{\"code\":\"${code_now}\"}"))
+        assert confirm.status == 200u16
+        let confirm_body: str = confirm.body_text()?
+        assert confirm_body.contains("\"recovery_codes\":[")
+        let recovery_first: str = extract_json_str(confirm_body, "recovery_codes\":[\"")
+        // extract_json_str keys on quote-colon-quote; pull first code manually:
+        let marker: str = "\"recovery_codes\":[\""
+        let probe: str = confirm_body.clone()
+        let first_code: str = ""
+        let start_at: u64 = 0u64
+        let bytes: [u8] = marker
+        let hay: [u8] = probe
+        let i: u64 = 0u64
+        while i + bytes.len <= hay.len {
+            let hit: bool = true
+            let j: u64 = 0u64
+            while j < bytes.len {
+                if hay[i + j] != bytes[j] {
+                    hit = false
+                }
+                j = j + 1u64
+            }
+            if hit {
+                start_at = i + bytes.len
+                break
+            }
+            i = i + 1u64
+        }
+        if start_at > 0u64 {
+            let end_at: u64 = start_at
+            let k: u64 = start_at
+            while k < hay.len {
+                if hay[k] == 34u8 {
+                    end_at = k
+                    break
+                }
+                k = k + 1u64
+            }
+            first_code = probe[start_at..end_at].clone()
+        }
+        let _ = recovery_first
+        assert first_code.len() > 0u64
+        // Sign-in now demands the second factor.
+        let challenge_signin: http.TestRes = client.call(http.TestReq.post("/auth/sign-in").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"ada@example.com\",\"password\":\"correct horse battery staple\"}"))
+        assert challenge_signin.status == 200u16
+        let challenge1: str = extract_json_str(challenge_signin.body_text()?, "challenge")
+        assert challenge1.len() > 0u64
+        assert extract_cookie(challenge_signin, "neotales_auth_session") == ""
+        // Wrong code -> 401; right TOTP code -> session cookie.
+        let wrong: http.TestRes = client.call(http.TestReq.post("/auth/mfa/verify").body_json("{\"challenge\":\"${challenge1}\",\"code\":\"000000\"}"))
+        assert wrong.status == 401u16
+        let code_next: str = neotales.auth.totp(secret.clone(), NOW + 30u64)?
+        let verify1: http.TestRes = client.call(http.TestReq.post("/auth/mfa/verify").body_json("{\"challenge\":\"${challenge1}\",\"code\":\"${code_next}\"}"))
+        assert verify1.status == 200u16
+        let cookie2: str = extract_cookie(verify1, "neotales_auth_session")
+        assert cookie2.len() > 0u64
+        let me2: http.TestRes = client.call(http.TestReq.get("/auth/me").header("Cookie", "neotales_auth_session=${cookie2}"))
+        assert me2.body_text()?.contains("\"mfa_verified\":true")
+        assert client.call(http.TestReq.get("/protected/mfa").header("Cookie", "neotales_auth_session=${cookie2}")).status == 200u16
+        // Recovery code completes a fresh challenge too.
+        let challenge_signin2: http.TestRes = client.call(http.TestReq.post("/auth/sign-in").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"ada@example.com\",\"password\":\"correct horse battery staple\"}"))
+        let challenge2: str = extract_json_str(challenge_signin2.body_text()?, "challenge")
+        let verify2: http.TestRes = client.call(http.TestReq.post("/auth/mfa/verify").body_json("{\"challenge\":\"${challenge2}\",\"code\":\"${first_code}\"}"))
+        assert verify2.status == 200u16
+        assert extract_cookie(verify2, "neotales_auth_session").len() > 0u64
+    }
+}
+
+test "relocatable mounts at /auth and /api/v1/auth in one app" {
+    let wcfg: neotales.web.WebConfig = web_cfg()
+    provide { AuthTestApp, neotales.web.AsExchange(move wcfg), neotales.web.SessionStore.Memory, neotales.web.EventSink.None, neotales.web.AuditEventHook.None, neotales.auth.MemoryAuthStore, neotales.auth.AuditHook.None, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let tenant: str = setup_tenant()?
+        let client: neotales.web.TestClient = neotales.web.TestClient.new()?
+        // Register at the nested prefix, sign in at the flat one.
+        let reg2: http.TestRes = client.call(http.TestReq.post("/api/v1/auth/register").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"ada@example.com\",\"password\":\"correct horse battery staple\"}"))
+        assert reg2.status == 201u16
+        let signin: http.TestRes = client.call(http.TestReq.post("/api/v1/auth/sign-in").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"ada@example.com\",\"password\":\"correct horse battery staple\"}"))
+        assert signin.status == 200u16
+        let cookie: str = extract_cookie(signin, "neotales_auth_session")
+        assert client.call(http.TestReq.get("/auth/me").header("Cookie", "neotales_auth_session=${cookie}")).status == 200u16
+        assert client.call(http.TestReq.get("/api/v1/auth/me").header("Cookie", "neotales_auth_session=${cookie}")).status == 200u16
+        // Unknown sub-paths 404 through the spine.
+        assert client.get("/auth/nope").status == 404u16
+        assert client.get("/api/v1/auth").status == 404u16
+    }
+}
+
+test "admin routes require admin, tenant isolation, invitations and roles" {
+    let wcfg: neotales.web.WebConfig = web_cfg()
+    provide { AuthTestApp, neotales.web.AsExchange(move wcfg), neotales.web.SessionStore.Memory, neotales.web.EventSink.None, neotales.web.AuditEventHook.None, neotales.auth.MemoryAuthStore, neotales.auth.AuditHook.None, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let tenant: str = setup_tenant()?
+        let owner: neotales.auth.User = setup_user(tenant, "owner@example.com")?
+        grant_role(tenant, owner.id, "owner")?
+        let member: neotales.auth.User = setup_user(tenant, "member@example.com")?
+        grant_role(tenant, member.id, "member")?
+        let other_tenant: str = test_engine().create_tenant("Other", NOW)?.id.clone()
+        let outsider: neotales.auth.User = test_engine().register(other_tenant, "outsider@example.com", "correct horse battery staple", NOW)?
+        let client: neotales.web.TestClient = neotales.web.TestClient.new()?
+        let (csrf_token, csrf_cookie) = fetch_csrf(client)
+        let signin_owner: http.TestRes = client.call(http.TestReq.post("/auth/sign-in").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"owner@example.com\",\"password\":\"correct horse battery staple\"}"))
+        assert signin_owner.status == 200u16
+        let owner_cookie: str = extract_cookie(signin_owner, "neotales_auth_session")
+        let owner_hdr: str = "neotales_auth_session=${owner_cookie}; neotales_csrf=${csrf_cookie}"
+        // Member queue: plain member is forbidden (403) everywhere admin.
+        let signin_member: http.TestRes = client.call(http.TestReq.post("/auth/sign-in").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"member@example.com\",\"password\":\"correct horse battery staple\"}"))
+        let member_cookie: str = extract_cookie(signin_member, "neotales_auth_session")
+        assert client.call(http.TestReq.get("/admin/users").header("Cookie", "neotales_auth_session=${member_cookie}")).status == 403u16
+        assert client.call(http.TestReq.get("/protected/admin").header("Cookie", "neotales_auth_session=${member_cookie}")).status == 403u16
+        assert client.call(http.TestReq.get("/admin/audit").header("Cookie", "neotales_auth_session=${member_cookie}")).status == 403u16
+        assert client.call(http.TestReq.get("/admin/users")).status == 401u16
+        // Owner: lookup member (200), outsider in other tenant (404).
+        let found: http.TestRes = client.call(http.TestReq.get("/admin/users?email=member@example.com").header("Cookie", "neotales_auth_session=${owner_cookie}"))
+        assert found.status == 200u16
+        assert found.body_text()?.contains(member.id)
+        let cross: http.TestRes = client.call(http.TestReq.get("/admin/users?email=outsider@example.com").header("Cookie", "neotales_auth_session=${owner_cookie}"))
+        assert cross.status == 404u16
+        let by_id: http.TestRes = client.call(http.TestReq.get("/admin/users?id=${outsider.id.clone()}").header("Cookie", "neotales_auth_session=${owner_cookie}"))
+        assert by_id.status == 404u16
+        // Invite (owner, CSRF) -> register invitee -> accept -> role assign.
+        let invite: http.TestRes = client.call(http.TestReq.post("/admin/invitations").header("Cookie", owner_hdr).header("X-CSRF-TOKEN", csrf_token).body_json("{\"email\":\"invitee@example.com\",\"role_ids\":[]}"))
+        assert invite.status == 201u16
+        let invite_token: str = extract_json_str(invite.body_text()?, "token")
+        assert invite_token.len() > 0u64
+        let reg_inv: http.TestRes = client.call(http.TestReq.post("/auth/register").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"invitee@example.com\",\"password\":\"correct horse battery staple\"}"))
+        assert reg_inv.status == 201u16
+        let invitee_id: str = extract_json_str(reg_inv.body_text()?, "user_id")
+        let signin_inv: http.TestRes = client.call(http.TestReq.post("/auth/sign-in").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"invitee@example.com\",\"password\":\"correct horse battery staple\"}"))
+        let inv_cookie: str = extract_cookie(signin_inv, "neotales_auth_session")
+        let inv_hdr: str = "neotales_auth_session=${inv_cookie}; neotales_csrf=${csrf_cookie}"
+        let accept: http.TestRes = client.call(http.TestReq.post("/admin/invitations/accept").header("Cookie", inv_hdr).header("X-CSRF-TOKEN", csrf_token).body_json("{\"token\":\"${invite_token}\"}"))
+        assert accept.status == 200u16
+        let assign: http.TestRes = client.call(http.TestReq.post("/admin/roles/assign").header("Cookie", owner_hdr).header("X-CSRF-TOKEN", csrf_token).body_json("{\"user_id\":\"${invitee_id}\",\"role_name\":\"member\"}"))
+        assert assign.status == 200u16
+        assert assign.body_text()?.contains("\"role_name\":\"member\"")
+        // Audit log visible to owner, contains engine events.
+        let audit: http.TestRes = client.call(http.TestReq.get("/admin/audit?limit=50").header("Cookie", "neotales_auth_session=${owner_cookie}"))
+        assert audit.status == 200u16
+        let audit_body: str = audit.body_text()?
+        assert audit_body.contains("\"events\":[")
+        assert audit_body.contains("auth.user.registered")
+    }
+}
+
+test "worker flag on argon2id and db routes via compiled router policy" {
+    let cfg: AuthWebConfig = auth_cfg()
+    let router: neotales.web.WebRouter = neotales.web.WebRouter.new()
+    let group: neotales.web.RouteGroup = neotales.web.RouteGroup.with_default_mask("/auth")
+    let next: u32 = mount_auth_routes(group, mut router, cfg, 100u32)
+    assert next == 100u32 + AUTH_ROUTE_COUNT
+    let agroup: neotales.web.RouteGroup = neotales.web.RouteGroup.with_default_mask("/admin")
+    let next_admin: u32 = mount_admin_routes(agroup, mut router, cfg, 300u32)
+    assert next_admin == 300u32 + ADMIN_ROUTE_COUNT
+    assert router.len() == 18u64
+    // Every mounted route: worker mask on, spine csrf/session off.
+    let ids: Vec<u32> = router.route_ids()
+    for id in ids {
+        match router.flags_for(id) {
+            .Some(flags) => {
+                assert flags.worker
+                assert !flags.csrf
+                assert !flags.session
+            },
+            .None => assert false,
+        }
+    }
+    // Compiled policies: BodyPlan.Worker for hashing/DB routes.
+    let compiled: http.Router = match (try router.compile()) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; panic_router() }
+    }
+    let check_ids: Vec<u32> = [100u32 + RT_REGISTER, 100u32 + RT_SIGN_IN, 100u32 + RT_ME, 100u32 + RT_API_KEYS_CREATE, 300u32 + ADM_INVITATIONS, 300u32 + ADM_AUDIT]
+    for id in check_ids {
+        match compiled.policy(id) {
+            .Some(summary) => assert summary.body_plan is http.BodyPlan.Worker { .. },
+            .None => assert false,
+        }
+    }
+    // Masks from worker.blood agree.
+    assert auth_route_mask().worker
+    assert admin_route_mask().worker
+    assert !auth_route_mask().csrf
+}
+
+priv fn panic_router() -> http.Router {
+    let builder: http.RouterBuilder = http.RouterBuilder.new()
+    match (try builder.compile()) {
+        .Ok(r) => r,
+        .Err(_) => panic_router(),
+    }
+}
+
+test "VaelxAuditHook forwards to pipeline with traceparent and privacy redaction" {
+    let state: neotales.db.MemoryState = neotales.db.MemoryState.affected(.Sqlite, 1u64)
+    provide { neotales.db.Db.Memory(move state), std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let config: neotales.audit.PipelineConfig = neotales.audit.PipelineConfig.new().with_privacy(neotales.audit.PrivacyPolicy.with_modes(.Masked, .Subnet))
+        let pipe: neotales.audit.AuditPipeline = neotales.audit.AuditPipeline.new(Option.None, [neotales.audit.Sink.memory()], [], config)?
+        let bridge: VaelxAuditBridge = VaelxAuditBridge.from_traceparent(pipe, "00-4bf92f3577b34da6a1ce83820fbc9901-00f067aa0ba902b7-01", Option.Some("rojo=00f067aa0ba902b7"), "auth-web-test")
+        defer bridge.release()
+        assert bridge.traceparent() == Option.Some("00-4bf92f3577b34da6a1ce83820fbc9901-00f067aa0ba902b7-01")
+        let event: neotales.auth.AuditHookEvent = neotales.auth.AuditHookEvent {
+            id: "01890f3a-3c2a-7b1d-8e5f-0123456789ab",
+            name: "auth.sign_in.ok",
+            outcome: "ok",
+            timestamp: NOW,
+            tenant_id: Option.Some("tenant-1"),
+            user_id: Option.Some("user-1"),
+            user_name: Option.Some("ada@example.com"),
+            ip: Option.Some("203.0.113.87"),
+            user_agent: Option.Some("test-agent"),
+        }
+        let report: neotales.audit.DispatchReport = forward_event(bridge, event)
+        assert report.is_ok()
+        assert report.all_accepted()
+        let records: Vec<neotales.audit.AuditRecord> = bridge.records(0u64)
+        assert records.len() == 1u64
+        let rec: neotales.audit.AuditRecord = records[0].clone()
+        assert rec.name == "auth.sign_in.ok"
+        assert rec.outcome == .Ok
+        assert rec.tenant_id == Option.Some("tenant-1")
+        assert rec.user_id == Option.Some("user-1")
+        // Privacy pipeline: email masked, IP truncated to /24.
+        assert rec.user_name == Option.Some("a**@example.com")
+        assert rec.ip == Option.Some("203.0.113.0/24")
+        // W3C trace preserved from the traceparent parse.
+        assert rec.otel.trace_id == Option.Some("4bf92f3577b34da6a1ce83820fbc9901")
+        assert rec.otel.parent_span_id == Option.Some("00f067aa0ba902b7")
+        assert rec.otel.trace_state == Option.Some("rojo=00f067aa0ba902b7")
+        assert rec.otel.service_name == Option.Some("auth-web-test")
+        assert rec.otel.to_traceparent() == Option.Some("00-4bf92f3577b34da6a1ce83820fbc9901-00f067aa0ba902b7-01")
+        // Outcome mapping incl. fail-closed unknown -> Error.
+        assert audit_outcome_of("ok") == .Ok
+        assert audit_outcome_of("denied") == .Denied
+        assert audit_outcome_of("bogus") == .Error
+    }
+}
+
+test "VaelxAuditHook layer receives engine events end to end" {
+    let state: neotales.db.MemoryState = neotales.db.MemoryState.affected(.Sqlite, 1u64)
+    let config: neotales.audit.PipelineConfig = neotales.audit.PipelineConfig.new().with_privacy(neotales.audit.PrivacyPolicy.with_modes(.Masked, .Subnet))
+    let pipe: neotales.audit.AuditPipeline = match (try neotales.audit.AuditPipeline.new(Option.None, [neotales.audit.Sink.memory()], [], config)) {
+        .Ok(p) => p,
+        .Err(_) => { assert false; panic_pipe() }
+    }
+    let bridge: VaelxAuditBridge = VaelxAuditBridge.new(pipe, neotales.audit.AuditOtelContext.new())
+    defer bridge.release()
+    provide { neotales.auth.MemoryAuthStore, VaelxAuditHook(bridge.share()), neotales.db.Db.Memory(move state), std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let tenant: str = setup_tenant()?
+        let ada: neotales.auth.User = setup_user(tenant, "ada@example.com")?
+        let _ = ada
+        let engine: neotales.auth.AuthEngine = test_engine()
+        let _issued = engine.sign_in(tenant, "ada@example.com", "correct horse battery staple", NOW)?
+        let count: u64 = bridge.record_count(0u64)
+        assert count >= 2u64
+        let records: Vec<neotales.audit.AuditRecord> = bridge.records(0u64)
+        let saw_signin: bool = false
+        let saw_register: bool = false
+        for rec in records {
+            if rec.name == "auth.sign_in.ok" {
+                saw_signin = true
+                assert rec.outcome == .Ok
+                assert rec.tenant_id == Option.Some(tenant.clone())
+            }
+            if rec.name == "auth.user.registered" {
+                saw_register = true
+            }
+        }
+        assert saw_signin
+        assert saw_register
+    }
+}
+
+priv fn panic_pipe() -> neotales.audit.AuditPipeline {
+    match (try neotales.audit.AuditPipeline.new(Option.None, [neotales.audit.Sink.memory()], [], neotales.audit.PipelineConfig.new())) {
+        .Ok(p) => p,
+        .Err(_) => panic_pipe(),
+    }
+}
+
+test "sqlite db store end to end register sign-in me api-key sign-out" {
+    let wcfg: neotales.web.WebConfig = web_cfg()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()), neotales.auth.DbAuthStore, AuthTestApp, neotales.web.AsExchange(move wcfg), neotales.web.SessionStore.Memory, neotales.web.EventSink.None, neotales.web.AuditEventHook.None, neotales.auth.AuditHook.None, std.sys.Random.Live } {
+        neotales.auth.apply_auth_schema()?
+        let tenant: str = setup_tenant()?
+        let client: neotales.web.TestClient = neotales.web.TestClient.new()?
+        let reg: http.TestRes = client.call(http.TestReq.post("/auth/register").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"ada@example.com\",\"password\":\"correct horse battery staple\"}"))
+        assert reg.status == 201u16
+        let signin: http.TestRes = client.call(http.TestReq.post("/auth/sign-in").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"ada@example.com\",\"password\":\"correct horse battery staple\"}"))
+        assert signin.status == 200u16
+        let cookie: str = extract_cookie(signin, "neotales_auth_session")
+        assert cookie.len() > 0u64
+        let me: http.TestRes = client.call(http.TestReq.get("/auth/me").header("Cookie", "neotales_auth_session=${cookie}"))
+        assert me.status == 200u16
+        assert me.body_text()?.contains("\"email\":\"ada@example.com\"")
+        let (csrf_token, csrf_cookie) = fetch_csrf(client)
+        let created: http.TestRes = client.call(
+            http.TestReq.post("/auth/api-keys")
+                .header("Cookie", "neotales_auth_session=${cookie}; neotales_csrf=${csrf_cookie}")
+                .header("X-CSRF-TOKEN", csrf_token)
+                .body_json("{\"name\":\"sql-ci\"}"),
+        )
+        assert created.status == 201u16
+        let presented: str = extract_json_str(created.body_text()?, "api_key")
+        assert presented.starts_with("nak_")
+        let me_key: http.TestRes = client.call(http.TestReq.get("/auth/me").header("X-API-Key", presented))
+        assert me_key.status == 200u16
+        let out: http.TestRes = client.call(
+            http.TestReq.post("/auth/sign-out")
+                .header("Cookie", "neotales_auth_session=${cookie}; neotales_csrf=${csrf_cookie}")
+                .header("X-CSRF-TOKEN", csrf_token),
+        )
+        assert out.status == 204u16
+        assert client.call(http.TestReq.get("/auth/me").header("Cookie", "neotales_auth_session=${cookie}")).status == 401u16
+    }
+}
+
+test "AuthWebApp convenience layer mounts auth and admin at cfg prefixes" {
+    let wcfg: neotales.web.WebConfig = web_cfg()
+    let app_cfg: AuthWebConfig = auth_cfg()
+    provide { AuthWebApp(move app_cfg), neotales.web.AsExchange(move wcfg), neotales.web.SessionStore.Memory, neotales.web.EventSink.None, neotales.web.AuditEventHook.None, neotales.auth.MemoryAuthStore, neotales.auth.AuditHook.None, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let tenant: str = setup_tenant()?
+        let client: neotales.web.TestClient = neotales.web.TestClient.new()?
+        let reg: http.TestRes = client.call(http.TestReq.post("/auth/register").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"ada@example.com\",\"password\":\"correct horse battery staple\"}"))
+        assert reg.status == 201u16
+        let signin: http.TestRes = client.call(http.TestReq.post("/auth/sign-in").body_json("{\"tenant_id\":\"${tenant}\",\"email\":\"ada@example.com\",\"password\":\"correct horse battery staple\"}"))
+        assert signin.status == 200u16
+        let cookie: str = extract_cookie(signin, "neotales_auth_session")
+        assert client.call(http.TestReq.get("/auth/me").header("Cookie", "neotales_auth_session=${cookie}")).status == 200u16
+        // Admin mounted by default: unauthenticated is 401, not 404.
+        assert client.get("/admin/users").status == 401u16
+        assert client.get("/admin/audit").status == 401u16
+    }
+}

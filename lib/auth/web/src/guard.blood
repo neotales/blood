@@ -1,0 +1,486 @@
+namespace neotales.auth.web
+
+/// Default header carrying a presented API key.
+pub const API_KEY_HEADER: str = "X-API-Key"
+
+/// Default session-cookie name set by the auth routes.
+pub const AUTH_COOKIE_NAME: str = "neotales_auth_session"
+
+/// How a principal authenticated (see the precedence table in README.md).
+@derive(Copy, Eq, std.Show)
+pub enum AuthKind {
+    /// `X-API-Key` header, or a non-JWT `Authorization: Bearer` value.
+    ApiKey,
+    /// A verified `Authorization: Bearer <jwt>` token.
+    BearerJwt,
+    /// The auth session cookie resolved through `neotales.auth`.
+    SessionCookie,
+}
+
+/// Stable lowercase name of an `AuthKind` (`"api_key"`, `"bearer_jwt"`,
+/// `"session_cookie"`), for `/me` bodies and logs.
+pub fn AuthKind.name(k: AuthKind) -> str {
+    match k {
+        .ApiKey => "api_key",
+        .BearerJwt => "bearer_jwt",
+        .SessionCookie => "session_cookie",
+    }
+}
+
+/// The authenticated actor for one request. Constructed only by the
+/// guard after a credential verified; carries no secret material (no
+/// token, digest, or password hash ever lands here).
+pub struct AuthPrincipal {
+    /// Which credential won resolution.
+    pub kind: AuthKind,
+    /// Owning tenant (never empty for store-backed principals).
+    pub tenant_id: str,
+    /// Account actor, when the credential is user-owned.
+    pub user_id: Option<str> = Option.None,
+    /// Service-account actor, when an API key is service-owned.
+    pub service_account_id: Option<str> = Option.None,
+    /// Session row id, for session-cookie principals.
+    pub session_id: Option<str> = Option.None,
+    /// API key row id, for API-key principals.
+    pub api_key_id: Option<str> = Option.None,
+    /// Account email when known (never a secret).
+    pub email: Option<str> = Option.None,
+    /// Whether a second factor gates this credential: session
+    /// principals when an enabled TOTP factor exists at resolution
+    /// time (the engine issues no new password-only sessions once a
+    /// factor is enabled; sessions issued before enrollment gain the
+    /// flag when the factor enables), JWT principals only on an
+    /// explicit verified `mfa_verified` claim, API keys never.
+    pub mfa_verified: bool = false,
+    /// Effective role names (empty for service accounts and JWTs
+    /// without a `roles` claim).
+    pub roles: Vec<str> = [],
+    /// Effective permission names: RBAC permissions for session/user
+    /// principals, key scopes plus RBAC permissions for user API keys,
+    /// JWT `scope` entries for bearer JWTs.
+    pub permissions: Vec<str> = [],
+}
+
+/// Whether `role` is among this principal's roles.
+pub fn AuthPrincipal.has_role(p: AuthPrincipal, role: str) -> bool {
+    contains_str(p.roles, role)
+}
+
+/// Whether `perm` is among this principal's permissions.
+pub fn AuthPrincipal.has_permission(p: AuthPrincipal, perm: str) -> bool {
+    contains_str(p.permissions, perm)
+}
+
+/// Whether this principal acts as a human user account.
+pub fn AuthPrincipal.is_user(p: AuthPrincipal) -> bool {
+    p.user_id.is_some()
+}
+
+/// Whether `xs` contains `want` (exact match).
+priv fn contains_str(xs: Vec<str>, want: str) -> bool {
+    for x in xs {
+        if x == want {
+            return true
+        }
+    }
+    false
+}
+
+/// Everything the guard and the mounted routes need, as one plain
+/// value. Build it at the app root with keys named from your vault
+/// (never literals in committed code beyond obvious test values);
+/// secrets (digest/MFA keys) live inside `engine`, never here.
+pub struct AuthWebConfig {
+    /// The workflow engine (keys, hasher costs, policy).
+    pub engine: neotales.auth.AuthEngine,
+    /// Offline JWT verifier for `Bearer` tokens; `None` rejects every
+    /// JWT-shaped bearer token (fail closed).
+    pub jwt_verifier: Option<neotales.auth.JwtVerifier> = Option.None,
+    /// Tenant used when a body omits `tenant_id`; empty means the body
+    /// must carry it (multi-tenant mounts pass it per request instead).
+    pub default_tenant_id: str = "",
+    /// Pinned Unix-seconds clock for tests; `0` reads the wall clock.
+    pub fixed_now: u64 = 0u64,
+    /// Session cookie name (also the precedence-3 lookup name).
+    pub cookie_name: str = "neotales_auth_session",
+    /// Session cookie `Path` attribute.
+    pub cookie_path: str = "/",
+    /// Session cookie `Secure` attribute (keep `true` behind TLS).
+    pub cookie_secure: bool = true,
+    /// `true` = `SameSite=Strict`, `false` = `SameSite=Lax`.
+    pub cookie_strict: bool = false,
+    /// Session cookie `Max-Age` in seconds; `None` = browser-session cookie.
+    pub cookie_max_age_secs: Option<u64> = Option.None,
+    /// Header checked first for an API key.
+    pub api_key_header: str = "X-API-Key",
+    /// Bearer values starting with one of these prefixes are API keys,
+    /// never JWTs. Empty (default): any bearer without a `.` is an API
+    /// key and any bearer with dots is tried as a JWT.
+    pub bearer_api_key_prefixes: Vec<str> = [],
+    /// When non-empty, every resolved principal must belong to this
+    /// viewed tenant (tenant mismatch fails closed with `403`).
+    pub expected_tenant_id: str = "",
+    /// Required JWT `iss` when non-empty.
+    pub expected_issuer: str = "",
+    /// Required JWT `aud` entry when non-empty.
+    pub expected_audience: str = "",
+    /// CSRF config for cookie-authenticated mutations (see
+    /// `middleware.blood`); set `secret` from the secret store.
+    pub csrf: neotales.web.CsrfConfig = neotales.web.CsrfConfig {},
+    /// When `true`, magic-link/reset/invitation token responses carry
+    /// the raw one-time token in the JSON body. Development/test only:
+    /// production must deliver proofs out-of-band (email) and keep this
+    /// `false`.
+    pub expose_proof_tokens: bool = false,
+    /// Default mount prefix for `AuthWebApp` (see `routes.blood`).
+    pub auth_prefix: str = "/auth",
+    /// Default admin mount prefix for `AuthWebApp`.
+    pub admin_prefix: str = "/admin",
+    /// First route id of the auth mount for `AuthWebApp`.
+    pub auth_base_id: u32 = 1000u32,
+    /// First route id of the admin mount for `AuthWebApp`.
+    pub admin_base_id: u32 = 2000u32,
+    /// Whether `AuthWebApp` also mounts the admin routes.
+    pub mount_admin: bool = true,
+}
+
+/// The effective auth "now" in Unix seconds: `fixed_now` when pinned,
+/// else the wall clock (`Clock.wall`, never the monotonic `now`).
+pub fn AuthWebConfig.now_unix(cfg: AuthWebConfig) -> u64 needs { std.sys.Clock } {
+    if cfg.fixed_now > 0u64 {
+        return cfg.fixed_now
+    }
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0i64 {
+        0u64
+    } else {
+        (ns / 1000000000i64).to_u64()
+    }
+}
+
+/// The three credential slots one request can present, extracted
+/// without an `http.Request` (unit tests, workers, custom stacks).
+pub struct CredentialInput {
+    /// `X-API-Key` (or configured header) value, when present.
+    pub api_key: Option<str> = Option.None,
+    /// `Authorization: Bearer` token, when present.
+    pub bearer: Option<str> = Option.None,
+    /// Raw auth session-cookie value, when present.
+    pub session_cookie: Option<str> = Option.None,
+}
+
+/// Extracts the credential slots from a typed web context.
+pub fn credentials_from_ctx(ctx: neotales.web.Ctx, cfg: AuthWebConfig) -> CredentialInput {
+    CredentialInput {
+        api_key: ctx.header(cfg.api_key_header),
+        bearer: ctx.bearer(),
+        session_cookie: ctx.cookie(cfg.cookie_name),
+    }
+}
+
+/// Maps an `neotales.auth.AuthError` to a secret-free `WebError`.
+///
+/// Messages are fixed strings per variant: store/driver text, tokens,
+/// and internal paths can never leak through this mapping (the engine
+/// errors are unit-only by construction). `5xx` bodies are additionally
+/// redacted by `http.ProblemPolicy.Redact` at render time.
+pub fn web_error_from_auth(e: neotales.auth.AuthError) -> neotales.web.WebError {
+    match e {
+        .InvalidCredentials => neotales.web.WebError.Unauthorized { message: "invalid credentials" },
+        .Locked => neotales.web.WebError.Unauthorized { message: "account locked" },
+        .Unverified => neotales.web.WebError.Forbidden { message: "email address not verified" },
+        .Expired => neotales.web.WebError.Unauthorized { message: "credential expired" },
+        .Revoked => neotales.web.WebError.Unauthorized { message: "credential revoked" },
+        .MfaRequired => neotales.web.WebError.Forbidden { message: "mfa required" },
+        .Forbidden => neotales.web.WebError.Forbidden { message: "forbidden" },
+        .NotFound => neotales.web.WebError.Unauthorized { message: "authentication required" },
+        .Conflict => neotales.web.WebError.Conflict { message: "conflict" },
+        .RateLimited => neotales.web.WebError.TooManyRequests { retry_after_secs: 60u64 },
+        .InvalidToken => neotales.web.WebError.Unauthorized { message: "invalid token" },
+        .UnsupportedAlg => neotales.web.WebError.Unauthorized { message: "unsupported token algorithm" },
+        .Crypto => neotales.web.WebError.Internal { message: "internal error" },
+        .Db => neotales.web.WebError.Internal { message: "internal error" },
+    }
+}
+
+/// Fails closed when the principal's tenant is not the viewed tenant.
+priv fn check_tenant(cfg: AuthWebConfig, tenant_id: str) -> () fails { neotales.web.WebError } {
+    if cfg.expected_tenant_id.len() > 0u64 && cfg.expected_tenant_id != tenant_id {
+        fail neotales.web.WebError.Forbidden { message: "tenant mismatch" }
+    }
+}
+
+/// Fail-closed lockout check for a locally known user (`NotFound`
+/// ignores: externally issued JWT subjects may have no local row).
+priv fn check_not_locked(cfg: AuthWebConfig, user_id: str, now: u64) -> () needs { neotales.auth.AuthStore } fails { neotales.web.WebError } {
+    let _ = cfg
+    let cred: Option<neotales.auth.PasswordCredential> = try {
+        .Some(neotales.auth.AuthStore.password(user_id)?)
+    } catch {
+        neotales.auth.AuthError.NotFound => Option.None,
+        e => fail web_error_from_auth(e),
+    }
+    match cred {
+        .Some(c) => {
+            if c.is_locked(now) {
+                fail neotales.web.WebError.Unauthorized { message: "account locked" }
+            }
+        },
+        .None => (),
+    }
+}
+
+/// Effective access for (`tenant_id`, `user_id`), empty on no
+/// membership (fail closed, never an error for a plain `NotFound`).
+priv fn access_for(tenant_id: str, user_id: str) -> neotales.auth.EffectiveAccess needs { neotales.auth.AuthStore } fails { neotales.web.WebError } {
+    let found: Option<neotales.auth.EffectiveAccess> = try {
+        .Some(neotales.auth.AuthStore.effective_access(tenant_id, user_id)?)
+    } catch {
+        neotales.auth.AuthError.NotFound => Option.None,
+        e => fail web_error_from_auth(e),
+    }
+    match found {
+        .Some(a) => a,
+        .None => neotales.auth.EffectiveAccess.empty(),
+    }
+}
+
+/// Merges `extra` into `base` preserving first-seen order, no dupes.
+priv fn union_strs(base: Vec<str>, extra: Vec<str>) -> Vec<str> {
+    let mut_hit: Vec<str> = base.clone()
+    for x in extra {
+        if !contains_str(mut_hit, x) {
+            mut_hit.push(x.clone())
+        }
+    }
+    mut_hit
+}
+
+/// Resolves an API-key principal (precedence 1). Any verification
+/// failure fails closed; the guard never falls through to a weaker
+/// credential once an API key was presented.
+priv fn api_key_principal(cfg: AuthWebConfig, presented: str, now: u64) -> AuthPrincipal needs { neotales.auth.AuthStore } fails { neotales.web.WebError } {
+    let p: neotales.auth.ApiKeyPrincipal = match (try neotales.auth.AuthEngine.verify_api_key(cfg.engine, presented, now)) {
+        .Ok(v) => v,
+        .Err(e) => fail web_error_from_auth(e),
+    }
+    check_tenant(cfg, p.tenant_id.clone())?
+    let mut_hit: AuthPrincipal = AuthPrincipal {
+        kind: .ApiKey,
+        tenant_id: p.tenant_id.clone(),
+        user_id: p.user_id.clone(),
+        service_account_id: p.service_account_id.clone(),
+        api_key_id: Option.Some(p.key_id.clone()),
+        permissions: p.scopes.clone(),
+    }
+    match p.user_id.clone() {
+        .Some(uid) => {
+            check_not_locked(cfg, uid, now)?
+            let access: neotales.auth.EffectiveAccess = access_for(p.tenant_id.clone(), uid)?
+            mut_hit.roles = access.roles.clone()
+            mut_hit.permissions = union_strs(p.scopes.clone(), access.permissions)
+            let user: Option<neotales.auth.User> = try { .Some(neotales.auth.AuthStore.user_by_id(uid)?) } catch { neotales.auth.AuthError.NotFound => Option.None, e => fail web_error_from_auth(e) }
+            match user {
+                .Some(u) => mut_hit.email = Option.Some(u.email.clone()),
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    mut_hit
+}
+
+/// Extracts a string claim list (`"roles"`, `"permissions"`) from a
+/// verified JWT payload; absent or malformed claims yield empty.
+priv fn claim_str_list(payload_json: str, key: str) -> Vec<str> {
+    let parsed: Option<std.json.Value> = match (try std.json.decode<std.json.Value>(payload_json.clone())) {
+        .Ok(v) => Option.Some(v),
+        .Err(_) => Option.None,
+    }
+    match parsed {
+        .Some(v) => {
+            let items: Option<std.json.Value> = match (try v.get(key)) {
+                .Ok(x) => Option.Some(x),
+                .Err(_) => Option.None,
+            }
+            match items {
+                .Some(std.json.Value.List { items: list }) => {
+                    let out: Vec<str> = []
+                    let i: u64 = 0u64
+                    while i < list.len() {
+                        match list[i].as_str() {
+                            .Some(s) => out.push(s.clone()),
+                            .None => (),
+                        }
+                        i = i + 1u64
+                    }
+                    out
+                },
+                _ => [],
+            }
+        },
+        .None => [],
+    }
+}
+
+/// Extracts a boolean claim (`"mfa_verified"`) from a verified payload.
+priv fn claim_bool(payload_json: str, key: str) -> bool {
+    let parsed: Option<std.json.Value> = match (try std.json.decode<std.json.Value>(payload_json.clone())) {
+        .Ok(v) => Option.Some(v),
+        .Err(_) => Option.None,
+    }
+    match parsed {
+        .Some(v) => {
+            match (try v.get(key)) {
+                .Ok(x) => x.as_bool() ?? false,
+                .Err(_) => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Resolves a Bearer-JWT principal (precedence 2). Fails closed on a
+/// missing verifier, any verification error, issuer/audience mismatch,
+/// or tenant mismatch; never falls through to the session cookie.
+priv fn jwt_principal(cfg: AuthWebConfig, token: str, now: u64) -> AuthPrincipal needs { neotales.auth.AuthStore } fails { neotales.web.WebError } {
+    let verifier: neotales.auth.JwtVerifier = match cfg.jwt_verifier.clone() {
+        .Some(v) => v,
+        .None => fail neotales.web.WebError.Unauthorized { message: "invalid token" },
+    }
+    let tok: neotales.auth.VerifiedToken = match (try verifier.verify(token, now)) {
+        .Ok(v) => v,
+        .Err(e) => fail web_error_from_auth(e),
+    }
+    if cfg.expected_issuer.len() > 0u64 {
+        match tok.iss.clone() {
+            .Some(iss) => {
+                if iss != cfg.expected_issuer {
+                    fail neotales.web.WebError.Unauthorized { message: "invalid token issuer" }
+                }
+            },
+            .None => fail neotales.web.WebError.Unauthorized { message: "invalid token issuer" },
+        }
+    }
+    if cfg.expected_audience.len() > 0u64 && !contains_str(tok.aud.clone(), cfg.expected_audience) {
+        fail neotales.web.WebError.Unauthorized { message: "invalid token audience" }
+    }
+    let tenant_id: str = tok.tenant_id.clone() ?? cfg.expected_tenant_id.clone()
+    check_tenant(cfg, tenant_id)?
+    match tok.sub.clone() {
+        .Some(uid) => check_not_locked(cfg, uid, now)?,
+        .None => (),
+    }
+    let roles: Vec<str> = claim_str_list(tok.payload_json.clone(), "roles")
+    let perms: Vec<str> = union_strs(tok.scopes.clone(), claim_str_list(tok.payload_json.clone(), "permissions"))
+    AuthPrincipal {
+        kind: .BearerJwt,
+        tenant_id: tenant_id.clone(),
+        user_id: tok.sub.clone(),
+        email: Option.None,
+        mfa_verified: claim_bool(tok.payload_json.clone(), "mfa_verified"),
+        roles,
+        permissions: perms,
+    }
+}
+
+/// Resolves a session-cookie principal (precedence 3). Expired,
+/// revoked, disabled, or locked state fails closed via the engine.
+priv fn session_principal(cfg: AuthWebConfig, raw_token: str, now: u64) -> AuthPrincipal needs { neotales.auth.AuthStore } fails { neotales.web.WebError } {
+    let sess: neotales.auth.Session = match (try neotales.auth.AuthEngine.resolve_session(cfg.engine, raw_token, now)) {
+        .Ok(s) => s,
+        .Err(e) => fail web_error_from_auth(e),
+    }
+    check_tenant(cfg, sess.tenant_id.clone())?
+    check_not_locked(cfg, sess.user_id.clone(), now)?
+    let access: neotales.auth.EffectiveAccess = access_for(sess.tenant_id.clone(), sess.user_id.clone())?
+    let user: Option<neotales.auth.User> = try { .Some(neotales.auth.AuthStore.user_by_id(sess.user_id.clone())?) } catch { neotales.auth.AuthError.NotFound => Option.None, e => fail web_error_from_auth(e) }
+    let email: Option<str> = match user.clone() {
+        .Some(u) => Option.Some(u.email.clone()),
+        .None => Option.None,
+    }
+    let factor: Option<neotales.auth.MfaFactor> = try { .Some(neotales.auth.AuthStore.load_mfa(sess.user_id.clone())?) } catch { neotales.auth.AuthError.NotFound => Option.None, e => fail web_error_from_auth(e) }
+    let mfa_on: bool = match factor.clone() {
+        .Some(f) => f.enabled_at.is_some(),
+        .None => false,
+    }
+    AuthPrincipal {
+        kind: .SessionCookie,
+        tenant_id: sess.tenant_id.clone(),
+        user_id: Option.Some(sess.user_id.clone()),
+        session_id: Option.Some(sess.id.clone()),
+        email,
+        mfa_verified: mfa_on,
+        roles: access.roles.clone(),
+        permissions: access.permissions.clone(),
+    }
+}
+
+/// Whether a Bearer value should be tried as an API key (see
+/// `AuthWebConfig.bearer_api_key_prefixes`).
+pub fn bearer_is_api_key(token: str, cfg: AuthWebConfig) -> bool {
+    if token.contains(".") {
+        return false
+    }
+    let mut_hit: bool = cfg.bearer_api_key_prefixes.is_empty()
+    for prefix in cfg.bearer_api_key_prefixes.clone() {
+        if prefix.len() > 0u64 && token.starts_with(prefix) {
+            mut_hit = true
+        }
+    }
+    mut_hit
+}
+
+/// Resolves the principal for one request's credentials with explicit
+/// precedence — API key header, then Bearer (API-key-shaped values
+/// first, then JWT), then session cookie — failing closed on the
+/// first credential that is present but invalid. No credential at all
+/// is `401`; nothing is ever resolved anonymously here.
+pub fn principal_from_credentials(input: CredentialInput, cfg: AuthWebConfig) -> AuthPrincipal needs { neotales.auth.AuthStore, std.sys.Clock } fails { neotales.web.WebError } {
+    let now: u64 = cfg.now_unix()
+    let api_key: str = input.api_key.clone() ?? ""
+    if api_key.trim().len() > 0u64 {
+        return api_key_principal(cfg, api_key, now)?
+    }
+    let bearer: str = input.bearer.clone() ?? ""
+    if bearer.trim().len() > 0u64 {
+        if bearer_is_api_key(bearer, cfg) {
+            return api_key_principal(cfg, bearer, now)?
+        }
+        return jwt_principal(cfg, bearer, now)?
+    }
+    let cookie: str = input.session_cookie.clone() ?? ""
+    if cookie.trim().len() > 0u64 {
+        return session_principal(cfg, cookie, now)?
+    }
+    fail neotales.web.WebError.Unauthorized { message: "authentication required" }
+}
+
+/// Resolves the principal for a typed web context (see
+/// `principal_from_credentials` for the precedence rules).
+pub fn principal_from_ctx(ctx: neotales.web.Ctx, cfg: AuthWebConfig) -> AuthPrincipal needs { neotales.auth.AuthStore, std.sys.Clock } fails { neotales.web.WebError } {
+    principal_from_credentials(credentials_from_ctx(ctx, cfg), cfg)?
+}
+
+/// The guard bundle: an `AuthWebConfig` plus the resolution methods
+/// handlers call. Prefer the free `principal_from_ctx` in handlers;
+/// this type exists for apps that thread one guard value around.
+pub struct AuthGuard {
+    /// Guard configuration (engine, verifier, cookie, tenant view).
+    pub config: AuthWebConfig,
+}
+
+/// Wraps `config` as a guard.
+pub fn AuthGuard.new(config: AuthWebConfig) -> AuthGuard {
+    AuthGuard { config: config.clone() }
+}
+
+/// Resolves credentials extracted from `ctx`.
+pub fn AuthGuard.resolve(guard: AuthGuard, ctx: neotales.web.Ctx) -> AuthPrincipal needs { neotales.auth.AuthStore, std.sys.Clock } fails { neotales.web.WebError } {
+    principal_from_ctx(ctx, guard.config)?
+}
+
+/// Resolves raw credential slots (workers, non-web callers).
+pub fn AuthGuard.resolve_credentials(guard: AuthGuard, input: CredentialInput) -> AuthPrincipal needs { neotales.auth.AuthStore, std.sys.Clock } fails { neotales.web.WebError } {
+    principal_from_credentials(input, guard.config)?
+}
