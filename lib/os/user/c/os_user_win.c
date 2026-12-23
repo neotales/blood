@@ -162,16 +162,24 @@ static int blood_os_user_format_account(PSID sid, SID_NAME_USE *type_out,
     DWORD err;
     int result = -1;
 
+    if (sid == NULL) {
+        return -1;
+    }
+    /* Sizing query: NULL buffers with zero counts. name_len comes
+     * back in WCHARs, domain_len in WCHARs (not bytes). */
     LookupAccountSidW(NULL, sid, NULL, &name_len, NULL, &domain_len, &use);
     err = GetLastError();
     if (err != ERROR_INSUFFICIENT_BUFFER) {
         return err == ERROR_NONE_MAPPING ? 0 : -1;
     }
+    if (name_len == 0) {
+        name_len = 1;
+    }
     if (domain_len == 0) {
         domain_len = 1;
     }
     name = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)name_len);
-    domain = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)(domain_len > 0 ? domain_len : 1));
+    domain = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)domain_len);
     if (name == NULL || domain == NULL) {
         goto done;
     }
@@ -184,7 +192,9 @@ static int blood_os_user_format_account(PSID sid, SID_NAME_USE *type_out,
     if (combined == NULL) {
         goto done;
     }
-    if (domain_len > 1 && domain[0] != L'\0') {
+    /* domain_len from the second call excludes the NUL, so test
+     * the string itself rather than its length. */
+    if (domain[0] != L'\0') {
         size_t domain_chars = wcslen(domain);
         wcscpy(combined, domain);
         combined[domain_chars] = L'\\';
@@ -439,6 +449,7 @@ static int blood_os_user_lookup_by_name(const unsigned char *name, size_t name_l
                                         int want_group, unsigned char *out,
                                         size_t out_len) {
     wchar_t *wide = NULL;
+    wchar_t *domain = NULL;
     PSID sid = NULL;
     DWORD sid_len = 0;
     DWORD domain_len = 0;
@@ -451,25 +462,42 @@ static int blood_os_user_lookup_by_name(const unsigned char *name, size_t name_l
     int unknown = want_group ? BLOOD_OS_USER_UNKNOWN_GROUP : BLOOD_OS_USER_UNKNOWN_USER;
 
     if (!blood_os_user_utf8_to_wide(name, name_len, &wide)) {
-        return BLOOD_OS_USER_UNKNOWN_USER;
+        return unknown;
     }
+    /* Sizing query: NULL buffers with zero counts. cbSid comes back
+     * in bytes, cchReferencedDomainName in WCHARs. */
     LookupAccountNameW(NULL, wide, NULL, &sid_len, NULL, &domain_len, &use);
     err = GetLastError();
     if (err != ERROR_INSUFFICIENT_BUFFER) {
         free(wide);
         return err == ERROR_NONE_MAPPING ? unknown : BLOOD_OS_USER_SYSTEM_ERROR;
     }
+    if (sid_len == 0) {
+        sid_len = 1;
+    }
+    if (domain_len == 0) {
+        domain_len = 1;
+    }
     sid = (PSID)malloc(sid_len);
-    if (sid == NULL) {
+    /* The domain buffer must be real storage: passing NULL with the
+     * non-zero count left over from the sizing query makes the API
+     * write through NULL (0xc0000005). */
+    domain = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)domain_len);
+    if (sid == NULL || domain == NULL) {
+        free(sid);
+        free(domain);
         free(wide);
         return BLOOD_OS_USER_SYSTEM_ERROR;
     }
-    if (!LookupAccountNameW(NULL, wide, sid, &sid_len, NULL, &domain_len, &use)) {
+    if (!LookupAccountNameW(NULL, wide, sid, &sid_len, domain, &domain_len,
+                            &use)) {
         err = GetLastError();
         free(sid);
+        free(domain);
         free(wide);
         return err == ERROR_NONE_MAPPING ? unknown : BLOOD_OS_USER_SYSTEM_ERROR;
     }
+    free(domain);
     free(wide);
 
     if (want_group ? !blood_os_user_is_group_type(use) : use != SidTypeUser) {
