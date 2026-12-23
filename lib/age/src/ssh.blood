@@ -1,0 +1,944 @@
+namespace neotales.age;
+
+// SSH recipients and identities (age `ssh-ed25519` and `ssh-rsa`
+// stanzas), following the reference implementation:
+//   * ssh-ed25519: the Ed25519 key is converted to X25519 (Edwards
+//     y-coordinate to Montgomery u-coordinate; seed hashed with SHA-512
+//     and clamped), tweaked by HKDF-SHA256(salt = wire public key,
+//     IKM = empty, info = "age-encryption.org/v1/ssh-ed25519"), and the
+//     stanza carries the 4-byte SHA-256 key tag plus the ephemeral share.
+//   * ssh-rsa: RSA-OAEP-SHA256 with label "age-encryption.org/v1/ssh-rsa"
+//     over the 16-byte file key; modulus must be 2048..=16384 bits.
+// Private keys: unencrypted OpenSSH (`openssh-key-v1`) for both types,
+// PKCS#8 Ed25519, and PKCS#1 / PKCS#8 RSA. Encrypted OpenSSH keys are
+// rejected as unsupported (see README).
+
+/// HKDF label for ssh-ed25519 stanzas.
+pub const SSH_ED25519_LABEL: str = "age-encryption.org/v1/ssh-ed25519"
+
+/// OAEP label for ssh-rsa stanzas.
+pub const SSH_RSA_LABEL: str = "age-encryption.org/v1/ssh-rsa"
+
+priv const ED25519_KIND: str = "ssh-ed25519"
+priv const RSA_KIND: str = "ssh-rsa"
+
+// ---------------------------------------------------------------------
+// Small helpers
+
+/// Split text on runs of ASCII whitespace.
+priv fn split_whitespace(text: str) -> Vec<str> {
+    let bs: Vec<u8> = std.bytes.of_str(text)
+    let fields: Vec<str> = Vec.new<str>()
+    let start: u64 = 0u64
+    let in_field: bool = false
+    let i: u64 = 0u64
+    while i <= bs.len() {
+        let is_ws: bool = i >= bs.len() || bs[i] == 32u8 || bs[i] == 9u8 || bs[i] == 10u8 || bs[i] == 13u8 || bs[i] == 11u8 || bs[i] == 12u8
+        if is_ws {
+            if in_field {
+                match bytes_to_str(slice_vec(bs, start, i - start)) {
+                    .Some(s) => fields.push(s),
+                    .None => {},
+                }
+                in_field = false
+            }
+            start = i + 1u64
+        } else if !in_field {
+            in_field = true
+            start = i
+        }
+        i = i + 1u64
+    }
+    fields
+}
+
+/// Append a 4-byte big-endian length and the bytes (SSH wire string).
+priv fn write_wire_string(mut out: Vec<u8>, value: [u8]) -> () {
+    let len: u64 = value.len()
+    out.push(((len >> 24u64) & 0xFFu64).to_u8())
+    out.push(((len >> 16u64) & 0xFFu64).to_u8())
+    out.push(((len >> 8u64) & 0xFFu64).to_u8())
+    out.push((len & 0xFFu64).to_u8())
+    append_bytes(mut out, value)
+}
+
+/// Minimal big-endian form of an mpint value (leading zeros stripped).
+priv fn mpint_trim(value: [u8]) -> Vec<u8> {
+    let start: u64 = 0u64
+    while start < value.len() && value[start] == 0u8 { start = start + 1u64 }
+    slice_vec(value, start, value.len() - start)
+}
+
+/// Append an SSH mpint (two's complement, non-negative).
+priv fn write_mpint(mut out: Vec<u8>, value: [u8]) -> () {
+    let trimmed: Vec<u8> = mpint_trim(value)
+    if !trimmed.is_empty() && (trimmed[0u64] & 0x80u8) != 0u8 {
+        let padded: Vec<u8> = Vec.new<u8>()
+        padded.push(0u8)
+        append_bytes(mut padded, trimmed)
+        write_wire_string(mut out, padded)
+    } else {
+        write_wire_string(mut out, trimmed)
+    }
+}
+
+/// Read a big-endian u32 at `off`, advancing it.
+priv fn read_u32_be(bytes: [u8], mut off: u64) -> u64 fails { AgeError } {
+    if off + 4u64 > bytes.len() { fail .InvalidKey }
+    let v: u64 = (bytes[off].to_u64() << 24u64) | (bytes[off + 1u64].to_u64() << 16u64) | (bytes[off + 2u64].to_u64() << 8u64) | bytes[off + 3u64].to_u64()
+    off = off + 4u64
+    v
+}
+
+/// Read an SSH wire string at `off`, advancing it.
+priv fn read_wire_string(bytes: [u8], mut off: u64) -> Vec<u8> fails { AgeError } {
+    let len: u64 = read_u32_be(bytes, mut off)?
+    if off + len > bytes.len() { fail .InvalidKey }
+    let out: Vec<u8> = slice_vec(bytes, off, len)
+    off = off + len
+    out
+}
+
+/// Read an SSH mpint at `off` (a wire string, sign prefix stripped).
+/// Negative values are rejected.
+priv fn read_mpint(bytes: [u8], mut off: u64) -> Vec<u8> fails { AgeError } {
+    let value: Vec<u8> = read_wire_string(bytes, mut off)?
+    if value.len() > 1u64 && value[0u64] == 0u8 {
+        value = slice_vec(value, 1u64, value.len() - 1u64)
+    } else if !value.is_empty() && (value[0u64] & 0x80u8) != 0u8 {
+        fail .InvalidKey
+    }
+    value
+}
+
+/// The wire encoding of an ssh-ed25519 public key.
+priv fn build_ed_wire(public_key: [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    write_wire_string(mut out, std.bytes.of_str(ED25519_KIND))
+    write_wire_string(mut out, public_key)
+    out
+}
+
+/// The wire encoding of an ssh-rsa public key from n and e.
+priv fn build_rsa_wire(n: [u8], e: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    write_wire_string(mut out, std.bytes.of_str(RSA_KIND))
+    write_mpint(mut out, e)
+    write_mpint(mut out, n)
+    out
+}
+
+/// Parse an authorized_keys line: find `kind`, base64-decode the next
+/// field (padded standard base64, canonical), return the wire blob.
+priv fn parse_authorized_key(line: str, kind: str) -> Vec<u8> fails { AgeError } {
+    let fields: Vec<str> = split_whitespace(line)
+    let idx: u64 = 0u64
+    let found: u64 = 0u64
+    while idx < fields.len() {
+        if fields[idx] == kind {
+            found = idx + 1u64
+            break
+        }
+        idx = idx + 1u64
+    }
+    if found == 0u64 || found >= fields.len() { fail .InvalidKey }
+    let encoded: str = fields[found].clone()
+    let r = try { std.enc.base64_decode_vec_with(std.bytes.of_str(encoded), std.enc.Base64.Standard, std.enc.Base64Mode.Strict)? }
+    let wire: Vec<u8> = match r {
+        .Ok(v) => v,
+        .Err(_) => fail .InvalidKey,
+    }
+    if std.enc.base64_str(wire.clone(), std.enc.Base64.Standard) != encoded { fail .InvalidKey }
+    wire
+}
+
+/// Extract the DER bytes of the single PEM block in `text` with the
+/// given label; header lines containing ':' and all whitespace are
+/// dropped from the body before base64 decoding.
+priv fn pem_block_bytes(text: str, label: str) -> Vec<u8> fails { AgeError } {
+    let lines: Vec<str> = text.split("\n")
+    let begin: str = "-----BEGIN ${label}-----"
+    let end: str = "-----END ${label}-----"
+    let idx: u64 = 0u64
+    let started: bool = false
+    let body: Vec<u8> = Vec.new<u8>()
+    let finished: bool = false
+    while idx < lines.len() {
+        let raw: str = lines[idx].clone()
+        if raw.ends_with("\r") { raw = raw[0u64..raw.len() - 1u64].clone() }
+        if !started {
+            if raw == begin {
+                started = true
+            } else if !raw.trim().is_empty() {
+                fail .InvalidKey
+            }
+        } else if finished {
+            if !raw.trim().is_empty() { fail .InvalidKey }
+        } else if raw == end {
+            finished = true
+        } else if raw.contains(":") {
+            // PEM header line (e.g. legacy Proc-Type): skipped.
+        } else {
+            let trimmed: str = raw.trim()
+            append_bytes(mut body, std.bytes.of_str(trimmed))
+        }
+        idx = idx + 1u64
+    }
+    if !started || !finished { fail .InvalidKey }
+    let body_text: str = match bytes_to_str(body) {
+        .Some(s) => s,
+        .None => fail .InvalidKey,
+    }
+    if body_text.contains("=") {
+        let r = try { std.enc.base64_decode_vec_with(std.bytes.of_str(body_text), std.enc.Base64.Standard, std.enc.Base64Mode.Strict)? }
+        match r {
+            .Ok(v) => {
+                if std.enc.base64_str(v.clone(), std.enc.Base64.Standard) != body_text { fail .InvalidKey }
+                v
+            },
+            .Err(_) => fail .InvalidKey,
+        }
+    } else {
+        let decoded: Vec<u8> = decode_raw(body_text)?
+        decoded
+    }
+}
+
+// ---------------------------------------------------------------------
+// Edwards25519 -> Montgomery conversion
+
+/// Field prime p = 2^255 - 19 in big-endian bytes.
+priv fn fe_prime() -> neotales.crypto.BigUint {
+    let bs: Vec<u8> = [
+        0x7fu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xedu8,
+    ]
+    neotales.crypto.BigUint.from_bytes_be(bs)
+}
+
+/// Edwards25519 curve constant d (big-endian bytes).
+priv fn fe_d() -> neotales.crypto.BigUint {
+    let bs: Vec<u8> = [
+        0x52u8, 0x03u8, 0x6cu8, 0xeeu8, 0x2bu8, 0x6fu8, 0xfeu8, 0x73u8,
+        0x8cu8, 0xc7u8, 0x40u8, 0x79u8, 0x77u8, 0x79u8, 0xe8u8, 0x98u8,
+        0x00u8, 0x70u8, 0x0au8, 0x4du8, 0x41u8, 0x41u8, 0xd8u8, 0xabu8,
+        0x75u8, 0xebu8, 0x4du8, 0xcau8, 0x13u8, 0x59u8, 0x78u8, 0xa3u8,
+    ]
+    neotales.crypto.BigUint.from_bytes_be(bs)
+}
+
+/// Convert an Ed25519 public key to its Montgomery u-coordinate:
+/// u = (1 + y) / (1 - y) mod p. Returns `.None` for non-canonical,
+/// small-order, or non-point encodings.
+pub fn ed25519_public_to_x25519(public_key: [u8; 32]) -> Option<[u8; 32]> {
+    let p: neotales.crypto.BigUint = fe_prime()
+    // y is the little-endian integer with the sign bit (top bit) cleared.
+    let be: Vec<u8> = Vec.filled(32u64, 0u8)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        be[i] = public_key[31u64 - i]
+        i = i + 1u64
+    }
+    be[0u64] = be[0u64] & 0x7fu8
+    let y: neotales.crypto.BigUint = neotales.crypto.BigUint.from_bytes_be(be)
+    if y.is_ge(p) { return .None }
+    if y.is_zero() { return .None }
+    if y.eq_val(neotales.crypto.BigUint.one()) { return .None }
+    if y.eq_val(p.sub(neotales.crypto.BigUint.one())) { return .None }
+    // Order-8 torsion points: canonical y-coordinates below (and their
+    // p - y counterparts, which share the same squared points) are
+    // small-order and must be rejected.
+    let order8_y: neotales.crypto.BigUint = neotales.crypto.BigUint.from_bytes_be([
+        0x05u8, 0xfcu8, 0x53u8, 0x6du8, 0x88u8, 0x02u8, 0x38u8, 0xb1u8,
+        0x39u8, 0x33u8, 0xc6u8, 0xd3u8, 0x05u8, 0xacu8, 0xdfu8, 0xd5u8,
+        0xf0u8, 0x98u8, 0xefu8, 0xf2u8, 0x89u8, 0xf4u8, 0xc3u8, 0x45u8,
+        0xb0u8, 0x27u8, 0xb2u8, 0xc2u8, 0x8fu8, 0x95u8, 0xe8u8, 0x26u8,
+    ])
+    if y.eq_val(order8_y) { return .None }
+    let order8_y_neg: neotales.crypto.BigUint = neotales.crypto.BigUint.from_bytes_be([
+        0x7au8, 0x03u8, 0xacu8, 0x92u8, 0x77u8, 0xfdu8, 0xc7u8, 0x4eu8,
+        0xc6u8, 0xccu8, 0x39u8, 0x2cu8, 0xfau8, 0x53u8, 0x20u8, 0x2au8,
+        0x0fu8, 0x67u8, 0x10u8, 0x0du8, 0x76u8, 0x0bu8, 0x3cu8, 0xbau8,
+        0x4fu8, 0xd8u8, 0x4du8, 0x3du8, 0x70u8, 0x6au8, 0x17u8, 0xc7u8,
+    ])
+    if y.eq_val(order8_y_neg) { return .None }
+    // Existence: x^2 = (y^2 - 1) / (d*y^2 + 1) must be a quadratic residue.
+    let one: neotales.crypto.BigUint = neotales.crypto.BigUint.one()
+    let y2: neotales.crypto.BigUint = y.mul(y).rem(p)
+    let denom: neotales.crypto.BigUint = fe_d().mul(y2).rem(p).add(one).rem(p)
+    let denom_inv_opt: Option<neotales.crypto.BigUint> = denom.mod_inv(p)
+    let denom_inv: neotales.crypto.BigUint = match denom_inv_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let x2: neotales.crypto.BigUint = y2.sub(one).rem(p).mul(denom_inv).rem(p)
+    let exp: neotales.crypto.BigUint = p.sub(one).shr_bits(1u64)
+    let legendre: neotales.crypto.BigUint = x2.mod_pow(exp, p)
+    if !legendre.is_zero() && !legendre.eq_val(one) { return .None }
+    let numerator: neotales.crypto.BigUint = one.add(y).rem(p)
+    // (1 - y) mod p, computed as p + 1 - y (y is neither 0 nor 1 here).
+    let inverse_denominator: neotales.crypto.BigUint = p.add(one).sub(y).rem(p)
+    let inv_opt: Option<neotales.crypto.BigUint> = inverse_denominator.mod_inv(p)
+    let inv: neotales.crypto.BigUint = match inv_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let u: neotales.crypto.BigUint = numerator.mul(inv).rem(p)
+    // Montgomery u-coordinates are encoded little-endian (RFC 7748).
+    let bytes: Vec<u8> = u.to_bytes_be_padded(32u64)
+    let out: [u8; 32] = [0u8; 32]
+    if bytes.len() != 32u64 { return .None }
+    let j: u64 = 0u64
+    while j < 32u64 {
+        out[j] = bytes[31u64 - j]
+        j = j + 1u64
+    }
+    .Some(out)
+}
+
+/// Convert an Ed25519 seed to the clamped X25519 scalar (RFC 8032):
+/// SHA-512(seed), first 32 bytes with the standard clamping applied.
+pub fn ed25519_seed_to_x25519(seed: [u8; 32]) -> [u8; 32] {
+    let hash: [u8; 64] = std.crypto.sha512(seed)
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = hash[i]
+        i = i + 1u64
+    }
+    out[0u64] = out[0u64] & 248u8
+    out[31u64] = (out[31u64] & 127u8) | 64u8
+    out
+}
+
+// ---------------------------------------------------------------------
+// RSA-OAEP with SHA-256 and the age ssh-rsa label
+
+/// MGF1 with SHA-256 (RFC 8017 B.2.1).
+priv fn mgf1(seed: [u8], out_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let counter: u32 = 0u32
+    while out.len() < out_len {
+        let input: Vec<u8> = Vec.new<u8>()
+        append_bytes(mut input, seed)
+        input.push(((counter >> 24u32) & 0xFFu32).to_u8())
+        input.push(((counter >> 16u32) & 0xFFu32).to_u8())
+        input.push(((counter >> 8u32) & 0xFFu32).to_u8())
+        input.push((counter & 0xFFu32).to_u8())
+        let block: [u8; 32] = std.crypto.sha256(input)
+        let j: u64 = 0u64
+        while j < block.len() && out.len() < out_len {
+            out.push(block[j])
+            j = j + 1u64
+        }
+        counter = counter + 1u32
+    }
+    out
+}
+
+/// XOR two equal-length byte strings.
+priv fn xor_bytes(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < a.len() {
+        out.push(a[i] ^ b[i])
+        i = i + 1u64
+    }
+    out
+}
+
+/// RSA-OAEP-SHA256 encryption of `message` under (n, e).
+priv fn rsa_oaep_encrypt(n: [u8], e: [u8], message: [u8]) -> Vec<u8> needs { std.sys.Random } fails { AgeError } {
+    let nb: neotales.crypto.BigUint = neotales.crypto.BigUint.from_bytes_be(n)
+    let eb: neotales.crypto.BigUint = neotales.crypto.BigUint.from_bytes_be(e)
+    let k: u64 = nb.byte_len()
+    let h_len: u64 = 32u64
+    if k < 2u64 * h_len + 2u64 || message.len() > k - 2u64 * h_len - 2u64 { fail .CryptoFailed }
+    let lhash: [u8; 32] = std.crypto.sha256(std.bytes.of_str(SSH_RSA_LABEL))
+    let db_len: u64 = k - h_len - 1u64
+    let db: Vec<u8> = Vec.new<u8>()
+    append_bytes(mut db, lhash)
+    let ps_len: u64 = db_len - h_len - 1u64 - message.len()
+    let z: u64 = 0u64
+    while z < ps_len {
+        db.push(0u8)
+        z = z + 1u64
+    }
+    db.push(1u8)
+    append_bytes(mut db, message)
+    let seed: Vec<u8> = random_bytes(32u64)?
+    let masked_db: Vec<u8> = xor_bytes(db.clone(), mgf1(seed.clone(), db_len))
+    let masked_seed: Vec<u8> = xor_bytes(seed, mgf1(masked_db.clone(), h_len))
+    let em: Vec<u8> = Vec.new<u8>()
+    em.push(0u8)
+    append_bytes(mut em, masked_seed)
+    append_bytes(mut em, masked_db)
+    let m: neotales.crypto.BigUint = neotales.crypto.BigUint.from_bytes_be(em)
+    let c: neotales.crypto.BigUint = m.mod_pow(eb, nb)
+    c.to_bytes_be_padded(k)
+}
+
+/// RSA-OAEP-SHA256 decryption under (n, d); restricted to a valid
+/// encoding returns the message, otherwise fails authentication.
+priv fn rsa_oaep_decrypt(n: [u8], d: [u8], ciphertext: [u8]) -> Option<Vec<u8>> {
+    let nb: neotales.crypto.BigUint = neotales.crypto.BigUint.from_bytes_be(n)
+    let dbig: neotales.crypto.BigUint = neotales.crypto.BigUint.from_bytes_be(d)
+    let k: u64 = nb.byte_len()
+    let h_len: u64 = 32u64
+    if ciphertext.len() != k || k < 2u64 * h_len + 2u64 { return .None }
+    let c: neotales.crypto.BigUint = neotales.crypto.BigUint.from_bytes_be(ciphertext)
+    if c.is_ge(nb) { return .None }
+    let m: neotales.crypto.BigUint = c.mod_pow(dbig, nb)
+    let em: Vec<u8> = m.to_bytes_be_padded(k)
+    if em[0u64] != 0u8 { return .None }
+    let masked_seed: Vec<u8> = slice_vec(em, 1u64, h_len)
+    let masked_db: Vec<u8> = slice_vec(em, 1u64 + h_len, k - 1u64 - h_len)
+    let seed: Vec<u8> = xor_bytes(masked_seed, mgf1(masked_db.clone(), h_len))
+    let db: Vec<u8> = xor_bytes(masked_db, mgf1(seed, k - h_len - 1u64))
+    let lhash: [u8; 32] = std.crypto.sha256(std.bytes.of_str(SSH_RSA_LABEL))
+    if !std.crypto.ct_eq(slice_vec(db, 0u64, h_len), lhash) { return .None }
+    let i: u64 = h_len
+    let found: bool = false
+    let start: u64 = 0u64
+    while i < db.len() {
+        if !found {
+            if db[i] == 1u8 {
+                found = true
+                start = i + 1u64
+            } else if db[i] != 0u8 {
+                return .None
+            }
+        }
+        i = i + 1u64
+    }
+    if !found { return .None }
+    .Some(slice_vec(db, start, db.len() - start))
+}
+
+/// Significant bit length of a big-endian unsigned integer encoding.
+priv fn be_bit_len(value: [u8]) -> u64 {
+    let trimmed: Vec<u8> = mpint_trim(value)
+    if trimmed.is_empty() { return 0u64 }
+    let first: u64 = trimmed[0u64].to_u64()
+    (trimmed.len() - 1u64) * 8u64 + (64u64 - leading_zeros_u64(first))
+}
+
+/// Leading zeros of a 64-bit value (value must be nonzero).
+priv fn leading_zeros_u64(v: u64) -> u64 {
+    std.u64.leading_zeros(v)
+}
+
+/// Validate SSH RSA public components: modulus 2048..=16384 bits,
+/// exponent odd, >= 3, at most 24 bits.
+priv fn validate_rsa_components(n: [u8], e: [u8]) -> () fails { AgeError } {
+    let n_bits: u64 = be_bit_len(n)
+    if n_bits < 2048u64 || n_bits > 16384u64 { fail .InvalidKey }
+    let eb: neotales.crypto.BigUint = neotales.crypto.BigUint.from_bytes_be(e)
+    if eb.is_zero() || !eb.is_odd() { fail .InvalidKey }
+    if eb.bit_len() > 24u64 { fail .InvalidKey }
+    if eb.is_lt(neotales.crypto.BigUint.from_u64(3u64)) { fail .InvalidKey }
+    ()
+}
+
+/// Validate SSH RSA prime factors: odd, at most 8192 bits.
+priv fn validate_rsa_prime(p: [u8]) -> () fails { AgeError } {
+    if p.is_empty() || be_bit_len(p) > 8192u64 { fail .InvalidKey }
+    if (p[p.len() - 1u64] & 1u8) == 0u8 { fail .InvalidKey }
+    ()
+}
+
+// ---------------------------------------------------------------------
+// ssh-ed25519 recipient and identity
+
+/// An ssh-ed25519 recipient: converted Montgomery public key + wire blob.
+pub struct SshEd25519Recipient { priv mont_pub: [u8; 32], priv wire_key: Vec<u8> }
+
+/// An ssh-ed25519 identity: converted X25519 scalar + wire blob.
+pub struct SshEd25519Identity {
+    priv secret_key: [u8; 32]
+    priv mont_pub: [u8; 32]
+    priv wire_key: Vec<u8>
+}
+
+/// Parse an `ssh-ed25519 AAAA...` authorized_keys line.
+pub fn SshEd25519Recipient.from_str(line: str) -> SshEd25519Recipient fails { AgeError } {
+    let wire: Vec<u8> = parse_authorized_key(line, ED25519_KIND)?
+    let off: u64 = 0u64
+    let kind: Vec<u8> = read_wire_string(wire, mut off)?
+    if kind != std.bytes.of_str(ED25519_KIND) { fail .InvalidKey }
+    let public: Vec<u8> = read_wire_string(wire, mut off)?
+    if public.len() != 32u64 || off != wire.len() { fail .InvalidKey }
+    let ed_pub: [u8; 32] = to_arr32(public)?
+    let mont: [u8; 32] = match ed25519_public_to_x25519(ed_pub) {
+        .Some(v) => v,
+        .None => fail .InvalidKey,
+    }
+    SshEd25519Recipient { mont_pub: mont, wire_key: wire }
+}
+
+/// The authorized_keys line for this recipient.
+pub fn SshEd25519Recipient.to_str(r: SshEd25519Recipient) -> str {
+    "ssh-ed25519 ${std.enc.base64_str(r.wire_key, std.enc.Base64.Standard)}"
+}
+
+/// Wrap a file key into an `ssh-ed25519` stanza.
+pub fn SshEd25519Recipient.wrap_file_key(r: SshEd25519Recipient, file_key: [u8]) -> Stanza needs { std.sys.Random } fails { AgeError } {
+    if file_key.len() != 16u64 { fail .InvalidKey }
+    let ephemeral: [u8; 32] = random_arr32()?
+    let share: [u8; 32] = std.crypto.x25519_public(ephemeral)
+    let shared: [u8; 32] = match x25519_shared_or_none(ephemeral, r.mont_pub) {
+        .Some(v) => v,
+        .None => fail .CryptoFailed,
+    }
+    let tweak: [u8; 32] = hkdf32([], r.wire_key, std.bytes.of_str(SSH_ED25519_LABEL))?
+    let tweaked: [u8; 32] = match x25519_shared_or_none(tweak, shared) {
+        .Some(v) => v,
+        .None => fail .CryptoFailed,
+    }
+    let salt: Vec<u8> = concat2(share, r.mont_pub)
+    let wrap_key: [u8; 32] = hkdf32(tweaked, salt, std.bytes.of_str(SSH_ED25519_LABEL))?
+    let body: Vec<u8> = aead_seal_zero(wrap_key, file_key)?
+    Stanza { kind: "ssh-ed25519", args: [ssh_fingerprint(r.wire_key), encode_raw(share)], body: body }
+}
+
+/// An identity from an Ed25519 seed (converted to X25519).
+pub fn SshEd25519Identity.from_seed(seed: [u8; 32]) -> SshEd25519Identity fails { AgeError } {
+    let public: [u8; 32] = std.crypto.ed25519_public(seed)
+    let mont: [u8; 32] = match ed25519_public_to_x25519(public) {
+        .Some(v) => v,
+        .None => fail .InvalidKey,
+    }
+    SshEd25519Identity { secret_key: ed25519_seed_to_x25519(seed), mont_pub: mont, wire_key: build_ed_wire(public) }
+}
+
+/// The recipient corresponding to this identity.
+pub fn SshEd25519Identity.to_public(id: SshEd25519Identity) -> SshEd25519Recipient {
+    SshEd25519Recipient { mont_pub: id.mont_pub, wire_key: id.wire_key.clone() }
+}
+
+/// Try to unwrap a file key from `ssh-ed25519` stanzas.
+pub fn SshEd25519Identity.unwrap_stanzas(id: SshEd25519Identity, stanzas: Vec<Stanza>) -> Option<Vec<u8>> fails { AgeError } {
+    let fingerprint: str = ssh_fingerprint(id.wire_key)
+    let si: u64 = 0u64
+    while si < stanzas.len() {
+        let stanza: Stanza = stanzas[si].clone()
+        if stanza.kind == "ssh-ed25519" {
+            if stanza.args.len() != 2u64 { fail .InvalidFormat }
+            if stanza.body.len() != 32u64 { fail .InvalidFormat }
+            if stanza.args[0u64] == fingerprint {
+                let share_bytes: Vec<u8> = decode_raw(stanza.args[1u64])?
+                if share_bytes.len() != 32u64 { fail .InvalidFormat }
+                let share: [u8; 32] = to_arr32(share_bytes)?
+                let shared: [u8; 32] = match x25519_shared_or_none(id.secret_key, share) {
+                    .Some(v) => v,
+                    .None => fail .InvalidFormat,
+                }
+                let tweak: [u8; 32] = hkdf32([], id.wire_key, std.bytes.of_str(SSH_ED25519_LABEL))?
+                let tweaked: [u8; 32] = match x25519_shared_or_none(tweak, shared) {
+                    .Some(v) => v,
+                    .None => fail .InvalidFormat,
+                }
+                let salt: Vec<u8> = concat2(share, id.mont_pub)
+                let wrap_key: [u8; 32] = hkdf32(tweaked, salt, std.bytes.of_str(SSH_ED25519_LABEL))?
+                let opened = try { aead_open_zero(wrap_key, stanza.body)? }
+                match opened {
+                    .Ok(file_key) => {
+                        if file_key.len() == 16u64 { return .Some(file_key) }
+                    },
+                    .Err(_) => {},
+                }
+            }
+        }
+        si = si + 1u64
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------
+// ssh-rsa recipient and identity
+
+/// An ssh-rsa recipient (n, e, wire blob).
+pub struct SshRsaRecipient { priv n: Vec<u8>, priv e: Vec<u8>, priv wire_key: Vec<u8> }
+
+/// An ssh-rsa identity (n, e, d, wire blob).
+pub struct SshRsaIdentity {
+    priv n: Vec<u8>
+    priv e: Vec<u8>
+    priv d: Vec<u8>
+    priv wire_key: Vec<u8>
+}
+
+/// A recipient from raw modulus/exponent bytes (minimal big-endian).
+pub fn SshRsaRecipient.from_components(n: [u8], e: [u8]) -> SshRsaRecipient fails { AgeError } {
+    validate_rsa_components(n, e)?
+    let nn: Vec<u8> = mpint_trim(n)
+    let ee: Vec<u8> = mpint_trim(e)
+    SshRsaRecipient { n: nn.clone(), e: ee.clone(), wire_key: build_rsa_wire(nn, ee) }
+}
+
+/// Parse an `ssh-rsa AAAA...` authorized_keys line.
+pub fn SshRsaRecipient.from_str(line: str) -> SshRsaRecipient fails { AgeError } {
+    let wire: Vec<u8> = parse_authorized_key(line, RSA_KIND)?
+    let off: u64 = 0u64
+    let kind: Vec<u8> = read_wire_string(wire, mut off)?
+    if kind != std.bytes.of_str(RSA_KIND) { fail .InvalidKey }
+    let e: Vec<u8> = read_mpint(wire, mut off)?
+    let n: Vec<u8> = read_mpint(wire, mut off)?
+    if off != wire.len() { fail .InvalidKey }
+    validate_rsa_components(n.clone(), e.clone())?
+    let canonical: Vec<u8> = build_rsa_wire(n.clone(), e.clone())
+    if canonical != wire { fail .InvalidKey }
+    SshRsaRecipient { n: n, e: e, wire_key: wire }
+}
+
+/// The authorized_keys line for this recipient.
+pub fn SshRsaRecipient.to_str(r: SshRsaRecipient) -> str {
+    "ssh-rsa ${std.enc.base64_str(r.wire_key, std.enc.Base64.Standard)}"
+}
+
+/// Wrap a file key into an `ssh-rsa` stanza (RSA-OAEP-SHA256).
+pub fn SshRsaRecipient.wrap_file_key(r: SshRsaRecipient, file_key: [u8]) -> Stanza needs { std.sys.Random } fails { AgeError } {
+    validate_rsa_components(r.n, r.e)?
+    if file_key.len() != 16u64 { fail .InvalidKey }
+    let body: Vec<u8> = rsa_oaep_encrypt(r.n.clone(), r.e.clone(), file_key)?
+    Stanza { kind: "ssh-rsa", args: [ssh_fingerprint(r.wire_key)], body: body }
+}
+
+/// An identity from raw (n, e, d) bytes (minimal big-endian).
+pub fn SshRsaIdentity.from_components(n: [u8], e: [u8], d: [u8]) -> SshRsaIdentity fails { AgeError } {
+    validate_rsa_components(n, e)?
+    let nn: Vec<u8> = mpint_trim(n)
+    let ee: Vec<u8> = mpint_trim(e)
+    SshRsaIdentity { n: nn.clone(), e: ee.clone(), d: mpint_trim(d), wire_key: build_rsa_wire(nn, ee) }
+}
+
+/// The recipient corresponding to this identity.
+pub fn SshRsaIdentity.to_public(id: SshRsaIdentity) -> SshRsaRecipient {
+    SshRsaRecipient { n: id.n.clone(), e: id.e.clone(), wire_key: id.wire_key.clone() }
+}
+
+/// Try to unwrap a file key from `ssh-rsa` stanzas.
+pub fn SshRsaIdentity.unwrap_stanzas(id: SshRsaIdentity, stanzas: Vec<Stanza>) -> Option<Vec<u8>> fails { AgeError } {
+    let fingerprint: str = ssh_fingerprint(id.wire_key)
+    let si: u64 = 0u64
+    while si < stanzas.len() {
+        let stanza: Stanza = stanzas[si].clone()
+        if stanza.kind == "ssh-rsa" {
+            if stanza.args.len() != 1u64 { fail .InvalidFormat }
+            if stanza.args[0u64] == fingerprint {
+                match rsa_oaep_decrypt(id.n, id.d, stanza.body) {
+                    .Some(file_key) => {
+                        if file_key.len() == 16u64 { return .Some(file_key) }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        si = si + 1u64
+    }
+    .None
+}
+
+/// Secret-free description: type and public-key fingerprint only.
+pub fn SshEd25519Recipient.describe(r: SshEd25519Recipient) -> str {
+    "ssh-ed25519 recipient ${ssh_fingerprint(r.wire_key)}"
+}
+
+/// Secret-free description: type and public-key fingerprint only.
+pub fn SshEd25519Identity.describe(id: SshEd25519Identity) -> str {
+    "ssh-ed25519 identity ${ssh_fingerprint(id.wire_key)}"
+}
+
+/// Secret-free description: type and public-key fingerprint only.
+pub fn SshRsaRecipient.describe(r: SshRsaRecipient) -> str {
+    "ssh-rsa recipient ${ssh_fingerprint(r.wire_key)}"
+}
+
+/// Secret-free description: type and public-key fingerprint only.
+pub fn SshRsaIdentity.describe(id: SshRsaIdentity) -> str {
+    "ssh-rsa identity ${ssh_fingerprint(id.wire_key)}"
+}
+
+// ---------------------------------------------------------------------
+// Private-key parsing: OpenSSH, PKCS#1, PKCS#8
+
+/// A parsed SSH private key (internal dispatch type).
+priv enum ParsedSshKey {
+    Ed25519 { seed: [u8; 32], public_key: [u8; 32], wire_key: Vec<u8> },
+    Rsa { n: Vec<u8>, e: Vec<u8>, d: Vec<u8>, wire_key: Vec<u8> },
+}
+
+/// Validate OpenSSH padding bytes 1, 2, 3, ... to the end of the block.
+priv fn validate_padding(bytes: [u8], off: u64) -> () fails { AgeError } {
+    let i: u64 = off
+    let expect: u64 = 1u64
+    while i < bytes.len() {
+        if bytes[i] != expect.to_u8() { fail .InvalidKey }
+        expect = expect + 1u64
+        i = i + 1u64
+    }
+    ()
+}
+
+/// Parse the private section of an unencrypted OpenSSH key.
+priv fn parse_openssh_section(section: [u8], public_blob: [u8]) -> ParsedSshKey fails { AgeError } {
+    let off: u64 = 0u64
+    let check1: u64 = read_u32_be(section, mut off)?
+    let check2: u64 = read_u32_be(section, mut off)?
+    if check1 != check2 { fail .InvalidKey }
+    let kind: Vec<u8> = read_wire_string(section, mut off)?
+    if kind == std.bytes.of_str(ED25519_KIND) {
+        let public: Vec<u8> = read_wire_string(section, mut off)?
+        let private: Vec<u8> = read_wire_string(section, mut off)?
+        let _comment: Vec<u8> = read_wire_string(section, mut off)?
+        if public.len() != 32u64 || private.len() != 64u64 { fail .InvalidKey }
+        let pub_arr: [u8; 32] = to_arr32(public)?
+        let pub_component: Vec<u8> = slice_vec(private, 32u64, 32u64)
+        if pub_component != public { fail .InvalidKey }
+        let seed: [u8; 32] = to_arr32(slice_vec(private, 0u64, 32u64))?
+        let wire: Vec<u8> = build_ed_wire(pub_arr)
+        if wire != public_blob { fail .InvalidKey }
+        validate_padding(section, off)?
+        ParsedSshKey.Ed25519 { seed: seed, public_key: pub_arr, wire_key: wire }
+    } else if kind == std.bytes.of_str(RSA_KIND) {
+        let n: Vec<u8> = read_mpint(section, mut off)?
+        let e: Vec<u8> = read_mpint(section, mut off)?
+        let d: Vec<u8> = read_mpint(section, mut off)?
+        let _qinv: Vec<u8> = read_mpint(section, mut off)?
+        let p: Vec<u8> = read_mpint(section, mut off)?
+        let q: Vec<u8> = read_mpint(section, mut off)?
+        let _comment: Vec<u8> = read_wire_string(section, mut off)?
+        validate_rsa_components(n.clone(), e.clone())?
+        validate_rsa_prime(p)?
+        validate_rsa_prime(q)?
+        let wire: Vec<u8> = build_rsa_wire(n.clone(), e.clone())
+        if wire != public_blob { fail .InvalidKey }
+        validate_padding(section, off)?
+        ParsedSshKey.Rsa { n: n, e: e, d: d, wire_key: wire }
+    } else {
+        fail .Unsupported
+    }
+}
+
+/// Parse an unencrypted OpenSSH private key PEM into a parsed key.
+priv fn parse_openssh_private(pem: str) -> ParsedSshKey fails { AgeError } {
+    let der: Vec<u8> = pem_block_bytes(pem, "OPENSSH PRIVATE KEY")?
+    let off: u64 = 0u64
+    // Magic is a NUL-terminated cstring.
+    let magic_end: u64 = 0u64
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < der.len() {
+        if der[i] == 0u8 {
+            magic_end = i
+            found = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !found { fail .InvalidKey }
+    let magic: Vec<u8> = slice_vec(der, 0u64, magic_end)
+    if magic != std.bytes.of_str("openssh-key-v1") { fail .InvalidKey }
+    off = magic_end + 1u64
+    let cipher: Vec<u8> = read_wire_string(der, mut off)?
+    let kdf: Vec<u8> = read_wire_string(der, mut off)?
+    let kdf_options: Vec<u8> = read_wire_string(der, mut off)?
+    let key_count: u64 = read_u32_be(der, mut off)?
+    if key_count != 1u64 { fail .InvalidKey }
+    let public_blob: Vec<u8> = read_wire_string(der, mut off)?
+    let private_blob: Vec<u8> = read_wire_string(der, mut off)?
+    if off != der.len() { fail .InvalidKey }
+    if cipher != std.bytes.of_str("none") || kdf != std.bytes.of_str("none") {
+        fail .Unsupported
+    }
+    if !kdf_options.is_empty() { fail .InvalidKey }
+    parse_openssh_section(private_blob, public_blob)?
+}
+
+/// Read one DER TLV at `off`: returns (tag, content), advancing `off`.
+priv fn der_read_tlv(der: [u8], mut off: u64) -> (u64, Vec<u8>) fails { AgeError } {
+    if off + 2u64 > der.len() { fail .InvalidKey }
+    let tag: u64 = der[off].to_u64()
+    let first_len: u64 = der[off + 1u64].to_u64()
+    off = off + 2u64
+    let len: u64 = if first_len < 128u64 {
+        first_len
+    } else {
+        let nbytes: u64 = first_len & 0x7Fu64
+        if nbytes == 0u64 || nbytes > 4u64 || off + nbytes > der.len() { fail .InvalidKey }
+        let v: u64 = 0u64
+        let i: u64 = 0u64
+        while i < nbytes {
+            v = (v << 8u64) | der[off + i].to_u64()
+            i = i + 1u64
+        }
+        off = off + nbytes
+        v
+    }
+    if off + len > der.len() { fail .InvalidKey }
+    let content: Vec<u8> = slice_vec(der, off, len)
+    off = off + len
+    (tag, content)
+}
+
+/// Read a DER INTEGER's unsigned content (leading zero stripped).
+priv fn der_read_uint(der: [u8], mut off: u64) -> Vec<u8> fails { AgeError } {
+    let (tag, content) = der_read_tlv(der, mut off)?
+    if tag != 2u64 { fail .InvalidKey }
+    if content.is_empty() { fail .InvalidKey }
+    if (content[0u64] & 0x80u8) != 0u8 { fail .InvalidKey }
+    mpint_trim(content)
+}
+
+/// Parse a PKCS#1 RSAPrivateKey DER into (n, e, d, p, q).
+priv fn parse_pkcs1_rsa(der: [u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) fails { AgeError } {
+    let off: u64 = 0u64
+    let (tag, body) = der_read_tlv(der, mut off)?
+    if tag != 48u64 || off != der.len() { fail .InvalidKey }
+    let inner: u64 = 0u64
+    let version: Vec<u8> = der_read_uint(body, mut inner)?
+    if !version.is_empty() { fail .InvalidKey }
+    let n: Vec<u8> = der_read_uint(body, mut inner)?
+    let e: Vec<u8> = der_read_uint(body, mut inner)?
+    let d: Vec<u8> = der_read_uint(body, mut inner)?
+    let p: Vec<u8> = der_read_uint(body, mut inner)?
+    let q: Vec<u8> = der_read_uint(body, mut inner)?
+    let _dp: Vec<u8> = der_read_uint(body, mut inner)?
+    let _dq: Vec<u8> = der_read_uint(body, mut inner)?
+    let _qinv: Vec<u8> = der_read_uint(body, mut inner)?
+    if inner != body.len() { fail .InvalidKey }
+    (n, e, d, p, q)
+}
+
+/// Parse a PKCS#8 PrivateKeyInfo: returns (OID content bytes, key bytes).
+priv fn parse_pkcs8(der: [u8]) -> (Vec<u8>, Vec<u8>) fails { AgeError } {
+    let off: u64 = 0u64
+    let (tag, body) = der_read_tlv(der, mut off)?
+    if tag != 48u64 || off != der.len() { fail .InvalidKey }
+    let inner: u64 = 0u64
+    let version: Vec<u8> = der_read_uint(body, mut inner)?
+    if !version.is_empty() { fail .InvalidKey }
+    let (alg_tag, alg_body) = der_read_tlv(body, mut inner)?
+    if alg_tag != 48u64 { fail .InvalidKey }
+    let alg_off: u64 = 0u64
+    let (oid_tag, oid) = der_read_tlv(alg_body, mut alg_off)?
+    if oid_tag != 6u64 { fail .InvalidKey }
+    // Skip algorithm parameters if present (NULL for RSA, absent for Ed25519).
+    if alg_off < alg_body.len() {
+        let (_ptag, _params) = der_read_tlv(alg_body, mut alg_off)?
+    }
+    let (key_tag, key_bytes) = der_read_tlv(body, mut inner)?
+    if key_tag != 4u64 { fail .InvalidKey }
+    if inner != body.len() { fail .InvalidKey }
+    (oid, key_bytes)
+}
+
+/// Parse an unencrypted Ed25519 PKCS#8 PEM into a parsed key.
+priv fn parse_ed25519_pkcs8(pem: str) -> ParsedSshKey fails { AgeError } {
+    let der: Vec<u8> = pem_block_bytes(pem, "PRIVATE KEY")?
+    let (oid, key_bytes) = parse_pkcs8(der)?
+    let want_oid: Vec<u8> = [0x2bu8, 0x65u8, 0x70u8]
+    if oid != want_oid { fail .InvalidKey }
+    let off: u64 = 0u64
+    let (tag, seed_bytes) = der_read_tlv(key_bytes, mut off)?
+    if tag != 4u64 || seed_bytes.len() != 32u64 || off != key_bytes.len() { fail .InvalidKey }
+    let seed: [u8; 32] = to_arr32(seed_bytes)?
+    let public: [u8; 32] = std.crypto.ed25519_public(seed)
+    ParsedSshKey.Ed25519 { seed: seed, public_key: public, wire_key: build_ed_wire(public) }
+}
+
+/// Parse an unencrypted RSA PKCS#1 or PKCS#8 PEM into a parsed key.
+priv fn parse_rsa_pem(pem: str) -> ParsedSshKey fails { AgeError } {
+    if pem.contains("ENCRYPTED") { fail .Unsupported }
+    let (n, e, d, p, q): (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) = if pem.contains("BEGIN RSA PRIVATE KEY") {
+        let der: Vec<u8> = pem_block_bytes(pem, "RSA PRIVATE KEY")?
+        parse_pkcs1_rsa(der)?
+    } else if pem.contains("BEGIN PRIVATE KEY") {
+        let der: Vec<u8> = pem_block_bytes(pem, "PRIVATE KEY")?
+        let (oid, key_bytes) = parse_pkcs8(der)?
+        let want_oid: Vec<u8> = [0x2au8, 0x86u8, 0x48u8, 0x86u8, 0xf7u8, 0x0du8, 0x01u8, 0x01u8, 0x01u8]
+        if oid != want_oid { fail .InvalidKey }
+        parse_pkcs1_rsa(key_bytes)?
+    } else {
+        fail .InvalidKey
+    }
+    validate_rsa_components(n.clone(), e.clone())?
+    validate_rsa_prime(p)?
+    validate_rsa_prime(q)?
+    ParsedSshKey.Rsa { n: n.clone(), e: e.clone(), d: d, wire_key: build_rsa_wire(n, e) }
+}
+
+/// Parse an unencrypted Ed25519 OpenSSH or PKCS#8 PEM into an identity.
+/// Encrypted keys fail with `.Unsupported`.
+pub fn SshEd25519Identity.from_str(pem: str) -> SshEd25519Identity fails { AgeError } {
+    if pem.contains("BEGIN ENCRYPTED PRIVATE KEY") { fail .Unsupported }
+    let parsed: ParsedSshKey = if pem.contains("OPENSSH PRIVATE KEY") {
+        parse_openssh_private(pem)?
+    } else if pem.contains("BEGIN PRIVATE KEY") {
+        parse_ed25519_pkcs8(pem)?
+    } else {
+        fail .InvalidKey
+    }
+    match parsed {
+        .Ed25519 { seed, public_key: _, wire_key: _ } => SshEd25519Identity.from_seed(seed)?,
+        .Rsa { .. } => fail .InvalidKey,
+    }
+}
+
+/// Parse any supported unencrypted RSA private key PEM into an identity.
+pub fn SshRsaIdentity.from_str(pem: str) -> SshRsaIdentity fails { AgeError } {
+    let parsed: ParsedSshKey = if pem.contains("OPENSSH PRIVATE KEY") {
+        parse_openssh_private(pem)?
+    } else {
+        parse_rsa_pem(pem)?
+    }
+    match parsed {
+        .Rsa { n, e, d, wire_key: _ } => SshRsaIdentity.from_components(n, e, d)?,
+        .Ed25519 { .. } => fail .InvalidKey,
+    }
+}
+
+/// Parse an SSH private-key PEM of either supported type into an identity.
+pub fn ssh_identity_from_pem(pem: str) -> Identity fails { AgeError } {
+    if pem.contains("OPENSSH PRIVATE KEY") {
+        match parse_openssh_private(pem)? {
+            .Ed25519 { seed, public_key: _, wire_key: _ } => Identity.SshEd25519(SshEd25519Identity.from_seed(seed)?),
+            .Rsa { n, e, d, wire_key: _ } => Identity.SshRsa(SshRsaIdentity.from_components(n, e, d)?),
+        }
+    } else if pem.contains("BEGIN PRIVATE KEY") {
+        // Distinguish Ed25519 from RSA PKCS#8 by trying Ed25519 first and
+        // falling back to RSA only when the OID is the RSA OID.
+        let der: Vec<u8> = pem_block_bytes(pem, "PRIVATE KEY")?
+        let (oid, _key) = parse_pkcs8(der)?
+        let ed_oid: Vec<u8> = [0x2bu8, 0x65u8, 0x70u8]
+        if oid == ed_oid {
+            Identity.SshEd25519(SshEd25519Identity.from_str(pem)?)
+        } else {
+            Identity.SshRsa(SshRsaIdentity.from_str(pem)?)
+        }
+    } else if pem.contains("BEGIN RSA PRIVATE KEY") {
+        Identity.SshRsa(SshRsaIdentity.from_str(pem)?)
+    } else if pem.contains("ENCRYPTED") {
+        fail .Unsupported
+    } else {
+        fail .InvalidKey
+    }
+}
+
+/// Parse an SSH authorized_keys line into a recipient.
+pub fn ssh_recipient_from_line(line: str) -> Recipient fails { AgeError } {
+    let fields: Vec<str> = split_whitespace(line)
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if fields[i] == ED25519_KIND {
+            return Recipient.SshEd25519(SshEd25519Recipient.from_str(line)?)
+        }
+        if fields[i] == RSA_KIND {
+            return Recipient.SshRsa(SshRsaRecipient.from_str(line)?)
+        }
+        i = i + 1u64
+    }
+    fail .InvalidKey
+}
