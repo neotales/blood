@@ -10,9 +10,9 @@ standalone `neotales.libsql` Hrana HTTP client.
 | `lib/libsql/` | `neotales.libsql` | Standalone Hrana v2/v3 HTTP client & codec. Zero dependency on `neotales.db`; its own `HranaValue` / `HranaRow` / `HranaResult` / `LibsqlConfig` / `LibsqlError` shapes. |
 | `lib/db/libsql/` | `neotales.db.libsql` | This package: a thin adapter over `neotales.libsql` + `neotales.db`. Converts values/rows/results/errors and provides the `neotales.db.Db` service layer. |
 
-> **Note:** until the `neotales.db` API rename lands, this package
-> still reports `neotales.db.Dialect.Libturso` (the dialect is
-> rendered `"libturso"` by `neotales.db` today).
+> **Note:** this package reports `neotales.db.Dialect.Libsql`
+> (rendered `"libsql"` by `neotales.db`; `"turso"` and `"libturso"`
+> remain accepted aliases in `Dialect.from_name`).
 
 ## Install
 
@@ -59,7 +59,7 @@ aliases `select_from`, `update_table`, `insert_into`, and
 ```blood
 let cfg = neotales.libsql.LibsqlConfig.from_url("http://127.0.0.1:8080")?
 provide { std.sys.Host, neotales.db.libsql.LibsqlDb(cfg) } {
-    assert neotales.db.Db.dialect() == .Libturso
+    assert neotales.db.Db.dialect() == .Libsql
     neotales.db.Db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", [])?
 }
 ```
@@ -79,32 +79,32 @@ scripts should hold a single statement each.
 ```blood
 provide { std.sys.Host, neotales.db.libsql.LibsqlDb(cfg) } {
     // Migrations (the runner is dialect-checked against the layer).
-    let runner = neotales.db.MigrationRunner.new(.Libturso)
+    let runner = neotales.db.MigrationRunner.new(.Libsql)
     // equivalently: neotales.db.libsql.migration_runner()
     let applied = runner.apply_all([migration])?
     let statuses = runner.status([migration])?
     let rolled = runner.rollback([migration], 1u64)?
 
     // Fluent builders, executed through the Db layer.
-    let inserted = neotales.db.insert_into(.Libturso, "users", ["id", "email"])
+    let inserted = neotales.db.insert_into(.Libsql, "users", ["id", "email"])
         .row([neotales.db.Value.int(1i64), neotales.db.Value.text("a@x.io")])
         .build()?
     neotales.db.execute_compiled(inserted)?
 
-    let selected = neotales.db.libsql.select_from(.Libturso, "users")
+    let selected = neotales.db.libsql.select_from(.Libsql, "users")
         .columns(["id", "email"])
         .where_eq("id", neotales.db.Value.int(1i64))
         .build()?
     let rows = neotales.db.query_compiled(selected)?
     assert rows.rows[0].clone().get_str("email")? == "a@x.io"
 
-    let updated = neotales.db.libsql.update_table(.Libturso, "users")
+    let updated = neotales.db.libsql.update_table(.Libsql, "users")
         .set("email", neotales.db.Value.text("b@x.io"))
         .where_eq("id", neotales.db.Value.int(1i64))
         .build()?
     neotales.db.execute_compiled(updated)?
 
-    let deleted = neotales.db.delete_from(.Libturso, "users")
+    let deleted = neotales.db.delete_from(.Libsql, "users")
         .where_eq("id", neotales.db.Value.int(1i64))
         .build()?
     neotales.db.execute_compiled(deleted)?
@@ -132,13 +132,13 @@ contain the auth token, the request URL, or a response body.
   `LibsqlError` → `DbError` mapping for every variant (no secret
   leakage), the `LibsqlDb` layer dialect check and fail-closed TLS
   check, and fluent query-builder (`insert_into`, `select_from`,
-  `update_table`, `delete_from`) SQL rendering for `.Libturso`.
+  `update_table`, `delete_from`) SQL rendering for `.Libsql`.
 - `src/db_libsql_live_tests.blood` — live tests against
   `ghcr.io/tursodatabase/libsql-server:latest` via
   `neotales.test_containers_lite.libsql_request()`, gated on
   `is_available()`, always stopping the container, with a readiness
   retry loop: migrations through
-  `provide { LibsqlDb(cfg) }` (`MigrationRunner.new(.Libturso)`:
+  `provide { LibsqlDb(cfg) }` (`MigrationRunner.new(.Libsql)`:
   `apply_all` / `applied` / `status` / `rollback`) and the fluent
   builders (`insert_into`, `select_from`, `update_table`,
   `delete_from`) executed via `neotales.db.execute_compiled` /
