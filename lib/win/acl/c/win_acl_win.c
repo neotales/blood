@@ -14,6 +14,7 @@
  * a terminating NUL, the length in the return value. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <aclapi.h>
 #include <sddl.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -159,21 +160,41 @@ int blood_win_acl_set_dacl_sddl(const char *path, size_t path_len,
         return -5;
     }
 
+    /* Takes (string, revision, &sd, &size) only; the SDDL string
+     * itself selects the DACL. */
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            wide_sddl, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &sd,
-            NULL)) {
+            wide_sddl, SDDL_REVISION_1, &sd, NULL)) {
         result = map_error(GetLastError(), -5);
         free(wide_sddl);
         free(wide_path);
         return result;
     }
 
-    info = DACL_SECURITY_INFORMATION;
-    if (prot) {
-        info |= PROTECTED_DACL_SECURITY_INFORMATION;
+    /* SetNamedSecurityInfoW wants the DACL itself, not the whole
+     * security descriptor; it points into sd, which is freed below
+     * after the call has consumed it. */
+    {
+        PACL dacl = NULL;
+        BOOL dacl_present = FALSE;
+        BOOL dacl_defaulted = FALSE;
+        if (!GetSecurityDescriptorDacl(sd, &dacl_present, &dacl,
+                                       &dacl_defaulted)) {
+            result = map_error(GetLastError(), -5);
+            LocalFree(sd);
+            free(wide_sddl);
+            free(wide_path);
+            return result;
+        }
+        (void)dacl_present;
+        (void)dacl_defaulted;
+
+        info = DACL_SECURITY_INFORMATION;
+        if (prot) {
+            info |= PROTECTED_DACL_SECURITY_INFORMATION;
+        }
+        rc = SetNamedSecurityInfoW(wide_path, SE_FILE_OBJECT, info, NULL,
+                                   NULL, dacl, NULL);
     }
-    rc = SetNamedSecurityInfoW(wide_path, SE_FILE_OBJECT, info, NULL, NULL,
-                               (PACL)sd, NULL);
     if (rc != ERROR_SUCCESS) {
         result = map_error(rc, -5);
     }
