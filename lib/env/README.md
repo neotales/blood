@@ -72,10 +72,23 @@ pub fn persistent() -> (str, Option<str>) fails { env.EnvError } {
 // persistent()? == ("/opt/demo/bin /opt/demo/lib", .Some("/opt/demo"))
 ```
 
-Supported forms: `$VAR`, `${VAR}`, `$$`, `\$` (and the general backslash-run
-rule), `${VAR:-default}`, `${VAR-default}`, `${VAR:=default}`,
-`${VAR=default}`, `${VAR:?msg}`, `${VAR?msg}`, `${VAR:+alt}`, `${VAR+alt}`,
-and `${VAR:default}` (colon alone behaves like `:-`). Nested expansions are
+Supported forms:
+
+- `$VAR`
+- `${VAR}`
+- `$$`
+- `\$` (and the general backslash-run rule)
+- `${VAR:-default}`
+- `${VAR-default}`
+- `${VAR:=default}`
+- `${VAR=default}`
+- `${VAR:?msg}`
+- `${VAR?msg}`
+- `${VAR:+alt}`
+- `${VAR+alt}`
+- `${VAR:default}` (colon alone behaves like `:-`)
+
+Nested expansions are
 bounded by `ExpandOptions` (`max_depth` capped at `MAX_DEPTH`, input/output
 bytes, assignment count and bytes). Unselected operands are not evaluated,
 but their nested `${...}` structure is still validated. `rs-env` itself
