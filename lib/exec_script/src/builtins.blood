@@ -1,0 +1,1604 @@
+namespace exec_script
+
+/// Appends raw bytes to the context stdout capture.
+priv fn append_out_bytes(mut ctx: ExecCtx, bytes: Vec<u8>) {
+    for b in bytes {
+        ctx.out.push(b)
+    }
+}
+
+/// Appends raw bytes to the context stderr capture.
+priv fn append_err_bytes(mut ctx: ExecCtx, bytes: Vec<u8>) {
+    for b in bytes {
+        ctx.err.push(b)
+    }
+}
+
+/// Runs one command by name: language builtins in-process, then an external
+/// executable from the effective script `PATH`, then a portable fallback
+/// utility, else status 127 (`command not found`).
+priv fn dispatch_command(name: str, args: Vec<str>, mut ctx: ExecCtx, stdin: Vec<u8>) -> i32 needs { std.sys.Fs, std.sys.Process } fails { ScriptError } {
+    match name.clone() {
+        "cd" => builtin_cd(args, mut ctx),
+        "pwd" => {
+            ctx_out_text(mut ctx, "${pwd_text(ctx)}\n")
+            0i32
+        }
+        "cwd" => {
+            ctx_out_text(mut ctx, "${pwd_text(ctx)}\n")
+            0i32
+        }
+        "pushd" => builtin_pushd(args, mut ctx),
+        "popd" => builtin_popd(args, mut ctx),
+        "export" => builtin_export(args, mut ctx)?,
+        "unset" => builtin_unset(args, mut ctx)?,
+        "true" => 0i32,
+        "false" => 1i32,
+        "set" => builtin_set(args, mut ctx),
+        "dotenv" => builtin_dotenv(args, mut ctx),
+        "shift" => builtin_shift(args, mut ctx),
+        "test" => builtin_test(args, false, ctx),
+        "[" => builtin_test(args, true, ctx),
+        ":" => 0i32,
+        _ => external_or_fallback(name, args, mut ctx, stdin)?,
+    }
+}
+
+/// The directory `pwd` prints.
+priv fn pwd_text(ctx: ExecCtx) -> str {
+    if ctx.cwd_dir.is_empty() { "." } else { ctx.cwd_dir.clone() }
+}
+
+/// Shared `cd` core: resolves and enters `target`, remembering the old dir.
+priv fn enter_dir(mut ctx: ExecCtx, target: str) -> bool needs { std.sys.Fs } {
+    if target.is_empty() {
+        ctx_err_text(mut ctx, "cd: missing directory operand (HOME is not set)\n")
+        return false
+    }
+    let resolved = resolve_path(ctx, target)
+    match stat_of(resolved) {
+        .Some(st) if st.kind is .Dir => {
+            ctx.prev_dir = ctx.cwd_dir.clone()
+            ctx.cwd_dir = resolved.clone()
+            ctx.env_entries = entries_with(ctx.env_entries, "PWD", resolved)
+            true
+        }
+        _ => {
+            ctx_err_text(mut ctx, "cd: no such directory: ${target}\n")
+            false
+        }
+    }
+}
+
+/// `cd [DIR|-]`.
+priv fn builtin_cd(args: Vec<str>, mut ctx: ExecCtx) -> i32 needs { std.sys.Fs } {
+    if args.len() > 1u64 {
+        ctx_err_text(mut ctx, "cd: too many arguments\n")
+        return 1i32
+    }
+    if args.len() == 1u64 && args[0u64] == "-" {
+        if ctx.prev_dir.is_empty() {
+            ctx_err_text(mut ctx, "cd: OLDPWD not set\n")
+            return 1i32
+        }
+        let target = ctx.prev_dir.clone()
+        if enter_dir(mut ctx, target) {
+            ctx_out_text(mut ctx, "${ctx.cwd_dir.clone()}\n")
+            return 0i32
+        }
+        return 1i32
+    }
+    let target = if args.is_empty() {
+        lookup_var(ctx, "HOME") ?? ""
+    } else {
+        args[0u64].clone()
+    }
+    if enter_dir(mut ctx, target) { 0i32 } else { 1i32 }
+}
+
+/// `pushd DIR`: like `cd`, remembering the previous directory for `popd`.
+priv fn builtin_pushd(args: Vec<str>, mut ctx: ExecCtx) -> i32 needs { std.sys.Fs } {
+    if args.len() != 1u64 {
+        ctx_err_text(mut ctx, "pushd: expected exactly one directory\n")
+        return 1i32
+    }
+    if enter_dir(mut ctx, args[0u64].clone()) {
+        ctx_out_text(mut ctx, "${ctx.cwd_dir.clone()}\n")
+        0i32
+    } else {
+        1i32
+    }
+}
+
+/// `popd`: return to the directory remembered by `pushd`/`cd -`.
+priv fn builtin_popd(args: Vec<str>, mut ctx: ExecCtx) -> i32 needs { std.sys.Fs } {
+    if ctx.prev_dir.is_empty() {
+        ctx_err_text(mut ctx, "popd: directory stack empty\n")
+        return 1i32
+    }
+    let target = ctx.prev_dir.clone()
+    if enter_dir(mut ctx, target) {
+        ctx_out_text(mut ctx, "${ctx.cwd_dir.clone()}\n")
+        0i32
+    } else {
+        1i32
+    }
+}
+
+/// `export NAME[=VALUE] ...` (`-n` unsets instead).
+priv fn builtin_export(args: Vec<str>, mut ctx: ExecCtx) -> i32 fails { ScriptError } {
+    let unset_mode = false
+    for arg in args {
+        if arg == "-n" {
+            unset_mode = true
+            continue
+        }
+        if arg == "-p" {
+            continue
+        }
+        match find_byte_in(arg, 61u8) {
+            .Some(index) => {
+                let name = arg[0..index].clone()
+                let value = arg[index + 1u64..arg.len()].clone()
+                if unset_mode {
+                    ctx_unset_var(mut ctx, name)?
+                } else {
+                    ctx_set_var(mut ctx, name, value)?
+                }
+            }
+            .None => {
+                if unset_mode {
+                    ctx_unset_var(mut ctx, arg)?
+                } else if lookup_var(ctx, arg) is .None {
+                    ctx_set_var(mut ctx, arg, "")?
+                }
+            }
+        }
+    }
+    0i32
+}
+
+/// `unset NAME ...` (option-like args are skipped).
+priv fn builtin_unset(args: Vec<str>, mut ctx: ExecCtx) -> i32 fails { ScriptError } {
+    for arg in args {
+        if starts_with_dash(arg) {
+            continue
+        }
+        ctx_unset_var(mut ctx, arg)?
+    }
+    0i32
+}
+
+/// Whether `text` begins with `-` and has more characters.
+priv fn starts_with_dash(text: str) -> bool {
+    text.len() > 1u64 && text.byte(0u64) == 45u8
+}
+
+/// `set [-e|+e] ...`: toggles fail-fast; other options are accepted silently.
+priv fn builtin_set(args: Vec<str>, mut ctx: ExecCtx) -> i32 {
+    for arg in args {
+        if arg == "--" {
+            break
+        }
+        if arg.len() >= 2u64 && (arg.byte(0u64) == 45u8 || arg.byte(0u64) == 43u8) {
+            let enable = arg.byte(0u64) == 45u8
+            let i = 1u64
+            while i < arg.len() {
+                if arg.byte(i) == 101u8 {
+                    ctx.fail_fast = enable
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    0i32
+}
+
+/// `shift [N]`: drops N leading positional arguments (default 1).
+priv fn builtin_shift(args: Vec<str>, mut ctx: ExecCtx) -> i32 {
+    let count = 1u64
+    if args.len() > 1u64 {
+        ctx_err_text(mut ctx, "shift: too many arguments\n")
+        return 1i32
+    }
+    if args.len() == 1u64 {
+        match parse_u64_text(args[0u64].trim()) {
+            .Some(n) => count = n,
+            .None => {
+                ctx_err_text(mut ctx, "shift: invalid count `${args[0u64]}`\n")
+                return 1i32
+            }
+        }
+    }
+    if count > ctx.positional.len() {
+        ctx_err_text(mut ctx, "shift: count exceeds positional arguments\n")
+        return 1i32
+    }
+    if count > 0u64 {
+        ctx.positional = ctx.positional.slice(count, ctx.positional.len())
+    }
+    0i32
+}
+
+/// `dotenv [FILE ...]`: loads dotenv entries into the script environment
+/// (default file `.env`), parsed with the workspace `dotenv` package.
+priv fn builtin_dotenv(args: Vec<str>, mut ctx: ExecCtx) -> i32 needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    for arg in args {
+        if arg == "--" {
+            continue
+        }
+        files.push(arg.clone())
+    }
+    if files.is_empty() {
+        files.push(".env")
+    }
+    let code = 0i32
+    for file in files {
+        let path = resolve_path(ctx, file)
+        let content = fs_read_text(path)
+        match content {
+            .None => {
+                ctx_err_text(mut ctx, "dotenv: cannot read `${file}`\n")
+                code = 1i32
+            }
+            .Some(text) => {
+                let document = parse(text)
+                for (key, value) in document.entries() {
+                    if !is_runtime_name(key) && valid_var_name(key) {
+                        ctx.env_entries = entries_with(ctx.env_entries, key, value)
+                    }
+                }
+            }
+        }
+    }
+    code
+}
+
+/// Reads a text file if possible.
+priv fn fs_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let result: Result<str, ()> = try {
+        .Ok(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .Err(()),
+    }
+    match result {
+        .Ok(text) => .Some(text),
+        .Err(()) => .None,
+    }
+}
+
+/// Reads a binary file if possible.
+priv fn fs_read_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let result: Result<Vec<u8>, ()> = try {
+        .Ok(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(()),
+    }
+    match result {
+        .Ok(bytes) => .Some(bytes),
+        .Err(()) => .None,
+    }
+}
+
+/// Writes bytes to a file if possible.
+priv fn fs_write_bytes(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let result: Result<(), ()> = try {
+        std.sys.Fs.write(path, bytes)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(()),
+    }
+    match result {
+        .Ok(()) => true,
+        .Err(()) => false,
+    }
+}
+
+/// `test EXPR` / `[ EXPR ]` (the `[` form requires the closing `]`).
+priv fn builtin_test(args: Vec<str>, bracketed: bool, ctx: ExecCtx) -> i32 needs { std.sys.Fs } {
+    let expr = args.clone()
+    if bracketed {
+        if expr.is_empty() || expr[expr.len() - 1u64] != "]" {
+            return 2i32
+        }
+        expr = expr.slice(0u64, expr.len() - 1u64)
+    }
+    if test_expr(expr, ctx) { 0i32 } else { 1i32 }
+}
+
+/// Evaluates a `test` expression argument vector.
+priv fn test_expr(args: Vec<str>, ctx: ExecCtx) -> bool needs { std.sys.Fs } {
+    if args.is_empty() {
+        return false
+    }
+    if args[0u64] == "!" {
+        return !test_expr(args.slice(1u64, args.len()), ctx)
+    }
+    if args.len() == 1u64 {
+        return !args[0u64].is_empty()
+    }
+    if args.len() == 2u64 && is_test_op(args[0u64].clone()) {
+        return test_unary(args[0u64].clone(), args[1u64].clone(), ctx)
+    }
+    if args.len() == 3u64 {
+        let op = args[1u64].clone()
+        if op == "-a" {
+            return !args[0u64].is_empty() && !args[2u64].is_empty()
+        }
+        if op == "-o" {
+            return !args[0u64].is_empty() || !args[2u64].is_empty()
+        }
+        if is_numeric_test_op(op) {
+            let left = parse_plain_i64(args[0u64].trim())
+            let right = parse_plain_i64(args[2u64].trim())
+            match (left, right) {
+                (.Some(a), .Some(b)) => {
+                    return match op.clone() {
+                        "-eq" => a == b,
+                        "-ne" => a != b,
+                        "-lt" => a < b,
+                        "-le" => a <= b,
+                        "-gt" => a > b,
+                        "-ge" => a >= b,
+                        _ => false,
+                    }
+                }
+                _ => return false,
+            }
+        }
+        if is_compare_op_text(op) {
+            return compare_condition(args[0u64].clone(), op, args[2u64].clone())
+        }
+        return false
+    }
+    // Longer expressions: split at the first top-level `-a`/`-o`.
+    let i = 1u64
+    while i + 1u64 < args.len() {
+        if args[i] == "-a" {
+            let left = test_expr(args.slice(0u64, i), ctx)
+            let right = test_expr(args.slice(i + 1u64, args.len()), ctx)
+            return left && right
+        }
+        if args[i] == "-o" {
+            let left = test_expr(args.slice(0u64, i), ctx)
+            let right = test_expr(args.slice(i + 1u64, args.len()), ctx)
+            return left || right
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn is_numeric_test_op(op: str) -> bool {
+    op == "-eq" || op == "-ne" || op == "-lt" || op == "-le" || op == "-gt" || op == "-ge"
+}
+
+priv fn is_compare_op_text(op: str) -> bool {
+    op == "==" || op == "=" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">="
+}
+
+/// Resolves `name` to an external executable using the script environment:
+/// explicit paths resolve against the script cwd, bare names search the
+/// script `PATH` (relative entries are script-cwd relative).
+priv fn resolve_external(name: str, ctx: ExecCtx) -> Option<str> needs { std.sys.Fs } {
+    let is_windows = host_is_windows()
+    if name.contains("/") || name.contains("\\") {
+        let candidate = if path_is_absolute(name) {
+            name.clone()
+        } else {
+            resolve_path(ctx, name)
+        }
+        return exec.which_in(candidate, "", is_windows)
+    }
+    let path_var = lookup_var(ctx, "PATH") ?? ""
+    let platform = env.Platform.host()
+    let adjusted: Vec<str> = []
+    for entry in platform.split_path(path_var) {
+        if entry.is_empty() || path_is_absolute(entry) || ctx.cwd_dir.is_empty() {
+            adjusted.push(entry.clone())
+        } else {
+            adjusted.push(join_paths(ctx.cwd_dir, entry))
+        }
+    }
+    exec.which_in(name, std.text.join(adjusted, platform.path_separator()), is_windows)
+}
+
+/// Runs an external executable with the script environment and cwd.
+priv fn run_external(path: str, args: Vec<str>, mut ctx: ExecCtx, stdin: Vec<u8>) -> i32 needs { std.sys.Process } fails { ScriptError } {
+    let cmd = exec.Command.new(path).args(args).stdin_bytes(stdin)
+    if !ctx.cwd_dir.is_empty() {
+        cmd = cmd.cwd(ctx.cwd_dir)
+    }
+    cmd = cmd.env_clear().envs(child_env_entries(ctx))
+    if ctx.timeout_ms_val > 0u64 {
+        cmd = cmd.timeout_ms(ctx.timeout_ms_val)
+    }
+    let result: Result<exec.Output, ScriptError> = try {
+        .Ok(cmd.output()?)
+    } catch {
+        exec.ExecError.Timeout { .. } => .Err(ScriptError.Timeout),
+        err => .Err(ScriptError.Exec(err)),
+    }
+    match result {
+        .Ok(out) => {
+            append_out_bytes(mut ctx, out.stdout.clone())
+            append_err_bytes(mut ctx, out.stderr.clone())
+            out.code
+        }
+        .Err(e) => fail e,
+    }
+}
+
+/// External lookup, then portable fallback, then 127.
+priv fn external_or_fallback(name: str, args: Vec<str>, mut ctx: ExecCtx, stdin: Vec<u8>) -> i32 needs { std.sys.Fs, std.sys.Process } fails { ScriptError } {
+    match resolve_external(name, ctx) {
+        .Some(path) => return run_external(path, args, mut ctx, stdin)?,
+        .None => {}
+    }
+    if name.contains("/") || name.contains("\\") {
+        ctx_err_text(mut ctx, "${name}: command not found\n")
+        return 127i32
+    }
+    if is_fallback_name(name) {
+        return run_fallback(name, args, mut ctx, stdin)
+    }
+    ctx_err_text(mut ctx, "${name}: command not found\n")
+    127i32
+}
+
+/// Whether `name` has a portable fallback utility.
+priv fn is_fallback_name(name: str) -> bool {
+    name == "echo" || name == "print" || name == "printf" || name == "cat" || name == "which" || name == "mkdir" || name == "rm" || name == "cp" || name == "mv" || name == "touch" || name == "sleep"
+}
+
+/// Dispatches a portable fallback utility (all run in-process).
+priv fn run_fallback(name: str, args: Vec<str>, mut ctx: ExecCtx, stdin: Vec<u8>) -> i32 needs { std.sys.Fs } {
+    match name.clone() {
+        "echo" => fb_echo(args, mut ctx),
+        "print" => fb_print(args, mut ctx),
+        "printf" => fb_printf(args, mut ctx),
+        "cat" => fb_cat(args, mut ctx, stdin),
+        "which" => fb_which(args, mut ctx),
+        "mkdir" => fb_mkdir(args, mut ctx),
+        "rm" => fb_rm(args, mut ctx),
+        "cp" => fb_cp(args, mut ctx),
+        "mv" => fb_mv(args, mut ctx),
+        "touch" => fb_touch(args, mut ctx),
+        "sleep" => fb_sleep(args, mut ctx),
+        _ => {
+            ctx_err_text(mut ctx, "${name}: command not found\n")
+            127i32
+        }
+    }
+}
+
+/// Interprets backslash escapes in `text` (`\n`, `\t`, `\r`, `\\`, `\a`,
+/// `\b`, `\f`, `\v`, `\e`, `\0`, and `\xHH`; unknown escapes stay literal).
+priv fn interpret_escapes(text: str) -> str {
+    let scalars = Vec.new()
+    for c in text.chars() {
+        scalars.push(c)
+    }
+    let out = ""
+    let i = 0u64
+    while i < scalars.len() {
+        let c = scalars[i]
+        if c != 92u32 {
+            out.push_scalar(c)
+            i = i + 1u64
+            continue
+        }
+        if i + 1u64 >= scalars.len() {
+            out.push("\\")
+            break
+        }
+        let next = scalars[i + 1u64]
+        match next {
+            110u32 => out.push("\n"),
+            116u32 => out.push("\t"),
+            114u32 => out.push("\r"),
+            92u32 => out.push("\\"),
+            97u32 => out.push_scalar(7u32),
+            98u32 => out.push_scalar(8u32),
+            102u32 => out.push_scalar(12u32),
+            118u32 => out.push_scalar(11u32),
+            101u32 => out.push_scalar(27u32),
+            48u32 => out.push_scalar(0u32),
+            120u32 => {
+                // `\xHH`
+                if i + 3u64 < scalars.len() {
+                    let hi = hex_value(scalars[i + 2u64])
+                    let lo = hex_value(scalars[i + 3u64])
+                    match (hi, lo) {
+                        (.Some(h), .Some(l)) => {
+                            out.push_scalar(h * 16u32 + l)
+                            i = i + 2u64
+                        }
+                        _ => {
+                            out.push("\\")
+                            out.push_scalar(next)
+                        }
+                    }
+                } else {
+                    out.push("\\")
+                    out.push_scalar(next)
+                }
+            }
+            _ => {
+                out.push("\\")
+                out.push_scalar(next)
+            }
+        }
+        i = i + 2u64
+    }
+    out
+}
+
+/// The numeric value of a hex digit scalar, if any.
+priv fn hex_value(c: u32) -> Option<u32> {
+    if c >= 48u32 && c <= 57u32 {
+        .Some(c - 48u32)
+    } else if c >= 97u32 && c <= 102u32 {
+        .Some(c - 87u32)
+    } else if c >= 65u32 && c <= 70u32 {
+        .Some(c - 55u32)
+    } else {
+        .None
+    }
+}
+
+/// Whether `arg` is a combined short-option word using only `allowed`.
+priv fn is_flag_word(arg: str, allowed: str) -> bool {
+    if arg.len() < 2u64 || arg.byte(0u64) != 45u8 || arg == "--" {
+        return false
+    }
+    let i = 1u64
+    while i < arg.len() {
+        if !flag_char_in(allowed, arg.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn flag_char_in(allowed: str, b: u8) -> bool {
+    let i = 0u64
+    while i < allowed.len() {
+        if allowed.byte(i) == b {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// `echo [-n] [-e|-E] ...`.
+priv fn fb_echo(args: Vec<str>, mut ctx: ExecCtx) -> i32 {
+    let no_newline = false
+    let interpret = false
+    let start = 0u64
+    while start < args.len() && is_flag_word(args[start].clone(), "neE") {
+        let i = 1u64
+        while i < args[start].len() {
+            match args[start].byte(i) {
+                110u8 => no_newline = true,
+                101u8 => interpret = true,
+                69u8 => interpret = false,
+                _ => {}
+            }
+            i = i + 1u64
+        }
+        start = start + 1u64
+    }
+    let text = std.text.join(args.slice(start, args.len()), " ")
+    if interpret {
+        text = interpret_escapes(text)
+    }
+    ctx_out_text(mut ctx, text)
+    if !no_newline {
+        ctx_out_text(mut ctx, "\n")
+    }
+    0i32
+}
+
+/// `print [-n] [-r] [--] ...` (escapes interpreted unless `-r`).
+priv fn fb_print(args: Vec<str>, mut ctx: ExecCtx) -> i32 {
+    let no_newline = false
+    let raw = false
+    let start = 0u64
+    let done_opts = false
+    while start < args.len() && !done_opts {
+        let arg = args[start].clone()
+        if arg == "--" {
+            start = start + 1u64
+            done_opts = true
+            break
+        }
+        if !is_flag_word(arg, "nr") {
+            break
+        }
+        let i = 1u64
+        while i < arg.len() {
+            match arg.byte(i) {
+                110u8 => no_newline = true,
+                114u8 => raw = true,
+                _ => {}
+            }
+            i = i + 1u64
+        }
+        start = start + 1u64
+    }
+    let text = std.text.join(args.slice(start, args.len()), " ")
+    if !raw {
+        text = interpret_escapes(text)
+    }
+    ctx_out_text(mut ctx, text)
+    if !no_newline {
+        ctx_out_text(mut ctx, "\n")
+    }
+    0i32
+}
+
+/// `printf FORMAT [ARG ...]` with the format reused while arguments remain.
+priv fn fb_printf(args: Vec<str>, mut ctx: ExecCtx) -> i32 {
+    if args.is_empty() {
+        ctx_err_text(mut ctx, "printf: expected a format operand\n")
+        return 1i32
+    }
+    let format = interpret_escapes(args[0u64])
+    let values = args.slice(1u64, args.len())
+    let argi = 0u64
+    let out = ""
+    while true {
+        let before = argi
+        let piece = printf_format_once(format, values, mut argi)
+        out.push(piece)
+        if argi >= values.len() {
+            break
+        }
+        if argi == before {
+            break
+        }
+    }
+    ctx_out_text(mut ctx, out)
+    0i32
+}
+
+/// One pass of `printf` formatting over `format`, consuming from `argi`.
+priv fn printf_format_once(format: str, values: Vec<str>, mut argi: u64) -> str {
+    let scalars = Vec.new()
+    for c in format.chars() {
+        scalars.push(c)
+    }
+    let out = ""
+    let i = 0u64
+    while i < scalars.len() {
+        let c = scalars[i]
+        if c != 37u32 {
+            out.push_scalar(c)
+            i = i + 1u64
+            continue
+        }
+        i = i + 1u64
+        if i >= scalars.len() {
+            out.push("%")
+            break
+        }
+        if scalars[i] == 37u32 {
+            out.push("%")
+            i = i + 1u64
+            continue
+        }
+        let flags = ""
+        while i < scalars.len() && is_printf_flag(scalars[i]) {
+            flags.push_scalar(scalars[i])
+            i = i + 1u64
+        }
+        let width = 0u64
+        while i < scalars.len() && scalars[i] >= 48u32 && scalars[i] <= 57u32 {
+            width = width * 10u64 + (scalars[i] - 48u32).to_u64()
+            i = i + 1u64
+        }
+        let precision: Option<u64> = .None
+        if i < scalars.len() && scalars[i] == 46u32 {
+            i = i + 1u64
+            let prec = 0u64
+            while i < scalars.len() && scalars[i] >= 48u32 && scalars[i] <= 57u32 {
+                prec = prec * 10u64 + (scalars[i] - 48u32).to_u64()
+                i = i + 1u64
+            }
+            precision = .Some(prec)
+        }
+        if i >= scalars.len() {
+            out.push("%")
+            break
+        }
+        let conv = scalars[i]
+        i = i + 1u64
+        let value = if argi < values.len() {
+            let taken = values[argi].clone()
+            argi = argi + 1u64
+            taken
+        } else {
+            ""
+        }
+        out.push(format_conversion(conv, value, flags, width, precision))
+    }
+    out
+}
+
+priv fn is_printf_flag(c: u32) -> bool {
+    c == 45u32 || c == 43u32 || c == 32u32 || c == 35u32 || c == 48u32
+}
+
+/// Formats one `printf` conversion (conv as a scalar).
+priv fn format_conversion(conv: u32, value: str, flags: str, width: u64, precision: Option<u64>) -> str {
+    let numeric = conv == 100u32 || conv == 105u32 || conv == 117u32 || conv == 120u32 || conv == 88u32 || conv == 111u32 || conv == 102u32 || conv == 70u32 || conv == 101u32 || conv == 69u32 || conv == 103u32 || conv == 71u32
+    let body = match conv {
+        37u32 => "%",
+        115u32 => {
+            let text = value.clone()
+            match precision {
+                .Some(prec) => text = truncate_chars(text, prec),
+                .None => {}
+            }
+            text
+        }
+        100u32 | 105u32 => format_decimal(value, flags, precision),
+        117u32 => format_unsigned(value, flags, precision, 10u64, false),
+        120u32 => format_unsigned(value, flags, precision, 16u64, false),
+        88u32 => format_unsigned(value, flags, precision, 16u64, true),
+        111u32 => format_unsigned(value, flags, precision, 8u64, false),
+        99u32 => {
+            if value.is_empty() {
+                ""
+            } else {
+                let first = ""
+                for c in value.chars() {
+                    first.push_scalar(c)
+                    break
+                }
+                first
+            }
+        }
+        102u32 | 70u32 => {
+            let prec = match precision {
+                .Some(p) => p,
+                .None => 6u64,
+            }
+            format_fixed(parse_float_or_zero(value), prec, flags)
+        }
+        101u32 | 69u32 | 103u32 | 71u32 => {
+            let number = parse_float_or_zero(value)
+            let text = "${number}"
+            if conv == 69u32 || conv == 71u32 {
+                text = ascii_upper(text)
+            }
+            text
+        }
+        _ => {
+            let text = "%"
+            text.push_scalar(conv)
+            text
+        }
+    }
+    pad_formatted(body, width, flags, numeric)
+}
+
+/// Truncates `text` to at most `max` characters.
+priv fn truncate_chars(text: str, max: u64) -> str {
+    let out = ""
+    let i = 0u64
+    for c in text.chars() {
+        if i >= max {
+            break
+        }
+        out.push_scalar(c)
+        i = i + 1u64
+    }
+    out
+}
+
+/// Pads `body` to `width` per printf flags (`-` left-justifies, `0` zero-pads numerics).
+priv fn pad_formatted(body: str, width: u64, flags: str, numeric: bool) -> str {
+    let length = text_char_len(body)
+    if length >= width {
+        return body.clone()
+    }
+    let padding = width - length
+    let pad = repeat_char(" ", padding)
+    if flags.contains("-") {
+        "${body}${pad}"
+    } else if numeric && flags.contains("0") {
+        if body.starts_with("-") || body.starts_with("+") || body.starts_with(" ") {
+            let sign = body[0..1].clone()
+            let rest = body[1..body.len()].clone()
+            "${sign}${repeat_char("0", padding)}${rest}"
+        } else if body.starts_with("0x") || body.starts_with("0X") {
+            let prefix = body[0..2].clone()
+            let rest = body[2..body.len()].clone()
+            "${prefix}${repeat_char("0", padding)}${rest}"
+        } else {
+            "${repeat_char("0", padding)}${body}"
+        }
+    } else {
+        "${pad}${body}"
+    }
+}
+
+priv fn text_char_len(text: str) -> u64 {
+    let count = 0u64
+    for _c in text.chars() {
+        count = count + 1u64
+    }
+    count
+}
+
+priv fn repeat_char(piece: str, count: u64) -> str {
+    let out = ""
+    let i = 0u64
+    while i < count {
+        for c in piece.chars() {
+            out.push_scalar(c)
+            break
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Formats a signed decimal operand with precision zero-padding of digits.
+priv fn format_decimal(value: str, flags: str, precision: Option<u64>) -> str {
+    let number = parse_i64_or_zero(value)
+    let negative = number < 0i64
+    let magnitude = if negative {
+        if number == i64_min() { 9223372036854775808u64 } else { (0i64 - number).to_u64() }
+    } else {
+        number.to_u64()
+    }
+    let digits = "${magnitude}"
+    match precision {
+        .Some(prec) => {
+            while digits.len() < prec {
+                digits = "0${digits}"
+            }
+            if prec == 0u64 && number == 0i64 {
+                digits = ""
+            }
+        }
+        .None => {}
+    }
+    let sign = if negative {
+        "-"
+    } else if flags.contains("+") {
+        "+"
+    } else if flags.contains(" ") {
+        " "
+    } else {
+        ""
+    }
+    "${sign}${digits}"
+}
+
+/// Formats an unsigned operand in radix 8/10/16.
+priv fn format_unsigned(value: str, flags: str, precision: Option<u64>, radix: u64, upper: bool) -> str {
+    let magnitude = match parse_u64_text(value.trim()) {
+        .Some(n) => n,
+        .None => parse_i64_or_zero(value).to_u64(),
+    }
+    let digits = ""
+    if magnitude == 0u64 {
+        digits = "0"
+    }
+    while magnitude > 0u64 {
+        let digit = magnitude % radix
+        let ch = if digit < 10u64 {
+            (48u64 + digit).to_u32()
+        } else {
+            let base = if upper { 55u64 } else { 87u64 }
+            (base + digit).to_u32()
+        }
+        let piece = ""
+        piece.push_scalar(ch)
+        digits = "${piece}${digits}"
+        magnitude = magnitude / radix
+    }
+    match precision {
+        .Some(prec) => {
+            while digits.len() < prec {
+                digits = "0${digits}"
+            }
+            if prec == 0u64 && digits == "0" {
+                digits = ""
+            }
+        }
+        .None => {}
+    }
+    digits
+}
+
+/// Parses an i64 operand, defaulting to 0.
+priv fn parse_i64_or_zero(value: str) -> i64 {
+    match parse_plain_i64(value.trim()) {
+        .Some(n) => n,
+        .None => 0i64,
+    }
+}
+
+/// Parses an f64 operand, defaulting to 0.
+priv fn parse_float_or_zero(value: str) -> f64 {
+    let result: Result<f64, ()> = try {
+        .Ok(std.num.parse_f64(value.trim())?)
+    } catch {
+        std.Malformed { .. } => .Err(()),
+    }
+    match result {
+        .Ok(n) => n,
+        .Err(()) => 0.0f64,
+    }
+}
+
+/// Formats a float with fixed precision (round half up on magnitude).
+priv fn format_fixed(value: f64, precision: u64, flags: str) -> str {
+    let negative = value < 0.0f64
+    let magnitude = if negative { 0.0f64 - value } else { value }
+    let scale = 1u64
+    let i = 0u64
+    while i < precision {
+        scale = scale * 10u64
+        i = i + 1u64
+    }
+    let scaled = magnitude * scale.to_f64() + 0.5f64
+    let total = scaled.to_u64()
+    let int_part = total / scale
+    let frac_part = total % scale
+    let frac = "${frac_part}"
+    if precision > 0u64 {
+        while frac.len() < precision {
+            frac = "0${frac}"
+        }
+    }
+    let sign = if negative {
+        "-"
+    } else if flags.contains("+") {
+        "+"
+    } else if flags.contains(" ") {
+        " "
+    } else {
+        ""
+    }
+    if precision == 0u64 {
+        "${sign}${int_part}"
+    } else {
+        "${sign}${int_part}.${frac}"
+    }
+}
+
+/// `cat [-n|-b] [-s] [-E] [--] [FILE ...]` (stdin when no files or `-`).
+priv fn fb_cat(args: Vec<str>, mut ctx: ExecCtx, stdin: Vec<u8>) -> i32 needs { std.sys.Fs } {
+    let number_all = false
+    let number_nonblank = false
+    let squeeze = false
+    let mark_end = false
+    let start = 0u64
+    let scanning = true
+    while start < args.len() && scanning {
+        let arg = args[start].clone()
+        if arg == "--" {
+            start = start + 1u64
+            scanning = false
+            break
+        }
+        if !is_flag_word(arg, "nbsEtvA") {
+            break
+        }
+        let i = 1u64
+        while i < arg.len() {
+            match arg.byte(i) {
+                110u8 => number_all = true,
+                98u8 => number_nonblank = true,
+                115u8 => squeeze = true,
+                69u8 | 101u8 | 116u8 | 118u8 | 65u8 => mark_end = true,
+                _ => {}
+            }
+            i = i + 1u64
+        }
+        start = start + 1u64
+    }
+    let data: Vec<u8> = []
+    let code = 0i32
+    let operands = if start >= args.len() {
+        let fallback: Vec<str> = ["-"]
+        fallback
+    } else {
+        args.slice(start, args.len())
+    }
+    for operand in operands {
+        if operand == "-" {
+            for b in stdin {
+                data.push(b)
+            }
+            continue
+        }
+        let path = resolve_path(ctx, operand)
+        match fs_read_bytes(path) {
+            .Some(bytes) => {
+                for b in bytes {
+                    data.push(b)
+                }
+            }
+            .None => {
+                ctx_err_text(mut ctx, "cat: ${operand}: cannot read\n")
+                code = 1i32
+            }
+        }
+    }
+    // Split into (content-without-newline, had-newline) lines.
+    let lines: Vec<(str, bool)> = []
+    let text = std.text.from_utf8_lossy(data.clone())
+    let pieces = text.split("\n")
+    let count = pieces.len()
+    let index = 0u64
+    for piece in pieces {
+        if index + 1u64 == count {
+            if !piece.is_empty() {
+                lines.push((piece.clone(), false))
+            }
+        } else {
+            let content = piece.strip_suffix("\r") ?? piece.clone()
+            lines.push((content, true))
+        }
+        index = index + 1u64
+    }
+    let out = ""
+    let line_no = 1u64
+    let previous_blank = false
+    for (content, had_newline) in lines.clone() {
+        let blank = content.is_empty()
+        if squeeze && blank && previous_blank {
+            continue
+        }
+        previous_blank = blank
+        let numbered = (number_all && !number_nonblank) || (number_nonblank && !blank)
+        if numbered {
+            out.push(pad_left_u64(line_no, 6u64))
+            out.push("\t")
+            line_no = line_no + 1u64
+        }
+        out.push(content)
+        if mark_end {
+            out.push("$")
+        }
+        if had_newline {
+            out.push("\n")
+        }
+    }
+    ctx_out_text(mut ctx, out)
+    code
+}
+
+/// Right-aligns a decimal number in `width` columns.
+priv fn pad_left_u64(value: u64, width: u64) -> str {
+    let text = "${value}"
+    if text.len() >= width {
+        text
+    } else {
+        "${repeat_char(" ", width - text.len())}${text}"
+    }
+}
+
+/// `which [-a] [-s] [--] NAME ...` over the script `PATH`.
+priv fn fb_which(args: Vec<str>, mut ctx: ExecCtx) -> i32 needs { std.sys.Fs } {
+    let all = false
+    let silent = false
+    let start = 0u64
+    while start < args.len() && is_flag_word(args[start].clone(), "as") {
+        let i = 1u64
+        while i < args[start].len() {
+            match args[start].byte(i) {
+                97u8 => all = true,
+                115u8 => silent = true,
+                _ => {}
+            }
+            i = i + 1u64
+        }
+        start = start + 1u64
+    }
+    if start < args.len() && args[start] == "--" {
+        start = start + 1u64
+    }
+    let code = 0i32
+    let index = start
+    while index < args.len() {
+        let name = args[index].clone()
+        let found = which_all(name, ctx, all)
+        if found.is_empty() {
+            code = 1i32
+        } else if !silent {
+            for path in found {
+                ctx_out_text(mut ctx, "${path}\n")
+            }
+        }
+        index = index + 1u64
+    }
+    if start >= args.len() {
+        code = 1i32
+    }
+    code
+}
+
+/// All `PATH` matches for `name` (first only unless `all`).
+priv fn which_all(name: str, ctx: ExecCtx, all: bool) -> Vec<str> needs { std.sys.Fs } {
+    let is_windows = host_is_windows()
+    let found: Vec<str> = []
+    if name.contains("/") || name.contains("\\") {
+        let candidate = if path_is_absolute(name) {
+            name.clone()
+        } else {
+            resolve_path(ctx, name)
+        }
+        match exec.which_in(candidate, "", is_windows) {
+            .Some(path) => found.push(path),
+            .None => {}
+        }
+        return found
+    }
+    let path_var = lookup_var(ctx, "PATH") ?? ""
+    let platform = env.Platform.host()
+    for entry in platform.split_path(path_var) {
+        if entry.is_empty() {
+            continue
+        }
+        let dir = if path_is_absolute(entry) || ctx.cwd_dir.is_empty() {
+            entry.clone()
+        } else {
+            join_paths(ctx.cwd_dir, entry)
+        }
+        match exec.which_in(name, dir, is_windows) {
+            .Some(path) => {
+                if !found.contains(path.clone()) {
+                    found.push(path)
+                }
+                if !all {
+                    break
+                }
+            }
+            .None => {}
+        }
+    }
+    found
+}
+
+/// `mkdir [-p] [--] DIR ...`.
+priv fn fb_mkdir(args: Vec<str>, mut ctx: ExecCtx) -> i32 needs { std.sys.Fs } {
+    let parents = false
+    let start = 0u64
+    while start < args.len() {
+        let arg = args[start].clone()
+        if arg == "--" {
+            start = start + 1u64
+            break
+        }
+        if !is_flag_word(arg, "p") {
+            break
+        }
+        parents = true
+        start = start + 1u64
+    }
+    if start >= args.len() {
+        ctx_err_text(mut ctx, "mkdir: missing operand\n")
+        return 1i32
+    }
+    let code = 0i32
+    let index = start
+    while index < args.len() {
+        let operand = args[index].clone()
+        let path = resolve_path(ctx, operand)
+        let ok = if parents {
+            fs_make_dir_all(path)
+        } else {
+            fs_create_dir(path)
+        }
+        if !ok {
+            ctx_err_text(mut ctx, "mkdir: cannot create directory `${operand}`\n")
+            code = 1i32
+        }
+        index = index + 1u64
+    }
+    code
+}
+
+/// Creates one directory if possible.
+priv fn fs_create_dir(path: str) -> bool needs { std.sys.Fs } {
+    let result: Result<(), ()> = try {
+        std.sys.Fs.create_dir(path)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(()),
+    }
+    match result {
+        .Ok(()) => true,
+        .Err(()) => false,
+    }
+}
+
+/// Creates a directory tree if possible.
+priv fn fs_make_dir_all(path: str) -> bool needs { std.sys.Fs } {
+    let result: Result<(), ()> = try {
+        std.sys.Fs.make_dir_all(path)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(()),
+    }
+    match result {
+        .Ok(()) => true,
+        .Err(()) => false,
+    }
+}
+
+/// Removes one file or empty directory if possible.
+priv fn fs_remove_one(path: str) -> bool needs { std.sys.Fs } {
+    let result: Result<(), ()> = try {
+        std.sys.Fs.remove(path)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(()),
+    }
+    match result {
+        .Ok(()) => true,
+        .Err(()) => false,
+    }
+}
+
+/// Recursively removes `path` (files, then directories); symlinks are
+/// removed as entries, never followed.
+priv fn remove_tree(path: str) -> bool needs { std.sys.Fs } {
+    match lstat_of(path) {
+        .Some(st) if st.kind is .Dir => {
+            let entries: Vec<std.sys.DirEntry> = try {
+                std.sys.Fs.list(path)?
+            } catch {
+                std.sys.IoError { .. } => [],
+            }
+            let ok = true
+            for entry in entries {
+                if !remove_tree(join_paths(path, entry.name)) {
+                    ok = false
+                }
+            }
+            if !fs_remove_one(path) {
+                ok = false
+            }
+            ok
+        }
+        .Some(_) => fs_remove_one(path),
+        .None => false,
+    }
+}
+
+/// `rm [-r] [-f] [--] PATH ...` (refuses the filesystem root).
+priv fn fb_rm(args: Vec<str>, mut ctx: ExecCtx) -> i32 needs { std.sys.Fs } {
+    let recursive = false
+    let force = false
+    let start = 0u64
+    while start < args.len() {
+        let arg = args[start].clone()
+        if arg == "--" {
+            start = start + 1u64
+            break
+        }
+        if !is_flag_word(arg, "rRf") {
+            break
+        }
+        let i = 1u64
+        while i < arg.len() {
+            match arg.byte(i) {
+                114u8 | 82u8 => recursive = true,
+                102u8 => force = true,
+                _ => {}
+            }
+            i = i + 1u64
+        }
+        start = start + 1u64
+    }
+    if start >= args.len() {
+        ctx_err_text(mut ctx, "rm: missing operand\n")
+        return 1i32
+    }
+    // Validate every operand before any deletion.
+    let index = start
+    while index < args.len() {
+        let operand = args[index].clone()
+        let resolved = resolve_path(ctx, operand)
+        let base = path_basename(resolved)
+        if operand.is_empty() || resolved == "/" || base == "." || base == ".." {
+            ctx_err_text(mut ctx, "rm: refusing to remove `${operand}`\n")
+            return 1i32
+        }
+        index = index + 1u64
+    }
+    let code = 0i32
+    let index = start
+    while index < args.len() {
+        let operand = args[index].clone()
+        let path = resolve_path(ctx, operand)
+        match lstat_of(path) {
+            .None => {
+                if !force {
+                    ctx_err_text(mut ctx, "rm: cannot remove `${operand}`: no such file\n")
+                    code = 1i32
+                }
+            }
+            .Some(st) => {
+                if st.kind is .Dir {
+                    if recursive {
+                        if !remove_tree(path) {
+                            ctx_err_text(mut ctx, "rm: cannot remove `${operand}`\n")
+                            code = 1i32
+                        }
+                    } else {
+                        ctx_err_text(mut ctx, "rm: cannot remove `${operand}`: is a directory\n")
+                        code = 1i32
+                    }
+                } else if !fs_remove_one(path) {
+                    ctx_err_text(mut ctx, "rm: cannot remove `${operand}`\n")
+                    code = 1i32
+                }
+            }
+        }
+        index = index + 1u64
+    }
+    code
+}
+
+/// Copies a file tree for `cp -r` (regular files and directories only).
+priv fn copy_tree(from: str, to: str) -> bool needs { std.sys.Fs } {
+    match lstat_of(from) {
+        .Some(st) if st.kind is .Dir => {
+            if !fs_make_dir_all(to) {
+                return false
+            }
+            let entries: Vec<std.sys.DirEntry> = try {
+                std.sys.Fs.list(from)?
+            } catch {
+                std.sys.IoError { .. } => [],
+            }
+            let ok = true
+            for entry in entries {
+                if entry.kind is .Symlink {
+                    ok = false
+                    continue
+                }
+                if !copy_tree(join_paths(from, entry.name), join_paths(to, entry.name)) {
+                    ok = false
+                }
+            }
+            ok
+        }
+        .Some(st) if st.kind is .File => {
+            let result: Result<u64, ()> = try {
+                .Ok(std.sys.Fs.copy_file(from, to)?)
+            } catch {
+                std.sys.IoError { .. } => .Err(()),
+            }
+            match result {
+                .Ok(_) => true,
+                .Err(()) => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// The destination for a copy/move source (into an existing directory).
+priv fn dest_for(ctx: ExecCtx, source_resolved: str, dest_resolved: str) -> str needs { std.sys.Fs } {
+    match stat_of(dest_resolved) {
+        .Some(st) if st.kind is .Dir => join_paths(dest_resolved, path_basename(source_resolved)),
+        _ => dest_resolved.clone(),
+    }
+}
+
+/// `cp [-r] [--] SRC ... DEST`.
+priv fn fb_cp(args: Vec<str>, mut ctx: ExecCtx) -> i32 needs { std.sys.Fs } {
+    let recursive = false
+    let start = 0u64
+    while start < args.len() {
+        let arg = args[start].clone()
+        if arg == "--" {
+            start = start + 1u64
+            break
+        }
+        if !is_flag_word(arg, "rR") {
+            break
+        }
+        recursive = true
+        start = start + 1u64
+    }
+    if args.len() - start < 2u64 {
+        ctx_err_text(mut ctx, "cp: missing operand\n")
+        return 1i32
+    }
+    let dest_raw = args[args.len() - 1u64].clone()
+    let dest = resolve_path(ctx, dest_raw)
+    if dest.is_empty() {
+        ctx_err_text(mut ctx, "cp: missing destination\n")
+        return 1i32
+    }
+    let code = 0i32
+    let index = start
+    while index + 1u64 < args.len() {
+        let operand = args[index].clone()
+        let source = resolve_path(ctx, operand)
+        let target = dest_for(ctx, source, dest)
+        if source == target {
+            ctx_err_text(mut ctx, "cp: cannot copy `${operand}` onto itself\n")
+            code = 1i32
+            index = index + 1u64
+            continue
+        }
+        match lstat_of(source) {
+            .None => {
+                ctx_err_text(mut ctx, "cp: cannot stat `${operand}`\n")
+                code = 1i32
+            }
+            .Some(st) if st.kind is .Dir => {
+                if !recursive {
+                    ctx_err_text(mut ctx, "cp: cannot copy directory `${operand}` without -r\n")
+                    code = 1i32
+                } else if !copy_tree(source, target) {
+                    ctx_err_text(mut ctx, "cp: cannot copy `${operand}`\n")
+                    code = 1i32
+                }
+            }
+            .Some(st) if st.kind is .File => {
+                if !copy_tree(source, target) {
+                    ctx_err_text(mut ctx, "cp: cannot copy `${operand}`\n")
+                    code = 1i32
+                }
+            }
+            .Some(_) => {
+                ctx_err_text(mut ctx, "cp: cannot copy `${operand}`: unsupported file type\n")
+                code = 1i32
+            }
+        }
+        index = index + 1u64
+    }
+    code
+}
+
+/// Renames `from` to `to` if possible.
+priv fn fs_rename(from: str, to: str) -> bool needs { std.sys.Fs } {
+    let result: Result<(), ()> = try {
+        std.sys.Fs.rename(from, to)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(()),
+    }
+    match result {
+        .Ok(()) => true,
+        .Err(()) => false,
+    }
+}
+
+/// `mv [-f] [--] SRC ... DEST`.
+priv fn fb_mv(args: Vec<str>, mut ctx: ExecCtx) -> i32 needs { std.sys.Fs } {
+    let force = false
+    let start = 0u64
+    while start < args.len() {
+        let arg = args[start].clone()
+        if arg == "--" {
+            start = start + 1u64
+            break
+        }
+        if !is_flag_word(arg, "f") {
+            break
+        }
+        force = true
+        start = start + 1u64
+    }
+    if args.len() - start < 2u64 {
+        ctx_err_text(mut ctx, "mv: missing operand\n")
+        return 1i32
+    }
+    let dest = resolve_path(ctx, args[args.len() - 1u64].clone())
+    let code = 0i32
+    let index = start
+    while index + 1u64 < args.len() {
+        let operand = args[index].clone()
+        let source = resolve_path(ctx, operand)
+        let target = dest_for(ctx, source, dest)
+        if source == target {
+            ctx_err_text(mut ctx, "mv: cannot move `${operand}` onto itself\n")
+            code = 1i32
+            index = index + 1u64
+            continue
+        }
+        if !file_exists(source) {
+            ctx_err_text(mut ctx, "mv: cannot stat `${operand}`\n")
+            code = 1i32
+            index = index + 1u64
+            continue
+        }
+        let moved = fs_rename(source, target)
+        if !moved && force && file_exists(target) {
+            remove_tree(target)
+            moved = fs_rename(source, target)
+        }
+        if !moved {
+            ctx_err_text(mut ctx, "mv: cannot move `${operand}`\n")
+            code = 1i32
+        }
+        index = index + 1u64
+    }
+    code
+}
+
+/// `touch [--] FILE ...` (creates empty files; existing files are kept).
+priv fn fb_touch(args: Vec<str>, mut ctx: ExecCtx) -> i32 needs { std.sys.Fs } {
+    let start = if !args.is_empty() && args[0u64] == "--" { 1u64 } else { 0u64 }
+    if start >= args.len() {
+        ctx_err_text(mut ctx, "touch: missing operand\n")
+        return 1i32
+    }
+    let code = 0i32
+    let index = start
+    while index < args.len() {
+        let operand = args[index].clone()
+        if operand.is_empty() {
+            ctx_err_text(mut ctx, "touch: cannot touch empty path\n")
+            code = 1i32
+            index = index + 1u64
+            continue
+        }
+        let path = resolve_path(ctx, operand)
+        match lstat_of(path) {
+            .Some(st) => {
+                if !(st.kind is .File) {
+                    ctx_err_text(mut ctx, "touch: cannot touch `${operand}`: not a regular file\n")
+                    code = 1i32
+                }
+            }
+            .None => {
+                if !fs_write_bytes(path, []) {
+                    ctx_err_text(mut ctx, "touch: cannot touch `${operand}`\n")
+                    code = 1i32
+                }
+            }
+        }
+        index = index + 1u64
+    }
+    code
+}
+
+/// `sleep SECONDS` / `sleep Nms`: validates the operand. The portable
+/// fallback does not actually suspend (the runner timeout still bounds
+/// external commands); it exists so scripts parse and run everywhere.
+priv fn fb_sleep(args: Vec<str>, mut ctx: ExecCtx) -> i32 {
+    let start = if !args.is_empty() && args[0u64] == "--" { 1u64 } else { 0u64 }
+    if args.len() - start != 1u64 {
+        ctx_err_text(mut ctx, "sleep: expected exactly one operand\n")
+        return 1i32
+    }
+    let operand = args[start].trim()
+    let numeric = if operand.ends_with("ms") {
+        operand[0..operand.len() - 2u64].clone()
+    } else if operand.ends_with("s") {
+        operand[0..operand.len() - 1u64].clone()
+    } else {
+        operand.clone()
+    }
+    let parsed: Result<f64, ()> = try {
+        .Ok(std.num.parse_f64(numeric)?)
+    } catch {
+        std.Malformed { .. } => .Err(()),
+    }
+    match parsed {
+        .Ok(value) if value >= 0.0f64 => 0i32,
+        _ => {
+            ctx_err_text(mut ctx, "sleep: invalid time interval `${operand}`\n")
+            1i32
+        }
+    }
+}
