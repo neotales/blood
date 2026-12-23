@@ -28,6 +28,18 @@ variables. `.max_loop_iterations(n)`, `.max_output_bytes(n)`, and
 `.timeout_ms(ms)` set execution limits. `Runner.parse(source)` validates a
 script without executing it.
 
+**Timeouts default to 5 minutes.** Each external command a script runs is
+bounded by `DEFAULT_TIMEOUT_MS` (300,000 ms), so a hung child fails with
+`ScriptError.Timeout` instead of running forever. Read the bound back with
+`get_timeout_ms()`, change it with `.timeout_ms(ms)`, or remove it
+explicitly with `.no_timeout()` (equivalent to `.timeout_ms(0u64)`):
+
+```blood
+assert Runner.new().get_timeout_ms() == 300000u64
+let unbounded = Runner.new().no_timeout()
+assert unbounded.get_timeout_ms() == 0u64
+```
+
 `ScriptOutput` exposes `code`, raw `stdout`/`stderr`, truncation flags,
 `is_ok()`, lossy text accessors (`text()`, `error_text()`), and line accessors
 (`lines()`, `error_lines()`). `output()` returns it even on a non-zero code;

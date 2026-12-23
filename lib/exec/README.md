@@ -92,6 +92,22 @@ pub fn describe_cmd() -> str {
 // describe_cmd() == "git status --short" (display only, not shell-safe input)
 ```
 
+**Parse a whole command line in one call.** `Command.parse(line)` splits
+`line` with the strict `neotales.args.try_split` (quoting only, no expansion
+or shell evaluation): the first token is the program and the rest are its
+arguments. An empty or whitespace-only line, an empty first token, or an
+unterminated quote fails `InvalidCommand` at parse time — the reason names
+the failure kind and byte offset, never the input text:
+
+```blood
+pub fn parse_demo() -> neotales.exec.Command fails { neotales.exec.ExecError } {
+    neotales.exec.Command.parse("git commit -m \"fix bug\"")?
+}
+// program() == "git", get_args() == ["commit", "-m", "fix bug"]
+// Command.parse("")                  fails InvalidCommand ("empty command line")
+// Command.parse("echo \"unterminated") fails InvalidCommand ("unterminated quote at byte ...")
+```
+
 ### 3. Fail on non-zero exit — `run()` and `text()`
 
 `run()` is `output()` plus a `NonZeroExit` failure carrying the captured
@@ -281,7 +297,11 @@ running anything, for callers that source their own reporting.
 
 - **`Command`** (`command.blood`): `new(program)`, `from_args(argv)` (first
   element is the program; empty argv fails at run time with
-  `InvalidCommand`). Builders, each consuming and returning the command:
+  `InvalidCommand`), `parse(command_line)` (`fails { ExecError }`: splits
+  with the strict `neotales.args.try_split`, first token the program and
+  the rest the arguments; an empty line, empty program token, or
+  unterminated quote fails `InvalidCommand` immediately). Builders, each
+  consuming and returning the command:
   `arg`, `neotales.args`, `arg_line` (split via `neotales.args.split`, quoting only), `cwd`,
   `neotales.os.env`, `envs`, `env_remove`, `env_clear`, `stdin_bytes`, `stdin_text`,
   `stdout(mode)`/`stderr(mode)` with `StdioMode` (`.Inherit`, `.Piped` —
