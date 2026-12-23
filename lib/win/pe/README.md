@@ -36,11 +36,13 @@ past the 64-byte DOS stub), the `PE\0\0` signature, the 20-byte COFF
 header, the optional header (magic `0x10B` for PE32, `0x20B` for
 PE32+), the section table, and every section's raw-data range.
 Directory payloads are then parsed lazily — and strictly — by the
-`try_*` accessors, while the plain accessors (`imports()`, `exports()`,
-`version_info()`, `certificate_entries()`) are best-effort wrappers
-that return an empty/absent result for missing or malformed directories.
-Pick per call site: probing unknown files favors the plain accessors;
-auditing a file you expect to be well-formed favors `try_*`.
+plain accessors (`imports()`, `exports()`, `version_info()`,
+`certificate_entries()`): each fails with `PeError` on a malformed
+directory and returns an empty/absent result only when the
+corresponding directory is absent. `DataDirectory.rva()` /
+`file_offset()` return `Option<u32>` (`.Some` only for non-`Security`
+/ `Security` entries respectively), since the security entry's
+address is a file offset, not an RVA.
 
 Safety limits (all enforced before allocation-like scans):
 
@@ -68,7 +70,7 @@ pub fn inspect_app() -> neotales.win.pe.PeFile needs { std.sys.Fs } fails { neot
 }
 ```
 
-`parse_file(path)` fails with `PeError.IoError` when the file cannot be
+`parse_file(path)` fails with `PeError.Io` when the file cannot be
 read. From bytes instead: `PeFile.parse(bytes)` where `bytes` is a
 `Vec<u8>` (or any `[u8]` view). The resulting `PeFile` exposes flat
 mirrors of the COFF and optional-header fields:
@@ -115,7 +117,7 @@ raw data).
 ```blood
 pub fn main_dlls(pe: neotales.win.pe.PeFile) -> Vec<str> fails { neotales.win.pe.PeError } {
     let out: Vec<str> = []
-    for desc in pe.try_imports()? {
+    for desc in pe.imports()? {
         out.push(desc.name.clone())        // ImportDescriptor.name (also .dll_name())
     }
     out
@@ -126,27 +128,28 @@ Each `ImportDescriptor` holds `functions: Vec<ImportFunction>` in thunk
 order. A named import has `name` set and `hint` from the hint/name
 table; an ordinal import has `name == ""`, `ordinal == .Some(n)`, and
 `is_by_ordinal()` true. `desc.function_names()` returns just the names
-(`""` for ordinal imports). For best-effort probing use `pe.imports()`,
-which returns `[]` for a missing or malformed import directory.
+(`""` for ordinal imports). `pe.imports()` returns `[]` when the
+image has no import directory and fails with `PeError` when one is
+present but malformed.
 
 ### 4. Exports
 
 ```blood
-let dir = pe.exports()   // Option<ExportDirectory>; None when the image exports nothing
+let dir = pe.exports()?   // Option<ExportDirectory>; None when the image exports nothing
 ```
 
 `ExportDirectory` has `name` (the DLL name), `ordinal_base`, and
 `symbols: Vec<ExportSymbol>` in ordinal order. Each symbol has `name`
 (`""` for ordinal-only exports), `ordinal`, `rva`, and `forwarder`
 (`Option<str>`, e.g. `.Some("NTDLL.RtlFoo")`); `is_forwarder()` and
-`forwarder_string()` cover the common checks. Use `try_exports()` when
-a malformed export directory should be an error rather than `None`.
+`forwarder_string()` cover the common checks. A malformed export
+directory fails with `PeError` rather than reading as `None`.
 
 ### 5. Authenticode inspection
 
 ```blood
-if pe.has_authenticode_signature() {
-    for cert in pe.certificate_entries() {
+if pe.has_authenticode_signature()? {
+    for cert in pe.certificate_entries()? {
         // cert.offset / .length / .revision / .certificate_type
         // cert.payload_offset / .payload_length
         let pkcs = cert.is_pkcs_signed_data()   // wCertificateType == 2
@@ -156,15 +159,16 @@ if pe.has_authenticode_signature() {
 
 `security_directory()` returns the raw `DataDirectory` entry (its
 `virtual_address` is the certificate table's file offset — see the note
-above). `certificate_entries()` parses the `WIN_CERTIFICATE` headers;
-`try_certificate_entries()` surfaces malformed tables as `PeError`
-instead of an empty list. This inspects the embedded table only; it
+above). `certificate_entries()` parses the `WIN_CERTIFICATE` headers and
+fails with `PeError` on a malformed table (so
+`has_authenticode_signature()?` distinguishes an unsigned image
+from a corrupt signature table). This inspects the embedded table only; it
 does not verify the signature cryptographically.
 
 ### 6. Version information
 
 ```blood
-let info = pe.version_info()   // Option<VersionInfo>
+let info = pe.version_info()?   // Option<VersionInfo>
 ```
 
 `VersionInfo` carries the fixed binary version (`file_version` /
@@ -173,7 +177,7 @@ plus `.dotted()` / `file_version_string()` rendering `"1.2.3.4"`), the
 full `VsFixedFileInfo`, merged `string_values` (also
 `string_value(key)`), per-language `string_tables`, and VarFileInfo
 `translations`, parsed from the `RT_VERSION` resource under `.rsrc`.
-`try_version_info()` returns `None` only when there is no version
+`version_info()` returns `None` only when there is no version
 resource at all; a present-but-malformed resource fails with `PeError`.
 
 ### 7. Overlay data
@@ -194,7 +198,7 @@ lives, which makes it a useful triage signal.
 Every failure is a `PeError` — `TooLarge`, `InvalidHeader`,
 `InvalidImportTable`, `InvalidExportTable`, `InvalidResource`,
 `InvalidCertificate` (each carrying a short generic reason), or
-`IoError` for `parse_file` read failures. `describe()` renders a
+`Io` for `parse_file` read failures. `describe()` renders a
 one-line summary. Reasons are fixed strings chosen by this package; no
 input bytes, paths, or names are ever echoed into an error value.
 
@@ -224,7 +228,7 @@ PE files, so it is safe in CI on every OS.
 | --- | --- | --- |
 | `PeFile` | struct | Parsed image; `parse(bytes)`, `parse_file(path)` (needs `std.sys.Fs`) |
 | `PeFile` accessors | methods | `is_dll`, `is_executable`, `is_large_address_aware`, `is_aslr`, `is_dep`, `has_cfg`, `has_no_seh`, `has_high_entropy_va`, `file_size`, `data_directory(kind)` |
-| `PeFile` directories | methods | `imports` / `try_imports`, `exports` / `try_exports`, `version_info` / `try_version_info`, `certificate_entries` / `try_certificate_entries`, `security_directory`, `has_authenticode_signature` |
+| `PeFile` directories | methods | `imports`, `exports`, `version_info`, `certificate_entries` (all strict, `fails { PeError }`), `security_directory`, `has_authenticode_signature` (`fails { PeError }`) |
 | `PeFile` sections | methods | `rva_to_offset(rva)`, `section_by_name(name)`, `overlay_offset()`, `overlay_size()`, `has_overlay()` |
 | `CoffHeader` / `OptionalHeader` | structs | Full COFF and optional headers, with the `is_dll` / ASLR / DEP / CFG flag helpers on each |
 | `PeSection` | struct | `name`, `virtual_size`, `virtual_address`, `raw_size`, `raw_offset`, `characteristics`; `is_executable`, `is_readable`, `is_writable`, `virtual_span` |
@@ -234,4 +238,4 @@ PE files, so it is safe in CI on every OS.
 | `ExportDirectory` / `ExportSymbol` | structs | DLL name, ordinal base, symbols with `forwarder` strings |
 | `CertificateEntry` | struct | One `WIN_CERTIFICATE` entry; `is_pkcs_signed_data`, `is_x509`, `revision_major` |
 | `VersionInfo` / `VersionParts` / `VsFixedFileInfo` | structs | Fixed versions, `string_values`, `string_tables`, `translations` |
-| `PeError` | enum | `TooLarge`, `InvalidHeader`, `InvalidImportTable`, `InvalidExportTable`, `InvalidResource`, `InvalidCertificate`, `IoError`; `describe()` |
+| `PeError` | enum | `TooLarge`, `InvalidHeader`, `InvalidImportTable`, `InvalidExportTable`, `InvalidResource`, `InvalidCertificate`, `Io`; `describe()` |

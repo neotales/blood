@@ -94,7 +94,7 @@ keyrings by spec and never return payload bytes.
 ```blood
 pub fn find_my_key() -> i32 needs { neotales.linux.keyring.KernelKeyring } fails { neotales.linux.keyring.KeyringError } {
     let id = neotales.linux.keyring.KernelKeyring.request_key("user", "myapp/api-key", .Process)?
-    assert neotales.linux.keyring.KernelKeyring.search_keyring(.Process, "user", "myapp/api-key")? == id
+    assert neotales.linux.keyring.KernelKeyring.search_keyring("user", "myapp/api-key", .Process)? == id
     assert neotales.linux.keyring.KernelKeyring.list_keyring(.Process)?.contains(id)
     id
 }
@@ -154,17 +154,20 @@ pub fn rotate_and_drop(id: i32) -> () needs { neotales.linux.keyring.KernelKeyri
 The constants `KEY_SPEC_THREAD_KEYRING` … `KEY_SPEC_USER_SESSION_KEYRING`
 and `KeyringSpec.raw()` expose the same values.
 
-### 6. Talk to the native surface directly
+### 6. Use the free forwarding helpers
 
 `neotales.linux.keyring.is_available`, `.add_key`, `.request_key`,
 `.read_key`, `.update_key`, `.unlink_key`, `.revoke_key`,
 `.invalidate_key`, `.set_timeout`, `.describe_key`,
-`.list_keyring`, and `.search_keyring` are the native operations
-behind `Live`; they need `neotales.linux.keyring.Sys` provided. Most
-callers should prefer the `KernelKeyring` service.
+`.list_keyring`, and `.search_keyring(key_type, description, keyring)`
+are the package-level names; each needs `{ KernelKeyring }` and
+forwards to the service, so the same call works against `Live`
+(with `neotales.linux.keyring.Sys` provided alongside it at the
+root) and against `Memory` in tests. The `Sys`-level native
+implementations behind `Live` are private.
 
 ```blood
-pub fn probe() -> bool needs { neotales.linux.keyring.Sys } {
+pub fn probe() -> bool needs { neotales.linux.keyring.KernelKeyring } {
     neotales.linux.keyring.is_available()
 }
 ```
@@ -173,16 +176,16 @@ pub fn probe() -> bool needs { neotales.linux.keyring.Sys } {
 
 Every failure is a `KeyringError` (`Unsupported`, `NotFound`,
 `AccessDenied`, `Revoked`, `Expired`, `QuotaExceeded`,
-`InvalidArgument`, `Syscall { errno, message }`). Errors never
-contain key payloads, descriptions, or types — `Syscall` carries only
-the numeric errno and a fixed message, and `describe()` renders only
-that errno number — so an error value is safe to log.
+`InvalidArgument`, `Syscall(i32)`). Errors never contain key
+payloads, descriptions, or types — `Syscall` carries only the
+numeric errno, and `describe()` renders only that errno number —
+so an error value is safe to log.
 
 Kernel errnos map as follows: `ENOSYS`/`EOPNOTSUPP` → `Unsupported`,
 `ENOKEY`/`ENOENT` → `NotFound`, `EACCES`/`EPERM` → `AccessDenied`,
 `EKEYREVOKED` → `Revoked`, `EKEYEXPIRED` → `Expired`,
 `EDQUOT`/`ENOSPC` → `QuotaExceeded`, `EINVAL` → `InvalidArgument`,
-anything else → `Syscall { errno, message }`.
+anything else → `Syscall(errno)`.
 
 Validation happens before any native call on every layer: an empty
 key type, an empty type or description, or a NUL in either fails with
@@ -223,9 +226,9 @@ keyring only — `add_key("user", …)`, `request_key`, `read_key`,
 | `KeyringSpec` | enum | `Thread`, `Process`, `Session`, `User`, `UserSession`, `Id(i32)`; `raw() -> i32` |
 | `KeyDescription` | struct | `key_type`, `uid`, `gid`, `perm`, `description` |
 | `parse_key_description` | fn | Parses `type;uid;gid;perm_hex;description`, semicolons in description included |
-| `KeyringError` | enum | `Unsupported`, `NotFound`, `AccessDenied`, `Revoked`, `Expired`, `QuotaExceeded`, `InvalidArgument`, `Syscall { errno, message }`; `describe()` is secret-free |
+| `KeyringError` | enum | `Unsupported`, `NotFound`, `AccessDenied`, `Revoked`, `Expired`, `QuotaExceeded`, `InvalidArgument`, `Syscall(i32)`; `describe()` is secret-free |
 | `KernelKeyring` | service | `is_available`, `add_key`, `request_key`, `read_key`, `update_key`, `unlink_key`, `revoke_key`, `invalidate_key`, `set_timeout`, `describe_key`, `list_keyring`, `search_keyring` |
 | `KernelKeyring.Live` | layer | Native kernel keyring (`SYS_add_key` / `SYS_request_key` / `SYS_keyctl`); needs `Sys` provided alongside |
 | `KernelKeyring.Memory` | layer | Deterministic in-memory mock (tests only) |
-| `is_available` / `add_key` / … / `search_keyring` | native fns | Direct `Sys` surface behind `Live` |
+| `is_available` / `add_key` / … / `search_keyring` | fns | Free `needs { KernelKeyring }` forwarding helpers (`search_keyring` takes the keyring last) |
 | `Sys` | extern service | The `blood_keyring_*` C entry points; provide at an authorized root |

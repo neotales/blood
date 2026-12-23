@@ -122,9 +122,9 @@ non-finite rejections.
 | `PlistValue` | enum | `Dict`, `Array`, `String`, `Integer`, `Real`, `Bool`, `Data`, `Date`, `Uid`; accessors and `equals` |
 | `PlistError` | enum | `LimitExceeded`, `CyclicReference`, `InvalidFormat`; `describe()` |
 | `MAX_PLIST_BYTES` / `MAX_PLIST_DEPTH` / `MAX_PLIST_OBJECTS` | consts | 16 MiB / 64 / 65,536 bounds |
-| `parse` / `parse_plist` | fn | Auto-detecting parse from bytes |
+| `parse` | fn | Auto-detecting parse from bytes |
 | `parse_xml` | fn | XML parse from text |
-| `parse_binary` / `parse_binary_plist` | fn | Binary parse from bytes |
-| `to_xml` / `to_xml_plist` | fn | XML serialization |
-| `to_binary` / `to_binary_plist` | fn | Binary serialization |
+| `parse_binary` | fn | Binary parse from bytes |
+| `to_xml` | fn | XML serialization |
+| `to_binary` | fn | Binary serialization |
 | `validate_plist_string` / `is_xml_forbidden_char` | fn | XML-1.0 text validation |

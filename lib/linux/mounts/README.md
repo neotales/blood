@@ -221,10 +221,9 @@ function, prefer `?` so malformed input surfaces as an error.
 
 ## Errors
 
-Every failure is a `MountError` (`Unsupported`, `Io`, `Parse`,
-`NotFound`). `NotFound` is reserved for callers that map absence to a
-failure; the service lookups here report absence as `None` / `false` /
-`[]`. Errors carry no payloads — no file contents, paths, or other
+Every failure is a `MountError` (`Unsupported`, `Io`, `Parse`).
+Absence is reported as `None`/`false`/`[]` by the lookups, never as a
+failure. Errors carry no payloads — no file contents, paths, or other
 input — so they are safe to log. `describe()` renders a short message:
 
 ```blood
@@ -256,12 +255,12 @@ mounts and resolves `/`; elsewhere it asserts `MountError.Unsupported`.
 | --- | --- | --- |
 | `MountEntry` | struct | mountinfo fields; `is_read_only()`, `has_option(name)` |
 | `FstabEntry` | struct | `source`, `mount_point`, `fs_type`, `options`, `dump`, `pass` |
-| `MountError` | enum | `Unsupported`, `Io`, `Parse`, `NotFound`; `describe()` is input-free |
+| `MountError` | enum | `Unsupported`, `Io`, `Parse`; `describe()` is input-free |
 | `unescape_octal(s)` | fn | decodes kernel `\NNN` octal escapes |
 | `parse_mountinfo(content)` | fn | fails `{ MountError }` (`Parse`) on malformed lines |
 | `parse_proc_mounts(content)` | fn | 6-column format mapped onto `MountEntry` |
 | `parse_fstab(content)` | fn | skips comments/blanks; `dump`/`pass` optional |
-| `Mounts` | service | `list_mounts`, `find_mount`, `is_mounted`, `find_by_fstype`, `find_by_source` |
+| `Mounts` | service | `is_available`, `list_mounts`, `find_mount`, `is_mounted`, `find_by_fstype`, `find_by_source` (plus free `needs { Mounts }` helpers of the same names) |
 | `Mounts.Live` | layer | `/proc/self/mountinfo` via `std.sys.Fs`; `Unsupported` off Linux |
 | `Mounts.Memory(entries)` | layer | deterministic snapshot; same semantics everywhere |
 | `find_mount_in` / `is_mounted_in` / `find_by_fstype_in` / `find_by_source_in` | fns | pure lookups over a pre-parsed entry list |
