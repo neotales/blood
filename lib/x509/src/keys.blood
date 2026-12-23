@@ -473,6 +473,222 @@ pub fn PrivateKey.from_pkcs8_der(der: [u8]) -> PrivateKey fails { X509Error } {
     }
 }
 
+/// PBKDF2 iteration count used for encrypted PKCS#8 export by default.
+/// Callers who need a different cost (for example much faster tests,
+/// or a higher count) can use
+/// `to_encrypted_pkcs8_der_with_iterations` instead.
+pub const ENCRYPTED_PKCS8_ITERATIONS: u32 = 100000u32
+
+/// Parsed PBES2 parameters for decrypting an encrypted PKCS#8 key.
+priv struct Pbes2Params {
+    priv salt: Vec<u8>,
+    priv iterations: u32,
+    priv use_sha512: bool,
+    priv key_len: u64,
+    priv aes128: bool,
+    priv iv: Vec<u8>,
+}
+
+/// Parse PBES2-params content (the SEQUENCE content of the PBES2
+/// AlgorithmIdentifier parameters): PBKDF2 with an HMAC-SHA-256 or
+/// HMAC-SHA-512 PRF, plus an AES-CBC encryption scheme. The PBKDF2
+/// key-length field is optional, but when present it must match the
+/// cipher key length. The RFC 8018 default PRF (HMAC-SHA-1) is not
+/// supported, so an absent PRF is rejected.
+priv fn parse_pbes2_params(content: [u8]) -> Pbes2Params fails { X509Error } {
+    let r = asn1.DerReader.new(content)
+    let kdf = asn1_ok(try r.read_tlv(), X509Error.InvalidKey)?
+    if kdf.0 != asn1.TAG_SEQUENCE {
+        fail X509Error.InvalidKey
+    }
+    let enc = asn1_ok(try r.read_tlv(), X509Error.InvalidKey)?
+    if enc.0 != asn1.TAG_SEQUENCE {
+        fail X509Error.InvalidKey
+    }
+    asn1_ok(try r.finish(), X509Error.InvalidKey)?
+    let enc_r = asn1.DerReader.new(enc.1)
+    let enc_arcs = asn1_ok(try enc_r.read_oid(), X509Error.InvalidKey)?
+    let aes128 = false
+    let key_len: u64 = 0
+    if oid_eq(enc_arcs, OID_AES256_CBC) {
+        key_len = 32u64
+    } else if oid_eq(enc_arcs, OID_AES128_CBC) {
+        aes128 = true
+        key_len = 16u64
+    } else {
+        fail X509Error.UnsupportedAlgorithm
+    }
+    let iv = asn1_ok(try enc_r.read_octet_string(), X509Error.InvalidKey)?
+    if iv.len() != 16u64 {
+        fail X509Error.InvalidKey
+    }
+    asn1_ok(try enc_r.finish(), X509Error.InvalidKey)?
+    let kdf_r = asn1.DerReader.new(kdf.1)
+    let kdf_arcs = asn1_ok(try kdf_r.read_oid(), X509Error.InvalidKey)?
+    if !oid_eq(kdf_arcs, OID_PBKDF2) {
+        fail X509Error.UnsupportedAlgorithm
+    }
+    let params_tlv = asn1_ok(try kdf_r.read_tlv(), X509Error.InvalidKey)?
+    if params_tlv.0 != asn1.TAG_SEQUENCE {
+        fail X509Error.InvalidKey
+    }
+    asn1_ok(try kdf_r.finish(), X509Error.InvalidKey)?
+    let p_r = asn1.DerReader.new(params_tlv.1)
+    let salt = asn1_ok(try p_r.read_octet_string(), X509Error.InvalidKey)?
+    if salt.len() < 8u64 || salt.len() > 64u64 {
+        fail X509Error.InvalidKey
+    }
+    let iter_u64 = asn1_ok(try p_r.read_u64(), X509Error.InvalidKey)?
+    if iter_u64 == 0u64 || iter_u64 > 4294967295u64 {
+        fail X509Error.InvalidKey
+    }
+    let iterations = iter_u64.to_u32()
+    if p_r.peek_tag() is .Some(0x02) {
+        let declared = asn1_ok(try p_r.read_u64(), X509Error.InvalidKey)?
+        if declared != key_len {
+            fail X509Error.InvalidKey
+        }
+    }
+    if p_r.peek_tag() is .None {
+        fail X509Error.UnsupportedAlgorithm
+    }
+    let prf_tlv = asn1_ok(try p_r.read_tlv(), X509Error.InvalidKey)?
+    if prf_tlv.0 != asn1.TAG_SEQUENCE {
+        fail X509Error.InvalidKey
+    }
+    let prf_r = asn1.DerReader.new(prf_tlv.1)
+    let prf_arcs = asn1_ok(try prf_r.read_oid(), X509Error.InvalidKey)?
+    let use_sha512 = false
+    if oid_eq(prf_arcs, OID_HMAC_SHA256) {
+        use_sha512 = false
+    } else if oid_eq(prf_arcs, OID_HMAC_SHA512) {
+        use_sha512 = true
+    } else {
+        fail X509Error.UnsupportedAlgorithm
+    }
+    if !prf_r.is_empty() {
+        asn1_ok(try prf_r.read_null(), X509Error.InvalidKey)?
+    }
+    asn1_ok(try prf_r.finish(), X509Error.InvalidKey)?
+    asn1_ok(try p_r.finish(), X509Error.InvalidKey)?
+    Pbes2Params { salt: move salt, iterations: iterations, use_sha512: use_sha512, key_len: key_len, aes128: aes128, iv: move iv }
+}
+
+/// Derive the PBES2 key for `params` and decrypt `ciphertext` under it.
+/// Any KDF or padding failure (wrong passphrase, tampered data) is
+/// reported as `InvalidKey`, never a trap.
+priv fn pbes2_decrypt(ciphertext: [u8], passphrase: str, params: Pbes2Params) -> Vec<u8> fails { X509Error } {
+    if ciphertext.is_empty() || ciphertext.len() % 16u64 != 0u64 {
+        fail X509Error.InvalidKey
+    }
+    let password = std.bytes.of_str(passphrase)
+    let key_r = match params.use_sha512 {
+        true => try crypto.pbkdf2_hmac_sha512(password, params.salt, params.iterations, params.key_len),
+        false => try crypto.pbkdf2_hmac_sha256(password, params.salt, params.iterations, params.key_len),
+    }
+    let key = match move key_r {
+        .Err(_) => fail X509Error.InvalidKey,
+        .Ok(v) => v,
+    }
+    let plain_r = match params.aes128 {
+        true => try crypto.aes128_cbc_decrypt(key, params.iv, ciphertext),
+        false => try crypto.aes256_cbc_decrypt(key, params.iv, ciphertext),
+    }
+    match move plain_r {
+        .Err(_) => fail X509Error.InvalidKey,
+        .Ok(v) => v,
+    }
+}
+
+/// Export as encrypted PKCS#8 DER (RFC 5958 `EncryptedPrivateKeyInfo`)
+/// with `iterations` PBKDF2 iterations: PBES2 with PBKDF2-HMAC-SHA256
+/// and AES-256-CBC over the unencrypted PKCS#8 DER, with a fresh random
+/// 16-byte salt and IV. Zero iterations are rejected.
+pub fn PrivateKey.to_encrypted_pkcs8_der_with_iterations(k: PrivateKey, passphrase: str, iterations: u32) -> Vec<u8> needs { std.sys.Random } fails { X509Error } {
+    if iterations == 0u32 {
+        fail X509Error.InvalidKey
+    }
+    let plaintext = k.to_pkcs8_der()?
+    let salt = random_bytes(16u64)?
+    let iv = random_bytes(16u64)?
+    let key_r = try crypto.pbkdf2_hmac_sha256(std.bytes.of_str(passphrase), salt, iterations, 32u64)
+    let key = match move key_r {
+        .Err(_) => fail X509Error.InvalidKey,
+        .Ok(v) => v,
+    }
+    let ct_r = try crypto.aes256_cbc_encrypt(key, iv, plaintext)
+    let ciphertext = match move ct_r {
+        .Err(_) => fail X509Error.InvalidKey,
+        .Ok(v) => v,
+    }
+    let alg = pbes2_alg_der(salt, iterations, iv)?
+    let body: Vec<u8> = []
+    append_bytes(mut body, alg)
+    append_bytes(mut body, octet_der(ciphertext))
+    seq_der(body)
+}
+
+/// Export as encrypted PKCS#8 DER (RFC 5958 `EncryptedPrivateKeyInfo`):
+/// PBES2 with PBKDF2-HMAC-SHA256 and AES-256-CBC over the unencrypted
+/// PKCS#8 DER, using `ENCRYPTED_PKCS8_ITERATIONS` iterations.
+pub fn PrivateKey.to_encrypted_pkcs8_der(k: PrivateKey, passphrase: str) -> Vec<u8> needs { std.sys.Random } fails { X509Error } {
+    k.to_encrypted_pkcs8_der_with_iterations(passphrase, ENCRYPTED_PKCS8_ITERATIONS)?
+}
+
+/// Export as encrypted PKCS#8 PEM (`ENCRYPTED PRIVATE KEY`) with
+/// `iterations` PBKDF2 iterations.
+pub fn PrivateKey.to_encrypted_pkcs8_pem_with_iterations(k: PrivateKey, passphrase: str, iterations: u32) -> str needs { std.sys.Random } fails { X509Error } {
+    let der = k.to_encrypted_pkcs8_der_with_iterations(passphrase, iterations)?
+    asn1.pem_encode("ENCRYPTED PRIVATE KEY", der)
+}
+
+/// Export as encrypted PKCS#8 PEM (`ENCRYPTED PRIVATE KEY`), using
+/// `ENCRYPTED_PKCS8_ITERATIONS` PBKDF2 iterations.
+pub fn PrivateKey.to_encrypted_pkcs8_pem(k: PrivateKey, passphrase: str) -> str needs { std.sys.Random } fails { X509Error } {
+    let der = k.to_encrypted_pkcs8_der(passphrase)?
+    asn1.pem_encode("ENCRYPTED PRIVATE KEY", der)
+}
+
+/// Import an encrypted PKCS#8 DER key (RFC 5958 `EncryptedPrivateKeyInfo`).
+/// Only PBES2 with PBKDF2 (HMAC-SHA-256 or HMAC-SHA-512 PRF) and
+/// AES-256-CBC or AES-128-CBC is accepted; the decrypted plaintext must
+/// be a valid unencrypted PKCS#8 `PrivateKeyInfo`. A wrong passphrase
+/// or tampered ciphertext fails with `X509Error`.
+pub fn PrivateKey.from_encrypted_pkcs8_der(der: [u8], passphrase: str) -> PrivateKey fails { X509Error } {
+    let outer = asn1.DerReader.new(der)
+    let content = asn1_ok(try outer.expect_tag(asn1.TAG_SEQUENCE), X509Error.InvalidKey)?
+    asn1_ok(try outer.finish(), X509Error.InvalidKey)?
+    let r = asn1.DerReader.new(content)
+    let alg_tlv = asn1_ok(try r.read_tlv(), X509Error.InvalidKey)?
+    if alg_tlv.0 != asn1.TAG_SEQUENCE {
+        fail X509Error.InvalidKey
+    }
+    let alg_r = asn1.DerReader.new(alg_tlv.1)
+    let alg_arcs = asn1_ok(try alg_r.read_oid(), X509Error.InvalidKey)?
+    if !oid_eq(alg_arcs, OID_PBES2) {
+        fail X509Error.UnsupportedAlgorithm
+    }
+    let params_tlv = asn1_ok(try alg_r.read_tlv(), X509Error.InvalidKey)?
+    if params_tlv.0 != asn1.TAG_SEQUENCE {
+        fail X509Error.InvalidKey
+    }
+    asn1_ok(try alg_r.finish(), X509Error.InvalidKey)?
+    let ciphertext = asn1_ok(try r.read_octet_string(), X509Error.InvalidKey)?
+    asn1_ok(try r.finish(), X509Error.InvalidKey)?
+    let params = parse_pbes2_params(params_tlv.1)?
+    let plaintext = pbes2_decrypt(ciphertext, passphrase, params)?
+    PrivateKey.from_pkcs8_der(plaintext)?
+}
+
+/// Import an encrypted PKCS#8 PEM block (`ENCRYPTED PRIVATE KEY`).
+pub fn PrivateKey.from_encrypted_pkcs8_pem(pem: str, passphrase: str) -> PrivateKey fails { X509Error } {
+    let block = asn1_ok(try asn1.pem_decode(pem), X509Error.InvalidKey)?
+    if block.label != "ENCRYPTED PRIVATE KEY" {
+        fail X509Error.InvalidKey
+    }
+    PrivateKey.from_encrypted_pkcs8_der(block.bytes, passphrase)?
+}
+
 /// Validate a SEC1 ECPrivateKey and take the outer reader to its end.
 priv fn finish_ec(alg: KeyAlgorithm, private: Vec<u8>, scalar_len: u64, mut outer: asn1.DerReader) -> PrivateKey fails { X509Error } {
     let outer_seq = asn1.DerReader.new(private)
