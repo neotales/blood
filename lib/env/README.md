@@ -148,7 +148,8 @@ platform)` when the receiving platform is known but is not this host.
 
 ### 6. Read the process environment only on request
 
-`get_var` / `has_var` are the only process-environment readers; both need
+`get_var` / `has_var` read the process environment directly (as does the
+lazy snapshot in §7); both need
 `std.sys.Env` and fail with `InvalidKey` for an empty key or one containing
 `=` or NUL (a deliberate difference from `rs-env`, which folds those into
 `None`/`false`). In tests, provide `std.sys.Env.Test` and steer it with
@@ -171,6 +172,59 @@ test "process access goes through env only" {
         assert env.has_var("DEMO_HOME")? == true
         assert env.get_var("DEMO_MISSING")? == .None
         assert shell_for("PwSh")? == .PowerShell
+    }
+}
+```
+
+### 7. Mutate a copy-on-write view, never the process
+
+`std.sys.Env` is read-only, so this package offers in-process mutation
+that never touches the real environment. `ProcessEnv` is lazy: reads go
+straight to `std.sys.Env` until the first `set_var`/`unset_var` snapshots
+`std.sys.Env.vars()` into a private `Environment` (first occurrence wins
+on duplicate keys); `is_cloned()` reports whether that snapshot has been
+taken, and rejected writes (invalid key, NUL value) do not take it. Take
+the mutated view with `snapshot()` and pass it to `expand`, `EnvDiff.apply`,
+or a child process command.
+
+```blood
+pub fn child_env() -> env.Environment needs { std.sys.Env } fails { env.EnvError } {
+    let proc = env.ProcessEnv.new()
+    // proc.is_cloned() == false here; reads hit std.sys.Env directly
+    proc.set_var("APP_MODE", "dev")?
+    proc.unset_var("LEGACY")?
+    // proc.is_cloned() == true here; proc.snapshot() is the mutated copy
+    proc.snapshot()
+}
+```
+
+For shared, ergonomic state, provide the `MutableEnv` service instead:
+a `ProcessEnv` behind a `Shared<Mutex<...>>`, so concurrent callers are
+serialized. It is a plain (not `shareable`) service because the `Live`
+layer snapshots lazily from `std.sys.Env`, which is not shareable; the
+free `get_var`/`has_var` keep their `needs { std.sys.Env }` meaning, while
+the free `set_var`/`unset_var` helpers and `MutableEnv.get`/`has`/`set`/
+`unset`/`vars`/`snapshot` operate on the provided view. `MutableEnv.FromEnv`
+starts from an explicit `Environment` and never consults `std.sys.Env`.
+Each `provide` gets a fresh view, so scopes are isolated.
+
+```blood
+pub fn mode() -> Option<str> needs { env.MutableEnv } fails { env.EnvError } {
+    env.MutableEnv.get("APP_MODE")?
+}
+
+pub fn configure() -> bool needs { env.MutableEnv } fails { env.EnvError } {
+    env.set_var("APP_MODE", "dev")?
+    env.unset_var("LEGACY")?
+    true
+}
+
+test "mutable env service" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("APP_MODE", "prod")])?), env.MutableEnv.Live } {
+        env.set_var("APP_MODE", "dev")?
+        assert env.MutableEnv.has("APP_MODE")?
+        assert mode()? == .Some("dev")
+        assert std.sys.Env.var("APP_MODE") == .Some("prod")
     }
 }
 ```
@@ -210,8 +264,19 @@ test "process access goes through env only" {
   accepts `pwsh` and `nu`) returns an `Option`, `parse_shell(name)` fails
   `ParseShellError`, and `as_str()`/`name()` return the canonical name.
 - **Process** (`process.blood`): `get_var(key)`, `has_var(key)`, both
-  `needs { std.sys.Env } fails { EnvError }`. Nothing else in the package
-  reads the process environment.
+  `needs { std.sys.Env } fails { EnvError }`. `ProcessEnv` (same file):
+  lazy copy-on-write view — `new()` (uncloned, no snapshot), `get_var`,
+  `has_var`, `set_var`, `unset_var` (first write snapshots `std.sys.Env.vars()`,
+  first duplicate wins), `vars`, `snapshot`, `is_cloned`, and
+  `from_environment(env)` (starts cloned). The process environment is
+  never modified.
+- **`MutableEnv`** (`mutable_env.blood`): a plain `service` holding a
+  `ProcessEnv` behind `Shared<Mutex<...>>`, with ops `get`/`has`/`set`/
+  `unset`/`vars`/`snapshot` (the first four `fail { EnvError }`). Layers
+  `MutableEnv.Live` (lazy over `std.sys.Env`) and
+  `MutableEnv.FromEnv(move initial)` (explicit starting `Environment`),
+  both `needs { std.sys.Env }`. Free helpers `set_var`/`unset_var` take
+  `needs { MutableEnv }`; free `get_var`/`has_var` are unchanged.
 - **Errors** (`error.blood`): `EnvError.kind()` returns the structured
   `EnvErrorKind` (`InvalidKey`, `Syntax`, `Required`, `SetFailed`,
   `CommandFailed`, `NulValue`, `InvalidPathEntry`, `NushellKeyCollision`,
