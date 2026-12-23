@@ -14,22 +14,22 @@ dotted `namespace` in its sources.
 | [`neotales.asn1`](lib/asn1/README.md) | `lib/asn1` | 11 | Strict DER and PEM |
 | [`neotales.crypto`](lib/crypto/README.md) | `lib/crypto` | 41 | AES, PBKDF2, ECDSA, RSA, and ML-DSA |
 | [`neotales.db`](lib/db/api/README.md) | `lib/db/api` | 15 | Unified database values, queries, transactions, pools, and service API |
-| [`neotales.db.postgres`](lib/db/postgres/README.md) | `lib/db/postgres` | 11 | PostgreSQL v3 wire-protocol client |
+| [`neotales.db.postgres`](lib/db/postgres/README.md) | `lib/db/postgres` | 13 | PostgreSQL v3 wire-protocol client, including a TCP client and live container tests |
 | [`neotales.db.sqlite`](lib/db/sqlite/README.md) | `lib/db/sqlite` | 9 | SQLite backend for the unified database API |
-| [`neotales.docker`](lib/docker/engine/README.md) | `lib/docker/engine` | 10 | Docker Engine API models and mockable service |
-| [`neotales.docker.bake`](lib/docker/bake/README.md) | `lib/docker/bake` | 15 | Docker Bake parsing and build plans |
-| [`neotales.docker.buildkit`](lib/docker/buildkit/README.md) | `lib/docker/buildkit` | 14 | BuildKit solve contract and fixture |
-| [`neotales.docker.compose`](lib/docker/compose/README.md) | `lib/docker/compose` | 8 | Compose v2 builders and parsers |
-| [`neotales.docker.oci`](lib/docker/oci/README.md) | `lib/docker/oci` | 15 | OCI image references, digests, and registry policy |
+| [`neotales.docker`](lib/docker/engine/README.md) | `lib/docker/engine` | 15 | Docker Engine API models, stream demux, and mockable service |
+| [`neotales.docker.bake`](lib/docker/bake/README.md) | `lib/docker/bake` | 22 | Docker Bake parsing and build plans |
+| [`neotales.docker.buildkit`](lib/docker/buildkit/README.md) | `lib/docker/buildkit` | 22 | BuildKit solve contract and fixture |
+| [`neotales.docker.compose`](lib/docker/compose/README.md) | `lib/docker/compose` | 26 | Compose v2 builders, multi-file merge, env files, and profiles |
+| [`neotales.docker.oci`](lib/docker/oci/README.md) | `lib/docker/oci` | 22 | OCI image references, digests, and registry policy |
 | [`neotales.dotenv`](lib/dotenv/README.md) | `lib/dotenv` | 43 | Parse, edit, diagnose, and render dotenv documents |
 | [`neotales.exec`](lib/exec/README.md) | `lib/exec` | 27 | Run commands and find executables |
 | [`neotales.exec_script`](lib/exec_script/README.md) | `lib/exec_script` | 23 | Constrained shell-like script language |
 | [`neotales.gotmpl`](lib/gotmpl/README.md) | `lib/gotmpl` | 28 | Go template lexer, parser, and renderer |
 | [`neotales.ospm`](lib/ospm/facade/README.md) | `lib/ospm/facade` | 11 | Unified manager facade and host detection |
-| [`neotales.ospm.archives`](lib/ospm/archives/README.md) | `lib/ospm/archives` | 16 | Verified archives and release recipes |
+| [`neotales.ospm.archives`](lib/ospm/archives/README.md) | `lib/ospm/archives` | 21 | Verified archives, safe extraction commands, and release recipes |
 | [`neotales.ospm.core`](lib/ospm/core/README.md) | `lib/ospm/core` | 23 | Validated package-manager types and shared errors |
 | [`neotales.ospm.lang_tools`](lib/ospm/lang_tools/README.md) | `lib/ospm/lang_tools` | 12 | Language tool managers |
-| [`neotales.ospm.linux`](lib/ospm/linux/README.md) | `lib/ospm/linux` | 11 | Linux system package managers |
+| [`neotales.ospm.linux`](lib/ospm/linux/README.md) | `lib/ospm/linux` | 12 | Linux system package managers |
 | [`neotales.ospm.unix`](lib/ospm/unix/README.md) | `lib/ospm/unix` | 7 | Unix and BSD package managers |
 | [`neotales.ospm.windows`](lib/ospm/windows/README.md) | `lib/ospm/windows` | 7 | Windows package managers and installers |
 | [`neotales.os`](lib/os/elevated/README.md) | `lib/os/elevated` | 8 | Process elevation |
@@ -38,7 +38,8 @@ dotted `namespace` in its sources.
 | [`neotales.os.user`](lib/os/user/README.md) | `lib/os/user` | 7 | User and group lookups |
 | [`neotales.run_script`](lib/run_script/README.md) | `lib/run_script` | 20 | Runtime commands and temporary scripts |
 | [`neotales.sprig`](lib/sprig/README.md) | `lib/sprig` | 13 | Sprig-compatible template helpers |
-| [`neotales.ssh`](lib/ssh/README.md) | `lib/ssh` | 18 | SSH-2, channels, SFTP, and SCP |
+| [`neotales.ssh`](lib/ssh/README.md) | `lib/ssh` | 26 | Wire-compatible SSH-2, TCP client, channels, SFTP, and SCP |
+| [`neotales.test_containers_lite`](lib/test_containers_lite/README.md) | `lib/test_containers_lite` | 9 | Lightweight Docker CLI integration-test containers |
 | [`neotales.x509`](lib/x509/README.md) | `lib/x509` | 19 | Certificates, CSRs, CRLs, and key containers |
 | [`neotales.darwin.keychain`](lib/darwin/keychain/README.md) | `lib/darwin/keychain` | 14 | macOS Keychain access |
 | [`neotales.linux.libsecret`](lib/linux/libsecret/README.md) | `lib/linux/libsecret` | 12 | Linux Secret Service access |

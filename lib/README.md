@@ -38,6 +38,7 @@ declares a `neotales.*` name in `package.blood` and the matching dotted
 | `neotales.run_script` | [`lib/run_script`](run_script/README.md) | neotales.exec | Runtime commands and temporary scripts |
 | `neotales.sprig` | [`lib/sprig`](sprig/README.md) | neotales.gotmpl | Sprig-compatible template helpers |
 | `neotales.ssh` | [`lib/ssh`](ssh/README.md) | neotales.crypto, neotales.asn1 | SSH-2, channels, SFTP, and SCP |
+| `neotales.test_containers_lite` | [`lib/test_containers_lite`](test_containers_lite/README.md) | neotales.exec | Lightweight Docker CLI integration-test containers |
 | `neotales.x509` | [`lib/x509`](x509/README.md) | neotales.asn1, neotales.crypto | Certificates, CSRs, CRLs, and key containers |
 | `neotales.darwin.keychain` | [`lib/darwin/keychain`](darwin/keychain/README.md) | none (FFI) | macOS Keychain access |
 | `neotales.linux.libsecret` | [`lib/linux/libsecret`](linux/libsecret/README.md) | none (FFI) | Linux Secret Service access |
@@ -66,7 +67,7 @@ and command-argument examples.
 
 Test counts below are the tests `blood test --list` reports for each
 package; `blood test` remains the authoritative workspace test command
-(648 tests).
+(718 tests across 39 packages).
 
 | Package | Tests | Focus |
 | --- | ---: | --- |
@@ -74,22 +75,22 @@ package; `blood test` remains the authoritative workspace test command
 | [`neotales.asn1`](asn1/README.md) | 11 | Strict DER and PEM |
 | [`neotales.crypto`](crypto/README.md) | 41 | AES, PBKDF2, ECDSA, RSA, and ML-DSA |
 | [`neotales.db`](db/api/README.md) | 15 | Unified database values, queries, transactions, pools, and service API |
-| [`neotales.db.postgres`](db/postgres/README.md) | 11 | PostgreSQL v3 wire-protocol client |
+| [`neotales.db.postgres`](db/postgres/README.md) | 13 | PostgreSQL v3 wire-protocol client, TCP client, and live container tests |
 | [`neotales.db.sqlite`](db/sqlite/README.md) | 9 | SQLite backend for the unified database API |
-| [`neotales.docker`](docker/engine/README.md) | 10 | Docker Engine API models and mockable service |
-| [`neotales.docker.bake`](docker/bake/README.md) | 15 | Docker Bake parsing and build plans |
-| [`neotales.docker.buildkit`](docker/buildkit/README.md) | 14 | BuildKit solve contract and fixture |
-| [`neotales.docker.compose`](docker/compose/README.md) | 8 | Compose v2 builders and parsers |
-| [`neotales.docker.oci`](docker/oci/README.md) | 15 | OCI image references, digests, and registry policy |
+| [`neotales.docker`](docker/engine/README.md) | 15 | Docker Engine API, stream demux, and live container tests |
+| [`neotales.docker.bake`](docker/bake/README.md) | 22 | Docker Bake parsing and build plans |
+| [`neotales.docker.buildkit`](docker/buildkit/README.md) | 22 | BuildKit solve contract and fixture |
+| [`neotales.docker.compose`](docker/compose/README.md) | 26 | Compose v2 builders, multi-file merge, env files, and profiles |
+| [`neotales.docker.oci`](docker/oci/README.md) | 22 | OCI image references, digests, and registry policy |
 | [`neotales.dotenv`](dotenv/README.md) | 43 | Parse, edit, diagnose, and render dotenv documents |
 | [`neotales.exec`](exec/README.md) | 27 | Run commands and find executables |
 | [`neotales.exec_script`](exec_script/README.md) | 23 | Constrained shell-like script language |
 | [`neotales.gotmpl`](gotmpl/README.md) | 28 | Go template lexer, parser, and renderer |
 | [`neotales.ospm`](ospm/facade/README.md) | 11 | Unified manager facade and host detection |
-| [`neotales.ospm.archives`](ospm/archives/README.md) | 16 | Verified archives and release recipes |
+| [`neotales.ospm.archives`](ospm/archives/README.md) | 21 | Verified archives, safe extraction commands, and release recipes |
 | [`neotales.ospm.core`](ospm/core/README.md) | 23 | Validated package-manager types and shared errors |
 | [`neotales.ospm.lang_tools`](ospm/lang_tools/README.md) | 12 | Language tool managers |
-| [`neotales.ospm.linux`](ospm/linux/README.md) | 11 | Linux system package managers |
+| [`neotales.ospm.linux`](ospm/linux/README.md) | 12 | Linux system package managers |
 | [`neotales.ospm.unix`](ospm/unix/README.md) | 7 | Unix and BSD package managers |
 | [`neotales.ospm.windows`](ospm/windows/README.md) | 7 | Windows package managers and installers |
 | [`neotales.os`](os/elevated/README.md) | 8 | Process elevation |
@@ -98,7 +99,8 @@ package; `blood test` remains the authoritative workspace test command
 | [`neotales.os.user`](os/user/README.md) | 7 | User and group lookups |
 | [`neotales.run_script`](run_script/README.md) | 20 | Runtime commands and temporary scripts |
 | [`neotales.sprig`](sprig/README.md) | 13 | Sprig-compatible template helpers |
-| [`neotales.ssh`](ssh/README.md) | 18 | SSH-2, channels, SFTP, and SCP |
+| [`neotales.ssh`](ssh/README.md) | 26 | Wire-compatible SSH-2, TCP client, channels, SFTP, and SCP |
+| [`neotales.test_containers_lite`](test_containers_lite/README.md) | 9 | Docker CLI test-container harness |
 | [`neotales.x509`](x509/README.md) | 19 | Certificates, CSRs, CRLs, and key containers |
 | [`neotales.darwin.keychain`](darwin/keychain/README.md) | 14 | macOS Keychain access |
 | [`neotales.linux.libsecret`](linux/libsecret/README.md) | 12 | Linux Secret Service access |

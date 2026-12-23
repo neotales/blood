@@ -21,6 +21,7 @@ Link to them rather than copying them; local rules may be stricter but must not 
 
 - `workspace.blood`: root Blood workspace (`members: ["lib/**"]`) including all packages under `lib/`, nested or not.
 - `lib/<name>/` or `lib/<group>/<name>/`: Blood library packages (each with `package.blood`, `src/`, and tests). Groups include `lib/db/`, `lib/docker/`, `lib/ospm/`, and platform areas `lib/os/`, `lib/linux/`, `lib/darwin/`, and `lib/win/`.
+- `lib/test_containers_lite/`: lightweight Docker CLI integration-test harness, depending on `neotales.exec`; provides `ContainerRequest`, `RunningContainer`, `is_available`, and the `postgres_request`, `dind_request`, and `alpine_cmd_request` recipes.
 - `docs/`: shared documentation.
 - `eng/`: shared automation scripts (VaelJS `.vts`/`.ts`).
 - `.blood/` store directories are ignored; never commit them.
@@ -55,6 +56,7 @@ packages nested under their platform group:
 | `lib/run_script/` | `neotales.run_script` |
 | `lib/sprig/` | `neotales.sprig` |
 | `lib/ssh/` | `neotales.ssh` |
+| `lib/test_containers_lite/` | `neotales.test_containers_lite` |
 | `lib/x509/` | `neotales.x509` |
 | `lib/os/elevated/` | `neotales.os` |
 | `lib/os/env/` | `neotales.os.env` |

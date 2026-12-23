@@ -119,11 +119,14 @@ let aqua = neotales.ospm.archives.AquaRecipe.new(
 
 What this port deliberately does not do (the Rust crate's
 `archive`/`release` features go further): no HTTP fetching, no
-tar/zip extraction, no OS/arch asset *selection* matching, and no
-Aqua registry YAML parsing. This package is the offline,
-testable core those operations compose on top of: digest
-verification before extraction, path validation before writing
-members, and SSRF-safe URL resolution before any request is made.
+OS/arch asset *selection* matching, and no Aqua registry YAML parsing.
+It does provide command builders for listing archive entries and
+extracting archives, plus `extract_archive_safe`, which validates
+member paths before extraction to guard against zip-slip and tar-slip.
+`download_command` builds a download command but does not perform the
+network request itself. This package composes digest verification,
+pre-extraction path validation, and SSRF-safe URL resolution before
+any caller makes a request.
 `validate_https_url` (in `neotales.ospm.core`) checks the URL and
 IP *literals*; a public hostname that resolves to a private address
 remains a resolver-layer concern, exactly as in the Rust crate's
@@ -152,6 +155,10 @@ pinned-resolver design.
   `..`-segment, and empty-interior-segment paths on both
   separators; `.` segments and a trailing directory slash are
   tolerated.
+- **Archive and download commands:** `list_archive_entries_command`,
+  `extract_archive_command`, `extract_archive_safe` (pre-validates
+  member paths before extraction), and `download_command` build
+  commands; they do not themselves fetch or extract data.
 - **Recipes** (all constructors and URL methods
   `fails { OspmError }`; URL problems propagate core's
   `InvalidUrl`/`BlockedHost`, shape problems are `ParseError`):
