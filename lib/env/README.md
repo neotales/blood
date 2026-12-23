@@ -3,7 +3,7 @@
 Expand environment templates and build PATH and shell edits without changing
 the parent process. A faithful Blood port of
 [`neotales-env`](https://github.com/neotales/rs-env) (zero external
-dependencies; Blood `std` only), with two documented additions described
+dependencies; Blood `std` only), with a few documented additions described
 below.
 
 ## Install
@@ -25,8 +25,9 @@ consumer in another namespace would write them.
 
 Plain `expand` reads its `scope` argument but discards any `:=` assignments
 made while expanding; it never reads the process environment, and `$(...)`
-stays literal (no command execution). A missing name expands to an empty
-string unless the template supplies a default.
+stays literal (no command execution — supply a runner to evaluate it, §3a).
+A missing name expands to an empty string unless the template supplies a
+default.
 
 ```blood
 pub fn bin_dir() -> str fails { env.EnvError } {
@@ -87,6 +88,8 @@ Supported forms:
 - `${VAR:+alt}`
 - `${VAR+alt}`
 - `${VAR:default}` (colon alone behaves like `:-`)
+- `%VAR%` and `%%` (only with `with_windows_percent(true)`; §3a)
+- `$(program args...)` (only with a command runner; §3a)
 
 Nested expansions are
 bounded by `ExpandOptions` (`max_depth` capped at `MAX_DEPTH`, input/output
@@ -95,6 +98,50 @@ but their nested `${...}` structure is still validated. `rs-env` itself
 supports only the colon forms plus `:`-alone; the plain `-`, `=`, `?`, `+`
 forms and `:+` are additions here, following POSIX shell semantics (colon
 forms trigger on unset *or empty*; plain forms only on unset).
+
+### 3a. Windows `%NAME%` references and `$(...)` command substitution
+
+`with_windows_percent(true)` (off by default, as in `rs-env`;
+`with_windows_variables` is an alias) enables `%NAME%` lookup from the same
+scope and `%%` for one literal `%`. A missing closing `%` or a name outside
+`[A-Za-z_][A-Za-z0-9_]*` fails with `Syntax` (`MissingClosingPercent` /
+`InvalidPercentName`) at the opening `%`; output is checked against
+`max_output_bytes` like any other expansion, and an unselected operand's
+percent text is not checked.
+
+Command substitution is evaluated only when you supply a runner to
+`expand_with_command(template, scope, run_cmd)` (assignments discarded, as
+in plain `expand`) or `expand_in_with_command(template, mut scope, run_cmd)`
+(assignments kept). The runner receives the first word as the program name
+and the remaining words as arguments — unquoted ASCII whitespace separates
+words, single quotes are literal, double quotes allow expansion and `\"`,
+`\\`, `\$` escapes, and an unquoted backslash quotes the next character.
+Expanded values are not re-split and the runner's text is inserted
+literally. The whole substitution — nested commands and even unselected
+operands' references — is validated before any runner runs, so a malformed
+later word (unmatched quote, dangling escape, empty `$( )`, invalid name or
+percent reference) fails with `Syntax` and calls nothing. `max_commands`
+(default 32, reserved before a command's arguments expand so nested calls
+count) and `max_command_args` (default 1024 total words, empty arguments
+counted) fail with `LimitExceeded` (`Commands` / `CommandArgs`). In Blood
+the runner's error type is the forwarded parameter `E`, so instantiate with
+`<EnvError>`; a runner that fails (conventionally with `CommandFailed`)
+propagates its error. Without a runner, plain expansion keeps `$(...)`
+byte-for-byte literal, including references inside it. This crate spawns no
+process: if your runner does, authorize the program and arguments and
+enforce your own time and capture limits.
+
+```blood
+pub fn percent_and_command() -> str fails { env.EnvError } {
+    let scope = env.Environment.new(.Unix)
+    scope.insert("ROOT", "/opt/demo")?
+    let opts = env.ExpandOptions.new().with_windows_percent(true).with_max_commands(4)
+    let pct = opts.expand_in(r#"%ROOT%/bin %%"#, mut scope)?
+    let joined = opts.expand_in_with_command<env.EnvError>(r#"$(join "$ROOT" 'a b')"#, mut scope, { program, args => "${program}:${args[0]}:${args[1]}" })?
+    "${pct} ${joined}"
+}
+// percent_and_command()? == "/opt/demo/bin % join:/opt/demo:a b"
+```
 
 ### 4. Edit PATH on a platform-aware `Environment`
 
@@ -152,9 +199,21 @@ platform)` when the receiving platform is known but is not this host.
 lazy snapshot in §7); both need
 `std.sys.Env` and fail with `InvalidKey` for an empty key or one containing
 `=` or NUL (a deliberate difference from `rs-env`, which folds those into
-`None`/`false`). In tests, provide `std.sys.Env.Test` and steer it with
-`std.sys.Env.Test.set`. Any other shell name is rejected by
-`parse_shell`/`Shell.parse` without echoing the input.
+`None`/`false`). Two strict readers distinguish what `get_var` folds
+together. `try_get_var(key)` returns `.None` only for a missing binding and
+fails with `NonUnicode { target: .Value }` when the binding's raw bytes are
+not UTF-8. `has_var` decides presence on the raw bytes
+(`std.os.env_bytes`), so a non-UTF-8 binding still counts as present even
+though `get_var` returns `.None` for it. `vars()` returns every binding as
+`(key, value)` pairs in OS order (first duplicate wins, later duplicates
+ignored uninspected) and fails with `NonUnicode` (key or value),
+`InvalidKey`, or `NulValue` on the first unrepresentable pair;
+`vars_lossy()` instead skips unrepresentable pairs without recording their
+key — so the first *representable* duplicate wins — and preserves empty
+values. In tests, provide `std.sys.Env.Test` and steer it with
+`std.sys.Env.Test.set` (or `set_bytes` for non-UTF-8 values). Any other
+shell name is rejected by `parse_shell`/`Shell.parse` without echoing the
+input.
 
 ```blood
 pub fn demo_home() -> Option<str> needs { std.sys.Env } fails { env.EnvError } {
@@ -171,6 +230,9 @@ test "process access goes through env only" {
         assert demo_home()? == .Some("/opt/demo")
         assert env.has_var("DEMO_HOME")? == true
         assert env.get_var("DEMO_MISSING")? == .None
+        assert env.try_get_var("DEMO_HOME")? == .Some("/opt/demo")
+        assert env.vars()? == [("DEMO_HOME", "/opt/demo")]
+        assert env.vars_lossy() == [("DEMO_HOME", "/opt/demo")]
         assert shell_for("PwSh")? == .PowerShell
     }
 }
@@ -234,17 +296,23 @@ test "mutable env service" {
 - **Expansion** (`expand.blood`): `expand(template, scope)`,
   `expand_with(template, lookup)`, both `fails { EnvError }`.
   `ExpandOptions` (Copy): `new()`, `with_max_depth`, `with_max_input_bytes`,
-  `with_max_output_bytes`, `with_max_assignments`, `with_max_assignment_bytes`
-  (each returns adjusted options), `expand(template)`,
-  `expand_in(template, mut scope)`. Defaults: depth 16, 1 MiB in/out,
-  1024 assignments, 1 MiB of assignment bytes. `MAX_DEPTH` is 128.
+  `with_max_output_bytes`, `with_max_assignments`, `with_max_assignment_bytes`,
+  `with_windows_percent(enabled)` (alias `with_windows_variables`, matching
+  `rs-env`), `with_max_commands`, `with_max_command_args` (each returns
+  adjusted options), `expand(template)`, `expand_in(template, mut scope)`,
+  and the runner methods `expand_with_command<E>(template, scope, run_cmd)`
+  / `expand_in_with_command<E>(template, mut scope, run_cmd)` (instantiate
+  `E` as `EnvError`; §3a). Defaults: depth 16, 1 MiB in/out, 1024 assignments,
+  1 MiB of assignment bytes, Windows percent off, 32 commands, 1024 command
+  arguments. `MAX_DEPTH` is 128.
 - **`Environment`** (`environment.blood`): `new(platform)`, `get`,
   `get_key_value`, `contains_key`/`has`, `insert` (returns the previous
   value, `fails { EnvError }`), `remove`, `len`, `is_empty`, `clear`,
   `entries`, `keys`, `path`, `split_path` (missing/empty PATH yields no
   entries), `has_path`, `prepend_path`, `append_path`, `remove_path` (the
   last three `fail { EnvError }` on an invalid entry), and `platform()`.
-- **`Platform`** (`path.blood`): `.Unix`/`.Windows`, `host()`,
+- **`Platform`** (`path.blood`): `.Unix`/`.Windows`, `host()` (from
+  `std.os.target() is .Windows`),
   `path_separator()`, `path_key()` (`PATH` vs `Path`), `text_eq()`,
   `join_path()`, `split_path()`/`Platform.split_path()` (empty fields are
   preserved) and `remove_path_platform()`/`Platform.remove_path()`, plus the
@@ -263,8 +331,12 @@ test "mutable env service" {
   `.PowerShell`, `.Nushell`; `Shell.parse(name)` (ASCII case-insensitive,
   accepts `pwsh` and `nu`) returns an `Option`, `parse_shell(name)` fails
   `ParseShellError`, and `as_str()`/`name()` return the canonical name.
-- **Process** (`process.blood`): `get_var(key)`, `has_var(key)`, both
-  `needs { std.sys.Env } fails { EnvError }`. `ProcessEnv` (same file):
+- **Process** (`process.blood`): `get_var(key)`, `has_var(key)` (presence on
+  raw `std.os.env_bytes`, so non-UTF-8 bindings count), `try_get_var(key)`
+  (`.None` only when missing; `NonUnicode` on a non-UTF-8 value), `vars()`
+  (strict; first duplicate wins) and `vars_lossy()` (skips unrepresentable
+  pairs; first representable duplicate wins), all `needs { std.sys.Env }`
+  (except `vars_lossy`, which cannot fail). `ProcessEnv` (same file):
   lazy copy-on-write view — `new()` (uncloned, no snapshot), `get_var`,
   `has_var`, `set_var`, `unset_var` (first write snapshots `std.sys.Env.vars()`,
   first duplicate wins), `vars`, `snapshot`, `is_cloned`, and
@@ -289,6 +361,13 @@ test "mutable env service" {
 
 - Expansion is bounded in depth, input and output bytes, and assignments
   (counted including empty ones, charged by key plus value length).
+- Command substitution runs only through the caller's runner (this crate
+  spawns nothing); calls are bounded by `max_commands` and total words by
+  `max_command_args` (empty arguments counted), and the whole substitution
+  is syntax-checked before any runner call. Authorize the program and
+  arguments if your runner spawns processes, and enforce time/capture
+  limits there — the output limit can only bound the returned text after
+  the call.
 - `EnvError.describe` redacts caller keys, values, and messages; read the
   structured payload with `EnvError.kind()` only at destinations authorised
   to receive caller data.
