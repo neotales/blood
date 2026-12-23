@@ -15,7 +15,7 @@ declares a `neotales.*` name in `package.blood` and the matching dotted
 | `neotales.db` | [`lib/db/api`](db/api/README.md) | none | Unified database values, queries, transactions, pools, and service API |
 | `neotales.db.postgres` | [`lib/db/postgres`](db/postgres/README.md) | neotales.db, neotales.crypto | PostgreSQL v3 wire-protocol client |
 | `neotales.db.sqlite` | [`lib/db/sqlite`](db/sqlite/README.md) | neotales.db | SQLite backend for the unified database API |
-| `neotales.docker` | [`lib/docker/engine`](docker/engine/README.md) | none | Docker Engine API models and mockable service |
+| `neotales.docker` | [`lib/docker/engine`](docker/engine/README.md) | none (FFI) | Docker Engine API models and mockable service |
 | `neotales.docker.bake` | [`lib/docker/bake`](docker/bake/README.md) | none | Docker Bake parsing and build plans |
 | `neotales.docker.buildkit` | [`lib/docker/buildkit`](docker/buildkit/README.md) | none | BuildKit solve contract and fixture |
 | `neotales.docker.compose` | [`lib/docker/compose`](docker/compose/README.md) | neotales.os.env | Compose v2 builders and parsers |
@@ -67,7 +67,7 @@ and command-argument examples.
 
 Test counts below are the tests `blood test --list` reports for each
 package; `blood test` remains the authoritative workspace test command
-(718 tests across 39 packages).
+(732 tests across 39 packages).
 
 | Package | Tests | Focus |
 | --- | ---: | --- |
@@ -75,9 +75,9 @@ package; `blood test` remains the authoritative workspace test command
 | [`neotales.asn1`](asn1/README.md) | 11 | Strict DER and PEM |
 | [`neotales.crypto`](crypto/README.md) | 41 | AES, PBKDF2, ECDSA, RSA, and ML-DSA |
 | [`neotales.db`](db/api/README.md) | 15 | Unified database values, queries, transactions, pools, and service API |
-| [`neotales.db.postgres`](db/postgres/README.md) | 13 | PostgreSQL v3 wire-protocol client, TCP client, and live container tests |
+| [`neotales.db.postgres`](db/postgres/README.md) | 18 | PostgreSQL v3 wire-protocol client, TCP client, and live container tests |
 | [`neotales.db.sqlite`](db/sqlite/README.md) | 9 | SQLite backend for the unified database API |
-| [`neotales.docker`](docker/engine/README.md) | 15 | Docker Engine API, stream demux, and live container tests |
+| [`neotales.docker`](docker/engine/README.md) | 18 | Docker Engine API, stream demux, and live container tests |
 | [`neotales.docker.bake`](docker/bake/README.md) | 22 | Docker Bake parsing and build plans |
 | [`neotales.docker.buildkit`](docker/buildkit/README.md) | 22 | BuildKit solve contract and fixture |
 | [`neotales.docker.compose`](docker/compose/README.md) | 26 | Compose v2 builders, multi-file merge, env files, and profiles |
@@ -99,7 +99,7 @@ package; `blood test` remains the authoritative workspace test command
 | [`neotales.os.user`](os/user/README.md) | 7 | User and group lookups |
 | [`neotales.run_script`](run_script/README.md) | 20 | Runtime commands and temporary scripts |
 | [`neotales.sprig`](sprig/README.md) | 13 | Sprig-compatible template helpers |
-| [`neotales.ssh`](ssh/README.md) | 26 | Wire-compatible SSH-2, TCP client, channels, SFTP, and SCP |
+| [`neotales.ssh`](ssh/README.md) | 32 | Wire-compatible SSH-2, TCP client, channels, SFTP, and SCP |
 | [`neotales.test_containers_lite`](test_containers_lite/README.md) | 9 | Docker CLI test-container harness |
 | [`neotales.x509`](x509/README.md) | 19 | Certificates, CSRs, CRLs, and key containers |
 | [`neotales.darwin.keychain`](darwin/keychain/README.md) | 14 | macOS Keychain access |
