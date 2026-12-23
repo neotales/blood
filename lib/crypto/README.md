@@ -2,11 +2,12 @@
 
 Pure-Blood symmetric cryptography and NIST elliptic-curve signatures for
 `neotales/blood`: AES-128/256 (FIPS 197), AES-CBC with PKCS#7 padding and
-AES-CTR (NIST SP 800-38A), PBKDF2-HMAC-SHA256/SHA512 (RFC 8018), and
-ECDSA over NIST P-256 (secp256r1) and P-384 (secp384r1) with RFC 6979
-deterministic nonces. No FFI and no external dependencies beyond Blood
-`std` (`std.crypto` HMAC and SHA-2, `std.sys.Random`). Written for
-Blood 0.0.19.
+AES-CTR (NIST SP 800-38A), PBKDF2-HMAC-SHA256/SHA512 (RFC 8018), Blowfish
+and OpenSSH `bcrypt_pbkdf`, SHAKE128/SHAKE256 XOFs (FIPS 202), and
+ECDSA over NIST P-256 (secp256r1), P-384 (secp384r1), and P-521
+(secp521r1) with RFC 6979 deterministic nonces. No FFI and no external
+dependencies beyond Blood `std` (`std.crypto` HMAC and SHA-2, `std.sys.Random`).
+Written for Blood 0.0.19.
 
 > **Pre-alpha, unaudited, and not constant-time.** Blood is pre-alpha
 > with no compatibility guarantees before 1.0, and Blood's crypto is
@@ -145,6 +146,54 @@ provide { std.sys.Random.Fixed } {
 }
 ```
 
+### 7. Generate a P-521 key and sign
+
+P-521 mirrors P-256/P-384 with 66-byte scalars, SHA-512 hashing (a 64-byte
+prehash for `sign_prehash`/`verify_prehash`), 133-byte uncompressed and
+67-byte compressed SEC1 public keys, and 132-byte raw signatures. Field
+multiplication uses the Mersenne form of p = 2^521 - 1.
+
+```blood
+provide { std.sys.Random.Fixed } {
+    let secret = crypto.P521SecretKey.generate()?
+    let public = secret.public_key()
+    let signature = secret.sign(b"hello blood")
+    assert public.verify(b"hello blood", signature)
+    let restored = crypto.P521PublicKey.from_sec1_bytes(public.to_sec1_compressed())?
+    assert restored == public
+    secret.wipe()
+}
+```
+
+### 8. Squeeze SHAKE output
+
+`Shake128` (168-byte rate) and `Shake256` (136-byte rate) are streaming
+XOFs: absorb with `update`, then `finalize` once and draw any number of
+bytes with `squeeze`/`squeeze_vec`. The one-shot helpers do all of it.
+
+```blood
+let h = crypto.Shake128.new()
+h.update(b"abc")
+h.finalize()
+let first: [u8; 10] = [0u8; 10]
+h.squeeze(mut first)
+assert h.squeeze_vec(22u64).len() == 22u64
+assert crypto.shake256(b"abc", 32u64).len() == 32u64
+assert std.crypto.ct_eq(crypto.shake128(b"", 32u64), crypto.shake128(b"", 32u64))
+```
+
+### 9. Derive a key with OpenSSH bcrypt_pbkdf
+
+This is the OpenSSH/OpenBSD key-derivation function (not the `$2a$`
+password-hash format). Empty password/salt fail with
+`InvalidPasswordLength`/`InvalidSaltLength`, zero rounds with
+`InvalidIterations`, and a zero output length with `InvalidOutputLength`.
+
+```blood
+let derived = crypto.bcrypt_pbkdf(b"password", b"salt", 4u32, 32u64)?
+assert derived.len() == 32u64
+```
+
 ## API overview
 
 - **Block ciphers** — `Aes128.new(key)` (16-byte key) and
@@ -159,41 +208,54 @@ provide { std.sys.Random.Fixed } {
   `pbkdf2_hmac_sha512(...)`.
 - **`CipherError`** — `InvalidKeyLength`, `InvalidIvLength`,
   `InvalidBlockLength`, `InvalidPadding`, `InvalidIterations`,
-  `InvalidOutputLength`.
+  `InvalidOutputLength`, `InvalidPasswordLength`, `InvalidSaltLength`.
+- **Blowfish and bcrypt KDF** — `Blowfish.new(key)` (4..=56 bytes, fails
+  with `CipherError`), `encrypt_block`/`decrypt_block` over `[u8; 8]`,
+  `wipe()`, and `bcrypt_pbkdf(password, salt, rounds, out_len)` returning
+  an owned `Vec<u8>` (all fail with `CipherError`).
+- **SHAKE XOFs** — streaming `Shake128.new()` / `Shake256.new()` with
+  `update(data)`, `finalize()`, `squeeze(mut out)`, and
+  `squeeze_vec(len)`, plus one-shot `shake128(data, out_len)` and
+  `shake256(data, out_len)` returning an owned `Vec<u8>`.
 - **ECDSA keys and signatures**
 
   | Type | Operations |
   | --- | --- |
-  | `P256SecretKey` / `P384SecretKey` | `from_bytes` (32/48 bytes, scalar in 1..n), `to_bytes`, `generate` (needs `std.sys.Random`), `public_key`, `sign`, `sign_prehash`, `wipe` |
-  | `P256PublicKey` / `P384PublicKey` | `from_sec1_bytes` (65/97-byte uncompressed or 33/49-byte compressed, validates the point), `to_sec1_uncompressed`, `to_sec1_compressed`, `verify`, `verify_prehash` |
-  | `P256Signature` / `P384Signature` | public raw `r`/`s` fields, `from_bytes` (64/96 bytes, each half in 1..n), `to_bytes` |
+  | `P256SecretKey` / `P384SecretKey` / `P521SecretKey` | `from_bytes` (32/48/66 bytes, scalar in 1..n), `to_bytes`, `generate` (needs `std.sys.Random`), `public_key`, `sign`, `sign_prehash`, `wipe` |
+  | `P256PublicKey` / `P384PublicKey` / `P521PublicKey` | `from_sec1_bytes` (65/97/133-byte uncompressed or 33/49/67-byte compressed, validates the point), `to_sec1_uncompressed`, `to_sec1_compressed`, `verify`, `verify_prehash` |
+  | `P256Signature` / `P384Signature` / `P521Signature` | public raw `r`/`s` fields, `from_bytes` (64/96/132 bytes, each half in 1..n), `to_bytes` |
   | `EcdsaError` | `InvalidSecretKey`, `InvalidPublicKey`, `InvalidSignature`, `PointNotOnCurve`, `RandomError` |
 
   Constructors `from_bytes` / `from_sec1_bytes` fail with
   `EcdsaError`, and `generate` fails with `EcdsaError.RandomError`.
-  `sign` hashes with SHA-256 (P-256) or SHA-384 (P-384) while
-  `sign_prehash` takes a 32/48-byte digest directly, and the matching
+  `sign` hashes with SHA-256 (P-256), SHA-384 (P-384), or SHA-512 (P-521)
+  while `sign_prehash` takes a 32/48/64-byte digest directly, and the matching
   `verify` / `verify_prehash` return `bool`. Signatures are not
   low-s normalised, matching the RFC 6979 test vectors. The key and
   signature types are `Copy` values, so ordinary calls borrow or copy
   them and only `wipe` mutates the receiver.
-- **Low-level field types** — `Fe256`/`Sc256` and `Fe384`/`Sc384` (add,
-  sub, mul, sqr, inv, sqrt, byte conversions), the associated curve
-  constants, and `Rfc6979_256`/`Rfc6979_384` are also public for
-  advanced use.
+- **Low-level field types** — `Fe256`/`Sc256`, `Fe384`/`Sc384`, and
+  `Fe521`/`Sc521` (add, sub, mul, sqr, inv, sqrt, byte conversions), the
+  associated curve constants, and `Rfc6979_256`/`Rfc6979_384`/`Rfc6979_521`
+  are also public for advanced use.
 
 ## Layout
 
 - `src/aes.blood`, `src/cbc.blood`, `src/ctr.blood`, `src/pbkdf2.blood`
   — AES block cipher, CBC and CTR modes, and PBKDF2.
 - `src/ecdsa.blood` — the shared `EcdsaError` type.
-- `src/fe256.blood`, `src/fe384.blood` — field and scalar arithmetic.
+- `src/fe256.blood`, `src/fe384.blood`, `src/fe521.blood` — field and
+  scalar arithmetic (P-521 field products use Mersenne folding).
 - `src/rfc6979.blood` — RFC 6979 deterministic nonce generation.
-- `src/p256.blood`, `src/p384.blood` — Jacobian point arithmetic and
-  the key and signature APIs above.
-- `src/cipher_tests.blood`, `src/ecdsa_tests.blood` — tests using
-  FIPS 197 Appendix C, NIST SP 800-38A, RFC 7914, and RFC 6979
-  Appendix A.2.5/A.2.6 vectors, plus SEC1, rejection, and
+- `src/p256.blood`, `src/p384.blood`, `src/p521.blood` — Jacobian point
+  arithmetic and the key and signature APIs above.
+- `src/shake.blood` — SHAKE128/SHAKE256 Keccak-f[1600] sponge.
+- `src/blowfish.blood`, `src/bcrypt_pbkdf.blood` — Blowfish/EksBlowfish
+  and OpenSSH `bcrypt_pbkdf`.
+- `src/cipher_tests.blood`, `src/ecdsa_tests.blood`,
+  `src/crypto_parity_tests.blood` — tests using FIPS 197 Appendix C,
+  NIST SP 800-38A, RFC 7914, RFC 6979 Appendix A.2.5/A.2.6/A.2.7, FIPS 202,
+  and OpenSSH `bcrypt_pbkdf` vectors, plus SEC1, rejection, and
   keygen/sign/verify round-trip tests.
 
 ## Test
