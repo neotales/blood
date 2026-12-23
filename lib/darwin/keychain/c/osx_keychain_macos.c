@@ -448,7 +448,7 @@ int32_t blood_osx_keychain_set(int32_t item_class, const uint8_t *service,
         }
         CFDictionarySetValue(update, kSecValueData, cf_secret);
         CFDictionarySetValue(update, kSecAttrLabel, cf_label);
-        status = SecItemUpdate(query, update, NULL);
+        status = SecItemUpdate(query, update);
         CFRelease(query);
         CFRelease(update);
     }

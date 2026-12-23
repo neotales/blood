@@ -46,6 +46,17 @@
 /* CRED_MAX_CREDENTIAL_BLOB_SIZE from wincred.h (2560). */
 #define BLOOD_CRED_MAX_BLOB 2560u
 
+/* The SDK has no ERROR_RPC_SERVER_UNAVAILABLE / ERROR_RPC_SERVER_NOT_AVAILABLE
+ * macros; the RPC status codes are RPC_S_SERVER_UNAVAILABLE (1722) and
+ * RPC_S_NOT_LISTENING (1715), and they may not be pulled in by windows.h
+ * alone, so fall back to the numeric values. */
+#ifndef RPC_S_SERVER_UNAVAILABLE
+#define RPC_S_SERVER_UNAVAILABLE 1722L
+#endif
+#ifndef RPC_S_NOT_LISTENING
+#define RPC_S_NOT_LISTENING 1715L
+#endif
+
 static int32_t map_error(DWORD err) {
     switch (err) {
     case ERROR_NOT_FOUND:
@@ -59,8 +70,8 @@ static int32_t map_error(DWORD err) {
     case ERROR_NOT_SUPPORTED:
         return ST_UNSUPPORTED;
     case ERROR_LOCK_VIOLATION:
-    case ERROR_RPC_SERVER_UNAVAILABLE:
-    case ERROR_RPC_SERVER_NOT_AVAILABLE:
+    case RPC_S_SERVER_UNAVAILABLE:
+    case RPC_S_NOT_LISTENING:
         return ST_LOCKED;
     default:
         return -(int32_t)err;
@@ -200,7 +211,8 @@ static int32_t finish_pack(writer_t *w) {
 /* --- entry points ------------------------------------------------------ */
 
 int32_t blood_win_cred_available(void) {
-    PCREDENTIALW creds = NULL;
+    /* CredEnumerateW returns an array of pointers to credentials. */
+    PCREDENTIALW *creds = NULL;
     DWORD count = 0;
     /* A successful enumerate (or "no credentials", ERROR_NOT_FOUND) proves
      * the Credential Manager API is callable in this session. A locked /
@@ -324,7 +336,8 @@ int32_t blood_win_cred_delete(const uint8_t *target, size_t target_len,
 int32_t blood_win_cred_enumerate(const uint8_t *filter, size_t filter_len,
                                  uint8_t *out, size_t out_cap) {
     wchar_t *wide_filter = NULL;
-    PCREDENTIALW creds = NULL;
+    /* CredEnumerateW returns an array of pointers to credentials. */
+    PCREDENTIALW *creds = NULL;
     DWORD count = 0;
     DWORD i;
     writer_t w;
@@ -364,11 +377,11 @@ int32_t blood_win_cred_enumerate(const uint8_t *filter, size_t filter_len,
     wr_u32(&w, 0); /* total_len placeholder */
     wr_u32(&w, (uint32_t)count);
     for (i = 0; i < count; i++) {
-        wr_u32(&w, (uint32_t)creds[i].Type);
-        wr_u32(&w, (uint32_t)creds[i].Persist);
-        wr_field_wide(&w, creds[i].TargetName);
-        wr_field_wide(&w, creds[i].UserName);
-        wr_field_wide(&w, creds[i].Comment);
+        wr_u32(&w, (uint32_t)creds[i]->Type);
+        wr_u32(&w, (uint32_t)creds[i]->Persist);
+        wr_field_wide(&w, creds[i]->TargetName);
+        wr_field_wide(&w, creds[i]->UserName);
+        wr_field_wide(&w, creds[i]->Comment);
     }
     status = finish_pack(&w);
     CredFree(creds);

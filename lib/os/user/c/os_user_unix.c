@@ -39,6 +39,26 @@
 #define BLOOD_OS_USER_MAX_BUF 65536
 #define BLOOD_OS_USER_MAX_INPUT 4096
 
+/* Darwin's getgrouplist takes `int *` (and an `int` base gid), not
+ * `gid_t *`; Linux/glibc takes `gid_t *`. A gid_t array passed where
+ * int* is expected is an incompatible-pointer-type error on macOS. */
+#if defined(__APPLE__)
+typedef int blood_os_user_grouplist_gid_t;
+#else
+typedef gid_t blood_os_user_grouplist_gid_t;
+#endif
+
+/* Whether a *_r lookup means "no such entry" rather than a system error.
+ * POSIX wants 0 + *result == NULL for a missing entry, but Darwin's
+ * OpenDirectory-backed variants can return an error number (ENOENT, or
+ * EINVAL for an id that cannot name an account, e.g. 4294967294) with
+ * *result == NULL. ERANGE (buffer too small) and other errors stay
+ * system errors. */
+static int blood_os_user_not_found(int rc, const void *result) {
+    return result == NULL &&
+           (rc == 0 || rc == ENOENT || rc == EINVAL);
+}
+
 static int blood_os_user_input_ok(const unsigned char *s, size_t len) {
     size_t i;
     if (len > BLOOD_OS_USER_MAX_INPUT) {
@@ -191,7 +211,7 @@ int blood_os_user_current(unsigned char *out, size_t out_len) {
     rc = blood_os_user_lookup_passwd_by_id(
         (unsigned long long)geteuid(), &pw, buf, BLOOD_OS_USER_MAX_BUF,
         &result);
-    if (rc != 0) {
+    if (!blood_os_user_not_found(rc, result) && rc != 0) {
         free(buf);
         return BLOOD_OS_USER_SYSTEM_ERROR;
     }
@@ -224,7 +244,7 @@ int blood_os_user_lookup(const unsigned char *name, size_t name_len,
     }
     rc = getpwnam_r(name_copy, &pw, buf, BLOOD_OS_USER_MAX_BUF, &result);
     free(name_copy);
-    if (rc != 0) {
+    if (!blood_os_user_not_found(rc, result) && rc != 0) {
         free(buf);
         return BLOOD_OS_USER_SYSTEM_ERROR;
     }
@@ -264,7 +284,7 @@ int blood_os_user_lookup_id(const unsigned char *uid, size_t uid_len,
     }
     rc = blood_os_user_lookup_passwd_by_id(parsed, &pw, buf,
                                            BLOOD_OS_USER_MAX_BUF, &result);
-    if (rc != 0) {
+    if (!blood_os_user_not_found(rc, result) && rc != 0) {
         free(buf);
         return BLOOD_OS_USER_SYSTEM_ERROR;
     }
@@ -297,7 +317,7 @@ int blood_os_user_lookup_group(const unsigned char *name, size_t name_len,
     }
     rc = getgrnam_r(name_copy, &gr, buf, BLOOD_OS_USER_MAX_BUF, &result);
     free(name_copy);
-    if (rc != 0) {
+    if (!blood_os_user_not_found(rc, result) && rc != 0) {
         free(buf);
         return BLOOD_OS_USER_SYSTEM_ERROR;
     }
@@ -336,7 +356,7 @@ int blood_os_user_lookup_group_id(const unsigned char *gid, size_t gid_len,
         return BLOOD_OS_USER_SYSTEM_ERROR;
     }
     rc = getgrgid_r((gid_t)parsed, &gr, buf, BLOOD_OS_USER_MAX_BUF, &result);
-    if (rc != 0) {
+    if (!blood_os_user_not_found(rc, result) && rc != 0) {
         free(buf);
         return BLOOD_OS_USER_SYSTEM_ERROR;
     }
@@ -357,9 +377,9 @@ int blood_os_user_group_ids(const unsigned char *username, size_t username_len,
     char *gid_copy;
     unsigned long long parsed_gid = 0;
     gid_t primary_gid;
-    gid_t *groups = NULL;
+    blood_os_user_grouplist_gid_t *groups = NULL;
+    int capacity = 16;
     int ngroups = 0;
-    int attempt;
     size_t pos = 0;
     int i;
 
@@ -394,7 +414,7 @@ int blood_os_user_group_ids(const unsigned char *username, size_t username_len,
             return BLOOD_OS_USER_SYSTEM_ERROR;
         }
         rc = getpwnam_r(name_copy, &pw, buf, BLOOD_OS_USER_MAX_BUF, &result);
-        if (rc != 0) {
+        if (!blood_os_user_not_found(rc, result) && rc != 0) {
             free(buf);
             free(name_copy);
             free(gid_copy);
@@ -411,34 +431,37 @@ int blood_os_user_group_ids(const unsigned char *username, size_t username_len,
     }
     free(gid_copy);
 
-    /* getgrouplist: a NULL array with ngroups == 0 asks for the needed
-       size; retry with the reported size if the list grows meanwhile. */
-    ngroups = 0;
-    groups = NULL;
-    if (getgrouplist(name_copy, primary_gid, groups, &ngroups) < 0 &&
-        ngroups <= 0) {
-        ngroups = 16;
-    }
-    for (attempt = 0; attempt < 4; attempt++) {
+    /* getgrouplist, portably: glibc returns the group count on success
+       and stores the needed size in *ngroups when it returns -1; Darwin
+       returns 0 on success (storing the actual count in *ngroups) but on
+       -1 leaves *ngroups unchanged. So grow by doubling whenever the
+       reported size does not increase, and never probe with a NULL/0
+       buffer (some libcs still write to a zero-size buffer). */
+    for (;;) {
+        int requested = capacity;
+        int rc;
         free(groups);
-        groups = (gid_t *)malloc(sizeof(gid_t) * (size_t)ngroups);
+        groups = (blood_os_user_grouplist_gid_t *)malloc(
+            sizeof(blood_os_user_grouplist_gid_t) * (size_t)capacity);
         if (groups == NULL) {
             free(name_copy);
             return BLOOD_OS_USER_SYSTEM_ERROR;
         }
-        {
-            int capacity = ngroups;
-            int rc = getgrouplist(name_copy, primary_gid, groups, &capacity);
-            if (rc >= 0) {
-                ngroups = capacity;
-                break;
-            }
-            if (capacity <= ngroups || attempt == 3) {
-                free(groups);
-                free(name_copy);
-                return BLOOD_OS_USER_SYSTEM_ERROR;
-            }
+        capacity = requested;
+        rc = getgrouplist(name_copy,
+                          (blood_os_user_grouplist_gid_t)primary_gid,
+                          groups, &capacity);
+        if (rc >= 0) {
             ngroups = capacity;
+            break;
+        }
+        if (capacity <= requested) {
+            capacity = requested * 2;
+        }
+        if (capacity > 1048576) {
+            free(groups);
+            free(name_copy);
+            return BLOOD_OS_USER_SYSTEM_ERROR;
         }
     }
     free(name_copy);
@@ -446,7 +469,7 @@ int blood_os_user_group_ids(const unsigned char *username, size_t username_len,
     for (i = 0; i < ngroups; i++) {
         char gid_buf[32];
         snprintf(gid_buf, sizeof(gid_buf), "%llu",
-                 (unsigned long long)groups[i]);
+                 (unsigned long long)(gid_t)groups[i]);
         if (!blood_os_user_append_field(out, out_len, &pos, gid_buf)) {
             free(groups);
             return BLOOD_OS_USER_TOO_SMALL;
