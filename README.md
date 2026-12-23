@@ -12,10 +12,24 @@ dotted `namespace` in its sources.
 | --- | --- | ---: | --- |
 | [`neotales.args`](lib/args/README.md) | `lib/args` | 33 | CLI argument parsing and editing |
 | [`neotales.asn1`](lib/asn1/README.md) | `lib/asn1` | 11 | Strict DER and PEM |
+| [`neotales.age`](lib/age/README.md) | `lib/age` | 31 | age-encryption v1 file format with X25519, scrypt, and SSH recipients |
+| [`neotales.aws.auth`](lib/aws/auth/README.md) | `lib/aws/auth` | 23 | AWS SigV4 signing, HTTP client, and credential providers and chain |
+| [`neotales.aws.s3`](lib/aws/s3/README.md) | `lib/aws/s3` | 20 | S3 buckets and objects, multipart upload, copy, batch delete, and presigned URLs |
+| [`neotales.azure.auth`](lib/azure/auth/README.md) | `lib/azure/auth` | 25 | Azure Entra ID token acquisition (client secret/certificate, workload and managed identity, Azure CLI) with caching |
+| [`neotales.clickhouse`](lib/clickhouse/README.md) | `lib/clickhouse` | 22 | Standalone ClickHouse HTTP client (JSONCompact/JSONEachRow codec, TCP and pluggable transport) |
+| [`neotales.d1`](lib/d1/README.md) | `lib/d1` | 21 | Standalone Cloudflare D1 HTTP API v4 client and codec |
 | [`neotales.crypto`](lib/crypto/README.md) | `lib/crypto` | 41 | AES, PBKDF2, ECDSA, RSA, and ML-DSA |
-| [`neotales.db`](lib/db/api/README.md) | `lib/db/api` | 15 | Unified database values, queries, transactions, pools, and service API |
+| [`neotales.db`](lib/db/api/README.md) | `lib/db/api` | 22 | Unified database values, queries, transactions, pools, and service API |
 | [`neotales.db.postgres`](lib/db/postgres/README.md) | `lib/db/postgres` | 18 | PostgreSQL v3 wire-protocol client, including a TCP client and live container tests |
 | [`neotales.db.sqlite`](lib/db/sqlite/README.md) | `lib/db/sqlite` | 13 | SQLite backend for the unified database API |
+| [`neotales.db.clickhouse`](lib/db/clickhouse/README.md) | `lib/db/clickhouse` | 11 | `neotales.db` adapter for ClickHouse over `neotales.clickhouse` |
+| [`neotales.db.d1`](lib/db/d1/README.md) | `lib/db/d1` | 8 | `neotales.db` adapter for Cloudflare D1 over `neotales.d1` |
+| [`neotales.db.libsql`](lib/db/libsql/README.md) | `lib/db/libsql` | 8 | `neotales.db` adapter for libSQL/Turso over `neotales.libsql` (Hrana HTTP) |
+| [`neotales.db.mssql`](lib/db/mssql/README.md) | `lib/db/mssql` | 8 | `neotales.db` adapter for SQL Server over `neotales.mssql` (TDS 7.4) |
+| [`neotales.db.mysql`](lib/db/mysql/README.md) | `lib/db/mysql` | 7 | `neotales.db` adapter for MySQL over `neotales.mysql` |
+| [`neotales.libsql`](lib/libsql/README.md) | `lib/libsql` | 15 | Standalone libSQL/Turso Hrana v2/v3 HTTP client and codec |
+| [`neotales.mssql`](lib/mssql/README.md) | `lib/mssql` | 14 | Standalone SQL Server TDS 7.4 client, codec, and connection pool |
+| [`neotales.mysql`](lib/mysql/README.md) | `lib/mysql` | 18 | Standalone MySQL 8+ wire-protocol client and connection pool |
 | [`neotales.docker`](lib/docker/engine/README.md) | `lib/docker/engine` | 18 | Docker Engine API models, stream demux, and mockable service |
 | [`neotales.docker.bake`](lib/docker/bake/README.md) | `lib/docker/bake` | 22 | Docker Bake parsing and build plans |
 | [`neotales.docker.buildkit`](lib/docker/buildkit/README.md) | `lib/docker/buildkit` | 22 | BuildKit solve contract and fixture |
@@ -25,13 +39,15 @@ dotted `namespace` in its sources.
 | [`neotales.exec`](lib/exec/README.md) | `lib/exec` | 29 | Run commands and find executables |
 | [`neotales.exec_script`](lib/exec_script/README.md) | `lib/exec_script` | 24 | Constrained shell-like script language |
 | [`neotales.gotmpl`](lib/gotmpl/README.md) | `lib/gotmpl` | 30 | Go template lexer, parser, and renderer |
-| [`neotales.ospm`](lib/ospm/facade/README.md) | `lib/ospm/facade` | 16 | Unified manager facade and host detection |
+| `neotales.gcp.auth` | `lib/gcp/auth` | 23 | Google Cloud auth (service-account and authorized-user, ADC, metadata server, `gcloud` CLI) with token caching |
+| [`neotales.keepass`](lib/keepass/README.md) | `lib/keepass` | 23 | KeePass KDBX 3/4 database read/write, XML, entry CRUD, and TOTP/HOTP |
+| [`neotales.ospm`](lib/ospm/facade/README.md) | `lib/ospm/facade` | 10 | Unified manager facade and host detection |
 | [`neotales.ospm.archives`](lib/ospm/archives/README.md) | `lib/ospm/archives` | 21 | Verified archives, safe extraction commands, and release recipes |
 | [`neotales.ospm.core`](lib/ospm/core/README.md) | `lib/ospm/core` | 23 | Validated package-manager types and shared errors |
 | [`neotales.ospm.lang_tools`](lib/ospm/lang_tools/README.md) | `lib/ospm/lang_tools` | 12 | Language tool managers |
-| [`neotales.ospm.linux`](lib/ospm/linux/README.md) | `lib/ospm/linux` | 12 | Linux system package managers |
-| [`neotales.ospm.unix`](lib/ospm/unix/README.md) | `lib/ospm/unix` | 7 | Unix and BSD package managers |
-| [`neotales.ospm.windows`](lib/ospm/windows/README.md) | `lib/ospm/windows` | 7 | Windows package managers and installers |
+| [`neotales.ospm.linux`](lib/ospm/linux/README.md) | `lib/ospm/linux` | 14 | Linux system package managers |
+| [`neotales.ospm.unix`](lib/ospm/unix/README.md) | `lib/ospm/unix` | 9 | Unix and BSD package managers |
+| [`neotales.ospm.windows`](lib/ospm/windows/README.md) | `lib/ospm/windows` | 9 | Windows package managers and installers |
 | [`neotales.os`](lib/os/elevated/README.md) | `lib/os/elevated` | 8 | Process elevation |
 | [`neotales.os.env`](lib/os/env/README.md) | `lib/os/env` | 63 | Environment and PATH management |
 | [`neotales.os.keyring`](lib/os/keyring/README.md) | `lib/os/keyring` | 16 | Cross-platform keyring |
@@ -39,7 +55,8 @@ dotted `namespace` in its sources.
 | [`neotales.run_script`](lib/run_script/README.md) | `lib/run_script` | 23 | Runtime commands and temporary scripts |
 | [`neotales.sprig`](lib/sprig/README.md) | `lib/sprig` | 30 | Sprig-compatible template helpers |
 | [`neotales.ssh`](lib/ssh/README.md) | `lib/ssh` | 32 | Wire-compatible SSH-2, TCP client, channels, SFTP, and SCP |
-| [`neotales.test_containers_lite`](lib/test_containers_lite/README.md) | `lib/test_containers_lite` | 9 | Lightweight Docker CLI integration-test containers |
+| [`neotales.test_containers_lite`](lib/test_containers_lite/README.md) | `lib/test_containers_lite` | 13 | Lightweight Docker CLI integration-test containers |
+| [`neotales.vaults`](lib/vaults/README.md) | `lib/vaults` | 33 | Unified secrets API over twelve backends (age/KeePass/local files, OS keyring, and AWS/Azure/GCP/Vault managers) |
 | [`neotales.x509`](lib/x509/README.md) | `lib/x509` | 22 | Certificates, CSRs, CRLs, and key containers |
 | [`neotales.darwin.keychain`](lib/darwin/keychain/README.md) | `lib/darwin/keychain` | 14 | macOS Keychain access |
 | [`neotales.linux.libsecret`](lib/linux/libsecret/README.md) | `lib/linux/libsecret` | 12 | Linux Secret Service access |
