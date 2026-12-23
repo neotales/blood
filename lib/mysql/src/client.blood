@@ -1,0 +1,561 @@
+namespace neotales.mysql
+
+/// A live MySQL connection over a `std.sys.Net` TCP socket.
+///
+/// `MysqlConnection` owns the packet framing state plus the
+/// socket descriptor (held as a raw descriptor integer so the
+/// connection value stays an ordinary struct that moves freely
+/// through channels and pool idle lists; `close` hands it back
+/// to `std.os.from_raw` for the actual close-and-release).
+/// Create one with `MysqlConnection.connect`, run text and
+/// prepared statements, drive transactions with
+/// `begin`/`commit`/`rollback`, and finish with `close`.
+///
+/// Protocol notes: statements without parameters run over the
+/// text protocol (`COM_QUERY`), which also covers DDL and
+/// transaction control that `COM_STMT_PREPARE` may reject.
+/// Statements with parameters run prepared
+/// (`COM_STMT_PREPARE` + `COM_STMT_EXECUTE` +
+/// `COM_STMT_CLOSE`); the statement is always closed, even when
+/// execution fails. Result rows decode into `MysqlValue`s
+/// by column type: integers, floats, `BIT` (as int), decimals and
+/// temporals (as text), binary-charset columns (as blobs), and
+/// everything else as text. MySQL `BOOLEAN` is `TINYINT(1)` and
+/// reads back as `Int(1)`/`Int(0)`.
+pub struct MysqlConnection {
+    priv raw_fd_value: i32,
+    priv config_state: MysqlConfig,
+    priv closed_flag: bool,
+    priv inbox: Vec<u8>,
+    priv send_seq: u8,
+    priv recv_seq: u8,
+    priv deprecate_eof_flag: bool,
+    priv connection_id_state: u32,
+    priv server_version_state: str,
+    priv server_status: u16,
+}
+
+/// Dials `config`'s host and port, reads the server handshake,
+/// and completes authentication: `mysql_native_password` and
+/// `caching_sha2_password` scrambles, `AuthSwitchRequest`, and
+/// the `caching_sha2_password` fast-auth (`0x03`) and full-auth
+/// (`0x04` -> request RSA public key `0x02` -> RSAES-OAEP-SHA1
+/// ciphertext) exchanges, so stock `mysql:8.4` (whose default
+/// plugin is `caching_sha2_password`) connects over plaintext
+/// TCP. Hosts must be IP literals (`std.sys.Net` connects by
+/// address). Any handshake failure closes the socket.
+///
+/// `SslMode` governs TLS: `Require`/`VerifyCa`/`VerifyFull`
+/// fail closed before dialing with `"TLS upgrade requires
+/// tls.io"` — they never silently downgrade. `Disable` and
+/// `Prefer` proceed in plaintext, because this package has no
+/// TLS termination yet (`Prefer` therefore behaves exactly like
+/// `Disable` today; the plaintext `caching_sha2_password`
+/// full-auth path above still never sends the cleartext
+/// password — it RSA-encrypts it).
+pub fn MysqlConnection.connect(config: MysqlConfig) -> MysqlConnection needs { std.sys.Net, std.sys.Random } fails { MysqlError } {
+    config.validate()?
+    if config.ssl_mode == .Require || config.ssl_mode == .VerifyCa || config.ssl_mode == .VerifyFull {
+        fail MysqlError.Connection { message: "TLS upgrade requires tls.io" }
+    }
+    let fd = dial_mysql(config)?
+    let conn: MysqlConnection = MysqlConnection {
+        raw_fd_value: std.os.into_raw(fd),
+        config_state: config.clone(),
+        closed_flag: false,
+        inbox: [],
+        send_seq: 0u8,
+        recv_seq: 0u8,
+        deprecate_eof_flag: false,
+        connection_id_state: 0u32,
+        server_version_state: "",
+        server_status: 0u16,
+    }
+    let ready = try handshake_inner(mut conn)
+    match ready {
+        .Ok(()) => conn,
+        .Err(err) => {
+            conn.close()
+            fail err.clone()
+        }
+    }
+}
+
+/// Runs the handshake + authentication exchange on a dialed
+/// connection (borrowing it mutably), returning nothing; the
+/// caller in `connect` closes the socket on failure.
+priv fn handshake_inner(mut c: MysqlConnection) -> () needs { std.sys.Net, std.sys.Random } fails { MysqlError } {
+    let greeting = next_packet(mut c)?
+    let hs = parse_handshake_v10(greeting.clone())?
+    c.server_version_state = hs.server_version.clone()
+    c.connection_id_state = hs.connection_id
+    c.deprecate_eof_flag = (hs.capability_flags & CLIENT_DEPRECATE_EOF) != 0u32
+    let auth = auth_response_for_plugin(hs.auth_plugin_name.clone(), c.config_state.password.clone(), hs.auth_plugin_data.clone())?
+    let resp = encode_handshake_response41(c.config_state.clone(), auth.clone(), hs.auth_plugin_name.clone(), hs.capability_flags)
+    c.send_seq = 1u8
+    send_packet(mut c, resp.clone())?
+    let current_seed = hs.auth_plugin_data.clone()
+    let done = false
+    let attempts = 0u64
+    while !done && attempts < 100u64 {
+        attempts += 1u64
+        let pkt = next_packet(mut c)?
+        if pkt.is_empty() {
+            fail MysqlError.Connection { message: "mysql closed the connection during authentication" }
+        }
+        let head = pkt[0]
+        if head == 255u8 {
+            fail parse_err_packet(pkt.clone())?.to_mysql_error().clone()
+        } else if head == 0u8 {
+            let ok = parse_ok_packet(pkt.clone())?
+            c.server_status = ok.status_flags
+            done = true
+        } else if head == 254u8 {
+            let pair = parse_auth_switch_request(pkt.clone())?
+            current_seed = pair.1.clone()
+            let answer = auth_response_for_plugin(pair.0.clone(), c.config_state.password.clone(), current_seed.clone())?
+            send_packet(mut c, answer.clone())?
+        } else if head == 1u8 {
+            let code = parse_auth_more_data(pkt.clone())
+            match code {
+                .Some(3u8) => (),
+                .Some(4u8) => {
+                    send_packet(mut c, [2u8])?
+                    let pk = next_packet(mut c)?
+                    if pk.is_empty() {
+                        fail MysqlError.Connection { message: "mysql closed the connection during authentication" }
+                    }
+                    if pk[0] == 255u8 {
+                        fail parse_err_packet(pk.clone())?.to_mysql_error().clone()
+                    }
+                    if pk[0] != 1u8 {
+                        fail MysqlError.Protocol { message: "unexpected mysql auth public key packet" }
+                    }
+                    let pem: Vec<u8> = pk[1u64..pk.len()].to_vec()
+                    let cipher = encrypt_caching_sha2_rsa(pem.clone(), c.config_state.password.clone(), current_seed.clone())?
+                    send_packet(mut c, cipher.clone())?
+                }
+                _ => fail MysqlError.Protocol { message: "unexpected mysql auth more-data packet" },
+            }
+        } else {
+            fail MysqlError.Protocol { message: "unexpected mysql authentication packet" }
+        }
+    }
+    if !done {
+        fail MysqlError.Connection { message: "mysql authentication did not complete" }
+    }
+    ()
+}
+
+/// The configuration this connection was opened with.
+pub fn MysqlConnection.config(c: MysqlConnection) -> MysqlConfig {
+    c.config_state.clone()
+}
+
+/// The server-assigned connection id from the handshake.
+pub fn MysqlConnection.connection_id(c: MysqlConnection) -> u32 {
+    c.connection_id_state
+}
+
+/// The server version string from the handshake.
+pub fn MysqlConnection.server_version(c: MysqlConnection) -> str {
+    c.server_version_state.clone()
+}
+
+/// Whether `close` has been called on this connection.
+pub fn MysqlConnection.is_closed(c: MysqlConnection) -> bool {
+    c.closed_flag
+}
+
+/// Sends a best-effort `COM_QUIT` and closes the socket.
+/// Idempotent: closing an already-closed connection does nothing.
+pub fn MysqlConnection.close(mut c: MysqlConnection) -> () needs { std.sys.Net } {
+    if c.closed_flag {
+        return ()
+    }
+    let framed = frame_packet(encode_com_quit(), 0u8).0.clone()
+    let quit_result = try send_raw_quit(mut c, framed)
+    let _ = quit_result
+    c.closed_flag = true
+    let close_fd = std.os.from_raw(c.raw_fd_value)
+    std.sys.Net.close_quiet(move close_fd)
+    ()
+}
+
+/// Sends the quit frame without the closed check (the shared
+/// `send_raw` path is used before `closed_flag` flips).
+priv fn send_raw_quit(mut c: MysqlConnection, bytes: [u8]) -> () needs { std.sys.Net } fails { MysqlError } {
+    send_raw(mut c, bytes)?
+}
+
+/// Sends `COM_PING` and waits for the server `OK`.
+pub fn MysqlConnection.ping(mut c: MysqlConnection) -> () needs { std.sys.Net } fails { MysqlError } {
+    if c.closed_flag {
+        fail MysqlError.Connection { message: "mysql connection is closed" }
+    }
+    reset_seq(mut c)
+    send_packet(mut c, encode_com_ping())?
+    let pkt = next_packet(mut c)?
+    if pkt.is_empty() {
+        fail MysqlError.Connection { message: "mysql closed the connection" }
+    }
+    if pkt[0] == 255u8 {
+        fail parse_err_packet(pkt.clone())?.to_mysql_error().clone()
+    }
+    if is_ok_packet(pkt.clone(), c.deprecate_eof_flag) {
+        c.server_status = parse_ok_packet(pkt.clone())?.status_flags
+        ()
+    } else {
+        fail MysqlError.Protocol { message: "unexpected mysql ping response" }
+    }
+}
+
+/// Runs a text-protocol `sql` and returns its full result
+/// (rows, rows affected, and last insert id).
+pub fn MysqlConnection.query(mut c: MysqlConnection, sql: str) -> MysqlResult needs { std.sys.Net } fails { MysqlError } {
+    run_text(mut c, sql)?
+}
+
+/// Runs a text-protocol `sql` and returns its full result
+/// (rows, rows affected, and last insert id).
+pub fn MysqlConnection.execute(mut c: MysqlConnection, sql: str) -> MysqlResult needs { std.sys.Net } fails { MysqlError } {
+    run_text(mut c, sql)?
+}
+
+/// Runs `sql` with `params`: prepared (binary) when parameters
+/// are present, text protocol when the list is empty.
+pub fn MysqlConnection.query_params(mut c: MysqlConnection, sql: str, params: Vec<MysqlValue>) -> MysqlResult needs { std.sys.Net } fails { MysqlError } {
+    if params.is_empty() {
+        return run_text(mut c, sql)?
+    }
+    run_prepared(mut c, sql, params)?
+}
+
+/// Runs `sql` with `params` and returns its full result.
+pub fn MysqlConnection.execute_params(mut c: MysqlConnection, sql: str, params: Vec<MysqlValue>) -> MysqlResult needs { std.sys.Net } fails { MysqlError } {
+    if params.is_empty() {
+        return run_text(mut c, sql)?
+    }
+    run_prepared(mut c, sql, params)?
+}
+
+/// Opens a transaction (`BEGIN` via the text protocol).
+pub fn MysqlConnection.begin(mut c: MysqlConnection) -> () needs { std.sys.Net } fails { MysqlError } {
+    let _ = c.execute("BEGIN")?
+    ()
+}
+
+/// Commits the current transaction (`COMMIT`).
+pub fn MysqlConnection.commit(mut c: MysqlConnection) -> () needs { std.sys.Net } fails { MysqlError } {
+    let _ = c.execute("COMMIT")?
+    ()
+}
+
+/// Rolls back the current transaction (`ROLLBACK`).
+pub fn MysqlConnection.rollback(mut c: MysqlConnection) -> () needs { std.sys.Net } fails { MysqlError } {
+    let _ = c.execute("ROLLBACK")?
+    ()
+}
+
+/// Resets both sequence counters for a new command exchange.
+priv fn reset_seq(mut c: MysqlConnection) -> () {
+    c.send_seq = 0u8
+    c.recv_seq = 0u8
+    ()
+}
+
+/// Frames and sends one logical packet payload.
+priv fn send_packet(mut c: MysqlConnection, payload: [u8]) -> () needs { std.sys.Net } fails { MysqlError } {
+    if c.closed_flag {
+        fail MysqlError.Connection { message: "mysql connection is closed" }
+    }
+    let framed = frame_packet(payload, c.send_seq)
+    c.send_seq = framed.1
+    // The sequence id is shared across the exchange: the
+    // server's next packet continues where our send left off
+    // (e.g. handshake seq 0, our response seq 1, its reply
+    // seq 2), so receiving must expect the post-send counter.
+    c.recv_seq = framed.1
+    send_raw(mut c, framed.0.clone())?
+}
+
+/// Sends every byte of `bytes` on the connection socket.
+priv fn send_raw(mut c: MysqlConnection, bytes: [u8]) -> () needs { std.sys.Net } fails { MysqlError } {
+    let fd = std.os.from_raw(c.raw_fd_value)
+    let ok: bool = try {
+        std.sys.Net.send(fd, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let raw = std.os.into_raw(fd)
+    c.raw_fd_value = raw
+    if !ok {
+        fail MysqlError.Connection { message: "mysql send failed" }
+    }
+}
+
+/// Receives one chunk from the socket: `Some(bytes)` for data,
+/// `None` when the peer closed the connection (a 0-byte read).
+priv fn recv_chunk(mut c: MysqlConnection) -> Option<Vec<u8>> needs { std.sys.Net } fails { MysqlError } {
+    if c.closed_flag {
+        fail MysqlError.Connection { message: "mysql connection is closed" }
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
+    let fd = std.os.from_raw(c.raw_fd_value)
+    let count: i64 = try {
+        std.sys.Net.recv_upto(fd, mut buf, 16384u64)?.to_i64()
+    } catch {
+        std.sys.IoError { .. } => -1i64,
+    }
+    let raw = std.os.into_raw(fd)
+    c.raw_fd_value = raw
+    if count < 0i64 {
+        fail MysqlError.Connection { message: "mysql receive failed" }
+    }
+    if count == 0i64 {
+        return .None
+    }
+    .Some(buf.view_of().to_vec())
+}
+
+/// Receives the next logical packet, reassembling multi-frame
+/// payloads and receiving from the socket until one is complete.
+priv fn next_packet(mut c: MysqlConnection) -> Vec<u8> needs { std.sys.Net } fails { MysqlError } {
+    let attempts = 0u64
+    while attempts < 100000u64 {
+        attempts += 1u64
+        match try_decode_logical_packet(c.inbox.clone(), c.recv_seq)? {
+            .Some(triple) => {
+                let consumed = triple.2
+                c.inbox = c.inbox[consumed..c.inbox.len()].to_vec()
+                c.recv_seq = triple.1
+                // Keep the send counter in step (see send_packet):
+                // after a burst of server packets our next send
+                // continues the same shared sequence.
+                c.send_seq = triple.1
+                return triple.0.clone()
+            }
+            .None => (),
+        }
+        match recv_chunk(mut c)? {
+            .Some(bytes) => {
+                for b in bytes.clone() {
+                    c.inbox.push(b)
+                }
+            }
+            .None => fail MysqlError.Connection { message: "mysql closed the connection" },
+        }
+    }
+    fail MysqlError.Connection { message: "mysql packet exceeded the receive budget" }
+}
+
+/// Runs one text-protocol statement to completion (one or more
+/// result sets), collecting rows and affected counts.
+priv fn run_text(mut c: MysqlConnection, sql: str) -> MysqlResult needs { std.sys.Net } fails { MysqlError } {
+    if c.closed_flag {
+        fail MysqlError.Connection { message: "mysql connection is closed" }
+    }
+    reset_seq(mut c)
+    send_packet(mut c, encode_com_query(sql.clone()))?
+    collect_results_dispatch(mut c, false)?
+}
+
+/// Drives the shared result-collection loop after a command
+/// packet has been dispatched by `run_text` (text protocol) or
+/// `run_binary_execute` (prepared protocol).
+priv fn collect_results_dispatch(mut c: MysqlConnection, binary: bool) -> MysqlResult needs { std.sys.Net } fails { MysqlError } {
+    let rows: Vec<MysqlRow> = []
+    let affected: u64 = 0u64
+    let last_insert_id: u64 = 0u64
+    let done = false
+    let attempts = 0u64
+    while !done && attempts < 1000000u64 {
+        attempts += 1u64
+        let pkt = next_packet(mut c)?
+        if pkt.is_empty() {
+            fail MysqlError.Connection { message: "mysql closed the connection" }
+        }
+        if pkt[0] == 255u8 {
+            fail parse_err_packet(pkt.clone())?.to_mysql_error().clone()
+        }
+        if is_ok_packet(pkt.clone(), c.deprecate_eof_flag) {
+            let ok = parse_ok_packet(pkt.clone())?
+            c.server_status = ok.status_flags
+            affected += ok.affected_rows
+            if ok.last_insert_id != 0u64 {
+                last_insert_id = ok.last_insert_id
+            }
+            if (ok.status_flags & SERVER_MORE_RESULTS_EXISTS) == 0u16 {
+                done = true
+            }
+        } else {
+            let count = read_column_count(pkt.clone())?
+            let cols: Vec<ColumnDef> = []
+            let i = 0u64
+            while i < count {
+                let def = next_packet(mut c)?
+                cols.push(parse_column_definition(def.clone())?)
+                i += 1u64
+            }
+            if !c.deprecate_eof_flag {
+                let eof = next_packet(mut c)?
+                if !is_eof_packet(eof.clone()) {
+                    fail MysqlError.Protocol { message: "expected mysql EOF after column definitions" }
+                }
+            }
+            let status = read_rows_into(mut c, binary, cols.clone(), mut rows)?
+            c.server_status = status
+            if (status & SERVER_MORE_RESULTS_EXISTS) == 0u16 {
+                done = true
+            }
+        }
+    }
+    if !done {
+        fail MysqlError.Connection { message: "mysql result did not terminate" }
+    }
+    MysqlResult { rows: rows.clone(), rows_affected: affected, last_insert_id }
+}
+
+/// Reads row packets until the result-set terminator, appending
+/// decoded rows to `rows` and returning the server status flags.
+priv fn read_rows_into(mut c: MysqlConnection, binary: bool, cols: Vec<ColumnDef>, mut rows: Vec<MysqlRow>) -> u16 needs { std.sys.Net } fails { MysqlError } {
+    let status: u16 = 0u16
+    let done = false
+    let attempts = 0u64
+    while !done && attempts < 1000000u64 {
+        attempts += 1u64
+        let pkt = next_packet(mut c)?
+        if pkt.is_empty() {
+            fail MysqlError.Connection { message: "mysql closed the connection" }
+        }
+        if pkt[0] == 255u8 {
+            fail parse_err_packet(pkt.clone())?.to_mysql_error().clone()
+        }
+        if c.deprecate_eof_flag && pkt[0] == 254u8 && pkt.len() >= 7u64 {
+            // Deprecate-EOF terminator: an OK packet with a
+            // `0xFE` header. This must be checked before the
+            // plain EOF test (both are `0xFE`, length < 9 can
+            // match either) and must not use the generic OK
+            // test, whose `0x00` header would swallow binary
+            // rows (they also start with `0x00`).
+            status = parse_ok_packet(pkt.clone())?.status_flags
+            done = true
+        } else if is_eof_packet(pkt.clone()) {
+            status = parse_eof_packet(pkt.clone())?.status_flags
+            done = true
+        } else if binary {
+            rows.push(decode_binary_row(pkt.clone(), cols)?)
+        } else {
+            rows.push(decode_text_row(pkt.clone(), cols)?)
+        }
+    }
+    if !done {
+        fail MysqlError.Connection { message: "mysql result rows did not terminate" }
+    }
+    status
+}
+
+/// Runs a prepared statement: prepare, execute (binary), and
+/// always close the statement, even when execution fails.
+priv fn run_prepared(mut c: MysqlConnection, sql: str, params: Vec<MysqlValue>) -> MysqlResult needs { std.sys.Net } fails { MysqlError } {
+    let prep = stmt_prepare(mut c, sql.clone())?
+    if prep.num_params != params.len() {
+        let _closed = try stmt_close(mut c, prep.stmt_id)
+        fail MysqlError.Protocol { message: "mysql parameter count mismatch" }
+    }
+    let res = try run_binary_execute(mut c, prep.stmt_id, params.clone())
+    let _closed = try stmt_close(mut c, prep.stmt_id)
+    match res {
+        .Ok(outcome) => outcome,
+        .Err(err) => fail err.clone(),
+    }
+}
+
+/// `COM_STMT_PREPARE`, draining the parameter and column
+/// definition groups the server sends back.
+priv fn stmt_prepare(mut c: MysqlConnection, sql: str) -> PrepareOk needs { std.sys.Net } fails { MysqlError } {
+    reset_seq(mut c)
+    send_packet(mut c, encode_com_stmt_prepare(sql.clone()))?
+    let pkt = next_packet(mut c)?
+    if pkt.is_empty() {
+        fail MysqlError.Connection { message: "mysql closed the connection" }
+    }
+    if pkt[0] == 255u8 {
+        fail parse_err_packet(pkt.clone())?.to_mysql_error().clone()
+    }
+    let prep = parse_prepare_ok(pkt.clone())?
+    skip_prepare_defs(mut c, prep.num_params)?
+    skip_prepare_defs(mut c, prep.num_columns)?
+    prep
+}
+
+/// Discards `count` definition packets plus their EOF packet
+/// (only sent without deprecate-EOF).
+priv fn skip_prepare_defs(mut c: MysqlConnection, count: u64) -> () needs { std.sys.Net } fails { MysqlError } {
+    if count == 0u64 {
+        return ()
+    }
+    let i = 0u64
+    while i < count {
+        let _pkt = next_packet(mut c)?
+        i += 1u64
+    }
+    if !c.deprecate_eof_flag {
+        let eof = next_packet(mut c)?
+        if !is_eof_packet(eof.clone()) {
+            fail MysqlError.Protocol { message: "expected mysql EOF after prepare definitions" }
+        }
+    }
+    ()
+}
+
+/// `COM_STMT_EXECUTE` with binary parameters, collecting the
+/// result (rows decoded from the binary row encoding).
+priv fn run_binary_execute(mut c: MysqlConnection, stmt_id: u32, params: Vec<MysqlValue>) -> MysqlResult needs { std.sys.Net } fails { MysqlError } {
+    reset_seq(mut c)
+    send_packet(mut c, encode_com_stmt_execute(stmt_id, params.clone())?)?
+    collect_results_dispatch(mut c, true)?
+}
+
+/// Sends `COM_STMT_CLOSE` (no server reply).
+priv fn stmt_close(mut c: MysqlConnection, stmt_id: u32) -> () needs { std.sys.Net } fails { MysqlError } {
+    reset_seq(mut c)
+    send_packet(mut c, encode_com_stmt_close(stmt_id))?
+}
+
+// ---------------------------------------------------------------------
+// Socket driving (`std.sys.Net`)
+// ---------------------------------------------------------------------
+
+/// Dials `config`'s host (an IP literal) and port. Hostname
+/// resolution is the caller's job: `std.sys.Net` connects by
+/// address, so a name fails with a generic `Connection` error.
+pub fn dial(config: MysqlConfig) -> std.os.Fd needs { std.sys.Net } fails { MysqlError } {
+    dial_mysql(config)?
+}
+
+/// Dials `config`'s host (an IP literal) and port.
+priv fn dial_mysql(config: MysqlConfig) -> std.os.Fd needs { std.sys.Net } fails { MysqlError } {
+    config.validate()?
+    let addr = try { std.sys.SocketAddr.parse_ip(config.host, config.port.to_u16())? } catch {
+        _ => fail MysqlError.Connection { message: "could not resolve mysql host" },
+    }
+    let res = try { std.sys.Net.connect(addr, .None)? } catch {
+        std.sys.IoError { .. } => fail MysqlError.Connection { message: "could not connect to mysql" },
+    }
+    res
+}
+
+/// Sends every byte of `data` on a connected socket.
+pub fn write_all(fd: std.os.Fd, data: [u8]) -> () needs { std.sys.Net } fails { MysqlError } {
+    let res = try { std.sys.Net.send(fd, data)? } catch {
+        std.sys.IoError { .. } => fail MysqlError.Connection { message: "mysql send failed" },
+    }
+    let _ = res
+}
+
+/// Closes a socket from `dial` without surfacing close errors.
+pub fn close_quiet(move fd: std.os.Fd) -> () needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move fd)
+}

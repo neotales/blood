@@ -1,0 +1,344 @@
+namespace neotales.mysql
+
+/// A ready-to-start `mysql:8.4` container, mirroring
+/// `neotales.test_containers_lite.mysql_request` (same image,
+/// env, and published 3306) with two test-local adjustments:
+///
+/// - No `wait_log`: mysqld writes "ready for connections" to
+///   stderr, but the harness's log wait reads container stdout
+///   only, so the recipe's log wait can never fire and `start()`
+///   would always time out. `wait_tcp` plus this file's
+///   `connect_when_ready` retry loop is the readiness signal
+///   instead (the temporary init server does not listen on TCP,
+///   so a successful TCP connect means the real server is up).
+/// - A tmpfs data directory and a few mysqld switches that only
+///   speed up first boot, keeping each live test inside the
+///   default 30s test timeout.
+priv fn mysql_container_request(root_password: str, user: str, password: str, db: str) -> neotales.test_containers_lite.ContainerRequest {
+    neotales.test_containers_lite.ContainerRequest.new("mysql:8.4")
+        .env("MYSQL_ROOT_PASSWORD", root_password)
+        .env("MYSQL_USER", user)
+        .env("MYSQL_PASSWORD", password)
+        .env("MYSQL_DATABASE", db)
+        .publish(3306u16)
+        .tmpfs("/var/lib/mysql:rw,size=1024m")
+        .args(["--performance-schema=OFF", "--mysqlx=OFF", "--skip-name-resolve", "--innodb-buffer-pool-size=64M"])
+        .wait_tcp(3306u16, 60000u64)
+}
+
+
+/// Value `index` of `row` cloned for matching (indexing a `Vec`
+/// views, so clone before matching on the variant).
+priv fn row_value(row: MysqlRow, index: u64) -> MysqlValue {
+    row.values[index].clone()
+}
+
+/// Connects to a just-started `mysql:8.4` container, retrying
+/// briefly while it finishes booting. The image's entrypoint
+/// runs a temporary init server that also listens on TCP and
+/// prints the same ready log line as the real server, so the
+/// first connection attempt can race that temporary server
+/// shutting down (the socket closes mid-handshake). Retrying
+/// the whole connect absorbs the race; a genuinely wrong config
+/// still surfaces as a failure once the budget runs out.
+priv fn connect_when_ready(cfg: MysqlConfig) -> MysqlConnection needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { MysqlError } {
+    let conn: Option<MysqlConnection> = .None
+    let tries: u64 = 0u64
+    while conn.is_none() && tries < 150u64 {
+        tries += 1u64
+        let attempt: Option<MysqlConnection> = try {
+            .Some(MysqlConnection.connect(cfg)?)
+        } catch {
+            MysqlError.Connection { .. } | MysqlError.Auth { .. } | MysqlError.Protocol { .. } => .None,
+            _ => ?,
+        }
+        match attempt {
+            .Some(ready) => conn = .Some(ready),
+            .None => std.sys.Clock.sleep(std.time.millis(200)),
+        }
+    }
+    match conn {
+        .Some(ready) => ready,
+        .None => fail MysqlError.Connection { message: "mysql did not become ready in time" },
+    }
+}
+
+/// Checks out a pooled connection, retrying briefly while a
+/// just-started container finishes booting (same race as
+/// `connect_when_ready`). A failed `acquire` does not consume
+/// pool capacity, so retrying is safe; `pool exhausted` is
+/// never retried through this helper — tests that expect it
+/// call `pool.acquire()` directly.
+priv fn acquire_when_ready(mut pool: MysqlPool) -> MysqlConnection needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { MysqlError } {
+    let conn: Option<MysqlConnection> = .None
+    let tries: u64 = 0u64
+    while conn.is_none() && tries < 150u64 {
+        tries += 1u64
+        let attempt: Option<MysqlConnection> = try {
+            .Some(pool.acquire()?)
+        } catch {
+            MysqlError.Connection { .. } | MysqlError.Auth { .. } | MysqlError.Protocol { .. } => .None,
+            _ => ?,
+        }
+        match attempt {
+            .Some(ready) => conn = .Some(ready),
+            .None => std.sys.Clock.sleep(std.time.millis(200)),
+        }
+    }
+    match conn {
+        .Some(ready) => ready,
+        .None => fail MysqlError.Connection { message: "mysql pool did not become ready in time" },
+    }
+}
+
+test "live mysql caching_sha2 auth and crud round trip" {
+    provide { std.sys.Host } {
+        if neotales.test_containers_lite.is_available() {
+            let container = mysql_container_request("rootsecret", "blood", "bloodpass", "blooddb").start()?
+            defer container.stop()
+            let host_port = container.mapped_port(3306u16)?
+            assert host_port != 0u16
+            let cfg = MysqlConfig.for_database("blood", container.host(), host_port.to_u64(), "blooddb")
+                .with_password("bloodpass")
+            // mysql:8.4 defaults to caching_sha2_password, so a
+            // successful connect over plaintext TCP proves the
+            // fast-auth / RSA full-auth exchange.
+            let conn = connect_when_ready(cfg)?
+            assert conn.connection_id() != 0u32
+            assert !conn.server_version().is_empty()
+            conn.ping()?
+            let first = conn.query("SELECT 1 AS one, 'hello' AS greeting, NULL AS missing")?
+            assert first.rows.len() == 1u64
+            assert first.rows[0u64].clone().get_i64("one")? == 1i64
+            match row_value(first.rows[0u64].clone(), 1u64) {
+                .Text(s) => assert s == "hello",
+                _ => assert false,
+            }
+            match row_value(first.rows[0u64].clone(), 2u64) {
+                .Null => (),
+                _ => assert false,
+            }
+
+            // Schema, then a parameterized INSERT covering every
+            // value type (MySQL BOOLEAN is TINYINT(1): it reads
+            // back as Int(1)).
+            let created = conn.execute("CREATE TABLE items (id INT PRIMARY KEY, name VARCHAR(255) NOT NULL, active TINYINT(1) NOT NULL, score DOUBLE, payload BLOB, note TEXT)")?
+            assert created.rows_affected == 0u64
+            let inserted = conn.execute_params(
+                "INSERT INTO items (id, name, active, score, payload, note) VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    MysqlValue.int(1i64),
+                    MysqlValue.text("widget"),
+                    MysqlValue.bool(true),
+                    MysqlValue.float(2.5),
+                    MysqlValue.blob([222u8, 173u8, 190u8, 239u8]),
+                    MysqlValue.Null,
+                ],
+            )?
+            assert inserted.rows_affected == 1u64
+
+            // Parameterized SELECT verifying every column type.
+            let selected = conn.query_params(
+                "SELECT id, name, active, score, payload, note FROM items WHERE id = ?",
+                [MysqlValue.int(1i64)],
+            )?
+            assert selected.rows.len() == 1u64
+            let row = selected.rows[0u64].clone()
+            assert row.get_i64("id")? == 1i64
+            assert row.get_str("name")? == "widget"
+            assert row.get_i64("active")? == 1i64
+            assert row.get_bool("active")?
+            assert row.get_f64("score")? == 2.5
+            let payload = row.get_blob("payload")?
+            assert payload.len() == 4u64
+            assert payload[0u64] == 222u8
+            assert payload[1u64] == 173u8
+            assert payload[2u64] == 190u8
+            assert payload[3u64] == 239u8
+            assert row.is_null("note")?
+
+            // Text-protocol read of the same row.
+            let text_rows = conn.query("SELECT name, score FROM items WHERE id = 1")?
+            assert text_rows.rows.len() == 1u64
+            assert text_rows.rows[0u64].clone().get_str("name")? == "widget"
+            assert text_rows.rows[0u64].clone().get_f64("score")? == 2.5
+
+            // Parameterized UPDATE, then DELETE.
+            let updated = conn.execute_params(
+                "UPDATE items SET name = ? WHERE id = ?",
+                [MysqlValue.text("gadget"), MysqlValue.int(1i64)],
+            )?
+            assert updated.rows_affected == 1u64
+            let after_update = conn.query_params("SELECT name FROM items WHERE id = ?", [MysqlValue.int(1i64)])?
+            assert after_update.rows[0u64].clone().get_str("name")? == "gadget"
+            let deleted = conn.execute_params("DELETE FROM items WHERE id = ?", [MysqlValue.int(1i64)])?
+            assert deleted.rows_affected == 1u64
+            let after_delete = conn.query_params("SELECT id FROM items WHERE id = ?", [MysqlValue.int(1i64)])?
+            assert after_delete.rows.is_empty()
+
+            // Re-insert, then BEGIN -> INSERT -> ROLLBACK.
+            let reinserted = conn.execute_params(
+                "INSERT INTO items (id, name, active, score, payload, note) VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    MysqlValue.int(1i64),
+                    MysqlValue.text("widget"),
+                    MysqlValue.bool(true),
+                    MysqlValue.float(2.5),
+                    MysqlValue.blob([222u8, 173u8, 190u8, 239u8]),
+                    MysqlValue.Null,
+                ],
+            )?
+            assert reinserted.rows_affected == 1u64
+            conn.begin()?
+            let rolled_back_insert = conn.execute_params(
+                "INSERT INTO items (id, name, active, score, payload, note) VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    MysqlValue.int(2i64),
+                    MysqlValue.text("ghost"),
+                    MysqlValue.bool(false),
+                    MysqlValue.float(0.5),
+                    MysqlValue.blob([1u8, 2u8]),
+                    MysqlValue.text("never committed"),
+                ],
+            )?
+            assert rolled_back_insert.rows_affected == 1u64
+            conn.rollback()?
+            let after_rollback = conn.query_params("SELECT id FROM items WHERE id = ?", [MysqlValue.int(2i64)])?
+            assert after_rollback.rows.is_empty()
+
+            // BEGIN -> INSERT -> COMMIT keeps the row.
+            conn.begin()?
+            let committed_insert = conn.execute_params(
+                "INSERT INTO items (id, name, active, score, payload, note) VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    MysqlValue.int(3i64),
+                    MysqlValue.text("kept"),
+                    MysqlValue.bool(false),
+                    MysqlValue.float(3.25),
+                    MysqlValue.blob([9u8]),
+                    MysqlValue.text("committed"),
+                ],
+            )?
+            assert committed_insert.rows_affected == 1u64
+            conn.commit()?
+            let after_commit = conn.query_params("SELECT name, active FROM items WHERE id = ?", [MysqlValue.int(3i64)])?
+            assert after_commit.rows.len() == 1u64
+            assert after_commit.rows[0u64].clone().get_str("name")? == "kept"
+            assert after_commit.rows[0u64].clone().get_i64("active")? == 0i64
+
+            // A duplicate primary key surfaces as a constraint
+            // violation, and the same connection keeps working.
+            let tag = try {
+                conn.execute_params(
+                    "INSERT INTO items (id, name, active, score, payload, note) VALUES (?, ?, ?, ?, ?, ?)",
+                    [
+                        MysqlValue.int(1i64),
+                        MysqlValue.text("dupe"),
+                        MysqlValue.bool(true),
+                        MysqlValue.float(1.0),
+                        MysqlValue.blob([0u8]),
+                        MysqlValue.Null,
+                    ],
+                )?
+                "ran"
+            } catch {
+                MysqlError.Server { code, .. } => "server:${code}",
+                _ => ?,
+            }
+            assert tag == "server:1062"
+
+            // A SQL error surfaces as a server error and the
+            // same connection stays usable.
+            let tag2 = try {
+                conn.query("SELECT * FROM nonexistent_table")?
+                "ran"
+            } catch {
+                MysqlError.Server { code, .. } => "server:${code}",
+                _ => ?,
+            }
+            assert tag2 == "server:1146"
+            let recovered = conn.query("SELECT 42 AS answer")?
+            assert recovered.rows.len() == 1u64
+            assert recovered.rows[0u64].clone().get_i64("answer")? == 42i64
+
+            conn.close()
+            assert conn.is_closed()
+            conn.close()
+
+            // A second connect exercises the caching_sha2 fast
+            // path against the warmed server-side cache.
+            let conn2 = connect_when_ready(cfg)?
+            conn2.ping()?
+            let again = conn2.query("SELECT 7 AS seven")?
+            assert again.rows[0u64].clone().get_i64("seven")? == 7i64
+            conn2.close()
+        } else {
+            assert !neotales.test_containers_lite.is_available()
+        }
+    }
+}
+
+test "live mysql connection pool" {
+    provide { std.sys.Host } {
+        if neotales.test_containers_lite.is_available() {
+            let container = mysql_container_request("rootsecret", "blood", "bloodpass", "blooddb").start()?
+            defer container.stop()
+            let host_port = container.mapped_port(3306u16)?
+            let cfg = MysqlConfig.for_database("blood", container.host(), host_port.to_u64(), "blooddb")
+                .with_password("bloodpass")
+            let pool = MysqlPool.new(MysqlPoolConfig.new(cfg).with_max_size(2u64))?
+            assert pool.max_size() == 2u64
+            assert pool.idle_count() == 0u64
+            assert pool.in_use_count() == 0u64
+
+            // First checkout opens a new connection.
+            let conn1 = acquire_when_ready(mut pool)?
+            let first_id = conn1.connection_id()
+            assert first_id != 0u32
+            let rows1 = conn1.query("SELECT 1 AS one")?
+            assert rows1.rows[0u64].clone().get_i64("one")? == 1i64
+            assert pool.in_use_count() == 1u64
+            pool.release(move conn1)
+            assert pool.idle_count() == 1u64
+            assert pool.in_use_count() == 0u64
+
+            // Second checkout reuses the released connection
+            // (same connection id) after COM_PING validation.
+            let conn1b = acquire_when_ready(mut pool)?
+            assert conn1b.connection_id() == first_id
+            assert pool.idle_count() == 0u64
+            assert pool.in_use_count() == 1u64
+            let rows2 = conn1b.query("SELECT 42 AS answer")?
+            assert rows2.rows[0u64].clone().get_i64("answer")? == 42i64
+
+            // A second concurrent checkout opens another
+            // connection, filling the pool.
+            let conn2 = acquire_when_ready(mut pool)?
+            assert pool.in_use_count() == 2u64
+            assert conn2.connection_id() != first_id
+            let rows3 = conn2.query("SELECT 7 AS seven")?
+            assert rows3.rows[0u64].clone().get_i64("seven")? == 7i64
+
+            // At capacity, a third checkout fails instead of
+            // blocking or opening an unpooled connection.
+            let tag = try {
+                pool.acquire()?
+                "ran"
+            } catch {
+                MysqlError.Connection { message } => "connection:${message.clone()}",
+                _ => ?,
+            }
+            assert tag == "connection:pool exhausted"
+            assert pool.in_use_count() == 2u64
+
+            pool.release(move conn1b)
+            pool.release(move conn2)
+            assert pool.idle_count() == 2u64
+            assert pool.in_use_count() == 0u64
+            pool.close_all()
+            assert pool.idle_count() == 0u64
+        } else {
+            assert !neotales.test_containers_lite.is_available()
+        }
+    }
+}
