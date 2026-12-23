@@ -1,0 +1,1606 @@
+namespace neotales.auth.oidc
+
+// Pure OIDC/OAuth2 provider (IdP) state machine over the `OidcStore`
+// service port. No HTTP, no sockets: web handlers at the app root map
+// requests onto these calls and render `TokenResponse` / errors.
+//
+// Flows: authorization code with mandatory PKCE `S256` (`plain` is
+// rejected unless the policy explicitly allows it), pushed
+// authorization requests (PAR, RFC 9126), refresh-token rotation with
+// family revocation on replay, UserInfo, introspection (RFC 7662),
+// revocation (RFC 7009), backchannel-logout token building, the
+// device authorization grant (RFC 8628), and dynamic client
+// registration (RFC 7591).
+//
+// Raw codes, refresh tokens, PAR ids, device codes, and client
+// secrets are returned to the caller exactly once; the store keeps
+// only keyed BLAKE3 digests (via `neotales.auth.token_digest`).
+
+/// Device grant type identifier (RFC 8628 §3).
+pub const DEVICE_GRANT_TYPE: str = "urn:ietf:params:oauth:grant-type:device_code";
+
+/// Lifetime policy for provider-issued artifacts (seconds).
+@derive(Copy, Eq)
+pub struct OidcPolicy {
+    /// Authorization-code lifetime.
+    pub auth_code_ttl_secs: u64,
+    /// Access-token lifetime.
+    pub access_token_ttl_secs: u64,
+    /// ID-token lifetime.
+    pub id_token_ttl_secs: u64,
+    /// Refresh-token lifetime (per token in the family chain).
+    pub refresh_token_ttl_secs: u64,
+    /// Pushed-authorization-request lifetime.
+    pub par_ttl_secs: u64,
+    /// Device-code lifetime.
+    pub device_code_ttl_secs: u64,
+    /// Minimum device-poll interval (RFC 8628 `interval`).
+    pub device_poll_interval_secs: u64,
+    /// Require PKCE `S256` on authorization requests (default `true`).
+    pub require_pkce_s256: bool,
+    /// Accept the `plain` PKCE method when PKCE is present but not
+    /// required (default `false`; never with `require_pkce_s256`).
+    pub allow_plain_pkce: bool,
+}
+
+/// Default policy: 10 min codes, 1 h tokens, 30 d refresh, 90 s PAR,
+/// 10 min device codes, 5 s poll interval, PKCE S256 mandatory.
+pub fn OidcPolicy.default() -> OidcPolicy {
+    OidcPolicy {
+        auth_code_ttl_secs: 600u64,
+        access_token_ttl_secs: 3600u64,
+        id_token_ttl_secs: 3600u64,
+        refresh_token_ttl_secs: 2592000u64,
+        par_ttl_secs: 90u64,
+        device_code_ttl_secs: 600u64,
+        device_poll_interval_secs: 5u64,
+        require_pkce_s256: true,
+        allow_plain_pkce: false,
+    }
+}
+
+/// A registered OAuth client. `secret_digest` is the keyed BLAKE3
+/// digest of the client secret (`None` = public PKCE client); the raw
+/// secret is never stored. `grant_types` uses protocol strings
+/// (`"authorization_code"`, `"refresh_token"`, `DEVICE_GRANT_TYPE`).
+@derive(Eq)
+pub struct OidcClientRecord {
+    /// Public client identifier.
+    pub client_id: str,
+    /// Display name (consent screen / DCR `client_name`).
+    pub name: str,
+    /// Owning tenant id.
+    pub tenant_id: str,
+    /// Exact-match redirect URIs (no wildcards).
+    pub redirect_uris: Vec<str>,
+    /// Scopes this client may request.
+    pub allowed_scopes: Vec<str>,
+    /// Grant types this client may use.
+    pub grant_types: Vec<str>,
+    /// Keyed digest of the client secret, if confidential.
+    pub secret_digest: Option<Vec<u8>>,
+    /// Whether PKCE S256 is required for this client.
+    pub require_pkce: bool,
+    /// Backchannel logout URI, if registered.
+    pub backchannel_logout_uri: Option<str>,
+}
+
+/// Whether this client is confidential (holds a secret).
+pub fn OidcClientRecord.is_confidential(c: OidcClientRecord) -> bool {
+    c.secret_digest.is_some()
+}
+
+/// Input for registering a client (static registration or DCR shape).
+@derive(Eq)
+pub struct ClientInput {
+    /// Explicit client id (`""` = generate one; DCR always generates).
+    pub client_id: str,
+    /// Display name.
+    pub name: str,
+    /// Owning tenant id.
+    pub tenant_id: str,
+    /// Exact-match redirect URIs.
+    pub redirect_uris: Vec<str>,
+    /// Allowed scopes.
+    pub allowed_scopes: Vec<str>,
+    /// Permitted grant types.
+    pub grant_types: Vec<str>,
+    /// `true` = confidential (generate a secret, returned once).
+    pub confidential: bool,
+    /// Require PKCE S256 for this client.
+    pub require_pkce: bool,
+    /// Backchannel logout URI, if any.
+    pub backchannel_logout_uri: Option<str>,
+}
+
+/// A single-use authorization code record (digest keyed).
+@derive(Eq)
+pub struct AuthCodeRecord {
+    /// Keyed digest of the raw code.
+    pub code_digest: Vec<u8>,
+    /// Client the code was issued to.
+    pub client_id: str,
+    /// Redirect URI bound at authorize time.
+    pub redirect_uri: str,
+    /// Granted space-delimited scope.
+    pub scope: str,
+    /// OIDC nonce bound at authorize time.
+    pub nonce: Option<str>,
+    /// PKCE challenge bound at authorize time.
+    pub code_challenge: Option<str>,
+    /// PKCE method (`"S256"` / `"plain"`) bound at authorize time.
+    pub code_challenge_method: Option<str>,
+    /// Subject (user) id.
+    pub user_id: str,
+    /// Subject tenant id.
+    pub tenant_id: str,
+    /// Subject email (for ID-token / UserInfo claims).
+    pub email: str,
+    /// Expiry (Unix seconds, exclusive).
+    pub expires_at: u64,
+    /// When the code was exchanged, if consumed.
+    pub used_at: Option<u64>,
+}
+
+/// A pushed authorization request record (RFC 9126), digest keyed.
+@derive(Eq)
+pub struct ParRecord {
+    /// Keyed digest of the PAR id carried in `request_uri`.
+    pub par_digest: Vec<u8>,
+    /// Client that pushed the request.
+    pub client_id: str,
+    /// Redirect URI from the pushed parameters.
+    pub redirect_uri: str,
+    /// Requested scope.
+    pub scope: str,
+    /// OIDC nonce from the pushed parameters.
+    pub nonce: Option<str>,
+    /// PKCE challenge from the pushed parameters.
+    pub code_challenge: Option<str>,
+    /// PKCE method from the pushed parameters.
+    pub code_challenge_method: Option<str>,
+    /// Expiry (Unix seconds, exclusive).
+    pub expires_at: u64,
+    /// When the PAR was redeemed for a code, if consumed.
+    pub used_at: Option<u64>,
+}
+
+/// An opaque rotating refresh-token record (digest keyed). Replay of
+/// a rotated token revokes the whole `family_id` chain.
+@derive(Eq)
+pub struct RefreshTokenRecord {
+    /// Keyed digest of the raw refresh token.
+    pub token_digest: Vec<u8>,
+    /// Token family id (shared across rotations of one grant).
+    pub family_id: str,
+    /// Owning client.
+    pub client_id: str,
+    /// Subject (user) id.
+    pub user_id: str,
+    /// Subject tenant id.
+    pub tenant_id: str,
+    /// Subject email.
+    pub email: str,
+    /// Granted scope (carried across rotations).
+    pub scope: str,
+    /// Expiry (Unix seconds, exclusive).
+    pub expires_at: u64,
+    /// When this token was rotated away, if spent.
+    pub rotated_at: Option<u64>,
+    /// When this token was revoked, if revoked.
+    pub revoked_at: Option<u64>,
+}
+
+/// Device-flow state (RFC 8628).
+@derive(Copy, Eq)
+pub enum DeviceStatus {
+    /// Waiting for the user to approve/deny.
+    Pending,
+    /// User approved; the next poll exchanges for tokens.
+    Approved,
+    /// User denied the request.
+    Denied,
+    /// Already exchanged for tokens (single use).
+    Consumed,
+}
+
+/// A device authorization record (digest keyed).
+@derive(Eq)
+pub struct DeviceCodeRecord {
+    /// Keyed digest of the raw device code.
+    pub device_digest: Vec<u8>,
+    /// Human-readable user code (`XXXX-XXXX`).
+    pub user_code: str,
+    /// Requesting client.
+    pub client_id: str,
+    /// Requested scope.
+    pub scope: str,
+    /// Lifecycle state.
+    pub status: DeviceStatus,
+    /// Approving user id (set on approval).
+    pub user_id: Option<str>,
+    /// Approving user's tenant id.
+    pub tenant_id: Option<str>,
+    /// Approving user's email.
+    pub email: Option<str>,
+    /// Created-at (Unix seconds).
+    pub created_at: u64,
+    /// Last poll time (drives `slow_down`).
+    pub last_poll_at: Option<u64>,
+    /// Expiry (Unix seconds, exclusive).
+    pub expires_at: u64,
+}
+
+/// A revoked access-token `jti` (kept until the token would expire).
+@derive(Eq)
+pub struct RevokedJtiRecord {
+    /// JWT ID (`jti` claim).
+    pub jti: str,
+    /// Token expiry (entries past this are dead weight).
+    pub expires_at: u64,
+}
+
+/// Persistence port for the provider state machine. Lookups of absent
+/// records fail `.Store`; the engine maps that onto the protocol
+/// error for the flow (e.g. `.InvalidClient`, `.InvalidGrant`).
+pub service OidcStore {
+    /// Inserts a client. `.Store` on duplicate id.
+    fn create_client(c: OidcClientRecord) fails { OidcError }
+    /// Loads a client by id.
+    fn client(client_id: str) -> OidcClientRecord fails { OidcError }
+    /// Stores an authorization code.
+    fn save_auth_code(r: AuthCodeRecord) fails { OidcError }
+    /// Loads a code by digest (consumed included).
+    fn auth_code_by_digest(digest: Vec<u8>) -> AuthCodeRecord fails { OidcError }
+    /// Marks a code used exactly once; fails `.InvalidGrant` when
+    /// already used and `.Expired` when past expiry.
+    fn consume_auth_code(digest: Vec<u8>, now: u64) -> AuthCodeRecord fails { OidcError }
+    /// Stores a PAR record.
+    fn save_par(r: ParRecord) fails { OidcError }
+    /// Loads a PAR record by digest.
+    fn par_by_digest(digest: Vec<u8>) -> ParRecord fails { OidcError }
+    /// Marks a PAR used exactly once (same failures as codes).
+    fn consume_par(digest: Vec<u8>, now: u64) -> ParRecord fails { OidcError }
+    /// Stores a refresh token.
+    fn save_refresh(r: RefreshTokenRecord) fails { OidcError }
+    /// Loads a refresh token by digest (rotated/revoked included).
+    fn refresh_by_digest(digest: Vec<u8>) -> RefreshTokenRecord fails { OidcError }
+    /// Atomically marks `old_digest` rotated and inserts `new_r`.
+    fn rotate_refresh(old_digest: Vec<u8>, new_r: RefreshTokenRecord, now: u64) -> RefreshTokenRecord fails { OidcError }
+    /// Revokes every refresh token in a family (replay response).
+    fn revoke_refresh_family(family_id: str, now: u64) fails { OidcError }
+    /// Revokes one refresh token by digest (idempotent).
+    fn revoke_refresh(digest: Vec<u8>, now: u64) fails { OidcError }
+    /// Stores a device authorization.
+    fn save_device(r: DeviceCodeRecord) fails { OidcError }
+    /// Loads a device record by device-code digest.
+    fn device_by_digest(digest: Vec<u8>) -> DeviceCodeRecord fails { OidcError }
+    /// Loads a device record by user code.
+    fn device_by_user_code(user_code: str) -> DeviceCodeRecord fails { OidcError }
+    /// Replaces a device record (matched by device digest).
+    fn update_device(r: DeviceCodeRecord) fails { OidcError }
+    /// Revokes an access-token `jti` until `expires_at`.
+    fn revoke_jti(jti: str, expires_at: u64) fails { OidcError }
+    /// Whether `jti` is revoked at `now`.
+    fn is_jti_revoked(jti: str, now: u64) -> bool fails { OidcError }
+}
+
+/// All in-memory provider tables behind one mutex.
+pub struct OidcMemState {
+    /// Registered clients.
+    pub clients: Vec<OidcClientRecord>,
+    /// Authorization codes.
+    pub codes: Vec<AuthCodeRecord>,
+    /// Pushed authorization requests.
+    pub pars: Vec<ParRecord>,
+    /// Refresh tokens.
+    pub refresh_tokens: Vec<RefreshTokenRecord>,
+    /// Device authorizations.
+    pub devices: Vec<DeviceCodeRecord>,
+    /// Revoked access-token jtis.
+    pub revoked_jtis: Vec<RevokedJtiRecord>,
+}
+
+/// An empty memory store state.
+pub fn OidcMemState.empty() -> OidcMemState {
+    OidcMemState { clients: [], codes: [], pars: [], refresh_tokens: [], devices: [], revoked_jtis: [] }
+}
+
+/// Index of a client by id.
+priv fn mem_client_idx(s: OidcMemState, client_id: str) -> Option<u64> {
+    let i = 0u64
+    while i < s.clients.len() {
+        if s.clients[i].client_id == client_id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Index of a code by digest (constant-time compare).
+priv fn mem_code_idx(s: OidcMemState, digest: Vec<u8>) -> Option<u64> {
+    let i = 0u64
+    while i < s.codes.len() {
+        if std.crypto.ct_eq(s.codes[i].code_digest.view_of(), digest.view_of()) {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Index of a PAR record by digest.
+priv fn mem_par_idx(s: OidcMemState, digest: Vec<u8>) -> Option<u64> {
+    let i = 0u64
+    while i < s.pars.len() {
+        if std.crypto.ct_eq(s.pars[i].par_digest.view_of(), digest.view_of()) {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Index of a refresh token by digest.
+priv fn mem_refresh_idx(s: OidcMemState, digest: Vec<u8>) -> Option<u64> {
+    let i = 0u64
+    while i < s.refresh_tokens.len() {
+        if std.crypto.ct_eq(s.refresh_tokens[i].token_digest.view_of(), digest.view_of()) {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Index of a device record by digest.
+priv fn mem_device_digest_idx(s: OidcMemState, digest: Vec<u8>) -> Option<u64> {
+    let i = 0u64
+    while i < s.devices.len() {
+        if std.crypto.ct_eq(s.devices[i].device_digest.view_of(), digest.view_of()) {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Index of a device record by user code.
+priv fn mem_device_code_idx(s: OidcMemState, user_code: str) -> Option<u64> {
+    let i = 0u64
+    while i < s.devices.len() {
+        if s.devices[i].user_code == user_code {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// In-memory `OidcStore` layer (tests / dev).
+pub layer MemoryOidcStore(): OidcStore {
+    let state: std.sync.Shared<std.sync.Mutex<OidcMemState>> = std.sync.Shared.new_mutex(OidcMemState.empty())
+    fn create_client(c: OidcClientRecord) fails { OidcError } {
+        std.sync.Shared.with_mutex(state, { mut v => mem_create_client(mut v, c.clone())? })
+    }
+    fn client(client_id: str) -> OidcClientRecord fails { OidcError } {
+        std.sync.Shared.with_mutex(state, { mut v => mem_client(v, client_id.clone())? })
+    }
+    fn save_auth_code(r: AuthCodeRecord) fails { OidcError } {
+        std.sync.Shared.with_mutex(state, { mut v => mem_save_code(mut v, r.clone())? })
+    }
+    fn auth_code_by_digest(digest: Vec<u8>) -> AuthCodeRecord fails { OidcError } {
+        std.sync.Shared.with_mutex(state, { mut v => mem_code(v, digest.clone())? })
+    }
+    fn consume_auth_code(digest: Vec<u8>, now: u64) -> AuthCodeRecord fails { OidcError } {
+        std.sync.Shared.with_mutex(state, { mut v => mem_consume_code(mut v, digest.clone(), now)? })
+    }
+    fn save_par(r: ParRecord) fails { OidcError } {
+        std.sync.Shared.with_mutex(state, { mut v => mem_save_par(mut v, r.clone())? })
+    }
+    fn par_by_digest(digest: Vec<u8>) -> ParRecord fails { OidcError } {
+        std.sync.Shared.with_mutex(state, { mut v => mem_par(v, digest.clone())? })
+    }
+    fn consume_par(digest: Vec<u8>, now: u64) -> ParRecord fails { OidcError } {
+        std.sync.Shared.with_mutex(state, { mut v => mem_consume_par(mut v, digest.clone(), now)? })
+    }
+    fn save_refresh(r: RefreshTokenRecord) fails { OidcError } {
+        std.sync.Shared.with_mutex(state, { mut v => mem_save_refresh(mut v, r.clone())? })
+    }
+    fn refresh_by_digest(digest: Vec<u8>) -> RefreshTokenRecord fails { OidcError } {
+        std.sync.Shared.with_mutex(state, { mut v => mem_refresh(v, digest.clone())? })
+    }
+    fn rotate_refresh(old_digest: Vec<u8>, new_r: RefreshTokenRecord, now: u64) -> RefreshTokenRecord fails { OidcError } {
+        std.sync.Shared.with_mutex(state, { mut v => mem_rotate_refresh(mut v, old_digest.clone(), new_r.clone(), now)? })
+    }
+    fn revoke_refresh_family(family_id: str, now: u64) fails { OidcError } {
+        std.sync.Shared.with_mutex(state, { mut v => mem_revoke_family(mut v, family_id.clone(), now)? })
+    }
+    fn revoke_refresh(digest: Vec<u8>, now: u64) fails { OidcError } {
+        std.sync.Shared.with_mutex(state, { mut v => mem_revoke_refresh(mut v, digest.clone(), now)? })
+    }
+    fn save_device(r: DeviceCodeRecord) fails { OidcError } {
+        std.sync.Shared.with_mutex(state, { mut v => mem_save_device(mut v, r.clone())? })
+    }
+    fn device_by_digest(digest: Vec<u8>) -> DeviceCodeRecord fails { OidcError } {
+        std.sync.Shared.with_mutex(state, { mut v => mem_device_by_digest(v, digest.clone())? })
+    }
+    fn device_by_user_code(user_code: str) -> DeviceCodeRecord fails { OidcError } {
+        std.sync.Shared.with_mutex(state, { mut v => mem_device_by_user_code(v, user_code.clone())? })
+    }
+    fn update_device(r: DeviceCodeRecord) fails { OidcError } {
+        std.sync.Shared.with_mutex(state, { mut v => mem_update_device(mut v, r.clone())? })
+    }
+    fn revoke_jti(jti: str, expires_at: u64) fails { OidcError } {
+        std.sync.Shared.with_mutex(state, { mut v => mem_revoke_jti(mut v, jti.clone(), expires_at)? })
+    }
+    fn is_jti_revoked(jti: str, now: u64) -> bool fails { OidcError } {
+        std.sync.Shared.with_mutex(state, { mut v => mem_is_jti_revoked(v, jti.clone(), now)? })
+    }
+}
+
+priv fn mem_create_client(mut s: OidcMemState, c: OidcClientRecord) -> () fails { OidcError } {
+    match mem_client_idx(s.clone(), c.client_id.clone()) {
+        .Some(_) => fail .Store,
+        .None => (),
+    }
+    s.clients.push(c.clone())
+}
+
+priv fn mem_client(s: OidcMemState, client_id: str) -> OidcClientRecord fails { OidcError } {
+    match mem_client_idx(s, client_id.clone()) {
+        .Some(i) => s.clients[i].clone(),
+        .None => fail .Store,
+    }
+}
+
+priv fn mem_save_code(mut s: OidcMemState, r: AuthCodeRecord) -> () fails { OidcError } {
+    s.codes.push(r.clone())
+}
+
+priv fn mem_code(s: OidcMemState, digest: Vec<u8>) -> AuthCodeRecord fails { OidcError } {
+    match mem_code_idx(s, digest.clone()) {
+        .Some(i) => s.codes[i].clone(),
+        .None => fail .Store,
+    }
+}
+
+priv fn mem_consume_code(mut s: OidcMemState, digest: Vec<u8>, now: u64) -> AuthCodeRecord fails { OidcError } {
+    match mem_code_idx(s.clone(), digest.clone()) {
+        .Some(i) => {
+            if s.codes[i].used_at.is_some() {
+                fail .InvalidGrant
+            }
+            if now >= s.codes[i].expires_at {
+                fail .Expired
+            }
+            s.codes[i].used_at = .Some(now)
+            s.codes[i].clone()
+        }
+        .None => fail .InvalidGrant,
+    }
+}
+
+priv fn mem_save_par(mut s: OidcMemState, r: ParRecord) -> () fails { OidcError } {
+    s.pars.push(r.clone())
+}
+
+priv fn mem_par(s: OidcMemState, digest: Vec<u8>) -> ParRecord fails { OidcError } {
+    match mem_par_idx(s, digest.clone()) {
+        .Some(i) => s.pars[i].clone(),
+        .None => fail .Store,
+    }
+}
+
+priv fn mem_consume_par(mut s: OidcMemState, digest: Vec<u8>, now: u64) -> ParRecord fails { OidcError } {
+    match mem_par_idx(s.clone(), digest.clone()) {
+        .Some(i) => {
+            if s.pars[i].used_at.is_some() {
+                fail .InvalidGrant
+            }
+            if now >= s.pars[i].expires_at {
+                fail .Expired
+            }
+            s.pars[i].used_at = .Some(now)
+            s.pars[i].clone()
+        }
+        .None => fail .InvalidGrant,
+    }
+}
+
+priv fn mem_save_refresh(mut s: OidcMemState, r: RefreshTokenRecord) -> () fails { OidcError } {
+    s.refresh_tokens.push(r.clone())
+}
+
+priv fn mem_refresh(s: OidcMemState, digest: Vec<u8>) -> RefreshTokenRecord fails { OidcError } {
+    match mem_refresh_idx(s, digest.clone()) {
+        .Some(i) => s.refresh_tokens[i].clone(),
+        .None => fail .Store,
+    }
+}
+
+priv fn mem_rotate_refresh(mut s: OidcMemState, old_digest: Vec<u8>, new_r: RefreshTokenRecord, now: u64) -> RefreshTokenRecord fails { OidcError } {
+    match mem_refresh_idx(s.clone(), old_digest.clone()) {
+        .Some(i) => {
+            if s.refresh_tokens[i].rotated_at.is_some() || s.refresh_tokens[i].revoked_at.is_some() {
+                fail .InvalidGrant
+            }
+            s.refresh_tokens[i].rotated_at = .Some(now)
+        }
+        .None => fail .InvalidGrant,
+    }
+    s.refresh_tokens.push(new_r.clone())
+    new_r.clone()
+}
+
+priv fn mem_revoke_family(mut s: OidcMemState, family_id: str, now: u64) -> () fails { OidcError } {
+    let i = 0u64
+    while i < s.refresh_tokens.len() {
+        if s.refresh_tokens[i].family_id == family_id && s.refresh_tokens[i].revoked_at.is_none() {
+            s.refresh_tokens[i].revoked_at = .Some(now)
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn mem_revoke_refresh(mut s: OidcMemState, digest: Vec<u8>, now: u64) -> () fails { OidcError } {
+    match mem_refresh_idx(s.clone(), digest.clone()) {
+        .Some(i) => {
+            if s.refresh_tokens[i].revoked_at.is_none() {
+                s.refresh_tokens[i].revoked_at = .Some(now)
+            }
+        }
+        .None => (),
+    }
+}
+
+priv fn mem_save_device(mut s: OidcMemState, r: DeviceCodeRecord) -> () fails { OidcError } {
+    s.devices.push(r.clone())
+}
+
+priv fn mem_device_by_digest(s: OidcMemState, digest: Vec<u8>) -> DeviceCodeRecord fails { OidcError } {
+    match mem_device_digest_idx(s, digest.clone()) {
+        .Some(i) => s.devices[i].clone(),
+        .None => fail .Store,
+    }
+}
+
+priv fn mem_device_by_user_code(s: OidcMemState, user_code: str) -> DeviceCodeRecord fails { OidcError } {
+    match mem_device_code_idx(s, user_code.clone()) {
+        .Some(i) => s.devices[i].clone(),
+        .None => fail .Store,
+    }
+}
+
+priv fn mem_update_device(mut s: OidcMemState, r: DeviceCodeRecord) -> () fails { OidcError } {
+    match mem_device_digest_idx(s.clone(), r.device_digest.clone()) {
+        .Some(i) => {
+            s.devices[i] = r.clone()
+        }
+        .None => fail .Store,
+    }
+}
+
+priv fn mem_revoke_jti(mut s: OidcMemState, jti: str, expires_at: u64) -> () fails { OidcError } {
+    s.revoked_jtis.push(RevokedJtiRecord { jti: jti.clone(), expires_at })
+}
+
+priv fn mem_is_jti_revoked(s: OidcMemState, jti: str, now: u64) -> bool fails { OidcError } {
+    let i = 0u64
+    while i < s.revoked_jtis.len() {
+        if s.revoked_jtis[i].jti == jti && s.revoked_jtis[i].expires_at > now {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// The provider: issuer, digest key, signing key, public key set
+/// (active + retired), and lifetime policy. Build with
+/// `OidcProvider.new`; rotate publication with `with_retired_key`.
+pub struct OidcProvider {
+    /// Issuer identifier (exact `iss` string in minted tokens).
+    pub issuer: str,
+    /// 32-byte stable secret keying all stored digests (from vault).
+    pub digest_key: Vec<u8>,
+    /// Active signing key.
+    pub signing_key: SigningKey,
+    /// Published key set (active signing key + retired verify keys).
+    pub keys: JwkSet,
+    /// Artifact lifetimes / PKCE policy.
+    pub policy: OidcPolicy,
+}
+
+/// Builds a provider whose published set contains only `signing_key`.
+pub fn OidcProvider.new(issuer: str, digest_key: Vec<u8>, signing_key: SigningKey) -> OidcProvider {
+    OidcProvider {
+        keys: JwkSet.new(signing_key.jwk.clone()),
+        issuer: issuer.clone(),
+        digest_key: digest_key.clone(),
+        signing_key: signing_key.clone(),
+        policy: OidcPolicy.default(),
+    }
+}
+
+/// Returns a copy with a different lifetime/PKCE policy.
+pub fn OidcProvider.with_policy(move p: OidcProvider, policy: OidcPolicy) -> OidcProvider {
+    p.policy = policy
+    p
+}
+
+/// Returns a copy additionally publishing `key` as retired
+/// (verification only) — call during signing-key rotation.
+pub fn OidcProvider.with_retired_key(move p: OidcProvider, key: Jwk) -> OidcProvider {
+    p.keys = p.keys.add_key(Jwk { active: false, ..key.clone() })
+    p
+}
+
+/// Returns a copy rotated to `new_key` (previous active key retired
+/// but still published for verification).
+pub fn OidcProvider.rotate_signing_key(move p: OidcProvider, new_key: SigningKey) -> OidcProvider {
+    p.keys = p.keys.rotate_to(new_key.jwk.clone())
+    p.signing_key = new_key.clone()
+    p
+}
+
+/// Keyed digest of `raw` under `domain` for this provider.
+priv fn prov_digest(p: OidcProvider, domain: str, raw: str) -> Vec<u8> {
+    neotales.auth.token_digest(p.digest_key.clone(), domain.clone(), raw.clone())
+}
+
+/// Fresh UUIDv7 id (jti / family / client id), mapped to `.Crypto`.
+priv fn mint_id() -> str needs { std.sys.Random, std.sys.Clock } fails { OidcError } {
+    let r = try { neotales.auth.new_id()? } catch { e => fail map_auth_error(e) }
+    r
+}
+
+/// Fresh opaque token: raw value + digest to persist.
+priv fn mint_opaque(p: OidcProvider, domain: str, nbytes: u64) -> neotales.auth.IssuedToken needs { std.sys.Random } fails { OidcError } {
+    let r = try { neotales.auth.issue_token(p.digest_key.clone(), domain.clone(), nbytes)? } catch { e => fail map_auth_error(e) }
+    r
+}
+
+/// Whether `b` is an RFC 7636 unreserved byte `[A-Za-z0-9-._~]`.
+priv fn is_unreserved(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+}
+
+/// Whether `s` is a syntactically valid PKCE verifier/challenge
+/// (43..=128 unreserved characters, RFC 7636 §4.1/§4.2).
+pub fn pkce_value_well_formed(s: str) -> bool {
+    if s.len() < 43u64 || s.len() > 128u64 {
+        return false
+    }
+    let i = 0u64
+    while i < s.len() {
+        if !is_unreserved(s.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// PKCE `S256` challenge for `verifier`:
+/// `BASE64URL(SHA256(verifier))` (RFC 7636 §4.2).
+pub fn pkce_s256_challenge(verifier: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(verifier.clone()))
+    neotales.auth.b64url(digest)
+}
+
+/// Verifies a PKCE verifier against a bound challenge/method in
+/// constant time. `"plain"` compares the verifier itself (only
+/// accepted when the caller allows it); anything else fails.
+pub fn pkce_verifier_matches(challenge: str, method: str, verifier: str) -> bool {
+    if method == "S256" {
+        let want = pkce_s256_challenge(verifier.clone())
+        return std.crypto.ct_eq(std.bytes.of_str(want.clone()), std.bytes.of_str(challenge.clone()))
+    }
+    if method == "plain" {
+        return std.crypto.ct_eq(std.bytes.of_str(verifier.clone()), std.bytes.of_str(challenge.clone()))
+    }
+    false
+}
+
+/// Validates PKCE parameters against policy + client requirement.
+/// Fails `.Pkce` when a required challenge is missing, the method is
+/// unsupported, or `plain` is used while policy requires S256.
+priv fn validate_pkce(policy: OidcPolicy, client_require: bool, challenge: Option<str>, method: Option<str>) -> () fails { OidcError } {
+    let required = policy.require_pkce_s256 || client_require
+    match challenge.clone() {
+        .None => {
+            if required {
+                fail .Pkce
+            }
+        }
+        .Some(ch) => {
+            if !pkce_value_well_formed(ch.clone()) {
+                fail .Pkce
+            }
+            let m: str = match method.clone() {
+                .Some(v) => v,
+                .None => "plain",
+            }
+            if m == "S256" {
+            } else if m == "plain" && !required && policy.allow_plain_pkce {
+            } else {
+                fail .Pkce
+            }
+        }
+    }
+}
+
+/// Validates requested scopes against the client's allowlist.
+priv fn validate_scopes(client: OidcClientRecord, scope: str) -> () fails { OidcError } {
+    if scope.is_empty() {
+        fail .InvalidRequest
+    }
+    for s in split_scopes(scope.clone()).view_of() {
+        if s.is_empty() || !list_contains(client.allowed_scopes, s.clone()) {
+            fail .InvalidScope
+        }
+    }
+}
+
+/// Loads + authenticates a client. Confidential clients must present
+/// the secret whose keyed digest matches; unknown ids and bad
+/// secrets both fail `.InvalidClient` (indistinguishable).
+priv fn authenticate_client(p: OidcProvider, client_id: str, secret: Option<str>) -> OidcClientRecord needs { OidcStore } fails { OidcError } {
+    let client = try { OidcStore.client(client_id.clone())? } catch { OidcError.Store => fail .InvalidClient, _ => ? }
+    match client.secret_digest.clone() {
+        .Some(expected) => {
+            let presented: str = match secret.clone() {
+                .Some(s) => s,
+                .None => fail .InvalidClient,
+            }
+            let got = prov_digest(p.clone(), "oidc_client_secret", presented.clone())
+            if !std.crypto.ct_eq(got.view_of(), expected.view_of()) {
+                fail .InvalidClient
+            }
+            client.clone()
+        }
+        .None => client.clone(),
+    }
+}
+
+/// Builds (but does not store) a client record from registration
+/// input; `secret_raw` is the freshly minted secret when confidential.
+priv fn build_client(p: OidcProvider, input: ClientInput, generated_id: str, strict_redirects: bool) -> (OidcClientRecord, Option<str>) needs { std.sys.Random } fails { OidcError } {
+    if input.redirect_uris.is_empty() {
+        fail .InvalidRequest
+    }
+    for uri in input.redirect_uris.view_of() {
+        if uri.contains("*") || uri.contains("#") {
+            fail .InvalidRequest
+        }
+        if strict_redirects {
+            let ok = uri.starts_with("https://") || uri.starts_with("http://localhost") || uri.starts_with("http://127.0.0.1")
+            if !ok {
+                fail .InvalidRequest
+            }
+        } else if !uri.contains("://") {
+            fail .InvalidRequest
+        }
+    }
+    if input.allowed_scopes.is_empty() {
+        fail .InvalidRequest
+    }
+    for s in input.allowed_scopes.view_of() {
+        if s.is_empty() || s.contains(" ") {
+            fail .InvalidRequest
+        }
+    }
+    let client_id: str = if input.client_id.is_empty() { generated_id.clone() } else { input.client_id.clone() }
+    let (digest_opt, raw_opt): (Option<Vec<u8>>, Option<str>) = match input.confidential {
+        true => {
+            let issued = mint_opaque(p.clone(), "oidc_client_secret", 32u64)?
+            (.Some(issued.digest.clone()), .Some(issued.raw.clone()))
+        }
+        false => (.None, .None),
+    }
+    let record = OidcClientRecord {
+        client_id: client_id.clone(),
+        name: input.name.clone(),
+        tenant_id: input.tenant_id.clone(),
+        redirect_uris: input.redirect_uris.clone(),
+        allowed_scopes: input.allowed_scopes.clone(),
+        grant_types: input.grant_types.clone(),
+        secret_digest: digest_opt,
+        require_pkce: input.require_pkce,
+        backchannel_logout_uri: input.backchannel_logout_uri.clone(),
+    }
+    (record, raw_opt)
+}
+
+/// Registers a client with an explicit (or generated) id. Returns the
+/// stored record plus the raw secret exactly once when confidential.
+pub fn OidcProvider.register_client(p: OidcProvider, input: ClientInput) -> (OidcClientRecord, Option<str>) needs { OidcStore, std.sys.Random, std.sys.Clock } fails { OidcError } {
+    let generated = mint_id()?
+    let (record, raw_secret) = build_client(p.clone(), input.clone(), generated.clone(), false)?
+    try { OidcStore.create_client(record.clone())? } catch { OidcError.Store => fail .InvalidRequest, _ => ? }
+    (record, raw_secret)
+}
+
+/// Dynamic Client Registration (RFC 7591): always generates the
+/// `client_id`, enforces HTTPS (or loopback HTTP) redirect URIs with
+/// no wildcards/fragments, and returns the secret once if confidential.
+pub fn OidcProvider.register_client_dcr(p: OidcProvider, input: ClientInput) -> (OidcClientRecord, Option<str>) needs { OidcStore, std.sys.Random, std.sys.Clock } fails { OidcError } {
+    let generated = mint_id()?
+    let forced = ClientInput { client_id: "", ..input.clone() }
+    let (record, raw_secret) = build_client(p.clone(), forced, generated.clone(), true)?
+    try { OidcStore.create_client(record.clone())? } catch { OidcError.Store => fail .InvalidRequest, _ => ? }
+    (record, raw_secret)
+}
+
+/// Validated authorization-request parameters (direct or PAR shape).
+@derive(Eq)
+pub struct AuthorizeRequest {
+    /// OAuth `client_id`.
+    pub client_id: str,
+    /// Exact registered redirect URI.
+    pub redirect_uri: str,
+    /// Space-delimited requested scope.
+    pub scope: str,
+    /// Optional OIDC nonce.
+    pub nonce: Option<str>,
+    /// Optional PKCE challenge.
+    pub code_challenge: Option<str>,
+    /// Optional PKCE method (`"S256"`; missing means `plain`).
+    pub code_challenge_method: Option<str>,
+    /// Response type; only `"code"` is supported.
+    pub response_type: str,
+}
+
+/// Validates an authorize request against the client registry and
+/// PKCE policy, returning the client record.
+priv fn validate_authorize(p: OidcProvider, req: AuthorizeRequest) -> OidcClientRecord needs { OidcStore } fails { OidcError } {
+    if req.response_type != "code" {
+        fail .InvalidRequest
+    }
+    let client = try { OidcStore.client(req.client_id.clone())? } catch { OidcError.Store => fail .InvalidClient, _ => ? }
+    if !list_contains(client.grant_types.clone(), "authorization_code") {
+        fail .UnauthorizedClient
+    }
+    if !list_contains(client.redirect_uris.clone(), req.redirect_uri.clone()) {
+        fail .InvalidRequest
+    }
+    validate_scopes(client.clone(), req.scope.clone())?
+    validate_pkce(p.policy, client.require_pkce, req.code_challenge.clone(), req.code_challenge_method.clone())?
+    client
+}
+
+/// Mints + stores an authorization code for an already-validated
+/// request and authenticated subject. Returns the raw code (once).
+priv fn issue_code(
+    p: OidcProvider,
+    client_id: str,
+    redirect_uri: str,
+    scope: str,
+    nonce: Option<str>,
+    challenge: Option<str>,
+    method: Option<str>,
+    user_id: str,
+    tenant_id: str,
+    email: str,
+    now: u64,
+) -> str needs { OidcStore, std.sys.Random } fails { OidcError } {
+    let issued = mint_opaque(p.clone(), "oidc_code", 32u64)?
+    let record = AuthCodeRecord {
+        code_digest: issued.digest.clone(),
+        client_id: client_id.clone(),
+        redirect_uri: redirect_uri.clone(),
+        scope: scope.clone(),
+        nonce: nonce.clone(),
+        code_challenge: challenge.clone(),
+        code_challenge_method: method.clone(),
+        user_id: user_id.clone(),
+        tenant_id: tenant_id.clone(),
+        email: email.clone(),
+        expires_at: now + p.policy.auth_code_ttl_secs,
+        used_at: .None,
+    }
+    OidcStore.save_auth_code(record)?
+    issued.raw.clone()
+}
+
+/// Direct authorization: validates `req`, then mints a single-use
+/// code bound to the authenticated subject. Returns the raw code.
+pub fn OidcProvider.authorize(
+    p: OidcProvider,
+    req: AuthorizeRequest,
+    user_id: str,
+    tenant_id: str,
+    email: str,
+    now: u64,
+) -> str needs { OidcStore, std.sys.Random } fails { OidcError } {
+    let client = validate_authorize(p.clone(), req.clone())?
+    issue_code(p.clone(), client.client_id.clone(), req.redirect_uri.clone(), req.scope.clone(), req.nonce.clone(), req.code_challenge.clone(), req.code_challenge_method.clone(), user_id.clone(), tenant_id.clone(), email.clone(), now)?
+}
+
+/// Pushed Authorization Request (RFC 9126): validates and stores the
+/// parameters, returning `(request_uri, expires_in)`. The `request_uri`
+/// is a bearer reference — redeem exactly once via
+/// `authorize_with_par`.
+pub fn OidcProvider.push_authorization_request(p: OidcProvider, req: AuthorizeRequest, now: u64) -> (str, u64) needs { OidcStore, std.sys.Random } fails { OidcError } {
+    let client = validate_authorize(p.clone(), req.clone())?
+    let issued = mint_opaque(p.clone(), "oidc_par", 32u64)?
+    let record = ParRecord {
+        par_digest: issued.digest.clone(),
+        client_id: client.client_id.clone(),
+        redirect_uri: req.redirect_uri.clone(),
+        scope: req.scope.clone(),
+        nonce: req.nonce.clone(),
+        code_challenge: req.code_challenge.clone(),
+        code_challenge_method: req.code_challenge_method.clone(),
+        expires_at: now + p.policy.par_ttl_secs,
+        used_at: .None,
+    }
+    OidcStore.save_par(record)?
+    ("${trim_trailing_slashes(p.issuer.clone())}/par/${issued.raw}", p.policy.par_ttl_secs)
+}
+
+/// Index of the last occurrence of `needle` in `s`.
+priv fn last_index_of(s: str, needle: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i = 0u64
+    while i + needle.len() <= s.len() {
+        if s[i..i + needle.len()].clone() == needle {
+            found = .Some(i)
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+/// Redeems a PAR `request_uri` for an authorization code bound to the
+/// (now authenticated) subject. Single use; expired or replayed PARs
+/// fail `.Expired` / `.InvalidGrant`.
+pub fn OidcProvider.authorize_with_par(
+    p: OidcProvider,
+    request_uri: str,
+    user_id: str,
+    tenant_id: str,
+    email: str,
+    now: u64,
+) -> str needs { OidcStore, std.sys.Random } fails { OidcError } {
+    let at = match last_index_of(request_uri.clone(), "/par/") {
+        .Some(i) => i,
+        .None => fail .InvalidRequest,
+    }
+    let par_id = request_uri[at + 5u64..request_uri.len()].clone()
+    if par_id.is_empty() || par_id.contains("/") || par_id.contains("?") {
+        fail .InvalidRequest
+    }
+    let digest = prov_digest(p.clone(), "oidc_par", par_id.clone())
+    let par = OidcStore.consume_par(digest.clone(), now)?
+    issue_code(p.clone(), par.client_id.clone(), par.redirect_uri.clone(), par.scope.clone(), par.nonce.clone(), par.code_challenge.clone(), par.code_challenge_method.clone(), user_id.clone(), tenant_id.clone(), email.clone(), now)?
+}
+
+/// Token-endpoint request parameters (code exchange / refresh /
+/// device poll share this shape; unused fields stay `None`).
+@derive(Eq)
+pub struct TokenRequest {
+    /// `grant_type` value.
+    pub grant_type: str,
+    /// Authorization code (code grant).
+    pub code: Option<str>,
+    /// Redirect URI echoed from the authorize step (code grant).
+    pub redirect_uri: Option<str>,
+    /// Client authentication id.
+    pub client_id: str,
+    /// Client secret for confidential clients.
+    pub client_secret: Option<str>,
+    /// PKCE verifier (code grant).
+    pub code_verifier: Option<str>,
+    /// Refresh token (refresh grant).
+    pub refresh_token: Option<str>,
+    /// Device code (device grant).
+    pub device_code: Option<str>,
+}
+
+/// Empty token request for `grant_type`/`client_id` (builder base).
+pub fn TokenRequest.new(grant_type: str, client_id: str) -> TokenRequest {
+    TokenRequest {
+        grant_type: grant_type.clone(),
+        code: .None,
+        redirect_uri: .None,
+        client_id: client_id.clone(),
+        client_secret: .None,
+        code_verifier: .None,
+        refresh_token: .None,
+        device_code: .None,
+    }
+}
+
+/// Standard token-endpoint response. Tokens are bearer secrets:
+/// never log this value (no `Show` derive by design).
+@derive(Eq)
+pub struct TokenResponse {
+    /// Signed access token (JWT).
+    pub access_token: str,
+    /// Always `"Bearer"`.
+    pub token_type: str,
+    /// Access-token lifetime in seconds.
+    pub expires_in: u64,
+    /// Granted space-delimited scope.
+    pub scope: str,
+    /// Signed ID token (present when `openid` was granted).
+    pub id_token: Option<str>,
+    /// Opaque rotating refresh token (when `offline_access` granted).
+    pub refresh_token: Option<str>,
+}
+
+/// Serializes the token response as JSON (field order per RFC 6749 §5.1).
+pub fn TokenResponse.to_json(t: TokenResponse) -> str {
+    let out: str = "{\"access_token\":${json_quote(t.access_token.clone())},\"token_type\":${json_quote(t.token_type.clone())},\"expires_in\":${t.expires_in},\"scope\":${json_quote(t.scope.clone())}"
+    match t.id_token.clone() {
+        .Some(v) => {
+            out = "${out},\"id_token\":${json_quote(v)}"
+        }
+        .None => (),
+    }
+    match t.refresh_token.clone() {
+        .Some(v) => {
+            out = "${out},\"refresh_token\":${json_quote(v)}"
+        }
+        .None => (),
+    }
+    "${out}}"
+}
+
+/// Mints access (+ID) tokens for a subject grant; no store access.
+priv fn mint_jwt_tokens(
+    p: OidcProvider,
+    client_id: str,
+    user_id: str,
+    tenant_id: str,
+    email: str,
+    scope: str,
+    nonce: Option<str>,
+    now: u64,
+) -> (str, Option<str>) needs { std.sys.Random, std.sys.Clock } fails { OidcError } {
+    let jti = mint_id()?
+    let email_opt: Option<str> = if email.is_empty() { .None } else { .Some(email.clone()) }
+    let access = sign_access_token(p.signing_key.clone(), p.issuer.clone(), user_id.clone(), client_id.clone(), scope.clone(), email_opt.clone(), .Some(tenant_id.clone()), now, p.policy.access_token_ttl_secs, jti.clone())?
+    let id_token: Option<str> = if list_contains(split_scopes(scope.clone()), "openid") {
+        let id_jti = mint_id()?
+        .Some(sign_id_token(p.signing_key.clone(), p.issuer.clone(), user_id.clone(), client_id.clone(), nonce.clone(), email_opt.clone(), .Some(tenant_id.clone()), now, p.policy.id_token_ttl_secs, id_jti.clone())?)
+    } else {
+        .None
+    }
+    (access, id_token)
+}
+
+/// Mints + persists a fresh refresh token in `family_id`.
+priv fn mint_refresh_token(
+    p: OidcProvider,
+    family_id: str,
+    client_id: str,
+    user_id: str,
+    tenant_id: str,
+    email: str,
+    scope: str,
+    now: u64,
+) -> str needs { OidcStore, std.sys.Random } fails { OidcError } {
+    let issued = mint_opaque(p.clone(), "oidc_refresh", 32u64)?
+    let record = RefreshTokenRecord {
+        token_digest: issued.digest.clone(),
+        family_id: family_id.clone(),
+        client_id: client_id.clone(),
+        user_id: user_id.clone(),
+        tenant_id: tenant_id.clone(),
+        email: email.clone(),
+        scope: scope.clone(),
+        expires_at: now + p.policy.refresh_token_ttl_secs,
+        rotated_at: .None,
+        revoked_at: .None,
+    }
+    OidcStore.save_refresh(record)?
+    issued.raw.clone()
+}
+
+/// Whether `scope` requests offline access.
+priv fn wants_refresh(scope: str) -> bool {
+    list_contains(split_scopes(scope.clone()), "offline_access")
+}
+
+/// Token endpoint dispatcher: authorization-code exchange, refresh
+/// rotation, or device-code poll, selected by `grant_type`.
+pub fn OidcProvider.exchange_token(p: OidcProvider, req: TokenRequest, now: u64) -> TokenResponse needs { OidcStore, std.sys.Random, std.sys.Clock } fails { OidcError } {
+    if req.grant_type == "authorization_code" {
+        return exchange_code_grant(p.clone(), req.clone(), now)?
+    }
+    if req.grant_type == "refresh_token" {
+        return refresh_grant(p.clone(), req.clone(), now)?
+    }
+    if req.grant_type == DEVICE_GRANT_TYPE {
+        return device_grant(p.clone(), req.clone(), now)?
+    }
+    fail .UnsupportedGrantType
+}
+
+/// Authorization-code exchange: client auth, single-use code
+/// consumption, redirect + PKCE verification, then token issuance.
+priv fn exchange_code_grant(p: OidcProvider, req: TokenRequest, now: u64) -> TokenResponse needs { OidcStore, std.sys.Random, std.sys.Clock } fails { OidcError } {
+    let client = authenticate_client(p.clone(), req.client_id.clone(), req.client_secret.clone())?
+    if !list_contains(client.grant_types.clone(), "authorization_code") {
+        fail .UnauthorizedClient
+    }
+    let code_raw: str = match req.code.clone() {
+        .Some(c) => c,
+        .None => fail .InvalidRequest,
+    }
+    if code_raw.is_empty() {
+        fail .InvalidRequest
+    }
+    let digest = prov_digest(p.clone(), "oidc_code", code_raw.clone())
+    let record = try { OidcStore.auth_code_by_digest(digest.clone())? } catch { OidcError.Store => fail .InvalidGrant, _ => ? }
+    if record.client_id != req.client_id {
+        fail .InvalidGrant
+    }
+    match req.redirect_uri.clone() {
+        .Some(v) => {
+            if v != record.redirect_uri {
+                fail .InvalidGrant
+            }
+        }
+        .None => fail .InvalidRequest,
+    }
+    match record.code_challenge.clone() {
+        .Some(ch) => {
+            let verifier: str = match req.code_verifier.clone() {
+                .Some(v) => v,
+                .None => fail .Pkce,
+            }
+            if !pkce_value_well_formed(verifier.clone()) {
+                fail .Pkce
+            }
+            let method: str = match record.code_challenge_method.clone() {
+                .Some(m) => m,
+                .None => "plain",
+            }
+            if !pkce_verifier_matches(ch.clone(), method.clone(), verifier.clone()) {
+                fail .Pkce
+            }
+        }
+        .None => (),
+    }
+    // Consume only after every binding check passes; the store also
+    // enforces single use + expiry atomically.
+    let consumed = OidcStore.consume_auth_code(digest.clone(), now)?
+    let (access, id_token) = mint_jwt_tokens(p.clone(), client.client_id.clone(), consumed.user_id.clone(), consumed.tenant_id.clone(), consumed.email.clone(), consumed.scope.clone(), consumed.nonce.clone(), now)?
+    let refresh_raw: Option<str> = if wants_refresh(consumed.scope.clone()) && list_contains(client.grant_types.clone(), "refresh_token") {
+        let family = mint_id()?
+        .Some(mint_refresh_token(p.clone(), family.clone(), client.client_id.clone(), consumed.user_id.clone(), consumed.tenant_id.clone(), consumed.email.clone(), consumed.scope.clone(), now)?)
+    } else {
+        .None
+    }
+    TokenResponse {
+        access_token: access.clone(),
+        token_type: "Bearer",
+        expires_in: p.policy.access_token_ttl_secs,
+        scope: consumed.scope.clone(),
+        id_token,
+        refresh_token: refresh_raw,
+    }
+}
+
+/// Refresh-token rotation with replay detection: presenting an
+/// already-rotated token revokes the entire family.
+priv fn refresh_grant(p: OidcProvider, req: TokenRequest, now: u64) -> TokenResponse needs { OidcStore, std.sys.Random, std.sys.Clock } fails { OidcError } {
+    let client = authenticate_client(p.clone(), req.client_id.clone(), req.client_secret.clone())?
+    if !list_contains(client.grant_types.clone(), "refresh_token") {
+        fail .UnauthorizedClient
+    }
+    let raw: str = match req.refresh_token.clone() {
+        .Some(v) => v,
+        .None => fail .InvalidRequest,
+    }
+    if raw.is_empty() {
+        fail .InvalidRequest
+    }
+    let digest = prov_digest(p.clone(), "oidc_refresh", raw.clone())
+    let record = try { OidcStore.refresh_by_digest(digest.clone())? } catch { OidcError.Store => fail .InvalidGrant, _ => ? }
+    if record.client_id != req.client_id {
+        fail .InvalidGrant
+    }
+    if record.rotated_at.is_some() {
+        // Replay of a spent token: treat as theft, kill the family.
+        OidcStore.revoke_refresh_family(record.family_id.clone(), now)?
+        fail .InvalidGrant
+    }
+    if record.revoked_at.is_some() {
+        fail .InvalidGrant
+    }
+    if now >= record.expires_at {
+        fail .Expired
+    }
+    let issued = mint_opaque(p.clone(), "oidc_refresh", 32u64)?
+    let new_record = RefreshTokenRecord {
+        token_digest: issued.digest.clone(),
+        family_id: record.family_id.clone(),
+        client_id: record.client_id.clone(),
+        user_id: record.user_id.clone(),
+        tenant_id: record.tenant_id.clone(),
+        email: record.email.clone(),
+        scope: record.scope.clone(),
+        expires_at: now + p.policy.refresh_token_ttl_secs,
+        rotated_at: .None,
+        revoked_at: .None,
+    }
+    OidcStore.rotate_refresh(digest.clone(), new_record, now)?
+    let (access, id_token) = mint_jwt_tokens(p.clone(), client.client_id.clone(), record.user_id.clone(), record.tenant_id.clone(), record.email.clone(), record.scope.clone(), .None, now)?
+    TokenResponse {
+        access_token: access.clone(),
+        token_type: "Bearer",
+        expires_in: p.policy.access_token_ttl_secs,
+        scope: record.scope.clone(),
+        id_token,
+        refresh_token: .Some(issued.raw.clone()),
+    }
+}
+
+/// UserInfo projection (OIDC Core §5.4 subset).
+@derive(Eq)
+pub struct UserInfo {
+    /// Subject identifier.
+    pub sub: str,
+    /// Email claim, when present on the access token.
+    pub email: Option<str>,
+    /// Tenant claim, when present.
+    pub tenant_id: Option<str>,
+    /// Granted scope string, when present.
+    pub scope: Option<str>,
+}
+
+/// Verifies an access token (signature, expiry, revocation) and
+/// projects its UserInfo claims.
+pub fn OidcProvider.userinfo(p: OidcProvider, access_token: str, now: u64) -> UserInfo needs { OidcStore } fails { OidcError } {
+    let verifier = verifier_from_jwkset(p.keys.clone())
+    let tok = try { verifier.verify(access_token.clone(), now)? } catch { e => fail map_auth_error(e) }
+    match tok.jti.clone() {
+        .Some(jti) => {
+            if OidcStore.is_jti_revoked(jti.clone(), now)? {
+                fail .Token
+            }
+        }
+        .None => fail .Token,
+    }
+    let sub: str = match tok.sub.clone() {
+        .Some(s) => s,
+        .None => fail .Token,
+    }
+    UserInfo {
+        sub: sub.clone(),
+        email: json_opt_str(tok.payload_json.clone(), "email"),
+        tenant_id: tok.tenant_id.clone(),
+        scope: json_opt_str(tok.payload_json.clone(), "scope"),
+    }
+}
+
+/// RFC 7662 introspection response (inactive tokens never fail).
+@derive(Eq)
+pub struct Introspection {
+    /// Whether the token is currently active.
+    pub active: bool,
+    /// Subject, when active.
+    pub sub: Option<str>,
+    /// Client id, when active.
+    pub client_id: Option<str>,
+    /// Granted scope string, when active.
+    pub scope: Option<str>,
+    /// Issuer, when active.
+    pub iss: Option<str>,
+    /// Expiry (Unix seconds), when active.
+    pub exp: Option<u64>,
+    /// Issued-at, when active.
+    pub iat: Option<u64>,
+    /// Tenant id, when active.
+    pub tenant_id: Option<str>,
+}
+
+/// Inactive introspection result.
+priv fn introspection_inactive() -> Introspection {
+    Introspection {
+        active: false,
+        sub: .None,
+        client_id: .None,
+        scope: .None,
+        iss: .None,
+        exp: .None,
+        iat: .None,
+        tenant_id: .None,
+    }
+}
+
+/// Introspects an access token (JWT, revocation-aware) or an opaque
+/// refresh token. Unknown/expired/revoked tokens return
+/// `active: false` rather than failing.
+pub fn OidcProvider.introspect(p: OidcProvider, token: str, now: u64) -> Introspection needs { OidcStore } fails { OidcError } {
+    // Opaque refresh token?
+    let rdigest = prov_digest(p.clone(), "oidc_refresh", token.clone())
+    let rec_opt: Option<RefreshTokenRecord> = try { .Some(OidcStore.refresh_by_digest(rdigest.clone())?) } catch { OidcError.Store => .None, _ => ? }
+    match rec_opt.clone() {
+        .Some(r) => {
+            if r.rotated_at.is_none() && r.revoked_at.is_none() && now < r.expires_at {
+                return Introspection {
+                    active: true,
+                    sub: .Some(r.user_id.clone()),
+                    client_id: .Some(r.client_id.clone()),
+                    scope: .Some(r.scope.clone()),
+                    iss: .Some(p.issuer.clone()),
+                    exp: .Some(r.expires_at),
+                    iat: .None,
+                    tenant_id: .Some(r.tenant_id.clone()),
+                }
+            }
+            return introspection_inactive()
+        }
+        .None => (),
+    }
+    // JWT access token.
+    let verifier = verifier_from_jwkset(p.keys.clone())
+    let tok_opt: Option<neotales.auth.VerifiedToken> = try { .Some(verifier.verify(token, now)?) } catch {
+        neotales.auth.AuthError.InvalidCredentials => .None,
+        neotales.auth.AuthError.Locked => .None,
+        neotales.auth.AuthError.Unverified => .None,
+        neotales.auth.AuthError.Expired => .None,
+        neotales.auth.AuthError.Revoked => .None,
+        neotales.auth.AuthError.MfaRequired => .None,
+        neotales.auth.AuthError.Forbidden => .None,
+        neotales.auth.AuthError.NotFound => .None,
+        neotales.auth.AuthError.Conflict => .None,
+        neotales.auth.AuthError.RateLimited => .None,
+        neotales.auth.AuthError.InvalidToken => .None,
+        neotales.auth.AuthError.UnsupportedAlg => .None,
+        neotales.auth.AuthError.Crypto => .None,
+        neotales.auth.AuthError.Db => .None,
+    }
+    let tok = match tok_opt {
+        .Some(v) => v,
+        .None => return introspection_inactive(),
+    }
+    match tok.jti.clone() {
+        .Some(jti) => {
+            match OidcStore.is_jti_revoked(jti.clone(), now)? {
+                true => return introspection_inactive(),
+                false => (),
+            }
+        }
+        .None => return introspection_inactive(),
+    }
+    Introspection {
+        active: true,
+        sub: tok.sub.clone(),
+        client_id: match tok.aud.clone() {
+            xs => match xs.len() {
+                0u64 => .None,
+                _ => .Some(xs[0u64].clone()),
+            },
+        },
+        scope: json_opt_str(tok.payload_json.clone(), "scope"),
+        iss: tok.iss.clone(),
+        exp: .Some(tok.exp),
+        iat: tok.iat,
+        tenant_id: tok.tenant_id.clone(),
+    }
+}
+
+/// RFC 7009 revocation: revokes a JWT by `jti` and/or an opaque
+/// refresh token. Unknown tokens succeed silently (RFC 7009 §2.2);
+/// when `client_id` is non-empty it must authenticate first.
+pub fn OidcProvider.revoke(p: OidcProvider, token: str, client_id: str, client_secret: Option<str>, now: u64) -> () needs { OidcStore } fails { OidcError } {
+    if !client_id.is_empty() {
+        let _ = authenticate_client(p.clone(), client_id.clone(), client_secret.clone())?
+    }
+    if token.is_empty() {
+        return ()
+    }
+    // Opaque refresh token?
+    let rdigest = prov_digest(p.clone(), "oidc_refresh", token.clone())
+    let is_refresh = try { OidcStore.refresh_by_digest(rdigest.clone())?; true } catch { OidcError.Store => false, _ => ? }
+    if is_refresh {
+        OidcStore.revoke_refresh(rdigest.clone(), now)?
+        return ()
+    }
+    // JWT access token: record its jti until its own expiry.
+    let payload = try { unverified_payload_json(token.clone())? } catch { OidcError.Token => return (), _ => ? }
+    match json_opt_str(payload.clone(), "jti") {
+        .Some(jti) => {
+            let exp = match json_opt_u64(payload.clone(), "exp") {
+                .Some(v) => v,
+                .None => now + p.policy.access_token_ttl_secs,
+            }
+            OidcStore.revoke_jti(jti.clone(), exp)?
+        }
+        .None => (),
+    }
+}
+
+/// Builds a Backchannel Logout token for `audience_client_id` and the
+/// given subject/session identifiers (at least one required).
+pub fn OidcProvider.build_backchannel_logout(
+    p: OidcProvider,
+    audience_client_id: str,
+    subject: Option<str>,
+    session_id: Option<str>,
+    now: u64,
+) -> str needs { std.sys.Random, std.sys.Clock } fails { OidcError } {
+    let jti = mint_id()?
+    sign_logout_token(p.signing_key.clone(), p.issuer.clone(), audience_client_id.clone(), subject.clone(), session_id.clone(), now, 120u64, jti.clone())?
+}
+
+/// Device authorization response (RFC 8628 §3.2).
+@derive(Eq)
+pub struct DeviceAuthorization {
+    /// Opaque device code (poll credential; show once).
+    pub device_code: str,
+    /// Human-readable user code (`XXXX-XXXX`).
+    pub user_code: str,
+    /// URL the user visits to approve.
+    pub verification_uri: str,
+    /// Verification URL with `user_code` embedded.
+    pub verification_uri_complete: str,
+    /// Lifetime in seconds.
+    pub expires_in: u64,
+    /// Minimum poll interval in seconds.
+    pub interval: u64,
+}
+
+/// Alphabet for user codes (no ambiguous `0/O/1/I`).
+pub const USER_CODE_ALPHABET: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+/// Starts a device authorization for a client allowed the device
+/// grant. The user approves out-of-band via `approve_device`.
+pub fn OidcProvider.device_authorization(p: OidcProvider, client_id: str, client_secret: Option<str>, scope: str, now: u64) -> DeviceAuthorization needs { OidcStore, std.sys.Random } fails { OidcError } {
+    let client = authenticate_client(p.clone(), client_id.clone(), client_secret.clone())?
+    if !list_contains(client.grant_types.clone(), DEVICE_GRANT_TYPE) {
+        fail .UnauthorizedClient
+    }
+    validate_scopes(client.clone(), scope.clone())?
+    let issued = mint_opaque(p.clone(), "oidc_device", 32u64)?
+    // Mint a collision-free user code (bounded retries).
+    let user_code = ""
+    let tries = 0u64
+    while user_code.is_empty() && tries < 8u64 {
+        tries = tries + 1u64
+        let bytes = try { std.sys.Random.bytes(8u64)? } catch { std.os.Errno { .. } => fail .Crypto }
+        let code = ""
+        let i = 0u64
+        while i < 8u64 {
+            let idx = (bytes[i] % 32u8).to_u64()
+            code = "${code}${USER_CODE_ALPHABET[idx..idx + 1u64]}"
+            if i == 3u64 {
+                code = "${code}-"
+            }
+            i = i + 1u64
+        }
+        let taken = try { OidcStore.device_by_user_code(code.clone())?; true } catch { OidcError.Store => false, _ => ? }
+        if !taken {
+            user_code = code.clone()
+        }
+    }
+    if user_code.is_empty() {
+        fail .Store
+    }
+    let record = DeviceCodeRecord {
+        device_digest: issued.digest.clone(),
+        user_code: user_code.clone(),
+        client_id: client.client_id.clone(),
+        scope: scope.clone(),
+        status: .Pending,
+        user_id: .None,
+        tenant_id: .None,
+        email: .None,
+        created_at: now,
+        last_poll_at: .None,
+        expires_at: now + p.policy.device_code_ttl_secs,
+    }
+    OidcStore.save_device(record)?
+    let base = trim_trailing_slashes(p.issuer.clone())
+    DeviceAuthorization {
+        device_code: issued.raw.clone(),
+        user_code: user_code.clone(),
+        verification_uri: "${base}/device",
+        verification_uri_complete: "${base}/device?user_code=${user_code}",
+        expires_in: p.policy.device_code_ttl_secs,
+        interval: p.policy.device_poll_interval_secs,
+    }
+}
+
+/// Approves a pending device authorization for `user_code`.
+pub fn OidcProvider.approve_device(p: OidcProvider, user_code: str, user_id: str, tenant_id: str, email: str, now: u64) -> () needs { OidcStore } fails { OidcError } {
+    let record = try { OidcStore.device_by_user_code(user_code.clone())? } catch { OidcError.Store => fail .InvalidGrant, _ => ? }
+    if record.status != .Pending {
+        fail .InvalidGrant
+    }
+    if now >= record.expires_at {
+        fail .Expired
+    }
+    record.status = .Approved
+    record.user_id = .Some(user_id.clone())
+    record.tenant_id = .Some(tenant_id.clone())
+    record.email = .Some(email.clone())
+    OidcStore.update_device(record.clone())?
+}
+
+/// Denies a pending device authorization.
+pub fn OidcProvider.deny_device(p: OidcProvider, user_code: str, now: u64) -> () needs { OidcStore } fails { OidcError } {
+    let record = try { OidcStore.device_by_user_code(user_code.clone())? } catch { OidcError.Store => fail .InvalidGrant, _ => ? }
+    if record.status != .Pending {
+        fail .InvalidGrant
+    }
+    record.status = .Denied
+    OidcStore.update_device(record.clone())?
+}
+
+/// Device-grant token poll: pending → `.AuthorizationPending`,
+/// too-fast pending polls → `.SlowDown`, denied → `.AccessDenied`,
+/// approved → tokens (single use).
+priv fn device_grant(p: OidcProvider, req: TokenRequest, now: u64) -> TokenResponse needs { OidcStore, std.sys.Random, std.sys.Clock } fails { OidcError } {
+    let client = authenticate_client(p.clone(), req.client_id.clone(), req.client_secret.clone())?
+    let raw: str = match req.device_code.clone() {
+        .Some(v) => v,
+        .None => fail .InvalidRequest,
+    }
+    let digest = prov_digest(p.clone(), "oidc_device", raw.clone())
+    let record = try { OidcStore.device_by_digest(digest.clone())? } catch { OidcError.Store => fail .InvalidGrant, _ => ? }
+    if record.client_id != req.client_id {
+        fail .InvalidGrant
+    }
+    if now >= record.expires_at {
+        fail .Expired
+    }
+    match record.status {
+        .Denied => fail .AccessDenied,
+        .Consumed => fail .InvalidGrant,
+        .Approved => {
+            record.status = .Consumed
+            OidcStore.update_device(record.clone())?
+            let user_id: str = match record.user_id.clone() {
+                .Some(v) => v,
+                .None => fail .InvalidGrant,
+            }
+            let tenant_id: str = match record.tenant_id.clone() {
+                .Some(v) => v,
+                .None => "",
+            }
+            let email: str = match record.email.clone() {
+                .Some(v) => v,
+                .None => "",
+            }
+            let (access, id_token) = mint_jwt_tokens(p.clone(), client.client_id.clone(), user_id.clone(), tenant_id.clone(), email.clone(), record.scope.clone(), .None, now)?
+            let refresh_raw: Option<str> = if wants_refresh(record.scope.clone()) && list_contains(client.grant_types.clone(), "refresh_token") {
+                let family = mint_id()?
+                .Some(mint_refresh_token(p.clone(), family.clone(), client.client_id.clone(), user_id.clone(), tenant_id.clone(), email.clone(), record.scope.clone(), now)?)
+            } else {
+                .None
+            }
+            TokenResponse {
+                access_token: access.clone(),
+                token_type: "Bearer",
+                expires_in: p.policy.access_token_ttl_secs,
+                scope: record.scope.clone(),
+                id_token,
+                refresh_token: refresh_raw,
+            }
+        }
+        .Pending => {
+            match record.last_poll_at {
+                .Some(last) => {
+                    if now >= last && now - last < p.policy.device_poll_interval_secs {
+                        record.last_poll_at = .Some(now)
+                        OidcStore.update_device(record.clone())?
+                        fail .SlowDown
+                    }
+                }
+                .None => (),
+            }
+            record.last_poll_at = .Some(now)
+            OidcStore.update_device(record.clone())?
+            fail .AuthorizationPending
+        }
+    }
+}

@@ -1,0 +1,645 @@
+namespace neotales.auth.oidc
+
+// OIDC discovery metadata, protected-resource metadata, and the remote
+// JWKS/discovery fetcher.
+//
+// Fetching goes through the `http.Client` service seam (zero-socket
+// testable with `http.Client.Stub`) under a fail-closed SSRF policy:
+// HTTPS by default, private/loopback/RFC 6890 IP literals refused via
+// `http.parse_ip` / `http.is_private`, embedded userinfo refused, and
+// redirects never followed (any 3xx is `Ssrf`). Successful documents
+// are cached in `pkg/cache` with a TTL bounded by the response
+// `Cache-Control: max-age`, clamped to `[min_ttl_secs, max_ttl_secs]`.
+//
+// DNS-rebinding caveat: hostnames are not resolved here, so a public
+// name resolving to a private address is only stopped by the
+// `http.Client` transport's own dial-time checks. Literal-IP and
+// `localhost` SSRF are refused before any request is made.
+
+/// Well-known path for OIDC Discovery (OpenID Connect Discovery 1.0).
+pub const OPENID_CONFIGURATION_PATH: str = "/.well-known/openid-configuration";
+
+/// Well-known path for OAuth 2.0 Authorization Server Metadata (RFC 8414).
+pub const OAUTH_AUTHORIZATION_SERVER_PATH: str = "/.well-known/oauth-authorization-server";
+
+/// Well-known path prefix for OAuth 2.0 Protected Resource Metadata (RFC 9728).
+pub const OAUTH_PROTECTED_RESOURCE_PATH: str = "/.well-known/oauth-protected-resource";
+
+/// Which well-known document to fetch for an issuer.
+@derive(Copy, Eq, std.Show)
+pub enum DiscoveryKind {
+    /// `/.well-known/openid-configuration`
+    OpenId,
+    /// `/.well-known/oauth-authorization-server`
+    OAuthAuthorizationServer,
+    /// `/.well-known/oauth-protected-resource`
+    OAuthProtectedResource,
+}
+
+/// The well-known path for `kind`.
+pub fn DiscoveryKind.path(k: DiscoveryKind) -> str {
+    match k {
+        .OpenId => OPENID_CONFIGURATION_PATH.clone(),
+        .OAuthAuthorizationServer => OAUTH_AUTHORIZATION_SERVER_PATH.clone(),
+        .OAuthProtectedResource => OAUTH_PROTECTED_RESOURCE_PATH.clone(),
+    }
+}
+
+/// Strips trailing `/` characters from an issuer/base URL.
+pub fn trim_trailing_slashes(url: str) -> str {
+    let end = url.len()
+    while end > 0u64 && url.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    url[0u64..end].clone()
+}
+
+/// Discovery URL for `issuer` + `kind` (issuer trailing slashes removed).
+pub fn discovery_url(issuer: str, kind: DiscoveryKind) -> str {
+    "${trim_trailing_slashes(issuer)}${kind.path()}"
+}
+
+/// Maximum response body bytes the fetcher will buffer (256 KiB).
+pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 262144u64;
+
+/// Default minimum TTL for a cached discovery/JWKS document (seconds).
+pub const DEFAULT_MIN_TTL_SECS: u64 = 60u64;
+
+/// Default TTL when no `Cache-Control: max-age` is present (seconds).
+pub const DEFAULT_TTL_SECS: u64 = 300u64;
+
+/// Default maximum TTL for a cached document (seconds).
+pub const DEFAULT_MAX_TTL_SECS: u64 = 3600u64;
+
+/// Fail-closed outbound transport policy for discovery/JWKS/token calls.
+@derive(Copy, Eq)
+pub struct SsrfPolicy {
+    /// Permit plaintext `http://` endpoints (`false` by default).
+    pub allow_http: bool,
+    /// Permit loopback / private / RFC 6890 IP-literal destinations
+    /// and `localhost` (`false` by default; loopback issuers in tests
+    /// opt in explicitly).
+    pub allow_private_ips: bool,
+    /// Maximum response body bytes buffered per request.
+    pub max_response_bytes: u64,
+    /// Per-request phase timeout in milliseconds.
+    pub timeout_ms: u64,
+}
+
+/// The hardened default policy.
+pub fn SsrfPolicy.new() -> SsrfPolicy {
+    SsrfPolicy {
+        allow_http: false,
+        allow_private_ips: false,
+        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        timeout_ms: 10000u64,
+    }
+}
+
+/// Returns a copy permitting (or refusing) plaintext `http://` URLs.
+pub fn SsrfPolicy.with_allow_http(move p: SsrfPolicy, allow: bool) -> SsrfPolicy {
+    p.allow_http = allow
+    p
+}
+
+/// Returns a copy permitting (or refusing) non-global IP destinations.
+pub fn SsrfPolicy.with_allow_private_ips(move p: SsrfPolicy, allow: bool) -> SsrfPolicy {
+    p.allow_private_ips = allow
+    p
+}
+
+/// Returns a copy with a different response-body ceiling in bytes.
+pub fn SsrfPolicy.with_max_response_bytes(move p: SsrfPolicy, max_response_bytes: u64) -> SsrfPolicy {
+    p.max_response_bytes = max_response_bytes
+    p
+}
+
+/// Returns a copy with a different per-request timeout in milliseconds.
+pub fn SsrfPolicy.with_timeout_ms(move p: SsrfPolicy, timeout_ms: u64) -> SsrfPolicy {
+    p.timeout_ms = timeout_ms
+    p
+}
+
+/// Splits `url` into `(scheme, authority)` at the first `"://"`.
+priv fn split_url(url: str) -> Option<(str, str)> {
+    let idx = try { url.find("://")? } catch { std.NotFound { .. } => return .None }
+    let scheme = url[0u64..idx].clone()
+    let rest = url[idx + 3u64..url.len()]
+    let i = 0u64
+    let end = rest.len()
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            end = i
+            break
+        }
+        i = i + 1u64
+    }
+    .Some((scheme, rest[0u64..end].clone()))
+}
+
+/// Index of the last `want` byte in `s`, if any.
+priv fn last_byte_of(s: str, want: u8) -> Option<u64> {
+    let at = s.len()
+    while at > 0u64 {
+        at = at - 1u64
+        if s.byte(at) == want {
+            return .Some(at)
+        }
+    }
+    .None
+}
+
+/// Substring of `s` before the first `want` byte (or all of `s`).
+priv fn text_before_byte(s: str, want: u8) -> str {
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == want {
+            return s[0u64..i].clone()
+        }
+        i = i + 1u64
+    }
+    s.clone()
+}
+
+/// Host part of an authority: strips userinfo and port, and brackets
+/// around IPv6 literals (including a `%zone` suffix).
+priv fn authority_host(authority: str) -> str {
+    let hostport = match last_byte_of(authority.clone(), 64u8) {
+        .Some(v) => authority[v + 1u64..authority.len()].clone(),
+        .None => authority.clone(),
+    }
+    let hostport = text_before_byte(hostport.clone(), 37u8)
+    if hostport.starts_with("[") {
+        let i = 1u64
+        while i < hostport.len() {
+            if hostport.byte(i) == 93u8 {
+                return hostport[1u64..i].clone()
+            }
+            i = i + 1u64
+        }
+        return hostport.clone()
+    }
+    text_before_byte(hostport.clone(), 58u8)
+}
+
+/// Validates `url` against `policy`. The URL itself is never echoed in
+/// a failure (it may embed credentials). Refuses empty input, embedded
+/// userinfo, non-HTTPS schemes (unless `allow_http`), empty hosts, and
+/// — unless `allow_private_ips` — `localhost` names and IP literals
+/// classified private/non-global by `http.parse_ip`/`http.is_private`.
+pub fn validate_url(url: str, policy: SsrfPolicy) -> () fails { OidcError } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        fail .Ssrf
+    }
+    let parts = match split_url(trimmed.clone()) {
+        .Some(p) => p,
+        .None => fail .Ssrf,
+    }
+    let scheme = lower_ascii(parts.0.clone())
+    let authority = parts.1.clone()
+    if authority.contains("@") {
+        fail .Ssrf
+    }
+    if scheme == "https" {
+    } else if scheme == "http" && policy.allow_http {
+    } else {
+        fail .Ssrf
+    }
+    let host = authority_host(authority)
+    if host.is_empty() {
+        fail .Ssrf
+    }
+    if !policy.allow_private_ips {
+        let lower = lower_ascii(host.clone())
+        if lower == "localhost" || lower.ends_with(".localhost") {
+            fail .Ssrf
+        }
+        if http.parse_ip(lower.clone()) is .Some(_) && http.is_private(lower.clone()) {
+            fail .Ssrf
+        }
+    }
+    ()
+}
+
+/// Parses `max-age=<n>` out of a `Cache-Control` header value.
+pub fn cache_control_max_age(header: str) -> Option<u64> {
+    let at = try { header.find("max-age=")? } catch { std.NotFound { .. } => return .None }
+    let i = at + 8u64
+    let n: u64 = 0u64
+    let seen_digit = false
+    while i < header.len() {
+        let b = header.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            let digit = (b - 48u8).to_u64()
+            if n <= 1844674407370955161u64 {
+                n = n * 10u64 + digit
+            }
+            seen_digit = true
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    if seen_digit {
+        .Some(n)
+    } else {
+        .None
+    }
+}
+
+/// Clamps a server `max-age` hint into `[min_secs, max_secs]`, falling
+/// back to `default_secs` (itself clamped) when absent.
+pub fn clamp_ttl(max_age: Option<u64>, default_secs: u64, min_secs: u64, max_secs: u64) -> u64 {
+    let want: u64 = match max_age {
+        .Some(n) => n,
+        .None => default_secs,
+    }
+    if want < min_secs {
+        return min_secs
+    }
+    if want > max_secs {
+        return max_secs
+    }
+    want
+}
+
+/// OIDC discovery / authorization-server metadata document. Endpoint
+/// fields are `""` when the provider does not publish them.
+@derive(Eq)
+pub struct DiscoveryMetadata {
+    /// Issuer identifier (exact string RP code must match).
+    pub issuer: str,
+    /// Authorization endpoint URL.
+    pub authorization_endpoint: str,
+    /// Token endpoint URL.
+    pub token_endpoint: str,
+    /// UserInfo endpoint URL.
+    pub userinfo_endpoint: str,
+    /// JWKS endpoint URL.
+    pub jwks_uri: str,
+    /// Introspection endpoint URL (RFC 7662).
+    pub introspection_endpoint: str,
+    /// Revocation endpoint URL (RFC 7009).
+    pub revocation_endpoint: str,
+    /// End-session (logout) endpoint URL.
+    pub end_session_endpoint: str,
+    /// Device authorization endpoint URL (RFC 8628).
+    pub device_authorization_endpoint: str,
+    /// Pushed authorization request endpoint URL (RFC 9126).
+    pub pushed_authorization_request_endpoint: str,
+    /// Dynamic client registration endpoint URL (RFC 7591).
+    pub registration_endpoint: str,
+    /// Supported `response_types_supported` values.
+    pub response_types_supported: Vec<str>,
+    /// Supported `subject_types_supported` values.
+    pub subject_types_supported: Vec<str>,
+    /// Supported `id_token_signing_alg_values_supported` values.
+    pub id_token_signing_alg_values_supported: Vec<str>,
+    /// Supported `grant_types_supported` values.
+    pub grant_types_supported: Vec<str>,
+    /// Supported `code_challenge_methods_supported` values.
+    pub code_challenge_methods_supported: Vec<str>,
+    /// Supported `scopes_supported` values.
+    pub scopes_supported: Vec<str>,
+    /// Supported `claims_supported` values.
+    pub claims_supported: Vec<str>,
+}
+
+/// An empty discovery document (all endpoints unset).
+pub fn DiscoveryMetadata.empty() -> DiscoveryMetadata {
+    DiscoveryMetadata {
+        issuer: "",
+        authorization_endpoint: "",
+        token_endpoint: "",
+        userinfo_endpoint: "",
+        jwks_uri: "",
+        introspection_endpoint: "",
+        revocation_endpoint: "",
+        end_session_endpoint: "",
+        device_authorization_endpoint: "",
+        pushed_authorization_request_endpoint: "",
+        registration_endpoint: "",
+        response_types_supported: [],
+        subject_types_supported: [],
+        id_token_signing_alg_values_supported: [],
+        grant_types_supported: [],
+        code_challenge_methods_supported: [],
+        scopes_supported: [],
+        claims_supported: [],
+    }
+}
+
+/// The standard discovery document for `issuer` with the conventional
+/// Vaelspire-style endpoint layout and the algorithms this package
+/// signs with (`ES384` default, `EdDSA`, `ES256`).
+pub fn DiscoveryMetadata.standard(issuer: str) -> DiscoveryMetadata {
+    let base = trim_trailing_slashes(issuer.clone())
+    DiscoveryMetadata {
+        issuer: base.clone(),
+        authorization_endpoint: "${base}/oauth2/authorize",
+        token_endpoint: "${base}/oauth2/token",
+        userinfo_endpoint: "${base}/oauth2/userinfo",
+        jwks_uri: "${base}/.well-known/jwks.json",
+        introspection_endpoint: "${base}/oauth2/introspect",
+        revocation_endpoint: "${base}/oauth2/revoke",
+        end_session_endpoint: "",
+        device_authorization_endpoint: "${base}/oauth2/device_authorization",
+        pushed_authorization_request_endpoint: "${base}/oauth2/par",
+        registration_endpoint: "${base}/oauth2/register",
+        response_types_supported: ["code"],
+        subject_types_supported: ["public"],
+        id_token_signing_alg_values_supported: ["ES384", "EdDSA", "ES256"],
+        grant_types_supported: ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:device_code"],
+        code_challenge_methods_supported: ["S256"],
+        scopes_supported: ["openid", "profile", "email", "offline_access"],
+        claims_supported: ["sub", "iss", "aud", "exp", "iat", "nonce", "email", "tenant_id"],
+    }
+}
+
+/// Serializes `m` as an openid-configuration JSON document. Empty
+/// endpoints and empty arrays are omitted.
+pub fn DiscoveryMetadata.to_json(m: DiscoveryMetadata) -> str {
+    let out = "{\"issuer\":${json_quote(m.issuer.clone())}"
+    out = "${out}${endpoint_field("authorization_endpoint", m.authorization_endpoint.clone())}"
+    out = "${out}${endpoint_field("token_endpoint", m.token_endpoint.clone())}"
+    out = "${out}${endpoint_field("userinfo_endpoint", m.userinfo_endpoint.clone())}"
+    out = "${out}${endpoint_field("jwks_uri", m.jwks_uri.clone())}"
+    out = "${out}${endpoint_field("introspection_endpoint", m.introspection_endpoint.clone())}"
+    out = "${out}${endpoint_field("revocation_endpoint", m.revocation_endpoint.clone())}"
+    out = "${out}${endpoint_field("end_session_endpoint", m.end_session_endpoint.clone())}"
+    out = "${out}${endpoint_field("device_authorization_endpoint", m.device_authorization_endpoint.clone())}"
+    out = "${out}${endpoint_field("pushed_authorization_request_endpoint", m.pushed_authorization_request_endpoint.clone())}"
+    out = "${out}${endpoint_field("registration_endpoint", m.registration_endpoint.clone())}"
+    out = "${out}${array_field("response_types_supported", m.response_types_supported.clone())}"
+    out = "${out}${array_field("subject_types_supported", m.subject_types_supported.clone())}"
+    out = "${out}${array_field("id_token_signing_alg_values_supported", m.id_token_signing_alg_values_supported.clone())}"
+    out = "${out}${array_field("grant_types_supported", m.grant_types_supported.clone())}"
+    out = "${out}${array_field("code_challenge_methods_supported", m.code_challenge_methods_supported.clone())}"
+    out = "${out}${array_field("scopes_supported", m.scopes_supported.clone())}"
+    out = "${out}${array_field("claims_supported", m.claims_supported.clone())}"
+    "${out}}"
+}
+
+/// One `,"name":"value"` endpoint field, or `""` when empty.
+priv fn endpoint_field(name: str, value: str) -> str {
+    if value.is_empty() {
+        ""
+    } else {
+        ",${json_quote(name)}:${json_quote(value)}"
+    }
+}
+
+/// One `,"name":[...]` array field, or `""` when empty.
+priv fn array_field(name: str, values: Vec<str>) -> str {
+    if values.is_empty() {
+        ""
+    } else {
+        ",${json_quote(name)}:${json_str_array_literal(values.clone())}"
+    }
+}
+
+/// Optional string field of `text`, or `""` when absent.
+priv fn opt_or_empty(text: str, name: str) -> str {
+    match json_opt_str(text.clone(), name.clone()) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+/// Parses a discovery document. Fails `.Discovery` unless `issuer`,
+/// `authorization_endpoint`, `token_endpoint`, and `jwks_uri` are all
+/// present and non-empty.
+pub fn DiscoveryMetadata.parse(text: str) -> DiscoveryMetadata fails { OidcError } {
+    let m = DiscoveryMetadata {
+        issuer: opt_or_empty(text.clone(), "issuer"),
+        authorization_endpoint: opt_or_empty(text.clone(), "authorization_endpoint"),
+        token_endpoint: opt_or_empty(text.clone(), "token_endpoint"),
+        userinfo_endpoint: opt_or_empty(text.clone(), "userinfo_endpoint"),
+        jwks_uri: opt_or_empty(text.clone(), "jwks_uri"),
+        introspection_endpoint: opt_or_empty(text.clone(), "introspection_endpoint"),
+        revocation_endpoint: opt_or_empty(text.clone(), "revocation_endpoint"),
+        end_session_endpoint: opt_or_empty(text.clone(), "end_session_endpoint"),
+        device_authorization_endpoint: opt_or_empty(text.clone(), "device_authorization_endpoint"),
+        pushed_authorization_request_endpoint: opt_or_empty(text.clone(), "pushed_authorization_request_endpoint"),
+        registration_endpoint: opt_or_empty(text.clone(), "registration_endpoint"),
+        response_types_supported: json_str_array(text.clone(), "response_types_supported"),
+        subject_types_supported: json_str_array(text.clone(), "subject_types_supported"),
+        id_token_signing_alg_values_supported: json_str_array(text.clone(), "id_token_signing_alg_values_supported"),
+        grant_types_supported: json_str_array(text.clone(), "grant_types_supported"),
+        code_challenge_methods_supported: json_str_array(text.clone(), "code_challenge_methods_supported"),
+        scopes_supported: json_str_array(text.clone(), "scopes_supported"),
+        claims_supported: json_str_array(text.clone(), "claims_supported"),
+    }
+    if m.issuer.is_empty() || m.authorization_endpoint.is_empty() || m.token_endpoint.is_empty() || m.jwks_uri.is_empty() {
+        fail .Discovery
+    }
+    m
+}
+
+/// OAuth 2.0 Protected Resource Metadata (RFC 9728), as served at
+/// `/.well-known/oauth-protected-resource`.
+@derive(Eq)
+pub struct ProtectedResourceMetadata {
+    /// Canonical resource identifier (usually the resource base URL).
+    pub resource: str,
+    /// Authorization servers protecting this resource.
+    pub authorization_servers: Vec<str>,
+    /// Scopes supported for access to this resource.
+    pub scopes_supported: Vec<str>,
+    /// Bearer-token presentation methods (`header` by default).
+    pub bearer_methods_supported: Vec<str>,
+}
+
+/// Builds protected-resource metadata for `resource` served by `issuers`.
+pub fn ProtectedResourceMetadata.new(resource: str, authorization_servers: Vec<str>, scopes_supported: Vec<str>) -> ProtectedResourceMetadata {
+    ProtectedResourceMetadata {
+        resource: resource.clone(),
+        authorization_servers: authorization_servers.clone(),
+        scopes_supported: scopes_supported.clone(),
+        bearer_methods_supported: ["header"],
+    }
+}
+
+/// Serializes as an RFC 9728 JSON document.
+pub fn ProtectedResourceMetadata.to_json(m: ProtectedResourceMetadata) -> str {
+    "{\"resource\":${json_quote(m.resource.clone())},\"authorization_servers\":${json_str_array_literal(m.authorization_servers.clone())},\"scopes_supported\":${json_str_array_literal(m.scopes_supported.clone())},\"bearer_methods_supported\":${json_str_array_literal(m.bearer_methods_supported.clone())}}"
+}
+
+/// Parses an RFC 9728 document. Fails `.Discovery` without a `resource`.
+pub fn ProtectedResourceMetadata.parse(text: str) -> ProtectedResourceMetadata fails { OidcError } {
+    let resource = match json_opt_str(text.clone(), "resource") {
+        .Some(v) => v,
+        .None => fail .Discovery,
+    }
+    if resource.is_empty() {
+        fail .Discovery
+    }
+    let bearer = json_str_array(text.clone(), "bearer_methods_supported")
+    ProtectedResourceMetadata {
+        resource: resource.clone(),
+        authorization_servers: json_str_array(text.clone(), "authorization_servers"),
+        scopes_supported: json_str_array(text.clone(), "scopes_supported"),
+        bearer_methods_supported: if bearer.is_empty() { ["header"] } else { bearer },
+    }
+}
+
+/// One cached remote document (body + absolute expiry, Unix seconds).
+@derive(Eq)
+pub struct CachedDocument {
+    /// Response body text.
+    pub body: str,
+    /// Expiry (Unix seconds, exclusive).
+    pub expires_at: u64,
+}
+
+/// Remote discovery/JWKS fetcher with SSRF policy + `pkg/cache` TTL.
+///
+/// The cache lives behind a shared mutex (the `SessionStore.Cache`
+/// pattern from `neotales.web`), so fetch methods borrow `self`.
+pub struct RemoteFetcher {
+    /// SSRF/transport policy applied to every fetch.
+    pub policy: SsrfPolicy,
+    /// TTL bounds applied to `Cache-Control: max-age` hints.
+    pub min_ttl_secs: u64,
+    /// TTL used when no `max-age` hint is present.
+    pub default_ttl_secs: u64,
+    /// Hard ceiling on any cached document's TTL.
+    pub max_ttl_secs: u64,
+    cache: std.sync.Shared<std.sync.Mutex<Option<cache.Cache<str, CachedDocument>>>>,
+}
+
+/// Builds a fetcher with default TTL bounds (60 s / 300 s / 3600 s).
+pub fn RemoteFetcher.new(policy: SsrfPolicy) -> RemoteFetcher fails { OidcError } {
+    RemoteFetcher.with_ttls(policy, DEFAULT_MIN_TTL_SECS, DEFAULT_TTL_SECS, DEFAULT_MAX_TTL_SECS)?
+}
+
+/// Builds a fetcher with explicit TTL bounds.
+pub fn RemoteFetcher.with_ttls(policy: SsrfPolicy, min_ttl_secs: u64, default_ttl_secs: u64, max_ttl_secs: u64) -> RemoteFetcher fails { OidcError } {
+    let cfg = cache.Config { max_entries: 64u64, max_weight: 0u64, ttl_ns: 0u64, tti_ns: 0u64, policy: cache.Policy.Lru }
+    let built: Option<cache.Cache<str, CachedDocument>> = match (try cache.Cache.new<str, CachedDocument>(cfg)) {
+        .Ok(c) => .Some(c),
+        .Err(_) => .None,
+    }
+    match built {
+        .Some(c) => RemoteFetcher {
+            policy,
+            min_ttl_secs,
+            default_ttl_secs,
+            max_ttl_secs,
+            cache: std.sync.Shared.new_mutex<Option<cache.Cache<str, CachedDocument>>>(.Some(c)),
+        },
+        .None => fail .Discovery,
+    }
+}
+
+/// Consumes the fetcher, releasing its shared cache store. Register
+/// with `defer RemoteFetcher.close(move fetcher)` in tests and other
+/// linear scopes.
+pub fn RemoteFetcher.close(move f: RemoteFetcher) {
+    std.sync.Shared.release_mutex(move f.cache)
+}
+
+/// Looks up a cached document body (live entries only).
+priv fn cache_get(f: RemoteFetcher, url: str, now: u64) -> Option<CachedDocument> {
+    let now_ns = now * 1000000000u64
+    std.sync.Shared.with_mutex(f.cache, { mut slot =>
+        match std.mem.take(mut slot) {
+            .Some(c) => {
+                let cv = c
+                let found = cv.get_at(url.clone(), now_ns)
+                slot = .Some(cv)
+                found
+            }
+            .None => .None,
+        }
+    })
+}
+
+/// Stores a document body with a per-entry TTL (nanoseconds).
+priv fn cache_put(f: RemoteFetcher, url: str, doc: CachedDocument, ttl_secs: u64, now: u64) {
+    let now_ns = now * 1000000000u64
+    std.sync.Shared.with_mutex(f.cache, { mut slot =>
+        match std.mem.take(mut slot) {
+            .Some(c) => {
+                let cv = c
+                let _ = cv.put_with_ttl(url.clone(), doc.clone(), ttl_secs * 1000000000u64, now_ns)
+                slot = .Some(cv)
+                ()
+            }
+            .None => (),
+        }
+    })
+}
+
+/// Whether `url` currently has a live cached document at `now`.
+pub fn RemoteFetcher.is_cached(f: RemoteFetcher, url: str, now: u64) -> bool {
+    match cache_get(f, url.clone(), now) {
+        .Some(doc) => doc.expires_at > now,
+        .None => false,
+    }
+}
+
+/// Fetches `url` as text: SSRF-validates first, serves the cache when
+/// live, otherwise GETs through `http.Client` (timeouts and body cap
+/// from the policy), refusing redirects and non-2xx statuses. The
+/// response `Cache-Control: max-age` (clamped to this fetcher's
+/// bounds) sets the cache TTL.
+pub fn RemoteFetcher.fetch_text(f: RemoteFetcher, url: str, now: u64, err: OidcError) -> str needs { http.Client } fails { OidcError } {
+    validate_url(url.clone(), f.policy)?
+    match cache_get(f, url.clone(), now) {
+        .Some(doc) => {
+            if doc.expires_at > now {
+                return doc.body.clone()
+            }
+        }
+        .None => (),
+    }
+    let timeout = http.ClientTimeout {
+        connect_ms: f.policy.timeout_ms,
+        headers_ms: f.policy.timeout_ms,
+        total_ms: f.policy.timeout_ms,
+        idle_ms: f.policy.timeout_ms,
+    }
+    let req = http.ClientRequest.get(url.clone()).with_timeout(timeout).with_max_response_bytes(f.policy.max_response_bytes)
+    let resp = try { http.Client.execute(req)? } catch { _ => fail err }
+    if resp.status >= 300u16 && resp.status < 400u16 {
+        fail .Ssrf
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail err
+    }
+    if resp.body.len() > f.policy.max_response_bytes {
+        fail err
+    }
+    let max_age: Option<u64> = match resp.headers.get("Cache-Control") {
+        .Some(h) => cache_control_max_age(h.clone()),
+        .None => .None,
+    }
+    let ttl = clamp_ttl(max_age, f.default_ttl_secs, f.min_ttl_secs, f.max_ttl_secs)
+    let body: str = std.text.from_utf8_lossy(resp.body.clone())
+    cache_put(f, url.clone(), CachedDocument { body: body.clone(), expires_at: now + ttl }, ttl, now)
+    body
+}
+
+/// Fetches and parses the discovery document for `issuer` (`kind`
+/// selects which well-known path; `OpenId` by default shape).
+pub fn RemoteFetcher.fetch_discovery(f: RemoteFetcher, issuer: str, kind: DiscoveryKind, now: u64) -> DiscoveryMetadata needs { http.Client } fails { OidcError } {
+    let url = discovery_url(issuer.clone(), kind)
+    let text = f.fetch_text(url.clone(), now, .Discovery)?
+    DiscoveryMetadata.parse(text.clone())?
+}
+
+/// Fetches and parses a JWKS document at `url`.
+pub fn RemoteFetcher.fetch_jwks(f: RemoteFetcher, url: str, now: u64) -> JwkSet needs { http.Client } fails { OidcError } {
+    let text = f.fetch_text(url.clone(), now, .Jwks)?
+    JwkSet.parse_jwks(text.clone(), "")?
+}
+
+/// Fetches and parses protected-resource metadata for `issuer`.
+pub fn RemoteFetcher.fetch_protected_resource(f: RemoteFetcher, issuer: str, now: u64) -> ProtectedResourceMetadata needs { http.Client } fails { OidcError } {
+    let url = discovery_url(issuer.clone(), .OAuthProtectedResource)
+    let text = f.fetch_text(url.clone(), now, .Discovery)?
+    ProtectedResourceMetadata.parse(text.clone())?
+}

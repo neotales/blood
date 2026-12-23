@@ -1,0 +1,550 @@
+namespace neotales.auth.oidc
+
+// Relying-party / social OAuth2 client: authorization URL + PKCE
+// transaction (`state`, `nonce`, `code_verifier`), callback parsing,
+// code exchange and refresh over `http.Client`, ID-token verification
+// (signature via `neotales.auth`'s offline verifier, plus `iss`,
+// `aud`, `exp`, and `nonce` checks), UserInfo, and claim extraction.
+//
+// This covers vaelkeep's Vaelspire SSO client (server-side transaction,
+// tokens never reach the browser) and vaelspire's social-login
+// providers: point `start_social_login` / the explicit-endpoint
+// constructors at any provider's authorize/token URLs, with or
+// without OIDC discovery.
+//
+// Tokens and the client secret are never rendered by `Show` and
+// never echoed into errors.
+
+/// Percent-encodes `s` as a URI component (unreserved bytes pass
+/// through; everything else becomes uppercase `%XX`, space is `%20`).
+pub fn url_encode(s: str) -> str {
+    let bytes = std.bytes.of_str(s.clone())
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if is_unreserved(b) {
+            out.push(b)
+        } else {
+            out.push(37u8)
+            out.push(hex_upper((b / 16u8) % 16u8))
+            out.push(hex_upper(b % 16u8))
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.clone())
+}
+
+/// Uppercase hex digit byte for a nibble value.
+priv fn hex_upper(n: u8) -> u8 {
+    if n < 10u8 {
+        48u8 + n
+    } else {
+        55u8 + n
+    }
+}
+
+/// Hex nibble value of a byte, if it is an ASCII hex digit.
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else {
+        .None
+    }
+}
+
+/// Decodes a form component: `%XX` escapes and `+` as space.
+pub fn url_decode(s: str) -> str {
+    let bytes = std.bytes.of_str(s.clone())
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 37u8 && i + 2u64 < bytes.len() {
+            match hex_val(bytes[i + 1u64]) {
+                .Some(hi) => match hex_val(bytes[i + 2u64]) {
+                    .Some(lo) => {
+                        out.push(hi * 16u8 + lo)
+                        i = i + 3u64
+                    }
+                    .None => {
+                        out.push(b)
+                        i = i + 1u64
+                    }
+                },
+                .None => {
+                    out.push(b)
+                    i = i + 1u64
+                }
+            }
+        } else if b == 43u8 {
+            out.push(32u8)
+            i = i + 1u64
+        } else {
+            out.push(b)
+            i = i + 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.clone())
+}
+
+/// Relying-party configuration. The client secret (if any) is held
+/// redacted and never rendered or logged.
+pub struct RpConfig {
+    /// OAuth `client_id` (also the expected ID-token audience).
+    pub client_id: str,
+    /// Client secret for confidential clients.
+    pub client_secret: Option<std.Redacted<str>>,
+    /// Exact redirect URI registered with the provider.
+    pub redirect_uri: str,
+    /// Expected issuer identifier (`""` = do not pin `iss`).
+    pub issuer: str,
+    /// Requested scopes (default `["openid"]`).
+    pub scopes: Vec<str>,
+    /// SSRF/transport policy for token/userinfo calls.
+    pub policy: SsrfPolicy,
+}
+
+/// Base RP config: `openid` scope, hardened SSRF policy.
+pub fn RpConfig.new(client_id: str, redirect_uri: str, issuer: str) -> RpConfig {
+    RpConfig {
+        client_id: client_id.clone(),
+        client_secret: .None,
+        redirect_uri: redirect_uri.clone(),
+        issuer: issuer.clone(),
+        scopes: ["openid"],
+        policy: SsrfPolicy.new(),
+    }
+}
+
+/// Returns a copy with a client secret configured (sent as
+/// `client_secret_post`; see README for the Basic-auth note).
+pub fn RpConfig.with_secret(move c: RpConfig, secret: str) -> RpConfig {
+    c.client_secret = .Some(std.Redacted.new(secret.clone()))
+    c
+}
+
+/// Returns a copy with explicit scopes.
+pub fn RpConfig.with_scopes(move c: RpConfig, scopes: Vec<str>) -> RpConfig {
+    c.scopes = scopes.clone()
+    c
+}
+
+/// Returns a copy with an overridden SSRF policy.
+pub fn RpConfig.with_policy(move c: RpConfig, policy: SsrfPolicy) -> RpConfig {
+    c.policy = policy
+    c
+}
+
+/// Server-side login transaction (vaelkeep `OidcTransaction` parity).
+/// All three verifier values are secrets: never log or render them.
+@derive(Eq)
+pub struct OidcTransaction {
+    /// Expected callback `state` (CSRF token).
+    pub state: str,
+    /// Expected ID-token `nonce`.
+    pub nonce: str,
+    /// PKCE `code_verifier` (S256).
+    pub code_verifier: str,
+    /// Redirect URI bound into the exchange.
+    pub redirect_uri: str,
+    /// Expiry (Unix seconds, exclusive).
+    pub expires_at: u64,
+}
+
+/// Fresh base64url random value of `nbytes` CSPRNG bytes.
+priv fn rp_random(nbytes: u64) -> str needs { std.sys.Random } fails { OidcError } {
+    let bytes = try { neotales.auth.random_bytes(nbytes)? } catch { e => fail map_auth_error(e) }
+    neotales.auth.b64url(bytes.clone())
+}
+
+/// Builds the authorize URL + transaction for an explicit endpoint.
+priv fn start_login_at(c: RpConfig, authorize_endpoint: str, now: u64) -> (str, OidcTransaction) needs { std.sys.Random } fails { OidcError } {
+    if authorize_endpoint.is_empty() || c.client_id.is_empty() || c.redirect_uri.is_empty() {
+        fail .InvalidRequest
+    }
+    let state = rp_random(32u64)?
+    let nonce = rp_random(32u64)?
+    let verifier = rp_random(32u64)?
+    let challenge = pkce_s256_challenge(verifier.clone())
+    let scope = join_scopes(c.scopes.clone())
+    let sep: str = if authorize_endpoint.contains("?") { "&" } else { "?" }
+    let url: str = "${authorize_endpoint}${sep}response_type=code&client_id=${url_encode(c.client_id.clone())}&redirect_uri=${url_encode(c.redirect_uri.clone())}&scope=${url_encode(scope)}&state=${url_encode(state.clone())}&nonce=${url_encode(nonce.clone())}&code_challenge=${url_encode(challenge.clone())}&code_challenge_method=S256"
+    let txn = OidcTransaction {
+        state: state.clone(),
+        nonce: nonce.clone(),
+        code_verifier: verifier.clone(),
+        redirect_uri: c.redirect_uri.clone(),
+        expires_at: now + 600u64,
+    }
+    (url, txn)
+}
+
+/// Starts a login against a discovered provider: returns the
+/// authorization URL to redirect the browser to, plus the
+/// server-side transaction to persist (hashed/wrapped at the app).
+pub fn start_login(c: RpConfig, discovery: DiscoveryMetadata, now: u64) -> (str, OidcTransaction) needs { std.sys.Random } fails { OidcError } {
+    start_login_at(c.clone(), discovery.authorization_endpoint.clone(), now)?
+}
+
+/// Starts a social-login flow against an explicit authorize endpoint
+/// (providers without OIDC discovery, e.g. GitHub-style OAuth2).
+pub fn start_social_login(c: RpConfig, authorize_endpoint: str, now: u64) -> (str, OidcTransaction) needs { std.sys.Random } fails { OidcError } {
+    start_login_at(c.clone(), authorize_endpoint.clone(), now)?
+}
+
+/// Parsed authorization callback parameters.
+@derive(Eq)
+pub struct CallbackParams {
+    /// Authorization code, when present.
+    pub code: Option<str>,
+    /// Echoed `state`, when present.
+    pub state: Option<str>,
+    /// Provider error code, when present.
+    pub error: Option<str>,
+}
+
+/// Parses a callback query string (`code=..&state=..`). Duplicate
+/// parameters fail `.InvalidRequest`; values are form-decoded.
+pub fn parse_callback(query: str) -> CallbackParams fails { OidcError } {
+    if query.len() > 8192u64 {
+        fail .InvalidRequest
+    }
+    let out = CallbackParams { code: .None, state: .None, error: .None }
+    if query.is_empty() {
+        return out
+    }
+    for pair in query.split("&") {
+        if pair.is_empty() {
+            continue
+        }
+        let eq = try { pair.find("=")? } catch { std.NotFound { .. } => pair.len() }
+        let key = url_decode(pair[0u64..eq].clone())
+        let value = url_decode(pair[eq + 1u64..pair.len()].clone())
+        if key == "code" {
+            if out.code.is_some() {
+                fail .InvalidRequest
+            }
+            out.code = .Some(value.clone())
+        } else if key == "state" {
+            if out.state.is_some() {
+                fail .InvalidRequest
+            }
+            out.state = .Some(value.clone())
+        } else if key == "error" {
+            if out.error.is_some() {
+                fail .InvalidRequest
+            }
+            out.error = .Some(value.clone())
+        }
+    }
+    out
+}
+
+/// Checks a callback against the transaction: expiry first, then a
+/// constant-time `state` comparison. Fails `.Expired`,
+/// `.StateMismatch`, or `.InvalidRequest` when `state` is absent.
+pub fn verify_callback_state(txn: OidcTransaction, callback_state: Option<str>, now: u64) -> () fails { OidcError } {
+    if now >= txn.expires_at {
+        fail .Expired
+    }
+    let presented: str = match callback_state.clone() {
+        .Some(v) => v,
+        .None => fail .InvalidRequest,
+    }
+    if !std.crypto.ct_eq(std.bytes.of_str(presented.clone()), std.bytes.of_str(txn.state.clone())) {
+        fail .StateMismatch
+    }
+    ()
+}
+
+/// Token-endpoint response as the RP sees it. Bearer secrets: never
+/// log (no `Show` derive by design).
+@derive(Eq)
+pub struct RpTokenResponse {
+    /// Access token.
+    pub access_token: str,
+    /// ID token, when the provider issued one.
+    pub id_token: Option<str>,
+    /// Refresh token, when issued.
+    pub refresh_token: Option<str>,
+    /// Provider-reported lifetime, when present.
+    pub expires_in: Option<u64>,
+    /// Token type, when present.
+    pub token_type: Option<str>,
+    /// Granted scope, when present.
+    pub scope: Option<str>,
+}
+
+/// Applies the RP policy timeouts/body cap to `req`.
+priv fn rp_apply_policy(move req: http.ClientRequest, policy: SsrfPolicy) -> http.ClientRequest {
+    let timeout = http.ClientTimeout {
+        connect_ms: policy.timeout_ms,
+        headers_ms: policy.timeout_ms,
+        total_ms: policy.timeout_ms,
+        idle_ms: policy.timeout_ms,
+    }
+    req.with_timeout(timeout).with_max_response_bytes(policy.max_response_bytes)
+}
+
+/// Sets a header, mapping invalid-header failures to `.Token`
+/// (the value is never echoed).
+priv fn rp_header(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { OidcError } {
+    try { req.with_header(name, value)? } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail .Token,
+    }
+}
+
+/// Executes one RP HTTP call: SSRF-validates `url`, refuses redirects
+/// (`.Ssrf`), maps transport/non-2xx failures to `.Token`, and
+/// returns the body text.
+priv fn rp_execute(url: str, move req: http.ClientRequest, policy: SsrfPolicy) -> str needs { http.Client } fails { OidcError } {
+    validate_url(url.clone(), policy)?
+    let req = rp_apply_policy(move req, policy)
+    let resp = try { http.Client.execute(req)? } catch { _ => fail .Token }
+    if resp.status >= 300u16 && resp.status < 400u16 {
+        fail .Ssrf
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail .Token
+    }
+    if resp.body.len() > policy.max_response_bytes {
+        fail .Token
+    }
+    std.text.from_utf8_lossy(resp.body.clone())
+}
+
+/// Builds the form-encoded token-request body for `fields`.
+priv fn form_body(fields: Vec<(str, str)>) -> str {
+    let parts: Vec<str> = []
+    for f in fields.view_of() {
+        parts.push("${url_encode(f.0.clone())}=${url_encode(f.1.clone())}")
+    }
+    join_strs(parts, "&")
+}
+
+/// Parses a token-endpoint JSON body with the RP's strictness rules
+/// (non-empty printable access token, non-zero `expires_in`).
+priv fn parse_token_response(body: str) -> RpTokenResponse fails { OidcError } {
+    let access = match json_opt_str(body.clone(), "access_token") {
+        .Some(v) => v,
+        .None => fail .Token,
+    }
+    if access.is_empty() || access.len() > 16384u64 {
+        fail .Token
+    }
+    let expires = json_opt_u64(body.clone(), "expires_in")
+    match expires {
+        .Some(0u64) => fail .Token,
+        _ => (),
+    }
+    RpTokenResponse {
+        access_token: access.clone(),
+        id_token: json_opt_str(body.clone(), "id_token"),
+        refresh_token: json_opt_str(body.clone(), "refresh_token"),
+        expires_in: expires,
+        token_type: json_opt_str(body.clone(), "token_type"),
+        scope: json_opt_str(body.clone(), "scope"),
+    }
+}
+
+/// Exchanges an authorization code (+ PKCE verifier from the
+/// transaction) at the discovery document's token endpoint.
+pub fn exchange_code(c: RpConfig, discovery: DiscoveryMetadata, txn: OidcTransaction, code: str) -> RpTokenResponse needs { http.Client } fails { OidcError } {
+    if code.is_empty() {
+        fail .InvalidRequest
+    }
+    let fields: Vec<(str, str)> = [
+        ("grant_type", "authorization_code"),
+        ("code", code.clone()),
+        ("redirect_uri", txn.redirect_uri.clone()),
+        ("client_id", c.client_id.clone()),
+        ("code_verifier", txn.code_verifier.clone()),
+    ]
+    match c.client_secret.clone() {
+        .Some(secret) => {
+            fields.push(("client_secret", redacted_string(secret.clone())))
+        }
+        .None => (),
+    }
+    let body = form_body(fields.clone())
+    let req = http.ClientRequest.post(discovery.token_endpoint.clone())
+    let req = rp_header(req, "Content-Type", "application/x-www-form-urlencoded")?
+    let req = req.with_text_body(body.clone())
+    let text = rp_execute(discovery.token_endpoint.clone(), move req, c.policy)?
+    parse_token_response(text.clone())?
+}
+
+/// Exchanges a refresh token at the token endpoint (rotation:
+/// persist the returned refresh token, discard the old one).
+pub fn refresh_tokens(c: RpConfig, discovery: DiscoveryMetadata, refresh_token: str) -> RpTokenResponse needs { http.Client } fails { OidcError } {
+    if refresh_token.is_empty() {
+        fail .InvalidRequest
+    }
+    let fields: Vec<(str, str)> = [
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token.clone()),
+        ("client_id", c.client_id.clone()),
+    ]
+    match c.client_secret.clone() {
+        .Some(secret) => {
+            fields.push(("client_secret", redacted_string(secret.clone())))
+        }
+        .None => (),
+    }
+    let body = form_body(fields.clone())
+    let req = http.ClientRequest.post(discovery.token_endpoint.clone())
+    let req = rp_header(req, "Content-Type", "application/x-www-form-urlencoded")?
+    let req = req.with_text_body(body.clone())
+    let text = rp_execute(discovery.token_endpoint.clone(), move req, c.policy)?
+    parse_token_response(text.clone())?
+}
+
+/// Verified ID-token claims projected for the application.
+@derive(Eq)
+pub struct RpClaims {
+    /// Subject identifier.
+    pub sub: str,
+    /// Issuer, when present.
+    pub iss: Option<str>,
+    /// Audiences (string or array form).
+    pub aud: Vec<str>,
+    /// Expiry (always present; enforced by the verifier).
+    pub exp: u64,
+    /// Issued-at, when present.
+    pub iat: Option<u64>,
+    /// `email` claim, when present.
+    pub email: Option<str>,
+    /// `name` claim, when present.
+    pub name: Option<str>,
+    /// `tenant_id` claim, when present.
+    pub tenant_id: Option<str>,
+    /// `nonce` claim, when present.
+    pub nonce: Option<str>,
+    /// Raw payload JSON (decoded segment) for caller claims.
+    pub payload_json: str,
+}
+
+/// String claim of a payload, when present and a string.
+pub fn claim_str(payload_json: str, name: str) -> Option<str> {
+    json_opt_str(payload_json.clone(), name.clone())
+}
+
+/// Verifies an ID token: signature + expiry via `verifier`, then
+/// `iss` pinning (when `c.issuer` is set), `aud` membership for
+/// `c.client_id`, non-empty `sub`, and the expected `nonce`
+/// (constant-time) when `expected_nonce` is set.
+pub fn verify_id_token(c: RpConfig, verifier: neotales.auth.JwtVerifier, id_token: str, expected_nonce: Option<str>, now: u64) -> RpClaims fails { OidcError } {
+    let tok = try { verifier.verify(id_token.clone(), now)? } catch { e => fail map_auth_error(e) }
+    if !c.issuer.is_empty() {
+        let want = trim_trailing_slashes(c.issuer.clone())
+        let got: str = match tok.iss.clone() {
+            .Some(v) => trim_trailing_slashes(v.clone()),
+            .None => "",
+        }
+        if got != want {
+            fail .Token
+        }
+    }
+    let auds = payload_audiences(tok.payload_json.clone())
+    if !list_contains(auds.clone(), c.client_id.clone()) {
+        // Fall back to the verifier-visible audiences (HS/EdDSA path).
+        if !list_contains(tok.aud.clone(), c.client_id.clone()) {
+            fail .Token
+        }
+    }
+    let sub: str = match tok.sub.clone() {
+        .Some(v) => v,
+        .None => fail .Token,
+    }
+    if sub.is_empty() {
+        fail .Token
+    }
+    let nonce = json_opt_str(tok.payload_json.clone(), "nonce")
+    match expected_nonce.clone() {
+        .Some(want) => {
+            let got: str = match nonce.clone() {
+                .Some(v) => v,
+                .None => fail .NonceMismatch,
+            }
+            if !std.crypto.ct_eq(std.bytes.of_str(got.clone()), std.bytes.of_str(want.clone())) {
+                fail .NonceMismatch
+            }
+        }
+        .None => (),
+    }
+    RpClaims {
+        sub: sub.clone(),
+        iss: tok.iss.clone(),
+        aud: auds.clone(),
+        exp: tok.exp,
+        iat: tok.iat,
+        email: json_opt_str(tok.payload_json.clone(), "email"),
+        name: json_opt_str(tok.payload_json.clone(), "name"),
+        tenant_id: tok.tenant_id.clone(),
+        nonce: nonce.clone(),
+        payload_json: tok.payload_json.clone(),
+    }
+}
+
+/// `verify_id_token` with the verifier bridged from a fetched `JwkSet`.
+pub fn verify_id_token_with_jwks(c: RpConfig, set: JwkSet, id_token: str, expected_nonce: Option<str>, now: u64) -> RpClaims fails { OidcError } {
+    verify_id_token(c.clone(), verifier_from_jwkset(set.clone()), id_token.clone(), expected_nonce.clone(), now)?
+}
+
+/// UserInfo projection used after social/OIDC sign-in.
+@derive(Eq)
+pub struct RpUserInfo {
+    /// Subject identifier.
+    pub sub: str,
+    /// `email` claim, when present.
+    pub email: Option<str>,
+    /// `name` claim, when present.
+    pub name: Option<str>,
+    /// `tenant_id` claim, when present.
+    pub tenant_id: Option<str>,
+    /// Raw UserInfo JSON body.
+    pub payload_json: str,
+}
+
+/// Fetches UserInfo with a bearer access token.
+pub fn fetch_userinfo(c: RpConfig, discovery: DiscoveryMetadata, access_token: str) -> RpUserInfo needs { http.Client } fails { OidcError } {
+    if discovery.userinfo_endpoint.is_empty() {
+        fail .Discovery
+    }
+    if access_token.is_empty() {
+        fail .Token
+    }
+    let req = http.ClientRequest.get(discovery.userinfo_endpoint.clone())
+    let req = rp_header(req, "Authorization", "Bearer ${access_token}")?
+    let text = rp_execute(discovery.userinfo_endpoint.clone(), move req, c.policy)?
+    let sub = match json_opt_str(text.clone(), "sub") {
+        .Some(v) => v,
+        .None => fail .Token,
+    }
+    if sub.is_empty() {
+        fail .Token
+    }
+    RpUserInfo {
+        sub: sub.clone(),
+        email: json_opt_str(text.clone(), "email"),
+        name: json_opt_str(text.clone(), "name"),
+        tenant_id: json_opt_str(text.clone(), "tenant_id"),
+        payload_json: text.clone(),
+    }
+}
+
+/// Fetches discovery + JWKS for `issuer` through a `RemoteFetcher`
+/// (SSRF policy + cache TTL apply to both documents).
+pub fn fetch_discovery_and_jwks(fetcher: RemoteFetcher, issuer: str, now: u64) -> (DiscoveryMetadata, JwkSet) needs { http.Client } fails { OidcError } {
+    let discovery = fetcher.fetch_discovery(issuer.clone(), .OpenId, now)?
+    if discovery.jwks_uri.is_empty() {
+        fail .Discovery
+    }
+    let set = fetcher.fetch_jwks(discovery.jwks_uri.clone(), now)?
+    (discovery, set)
+}
