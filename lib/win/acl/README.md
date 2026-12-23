@@ -49,6 +49,45 @@ whose entry points return the unsupported code; on Windows it
 links `c/win_acl_win.c` against `advapi32`. Both expose the same
 `blood_win_acl_*` symbols declared in `package.blood`.
 
+### The `Acl` service layers
+
+Like the other platform packages (`win/reg`, `win/cred`,
+`win/accounts`, `win/service`, `win/scheduler`, `os/keyring`, ...),
+the operations are also exposed as a Blood `service Acl` with two
+layers, so application code has one call shape regardless of which
+backing it runs over:
+
+- `Acl.Live` — every operation delegates to the native free
+  functions. It needs `Native` wired alongside it.
+- `Acl.Memory(current_sid)` — a deterministic in-memory store
+  backed by an `AclStore` behind a mutex, reporting `current_sid`
+  as the current user. It works on every OS, so ACL logic can be
+  tested off Windows. One documented divergence: setting a DACL
+  for a path the store does not know creates a remembered entry
+  owned by `current_sid` (mirroring `RegStore.Memory`'s implicit
+  key creation), so tests can round-trip without a seeding
+  operation; `Live` fails with `NotFound` for a missing file.
+
+```blood
+test "service layers" {
+    // In-memory: identical validation, builders, and privacy checks.
+    provide { neotales.win.acl.Acl.Memory("S-1-5-21-1001") } {
+        assert neotales.win.acl.Acl.current_user_sid()? == "S-1-5-21-1001"
+        neotales.win.acl.Acl.set_owner_only("C:\\secret.txt")?
+        assert neotales.win.acl.Acl.is_owner_only("C:\\secret.txt")?
+        assert neotales.win.acl.Acl.get_sddl("C:\\secret.txt")?.owner_sid == "S-1-5-21-1001"
+    }
+    // Native: needs the Native extern service alongside it, and
+    // fails with UnsupportedPlatform off Windows.
+    provide { neotales.win.acl.Native, neotales.win.acl.Acl.Live } {
+        // neotales.win.acl.Acl.set_owner_only(path)?
+    }
+}
+```
+
+The existing free functions (`get_sddl`, `set_owner_only`, ...)
+are unchanged and still talk to `Native` directly.
+
 ## Concepts
 
 A **DACL** is an ordered list of **ACEs**. Each ACE allows or
@@ -210,6 +249,7 @@ exactly this round-trip on a real temp file.
 | `is_valid_sid`, `is_trusted_system_sid` | SID/alias validation; trusted means SYSTEM or Administrators. |
 | `is_sddl_private(sddl, owner_sid)` | Pure privacy check. |
 | `AclStore` | In-memory mock: `new`/`mock`, `set`, `get_sddl`, `set_dacl_sddl`, `set_owner_only`, `set_owner_read_only`, `is_owner_only`, `contains`, `len`. |
+| `Acl` service | `Acl.Live` (native, needs `Native`) and `Acl.Memory(current_sid)` (in-memory `AclStore`); operations `current_user_sid()`, `get_sddl(path)`, `set_dacl_sddl(path, sddl, protected)`, `set_owner_only(path)`, `set_owner_read_only(path)`, `is_owner_only(path)`, all `fails { AclError }`. |
 | `is_supported()` | Compile-time target check, no wiring needed. |
 | `current_user_sid()`, `get_sddl(path)`, `set_dacl_sddl(path, sddl, protected)`, `set_owner_only(path)`, `set_owner_read_only(path)`, `is_owner_only(path)` | Native Windows operations; need `provide { neotales.win.acl.Native }` and fail with `AclError` off Windows. |
 
@@ -244,8 +284,9 @@ blood lint lib/win/acl
 ```
 
 The pure-Blood tests (builders, parser, privacy checks, mock
-store) run everywhere. The native test runs the real
-`set_owner_only` → `get_sddl` → `is_owner_only` →
-`set_owner_read_only` round-trip on a temp file when built for
-Windows, and asserts clean `UnsupportedPlatform` failures
+store, and the `Acl.Memory` service layer) run everywhere. The
+native tests run the real `set_owner_only` → `get_sddl` →
+`is_owner_only` → `set_owner_read_only` round-trip on a temp file
+when built for Windows — through both the free functions and
+`Acl.Live` — and assert clean `UnsupportedPlatform` failures
 otherwise.

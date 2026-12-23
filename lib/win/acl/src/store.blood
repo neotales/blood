@@ -88,6 +88,165 @@ pub fn AclStore.is_owner_only(store: AclStore, path: str, owner_sid: str) -> boo
     dacl.is_private(owner_sid)
 }
 
+/// Mockable Windows ACL operations: the operations callers need,
+/// abstracted over the native Windows ACL calls.
+///
+/// Provide a layer at the root:
+///
+/// - `Acl.Live` — the native operations. Needs `neotales.win.acl.Native`
+///   wired alongside it:
+///   `provide { neotales.win.acl.Native, neotales.win.acl.Acl.Live }`.
+///   On Linux/macOS every operation fails with
+///   `AclError.UnsupportedPlatform`.
+/// - `Acl.Memory(current_sid)` — a deterministic in-memory store
+///   backed by an `AclStore`, reporting `current_sid` as the current
+///   user and applying the same pure-Blood SDDL builders and privacy
+///   checks as the native wrappers, on any platform. One documented
+///   divergence: setting a DACL for a path the store does not know
+///   creates a remembered entry owned by `current_sid` (mirroring
+///   `RegStore.Memory`, which creates key paths implicitly), so tests
+///   can round-trip without a seeding operation; `Live` instead fails
+///   with `NotFound` for a missing file.
+///
+/// The free functions in this package (`get_sddl`, `set_owner_only`,
+/// and friends in `win_acl.blood`) talk to `Native` directly; the
+/// service methods below are the shape application code should use,
+/// so one call site works over either layer.
+pub service Acl {
+    /// The current user's SID string (`S-1-5-...`). On `Memory` this
+    /// is the SID the layer was constructed with.
+    fn current_user_sid() -> str fails { AclError }
+    /// Reads the security descriptor of `path` as SDDL, split into
+    /// owner, group, DACL, and the full text.
+    fn get_sddl(path: str) -> SecurityDescriptor fails { AclError }
+    /// Replaces the DACL of `path` with the one in `sddl` (`D:` form).
+    /// When `protected` is true the new DACL blocks parent inheritance.
+    fn set_dacl_sddl(path: str, sddl: str, protected: bool) fails { AclError }
+    /// Makes `path` private to the current user and SYSTEM under a
+    /// protected DACL (the Windows equivalent of Unix mode `0600`).
+    fn set_owner_only(path: str) fails { AclError }
+    /// Makes `path` read-only for the current user while SYSTEM keeps
+    /// full control, under a protected DACL.
+    fn set_owner_read_only(path: str) fails { AclError }
+    /// True when `path` has a protected DACL granting access only to
+    /// its owner / the current user and optionally SYSTEM or
+    /// Administrators.
+    fn is_owner_only(path: str) -> bool fails { AclError }
+}
+
+/// The native layer: every operation forwards to the free functions
+/// over the `Native` FFI surface (`GetNamedSecurityInfoW` /
+/// `SetNamedSecurityInfoW` via `c/win_acl_win.c`, or the unsupported
+/// stub elsewhere).
+pub layer Acl.Live: Acl needs { Native } {
+    fn current_user_sid() -> str fails { AclError } {
+        neotales.win.acl.current_user_sid()?
+    }
+    fn get_sddl(path: str) -> SecurityDescriptor fails { AclError } {
+        neotales.win.acl.get_sddl(path)?
+    }
+    fn set_dacl_sddl(path: str, sddl: str, protected: bool) fails { AclError } {
+        neotales.win.acl.set_dacl_sddl(path, sddl, protected)?
+    }
+    fn set_owner_only(path: str) fails { AclError } {
+        neotales.win.acl.set_owner_only(path)?
+    }
+    fn set_owner_read_only(path: str) fails { AclError } {
+        neotales.win.acl.set_owner_read_only(path)?
+    }
+    fn is_owner_only(path: str) -> bool fails { AclError } {
+        neotales.win.acl.is_owner_only(path)?
+    }
+}
+
+/// Clones the whole memory store out of the mutex.
+priv fn mem_snapshot(state: view std.sync.Shared<std.sync.Mutex<AclStore>>) -> AclStore {
+    std.sync.Shared.with_mutex(state, { mut v => v.clone() })
+}
+
+priv fn mem_get_sddl(state: view std.sync.Shared<std.sync.Mutex<AclStore>>, path: str) -> SecurityDescriptor fails { AclError } {
+    check_path(path)?
+    let snap = mem_snapshot(state)
+    snap.get_sddl(path)?
+}
+
+priv fn mem_set_dacl_sddl(state: view std.sync.Shared<std.sync.Mutex<AclStore>>, current_sid: str, path: str, sddl: str, protected: bool) -> () fails { AclError } {
+    check_path(path)?
+    if sddl.is_empty() || contains_nul(sddl) {
+        fail .InvalidSddl("empty SDDL or SDDL contains NUL")
+    }
+    // Validate with the pure parser first, matching the native
+    // wrapper's failure order (parse errors before missing paths).
+    let parsed = Dacl.from_sddl(sddl)?
+    let snap = mem_snapshot(state)
+    if !snap.contains(path) {
+        // Memory-only creation: remember a new entry owned by the
+        // configured current SID so tests can round-trip DACL sets
+        // without a seeding operation (see the `Acl` service docs).
+        if !is_valid_sid(current_sid) {
+            fail .InvalidSid("not a SID or well-known alias")
+        }
+        let replacement = Dacl { protected, aces: parsed.aces }
+        let seeded = "O:${current_sid}${replacement.to_sddl()}"
+        snap.set(path, seeded)?
+    }
+    snap.set_dacl_sddl(path, sddl, protected)?
+    std.sync.Shared.with_mutex(state, { mut v => {
+        v = snap.clone()
+        ()
+    }})
+}
+
+priv fn mem_set_owner_only(state: view std.sync.Shared<std.sync.Mutex<AclStore>>, current_sid: str, path: str) -> () fails { AclError } {
+    let sddl = Dacl.owner_only_sddl(current_sid)?
+    mem_set_dacl_sddl(state, current_sid, path, sddl, true)?
+}
+
+priv fn mem_set_owner_read_only(state: view std.sync.Shared<std.sync.Mutex<AclStore>>, current_sid: str, path: str) -> () fails { AclError } {
+    let sddl = Dacl.owner_read_only_sddl(current_sid)?
+    mem_set_dacl_sddl(state, current_sid, path, sddl, true)?
+}
+
+priv fn mem_is_owner_only(state: view std.sync.Shared<std.sync.Mutex<AclStore>>, current_sid: str, path: str) -> bool fails { AclError } {
+    check_path(path)?
+    let snap = mem_snapshot(state)
+    let sd = snap.get_sddl(path)?
+    if sd.dacl_sddl.is_empty() {
+        return false
+    }
+    let dacl = Dacl.from_sddl(sd.dacl_sddl)?
+    dacl.is_private_to(sd.owner_sid, current_sid)
+}
+
+/// The deterministic in-memory layer: same builders, validation, and
+/// privacy checks as `Live`, stored in an `AclStore` behind a mutex
+/// and reporting the configured `current_sid` as the current user.
+/// Setting a DACL for an unknown path creates a remembered entry
+/// owned by `current_sid` (see the `Acl` service docs); reads of
+/// unknown paths fail with `NotFound`, exactly as `Live` does for a
+/// missing file. Tests and development only — it touches no OS ACLs.
+pub layer Acl.Memory(move current_sid: str): Acl {
+    let state: std.sync.Shared<std.sync.Mutex<AclStore>> = std.sync.Shared.new_mutex(AclStore.new())
+    fn current_user_sid() -> str fails { AclError } {
+        current_sid.clone()
+    }
+    fn get_sddl(path: str) -> SecurityDescriptor fails { AclError } {
+        mem_get_sddl(state, path)?
+    }
+    fn set_dacl_sddl(path: str, sddl: str, protected: bool) fails { AclError } {
+        mem_set_dacl_sddl(state, current_sid, path, sddl, protected)?
+    }
+    fn set_owner_only(path: str) fails { AclError } {
+        mem_set_owner_only(state, current_sid, path)?
+    }
+    fn set_owner_read_only(path: str) fails { AclError } {
+        mem_set_owner_read_only(state, current_sid, path)?
+    }
+    fn is_owner_only(path: str) -> bool fails { AclError } {
+        mem_is_owner_only(state, current_sid, path)?
+    }
+}
+
 /// Rebuilds a full SDDL string from `sd` with its DACL section
 /// replaced by `dacl`'s SDDL. Present owner/group sections keep
 /// their original order.
