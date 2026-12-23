@@ -36,7 +36,7 @@ declares a `neotales.*` name in `package.blood` and the matching dotted
 | `neotales.os.keyring` | [`lib/os/keyring`](os/keyring/README.md) | neotales.win.cred, neotales.linux.libsecret, neotales.darwin.keychain (FFI) | Cross-platform keyring |
 | `neotales.os.user` | [`lib/os/user`](os/user/README.md) | none (FFI) | User and group lookups |
 | `neotales.run_script` | [`lib/run_script`](run_script/README.md) | neotales.exec | Runtime commands and temporary scripts |
-| `neotales.sprig` | [`lib/sprig`](sprig/README.md) | neotales.gotmpl | Sprig-compatible template helpers |
+| `neotales.sprig` | [`lib/sprig`](sprig/README.md) | neotales.gotmpl, semver, regex | Sprig-compatible template helpers |
 | `neotales.ssh` | [`lib/ssh`](ssh/README.md) | neotales.crypto, neotales.asn1 | SSH-2, channels, SFTP, and SCP |
 | `neotales.test_containers_lite` | [`lib/test_containers_lite`](test_containers_lite/README.md) | neotales.exec | Lightweight Docker CLI integration-test containers |
 | `neotales.x509` | [`lib/x509`](x509/README.md) | neotales.asn1, neotales.crypto | Certificates, CSRs, CRLs, and key containers |
@@ -67,7 +67,7 @@ and command-argument examples.
 
 Test counts below are the tests `blood test --list` reports for each
 package; `blood test` remains the authoritative workspace test command
-(732 tests across 39 packages).
+(746 tests across 39 packages).
 
 | Package | Tests | Focus |
 | --- | ---: | --- |
@@ -98,7 +98,7 @@ package; `blood test` remains the authoritative workspace test command
 | [`neotales.os.keyring`](os/keyring/README.md) | 16 | Cross-platform keyring |
 | [`neotales.os.user`](os/user/README.md) | 7 | User and group lookups |
 | [`neotales.run_script`](run_script/README.md) | 20 | Runtime commands and temporary scripts |
-| [`neotales.sprig`](sprig/README.md) | 13 | Sprig-compatible template helpers |
+| [`neotales.sprig`](sprig/README.md) | 27 | Sprig-compatible template helpers |
 | [`neotales.ssh`](ssh/README.md) | 32 | Wire-compatible SSH-2, TCP client, channels, SFTP, and SCP |
 | [`neotales.test_containers_lite`](test_containers_lite/README.md) | 9 | Docker CLI test-container harness |
 | [`neotales.x509`](x509/README.md) | 19 | Certificates, CSRs, CRLs, and key containers |

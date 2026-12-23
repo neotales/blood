@@ -37,7 +37,7 @@ dotted `namespace` in its sources.
 | [`neotales.os.keyring`](lib/os/keyring/README.md) | `lib/os/keyring` | 16 | Cross-platform keyring |
 | [`neotales.os.user`](lib/os/user/README.md) | `lib/os/user` | 7 | User and group lookups |
 | [`neotales.run_script`](lib/run_script/README.md) | `lib/run_script` | 20 | Runtime commands and temporary scripts |
-| [`neotales.sprig`](lib/sprig/README.md) | `lib/sprig` | 13 | Sprig-compatible template helpers |
+| [`neotales.sprig`](lib/sprig/README.md) | `lib/sprig` | 27 | Sprig-compatible template helpers |
 | [`neotales.ssh`](lib/ssh/README.md) | `lib/ssh` | 32 | Wire-compatible SSH-2, TCP client, channels, SFTP, and SCP |
 | [`neotales.test_containers_lite`](lib/test_containers_lite/README.md) | `lib/test_containers_lite` | 9 | Lightweight Docker CLI integration-test containers |
 | [`neotales.x509`](lib/x509/README.md) | `lib/x509` | 19 | Certificates, CSRs, CRLs, and key containers |
