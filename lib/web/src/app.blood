@@ -1,0 +1,457 @@
+namespace neotales.web
+
+/// The application contract: register routes on a `WebRouter`, then answer
+/// each dispatched request from a typed `Ctx`.
+///
+/// Implement it with a layer (handlers dispatch on `ctx.route_id()` — Blood
+/// closures are second-class, so route ids are the dispatch mechanism,
+/// exactly like `http.App`):
+///
+/// ```blood
+/// layer MyApp: neotales.web.WebApp {
+///     fn register(mut router: neotales.web.WebRouter) {
+///         router.get("/", 0u32)
+///         router.post("/login", 1u32)
+///     }
+///     fn handle_ctx(mut ctx: neotales.web.Ctx) -> http.Response {
+///         match ctx.route_id() {
+///             0u32 => neotales.web.Reply.text(200u16, "home").into_response(),
+///             1u32 => { let _ = ctx; http.Response.no_content() },
+///             _ => neotales.web.unmatched_ctx_response(ctx),
+///         }
+///     }
+/// }
+/// ```
+///
+/// `handle_outcome` exists for SSE/Pull/Pipe/Upgrade handlers; the default
+/// wraps `handle_ctx` in `Outcome.Reply`.
+pub service WebApp {
+    fn register(mut router: WebRouter)
+    fn handle_ctx(mut ctx: Ctx) -> http.Response
+    fn handle_outcome(mut ctx: Ctx) -> http.Outcome {
+        http.Outcome.Reply(WebApp.handle_ctx(mut ctx))
+    }
+}
+
+/// The response an unmatched request should get when no fallback route is
+/// registered (use in the `handle_ctx` default arm): `405` with `Allow`
+/// when the path matched another method, else the `404` problem.
+pub fn unmatched_ctx_response(ctx: Ctx) -> http.Response {
+    if ctx.meta.match_status == 405u16 {
+        WebError.MethodNotAllowed { allow: ctx.req.allow.clone() }.to_response(http.ProblemPolicy.production())
+    } else {
+        WebError.not_found("Not Found").to_response(http.ProblemPolicy.production())
+    }
+}
+
+/// Applies CORS headers to `resp` for `req` via the `http` wire rules.
+priv fn apply_cors_to(req: http.Request, resp: http.Response, cfg: http.CorsConfig) -> http.Response {
+    let out: http.Response = resp.clone()
+    req.apply_cors(mut out, cfg)
+    out
+}
+
+/// The signed/CSRF `Set-Cookie` value for `session_id`, when sessions ran.
+priv fn session_set_cookie(cfg: SessionConfig, cookie_value: str) -> Option<str> {
+    session_cookie_header(cfg, cookie_value)
+}
+
+/// `AsExchange` layer state lookups (kept as free fns over the shared maps).
+priv fn lookup_mask(
+    masks: std.sync.Shared<std.sync.Mutex<Map<u32, MiddlewareMask>>>,
+    route_id: u32,
+) -> MiddlewareMask {
+    std.sync.Shared.with_mutex(masks, { map => map.lookup(route_id) ?? MiddlewareMask.default() })
+}
+
+/// `AsExchange`: the full spine — `WebApp` + `WebConfig` → `http.Exchange`.
+///
+/// Provide it over your `WebApp` layer:
+/// `provide { MyApp, neotales.web.AsExchange(cfg), neotales.web.SessionStore.Memory, neotales.web.EventSink.None, neotales.web.AuditEventHook.None, std.sys.Random.Fixed, std.sys.Clock.Fixed }`
+/// (production mains provide the host random/clock instead of the Fixed
+/// test layers).
+///
+/// Middleware order (see README for the full table):
+/// `check_head` (request id + extras, host allowlist `421`) → CORS
+/// preflight → session load → CSRF mint/check → rate limit →
+/// `WebApp.handle_outcome` → redirect rewrite (Inertia 303) → compression
+/// → session/CSRF cookies → CORS headers → `on_send` (security headers +
+/// `X-Request-Id`) → access/metrics events → `on_close` extras eviction.
+///
+/// The layer clones the dispatched `http.Request` into each `Ctx` (the
+/// Exchange spine borrows the original). That buffer copy is the v1 cost
+/// of a typed context; bodies are nonetheless never re-parsed.
+pub layer AsExchange(move cfg: WebConfig): http.Exchange needs { WebApp, SessionStore, EventSink, AuditEventHook, std.sys.Random, std.sys.Clock } {
+    let extras_store: std.sync.Shared<std.sync.Mutex<ExtrasStore>> =
+        std.sync.Shared.new_mutex<ExtrasStore>(ExtrasStore.new())
+    let masks: std.sync.Shared<std.sync.Mutex<Map<u32, MiddlewareMask>>> =
+        std.sync.Shared.new_mutex<Map<u32, MiddlewareMask>>(Map.new<u32, MiddlewareMask>())
+    let fallback_id: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let request_counter: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let limiter_slot: LimiterSlot = new_limiter_slot(cfg)
+    defer release_limiter_slot(move limiter_slot)
+    let metrics: WebMetrics = WebMetrics.new()
+    defer WebMetrics.release(move metrics)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let router: WebRouter = WebRouter.new()
+        WebApp.register(mut router)
+        router.compile_into(mut b)?
+        std.sync.Shared.with_mutex(masks, { mut map => {
+            for id in router.route_ids() {
+                match router.flags_for(id) {
+                    .Some(flags) => map.insert(id, flags),
+                    .None => (),
+                }
+            }
+            map.len()
+        } })
+        match router.fallback_id() {
+            .Some(id) => fallback_id.store(id.to_u64() + 1u64, std.sync.Ordering.Release),
+            .None => (),
+        }
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let counter: u64 = request_counter.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        let rid: str = request_id_for(meta.request_id, counter, req.header("X-Request-Id"))
+        let nonce: str = csp_nonce_for(meta.request_id, counter)
+        let ip: str = resolve_client_ip(
+            TrustedProxySet.from_config(cfg.proxy),
+            req.header("X-Forwarded-For"),
+            Option.None,
+        )
+        let extras: RequestExtras = RequestExtras {
+            request_id: rid,
+            client_ip: ip,
+            csp_nonce: nonce,
+            cookie_secret: cfg.cookie_secret.clone(),
+        }
+        std.sync.Shared.with_mutex(extras_store, { mut store => store.insert(meta.request_id, extras.clone()) })
+        if !request_host_allowed(req, cfg.host_allowlist) {
+            let flags: MiddlewareMask = lookup_mask(masks, meta.route_id)
+            let base: http.Response = misdirected_response(cfg.problem_policy)
+            let resp: http.Response = if flags.cors {
+                apply_cors_to(req, base, cfg.cors)
+            } else {
+                base
+            }
+            EventSink.emit(WebEvent.Error { status: 421u16, message: "Misdirected Request" })
+            return http.ExchangeHeadVerdict.Reply(resp)
+        }
+        http.ExchangeHeadVerdict.Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let flags: MiddlewareMask = lookup_mask(masks, meta.route_id)
+        let method: http.Method = req.method()
+        let path_text: str = bytes_to_string(req.path())
+        let host_header: Option<str> = req.header("Host")
+        let accept_encoding: str = req.header("Accept-Encoding") ?? ""
+        let is_inertia: bool = (req.header("X-Inertia") ?? "") == "true"
+        let extras_base: RequestExtras = match std.sync.Shared.with_mutex(extras_store, { store => store.get(meta.request_id) }) {
+            .Some(found) => found,
+            .None => {
+                let counter: u64 = request_counter.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                RequestExtras {
+                    request_id: request_id_for(meta.request_id, counter, req.header("X-Request-Id")),
+                    client_ip: resolve_client_ip(TrustedProxySet.from_config(cfg.proxy), req.header("X-Forwarded-For"), Option.None),
+                    csp_nonce: csp_nonce_for(meta.request_id, counter),
+                    cookie_secret: cfg.cookie_secret.clone(),
+                }
+            },
+        }
+        let extras_live: RequestExtras = extras_base
+        // CORS preflight short-circuit (before session/CSRF/rate work).
+        if flags.cors {
+            match http.cors_preflight(req.wire(), req.rx.view_of(), cfg.cors) {
+                .Some(resp) => return http.Outcome.Reply(resp),
+                .None => (),
+            }
+        }
+        // Session load (or fresh shell) when enabled for this route.
+        if cfg.session.enabled && flags.session {
+            let cookie_header: str = req.header("Cookie") ?? ""
+            let cookie_value: str = http.Cookie.get(cookie_header, cfg.session.cookie_name) ?? ""
+            let loaded: Option<Session> = SessionStore.load(cookie_value)
+            extras_live.session = match loaded {
+                .Some(session) => Option.Some(session),
+                .None => {
+                    match (try new_session_id()) {
+                        .Ok(id) => Option.Some(Session.new(id)),
+                        .Err(_) => {
+                            EventSink.emit(WebEvent.Error { status: 500u16, message: "session id generation failed" })
+                            Option.None
+                        },
+                    }
+                },
+            }
+        }
+        // CSRF token: reuse a verified cookie payload, else mint a new pair.
+        let csrf_set_cookie: Option<str> = Option.None
+        if cfg.csrf.enabled && flags.csrf {
+            let cookie_header: str = req.header("Cookie") ?? ""
+            let cookie_value: str = http.Cookie.get(cookie_header, cfg.csrf.cookie_name) ?? ""
+            let existing: Option<str> = csrf_token_payload(cfg.csrf, cookie_value)
+            match existing {
+                .Some(token) => {
+                    extras_live.csrf_token = token
+                    extras_live.csrf_cookie_value = cookie_value
+                },
+                .None => {
+                    match (try new_csrf_token(cfg.csrf)) {
+                        .Ok(pair) => {
+                            extras_live.csrf_token = pair.token.clone()
+                            extras_live.csrf_cookie_value = pair.cookie_value.clone()
+                            csrf_set_cookie = csrf_cookie_header(cfg.csrf, pair.cookie_value)
+                        },
+                        .Err(_) => (),
+                    }
+                },
+            }
+        }
+        // Early-exit response (CSRF rejection or rate limiting), if any.
+        // CSRF only guards matched routes: an unmatched method must answer
+        // 405 (or the fallback), not 419.
+        let early_resp: Option<http.Response> = Option.None
+        if cfg.csrf.enabled && flags.csrf && !is_safe_method(method) && meta.route_id != http.NO_ROUTE {
+            let presented: Option<str> = presented_csrf_token(req, cfg.csrf)
+            let check: Result<(), WebError> = try csrf_check(
+                cfg.csrf.clone(),
+                method,
+                match req.header("Cookie") {
+                    .Some(header) => http.Cookie.get(header, cfg.csrf.cookie_name),
+                    .None => Option.None,
+                },
+                presented,
+                req.header("Origin"),
+                host_header,
+                req.header("Sec-Fetch-Site"),
+            )
+            match check {
+                .Ok(_) => (),
+                .Err(err) => {
+                    EventSink.emit(WebEvent.CsrfRejected { method: http.method_name(method), path: path_text.clone() })
+                    AuditEventHook.on_event(WebEvent.CsrfRejected { method: http.method_name(method), path: path_text.clone() })
+                    early_resp = Option.Some(err.to_response(cfg.problem_policy))
+                },
+            }
+        }
+        if early_resp.is_none() && cfg.rate_limit.enabled && flags.rate_limit {
+            let key_header_value: Option<str> = if cfg.rate_limit.key_header.len() > 0u64 {
+                req.header(cfg.rate_limit.key_header)
+            } else {
+                Option.None
+            }
+            let key: str = rate_key(key_header_value, extras_live.client_ip.clone())
+            let decision: RateLimitDecision = check_limiter_slot(limiter_slot, key, meta.start_ns, cfg.rate_limit.burst)
+            if !decision.allowed {
+                EventSink.emit(WebEvent.RateLimited { key, retry_after_secs: decision.retry_after_secs })
+                early_resp = Option.Some(rate_limited_response(decision, cfg.problem_policy))
+            }
+        }
+        // Dispatch (buffered replies continue into post-processing below).
+        let session_cookie_value: Option<str> = Option.None
+        let principal_for_log: Option<str> = Option.None
+        let buffered_resp: Option<http.Response> = early_resp
+        let streaming: Option<http.Outcome> = Option.None
+        if buffered_resp.is_none() {
+            let dispatched_id: u32 = dispatched_route_id(meta, fallback_id.load(std.sync.Ordering.Acquire))
+            let ctx_meta: http.RequestMeta = meta
+            ctx_meta.route_id = dispatched_id
+            let ctx: Ctx = Ctx { meta: ctx_meta, req: req.clone(), extras: extras_live.clone() }
+            let outcome: http.Outcome = WebApp.handle_outcome(mut ctx)
+            principal_for_log = ctx.principal_id()
+            if cfg.session.enabled && flags.session {
+                match ctx.extras.session.clone() {
+                    .Some(session) => session_cookie_value = Option.Some(SessionStore.save(session)),
+                    .None => (),
+                }
+            }
+            match outcome {
+                .Reply(resp) => buffered_resp = Option.Some(resp),
+                other => streaming = Option.Some(other),
+            }
+        }
+        match buffered_resp {
+            .Some(resp) => {
+                let rewritten: http.Response = rewrite_redirect_response(method, is_inertia, resp)
+                let compressed: http.Response = if cfg.compression.enabled || flags.compress {
+                    apply_compression(rewritten, method, accept_encoding, cfg.compression)
+                } else {
+                    rewritten
+                }
+                let with_session: http.Response = match session_cookie_value.clone() {
+                    .Some(value) => {
+                        match session_set_cookie(cfg.session, value) {
+                            .Some(header) => compressed.with_added_header("Set-Cookie", header),
+                            .None => compressed,
+                        }
+                    },
+                    .None => compressed,
+                }
+                let with_csrf: http.Response = match csrf_set_cookie.clone() {
+                    .Some(header) => with_session.with_added_header("Set-Cookie", header),
+                    .None => with_session,
+                }
+                let final_resp: http.Response = if flags.cors {
+                    apply_cors_to(req, with_csrf, cfg.cors)
+                } else {
+                    with_csrf
+                }
+                finish_exchange(meta, method, path_text, final_resp.status, extras_live.request_id.clone(), extras_live.client_ip.clone(), principal_for_log, metrics)
+                http.Outcome.Reply(final_resp)
+            },
+            .None => {
+                match streaming {
+                    .Some(outcome) => {
+                        finish_exchange(meta, method, path_text, outcome_status(outcome), extras_live.request_id.clone(), extras_live.client_ip.clone(), principal_for_log, metrics)
+                        outcome
+                    },
+                    .None => http.Outcome.Abort,
+                }
+            },
+        }
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        let flags: MiddlewareMask = lookup_mask(masks, meta.route_id)
+        let stored: Option<RequestExtras> = std.sync.Shared.with_mutex(extras_store, { store => store.get(meta.request_id) })
+        if flags.security_headers {
+            let nonce: str = match stored.clone() {
+                .Some(found) => found.csp_nonce.clone(),
+                .None => csp_nonce_for(meta.request_id, 0u64),
+            }
+            head = apply_security_headers_head(head, cfg.security, nonce)
+        }
+        let rid: str = match stored {
+            .Some(found) => found.request_id.clone(),
+            .None => "req-${meta.request_id}",
+        }
+        match (try http.ResponseHead.with_added_header(head.clone(), "X-Request-Id", rid)) {
+            .Ok(updated) => head = updated,
+            .Err(_) => (),
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let _removed: bool = std.sync.Shared.with_mutex(extras_store, { mut store => store.evict(meta.request_id) })
+    }
+}
+
+/// The route id to dispatch: the matched id, or the fallback id (stored
+/// +1 so `0` means "no fallback") for `404`s only. `405`s keep
+/// `NO_ROUTE` so the handler's default arm can answer with `Allow`.
+priv fn dispatched_route_id(meta: http.RequestMeta, fallback_stored: u64) -> u32 {
+    if meta.route_id != http.NO_ROUTE {
+        return meta.route_id
+    }
+    if fallback_stored == 0u64 || meta.match_status != 404u16 {
+        meta.route_id
+    } else {
+        (fallback_stored - 1u64).to_u32()
+    }
+}
+
+/// The presented CSRF token: first configured header with a value, else
+/// the configured form field from a urlencoded body.
+priv fn presented_csrf_token(req: http.Request, cfg: CsrfConfig) -> Option<str> {
+    for i in 0..cfg.header_names.len() {
+        match req.header(cfg.header_names[i].clone()) {
+            .Some(value) => return Option.Some(value),
+            .None => (),
+        }
+    }
+    let body: str = bytes_to_string(req.body_bytes())
+    let pairs: Vec<(str, str)> = http.Form.parse(body)
+    for i in 0..pairs.len() {
+        if pairs[i].0 == cfg.form_field {
+            return Option.Some(pairs[i].1.clone())
+        }
+    }
+    Option.None
+}
+
+/// Records metrics and emits the access event for one finished exchange.
+/// Needs the clock for duration; kept as a free fn so `handle` stays linear.
+priv fn finish_exchange(
+    meta: http.RequestMeta,
+    method: http.Method,
+    path: str,
+    status: u16,
+    request_id: str,
+    client_ip: str,
+    principal_id: Option<str>,
+    metrics: WebMetrics,
+) needs { EventSink, AuditEventHook, std.sys.Clock } {
+    metrics.record(status)
+    let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+    let start_ms: u64 = meta.start_ns / 1_000_000u64
+    let duration_ms: u64 = if now_ms > start_ms { now_ms - start_ms } else { 0u64 }
+    let rec: AccessRecord = access_record(meta, method, path, status, duration_ms, request_id, client_ip)
+    rec.principal_id = principal_id.clone()
+    EventSink.emit(WebEvent.Access(rec.clone()))
+    AuditEventHook.on_event(WebEvent.Access(rec))
+}
+
+/// `AsApp`: minimal `http.App` adapter over `WebApp` (no spine middleware;
+/// routing + dispatch only, for `http.call` tests and legacy App stacks).
+/// Production serving should use `AsExchange`.
+pub layer AsApp: http.App needs { WebApp } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let router: WebRouter = WebRouter.new()
+        WebApp.register(mut router)
+        router.compile_into(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        match http.unmatched_response(req) {
+            .Some(resp) => return resp,
+            .None => (),
+        }
+        let meta: http.RequestMeta = http.RequestMeta {
+            route_id: req.route_id,
+            match_status: req.match_status,
+            trace: match req.header("traceparent") {
+                .Some(raw) => http.TraceContext.parse(raw),
+                .None => Option.None,
+            },
+        }
+        let rid: str = request_id_for(0u64, 0u64, req.header("X-Request-Id"))
+        let extras: RequestExtras = RequestExtras { request_id: rid }
+        let ctx: Ctx = Ctx.from_request(meta, req.clone(), move extras)
+        WebApp.handle_ctx(mut ctx)
+    }
+}
+
+/// Zero-socket test client over the provided `http.Exchange`
+/// (`TestServer` semantics: one compiled router, in-memory dispatch).
+pub struct TestClient {
+    priv server: http.TestServer,
+}
+
+/// Compiles the provided Exchange's routes for loopback dispatch.
+pub fn TestClient.new() -> TestClient needs { http.Exchange } fails { http.RouteConflict } {
+    TestClient { server: http.TestServer.new()? }
+}
+
+/// Dispatches one raw test request.
+pub fn TestClient.call(client: TestClient, req: http.TestReq) -> http.TestRes needs { http.Exchange } {
+    client.server.call(req)
+}
+
+/// Dispatches `GET target`.
+pub fn TestClient.get(client: TestClient, target: str) -> http.TestRes needs { http.Exchange } {
+    client.server.get(target)
+}
+
+/// Dispatches `POST target` with a JSON body.
+pub fn TestClient.post_json<T: std.Json>(client: TestClient, target: str, value: T) -> http.TestRes needs { http.Exchange } {
+    client.server.post_json<T>(target, value)
+}
+
+/// Serves the provided Exchange with default options (loopback bind;
+/// see `http.serve_exchange` for the full option surface).
+pub fn serve_web(port: u16) -> () needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    http.serve_exchange(port, http.ServeOptions {})?
+}

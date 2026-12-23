@@ -1,0 +1,158 @@
+namespace neotales.web
+
+/// Outcome of one GCRA check, flattened for header rendering.
+@derive(Copy)
+pub struct RateLimitDecision {
+    pub allowed: bool = false,
+    pub retry_after_secs: u64 = 1u64,
+    pub limit: u64 = 0u64,
+    pub remaining: u64 = 0u64,
+}
+
+/// Builds a sharded GCRA limiter for `rc`, or `None` when the configuration
+/// is invalid (for example a non-power-of-two shard count). Callers should
+/// validate at startup (`ratelimit.KeyedConfig.validate`) rather than
+/// discovering `None` per request; the spine treats `None` as "limiting
+/// misconfigured" and denies with `Retry-After: 1` (fail closed).
+pub fn new_rate_limiter(rc: RateLimitConfig) -> Option<ratelimit.ShardedKeyedLimiter<str>> {
+    match (try ratelimit.ShardedKeyedLimiter.new<str>(rc.to_keyed_config())) {
+        .Ok(lim) => Option.Some(lim),
+        .Err(_) => Option.None,
+    }
+}
+
+/// The limiter for `rc` when enabled, else `None` (a single call step, for
+/// use as a layer `let` initializer in `AsExchange`).
+pub fn default_rate_limiter(rc: RateLimitConfig) -> Option<ratelimit.ShardedKeyedLimiter<str>> {
+    if rc.enabled { new_rate_limiter(rc) } else { Option.None }
+}
+
+/// `default_rate_limiter` over a whole `WebConfig` (the `AsExchange` step).
+pub fn default_limiter_for(cfg: WebConfig) -> Option<ratelimit.ShardedKeyedLimiter<str>> {
+    default_rate_limiter(cfg.rate_limit)
+}
+
+/// The spine limiter slot: the (linear) sharded limiter inside a
+/// `Shared`, plus whether construction matched the configured limiter
+/// (`false` = misconfigured, deny closed). `Shared.with` borrows the
+/// limiter for each check, so it is never cloned or moved per request.
+pub struct LimiterSlot {
+    pub shared: std.sync.Shared<ratelimit.ShardedKeyedLimiter<str>>,
+    pub valid: bool,
+}
+
+/// Builds the slot for `cfg` (an unlimited limiter stands in when the
+/// configured one is invalid, with `valid: false` so checks deny closed).
+pub fn new_limiter_slot(cfg: WebConfig) -> LimiterSlot {
+    match default_limiter_for(cfg) {
+        .Some(lim) => LimiterSlot { shared: std.sync.Shared.new<ratelimit.ShardedKeyedLimiter<str>>(lim), valid: true },
+        .None => LimiterSlot { shared: std.sync.Shared.new<ratelimit.ShardedKeyedLimiter<str>>(unlimited_limiter()), valid: false },
+    }
+}
+
+/// An unlimited limiter (also the defensive fallback; validation of this
+/// exact config cannot fail, so the retry is unreachable in practice).
+priv fn unlimited_limiter() -> ratelimit.ShardedKeyedLimiter<str> {
+    let cfg: ratelimit.KeyedConfig = ratelimit.KeyedConfig {
+        rate: ratelimit.Rate.unlimited(),
+        burst: std.u64.MAX,
+        max_keys: 0u64,
+        shards: 0u64,
+    }
+    match (try ratelimit.ShardedKeyedLimiter.new<str>(cfg)) {
+        .Ok(lim) => lim,
+        .Err(_) => match (try ratelimit.ShardedKeyedLimiter.new<str>(ratelimit.KeyedConfig.per_second(1u64, 1u64))) {
+            .Ok(lim) => lim,
+            .Err(_) => match (try ratelimit.ShardedKeyedLimiter.new<str>(ratelimit.KeyedConfig.per_second(1u64, 1u64))) {
+                .Ok(lim) => lim,
+                .Err(_) => unlimited_limiter(),
+            },
+        },
+    }
+}
+
+/// Releases the slot's limiter (layer `defer`).
+pub fn release_limiter_slot(move slot: LimiterSlot) {
+    let LimiterSlot { shared, valid: _ } = move slot
+    std.sync.Shared.release_with(move shared, { move lim => ratelimit.ShardedKeyedLimiter.release(move lim) })
+}
+
+/// Runs `rate_check` against the limiter in `slot`, or denies closed when
+/// `slot.valid` is false (misconfigured at startup).
+pub fn check_limiter_slot(slot: LimiterSlot, key: str, now_ns: u64, burst: u64) -> RateLimitDecision {
+    if !slot.valid {
+        return RateLimitDecision {
+            allowed: false,
+            retry_after_secs: 1u64,
+            limit: burst,
+            remaining: 0u64,
+        }
+    }
+    std.sync.Shared.with(slot.shared, { lim => rate_check(lim, key.clone(), now_ns, burst) })
+}
+
+/// Runs one check of `key` against `lim` at `now_ns` (epoch nanoseconds;
+/// the spine passes `meta.start_ns`). Limiter errors (key-cap reached)
+/// deny closed. `burst` is echoed as the advertised `limit`.
+pub fn rate_check(
+    lim: ratelimit.ShardedKeyedLimiter<str>,
+    key: str,
+    now_ns: u64,
+    burst: u64,
+) -> RateLimitDecision {
+    match (try lim.check_str(key, now_ns)) {
+        .Ok(decision) => {
+            match decision {
+                .Allowed => {
+                    let remaining: u64 = lim.available_tokens_str(key, now_ns)
+                    RateLimitDecision { allowed: true, retry_after_secs: 0u64, limit: burst, remaining }
+                },
+                .Denied { retry_after_ns } => {
+                    let secs: u64 = (retry_after_ns + 999_999_999u64) / 1_000_000_000u64
+                    RateLimitDecision {
+                        allowed: false,
+                        retry_after_secs: if secs == 0u64 { 1u64 } else { secs },
+                        limit: burst,
+                        remaining: 0u64,
+                    }
+                },
+                .ExceedsBurst => RateLimitDecision {
+                    allowed: false,
+                    retry_after_secs: 1u64,
+                    limit: burst,
+                    remaining: 0u64,
+                },
+            }
+        },
+        .Err(_) => RateLimitDecision {
+            allowed: false,
+            retry_after_secs: 1u64,
+            limit: burst,
+            remaining: 0u64,
+        },
+    }
+}
+
+/// The `429` response for a denied decision, with `Retry-After` and
+/// `X-RateLimit-Limit`/`X-RateLimit-Remaining` headers.
+pub fn rate_limited_response(decision: RateLimitDecision, policy: http.ProblemPolicy) -> http.Response {
+    let resp: http.Response = WebError.TooManyRequests { retry_after_secs: decision.retry_after_secs }.to_response(policy)
+    let limited: http.Response = resp.with_added_header("X-RateLimit-Limit", "${decision.limit}")
+    limited.with_added_header("X-RateLimit-Remaining", "${decision.remaining}")
+}
+
+/// Bucket key for one request: the configured key header's value when
+/// present and non-empty, else the resolved client IP.
+pub fn rate_key(key_header_value: Option<str>, client_ip: str) -> str {
+    match key_header_value {
+        .Some(value) => {
+            let trimmed: str = value.trim().clone()
+            if trimmed.len() > 0u64 {
+                trimmed
+            } else {
+                client_ip.clone()
+            }
+        },
+        .None => client_ip.clone(),
+    }
+}

@@ -1,0 +1,194 @@
+namespace neotales.web
+
+/// Failures of the resilient outbound client. Client errors are wrapped
+/// verbatim (status/headers/body preserved for inspection); circuit and
+/// bulkhead rejections carry no downstream data.
+pub enum ResilientError {
+    /// Circuit breaker is open; the call was not attempted.
+    CircuitOpen,
+    /// Bulkhead saturated (in-flight cap reached); not attempted.
+    BulkheadFull,
+    /// The downstream call failed after all retries.
+    Client(http.ClientError),
+}
+
+/// Tuning for `ResilientHttpClient`.
+@derive(Copy)
+pub struct ResilientConfig {
+    pub max_attempts: u64 = 3u64,
+    pub base_delay_ms: u64 = 100u64,
+    pub max_delay_ms: u64 = 2_000u64,
+    pub retry_after_cap_secs: u64 = 30u64,
+    pub breaker_failures: u64 = 5u64,
+    pub breaker_open_ms: u64 = 30_000u64,
+    pub bulkhead_max: u64 = 32u64,
+    pub bulkhead_queue: u64 = 0u64,
+}
+
+impl std.Default for ResilientConfig {
+    fn default() -> Self {
+        ResilientConfig {}
+    }
+}
+
+/// Whether `status` is worth retrying (transient upstream conditions).
+pub fn is_retryable_status(status: u16) -> bool {
+    status == 429u16
+        || status == 500u16
+        || status == 502u16
+        || status == 503u16
+        || status == 504u16
+}
+
+/// Exponential backoff in milliseconds for retry `attempt` (0-based),
+/// saturating at `cap_ms`.
+priv fn backoff_ms(base_ms: u64, cap_ms: u64, attempt: u64) -> u64 {
+    let delay: u64 = base_ms
+    let i: u64 = 0u64
+    while i < attempt {
+        delay = delay.saturating_mul(2u64)
+        if delay >= cap_ms {
+            return cap_ms
+        }
+        i = i + 1u64
+    }
+    if delay > cap_ms { cap_ms } else { delay }
+}
+
+/// Outbound HTTP client guarded by a circuit breaker, a bulkhead, bounded
+/// retries with backoff, and `Retry-After` honoring (capped).
+///
+/// The client value is a plain struct: build one per downstream host in app
+/// code (`let client = ResilientHttpClient.new(cfg)?`), keep it in
+/// layer state, and call `execute` (which needs `http.Client` + `Clock`).
+/// Zero-socket tests stub `http.Client` (`http.Client.Stub`).
+pub struct ResilientHttpClient {
+    priv breaker: neotales.resilience.CircuitBreaker,
+    priv bulkhead: neotales.resilience.Bulkhead,
+    priv cfg: ResilientConfig,
+}
+
+/// Builds a client from `cfg`. Invalid breaker tuning fails with
+/// `WebError.Internal` (static message, no config echoed).
+pub fn ResilientHttpClient.new(move cfg: ResilientConfig) -> ResilientHttpClient fails { WebError } {
+    let breaker_cfg: neotales.resilience.CircuitBreakerConfig =
+        neotales.resilience.CircuitBreakerConfig.new(cfg.breaker_failures, cfg.breaker_open_ms)
+    let breaker: neotales.resilience.CircuitBreaker = match (try neotales.resilience.CircuitBreaker.new(breaker_cfg)) {
+        .Ok(b) => b,
+        .Err(_) => fail WebError.Internal { message: "invalid circuit breaker configuration" },
+    }
+    let bulkhead: neotales.resilience.Bulkhead =
+        neotales.resilience.Bulkhead.new(cfg.bulkhead_max, cfg.bulkhead_queue)
+    ResilientHttpClient { breaker, bulkhead, cfg }
+}
+
+/// Current time in milliseconds from the provided clock.
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+/// Executes `req` under breaker + bulkhead + bounded retries.
+///
+/// Retryable statuses (`429/500/502/503/504`) and transport errors retry
+/// up to `cfg.max_attempts` total attempts with exponential backoff; a
+/// `Retry-After` header (delta seconds) raises the delay, capped by
+/// `cfg.retry_after_cap_secs`. Non-retryable responses return immediately.
+/// The breaker records success on any non-retryable final status and
+/// failure on exhausted retryable statuses/errors.
+pub fn ResilientHttpClient.execute(
+    mut client: ResilientHttpClient,
+    req: http.ClientRequest,
+) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { ResilientError } {
+    let started: u64 = now_ms()
+    let permit: neotales.resilience.BreakerPermit = match client.breaker.try_acquire(started) {
+        .Some(p) => p,
+        .None => fail ResilientError.CircuitOpen,
+    }
+    let bulk: neotales.resilience.BulkheadPermit = match client.bulkhead.try_acquire() {
+        .Some(p) => p,
+        .None => fail ResilientError.BulkheadFull,
+    }
+    let outcome: Result<http.ClientResponse, ResilientError> =
+        client.execute_attempts(req)
+    // Release the bulkhead slot on every path, then settle the breaker.
+    let released: bool = client.bulkhead.release(bulk)
+    let _ = released
+    let finished: u64 = now_ms()
+    match outcome {
+        .Ok(resp) => {
+            if is_retryable_status(resp.status) {
+                client.breaker.record_failure(finished, permit)
+            } else {
+                client.breaker.record_success(finished, permit)
+            }
+            resp
+        },
+        .Err(err) => {
+            client.breaker.record_failure(finished, permit)
+            fail err
+        },
+    }
+}
+
+/// The retry loop proper (breaker/bulkhead already acquired by `execute`).
+priv fn ResilientHttpClient.execute_attempts(
+    mut client: ResilientHttpClient,
+    req: http.ClientRequest,
+) -> Result<http.ClientResponse, ResilientError> needs { http.Client, std.sys.Clock } {
+    let max_attempts: u64 = if client.cfg.max_attempts == 0u64 { 1u64 } else { client.cfg.max_attempts }
+    let result: Result<http.ClientResponse, ResilientError> = loop (attempt: u64 = 0u64) {
+        match (try http.Client.execute(req)) {
+            .Ok(resp) => {
+                if is_retryable_status(resp.status) && attempt + 1u64 < max_attempts {
+                    let delay: u64 = backoff_ms(client.cfg.base_delay_ms, client.cfg.max_delay_ms, attempt)
+                    let effective: u64 = match resp.retry_after_secs() {
+                        .Some(secs) => {
+                            let capped: u64 = secs.saturating_mul(1000u64)
+                            let ceiling: u64 = client.cfg.retry_after_cap_secs.saturating_mul(1000u64)
+                            let wanted: u64 = if capped > ceiling { ceiling } else { capped }
+                            if wanted > delay { wanted } else { delay }
+                        },
+                        .None => delay,
+                    }
+                    if effective > 0u64 {
+                        neotales.retry.sleep_ms(effective)
+                    }
+                    continue(attempt + 1u64)
+                }
+                break Result.Ok(resp)
+            },
+            .Err(err) => {
+                if attempt + 1u64 < max_attempts {
+                    let delay: u64 = backoff_ms(client.cfg.base_delay_ms, client.cfg.max_delay_ms, attempt)
+                    if delay > 0u64 {
+                        neotales.retry.sleep_ms(delay)
+                    }
+                    continue(attempt + 1u64)
+                }
+                break Result.Err(ResilientError.Client(err))
+            },
+        }
+    }
+    result
+}
+
+/// Breaker state snapshot (no clock read; `Closed`/`Open`/`HalfOpen`).
+pub fn ResilientHttpClient.breaker_state(client: ResilientHttpClient) -> neotales.resilience.BreakerState {
+    client.breaker.state()
+}
+
+/// Consecutive failures recorded by the breaker.
+pub fn ResilientHttpClient.consecutive_failures(client: ResilientHttpClient) -> u64 {
+    client.breaker.consecutive_failures()
+}
+
+/// Bulkhead in-flight count.
+pub fn ResilientHttpClient.bulkhead_in_flight(client: ResilientHttpClient) -> u64 {
+    client.bulkhead.in_flight()
+}
+
+/// Manually resets the breaker (operator action; half-open probing is the
+/// automatic path after `breaker_open_ms`).
+pub fn ResilientHttpClient.reset_breaker(mut client: ResilientHttpClient) {
+    client.breaker.reset()
+}

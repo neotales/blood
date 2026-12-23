@@ -1,0 +1,464 @@
+namespace neotales.web
+
+/// Per-route middleware switches (the "mask" a route group applies).
+///
+/// Booleans compose by group rules (see `RouteGroup.mount`): most flags are
+/// ANDed down the group tree, `worker`/`compress` are ORed, and
+/// `body_limit` keeps the tighter bound. Defaults describe a normal
+/// browser/API route under `AsExchange`: CORS, CSRF, session, rate limiting,
+/// and security headers on; compression and worker off.
+@derive(Copy, Eq, std.Show)
+pub struct MiddlewareMask {
+    pub cors: bool = true,
+    pub csrf: bool = true,
+    pub session: bool = true,
+    pub rate_limit: bool = true,
+    pub compress: bool = false,
+    pub security_headers: bool = true,
+    pub worker: bool = false,
+    pub body_limit: Option<u64> = Option.None,
+}
+
+/// The default mask (see the struct docs).
+pub fn MiddlewareMask.default() -> MiddlewareMask {
+    MiddlewareMask {}
+}
+
+/// Every switch off, no body limit: a bare route the spine leaves alone
+/// (except global security headers in `on_send`, which the mask here can
+/// also disable via `security_headers: false` on a copied default).
+pub fn MiddlewareMask.none() -> MiddlewareMask {
+    MiddlewareMask {
+        cors: false,
+        csrf: false,
+        session: false,
+        rate_limit: false,
+        compress: false,
+        security_headers: false,
+        worker: false,
+        body_limit: Option.None,
+    }
+}
+
+/// JSON-API flavor: CORS on, browser state (CSRF token, session cookie) off,
+/// security headers and rate limiting on.
+pub fn MiddlewareMask.api() -> MiddlewareMask {
+    MiddlewareMask { csrf: false, session: false }
+}
+
+/// Copies leaving the default mask with `worker: true` (dispatch onto the
+/// `WorkerPool` lane: blocking DB/Argon2 work must not run on the reactor).
+pub fn MiddlewareMask.with_worker(mask: MiddlewareMask) -> MiddlewareMask {
+    let copy: MiddlewareMask = mask
+    copy.worker = true
+    copy
+}
+
+/// Copies with `compress: true` (per-route gzip opt-in; see BREACH notes).
+pub fn MiddlewareMask.with_compress(mask: MiddlewareMask) -> MiddlewareMask {
+    let copy: MiddlewareMask = mask
+    copy.compress = true
+    copy
+}
+
+/// Copies with an explicit per-route `body_limit` in bytes.
+pub fn MiddlewareMask.with_body_limit(mask: MiddlewareMask, limit: u64) -> MiddlewareMask {
+    let copy: MiddlewareMask = mask
+    copy.body_limit = Option.Some(limit)
+    copy
+}
+
+/// Copies with CSRF checks disabled for this route (token-authenticated
+/// APIs that never rely on cookies). Browser routes must not use this.
+pub fn MiddlewareMask.without_csrf(mask: MiddlewareMask) -> MiddlewareMask {
+    let copy: MiddlewareMask = mask
+    copy.csrf = false
+    copy
+}
+
+/// Merges a parent group mask into a child route mask.
+/// AND for `cors`/`csrf`/`session`/`rate_limit`/`security_headers`,
+/// OR for `worker`/`compress`, tighter bound for `body_limit`.
+priv fn mask_merge(parent: MiddlewareMask, child: MiddlewareMask) -> MiddlewareMask {
+    let limit: Option<u64> = match parent.body_limit {
+        .Some(parent_limit) => {
+            match child.body_limit {
+                .Some(child_limit) => Option.Some(if child_limit < parent_limit { child_limit } else { parent_limit }),
+                .None => Option.Some(parent_limit),
+            }
+        },
+        .None => child.body_limit,
+    }
+    MiddlewareMask {
+        cors: parent.cors && child.cors,
+        csrf: parent.csrf && child.csrf,
+        session: parent.session && child.session,
+        rate_limit: parent.rate_limit && child.rate_limit,
+        compress: parent.compress || child.compress,
+        security_headers: parent.security_headers && child.security_headers,
+        worker: parent.worker || child.worker,
+        body_limit: limit,
+    }
+}
+
+/// One recorded route (path already prefix-joined).
+priv struct RouteRec {
+    method: http.Method,
+    path: str,
+    id: u32,
+    flags: MiddlewareMask,
+}
+
+/// Joins a group `prefix` with a route `path` (`"/api"` + `"/users"` is
+/// `"/api/users"`; `""` and `"/"` edges collapse sensibly).
+pub fn join_paths(prefix: str, path: str) -> str {
+    if prefix.len() == 0u64 || prefix == "/" {
+        return path.clone()
+    }
+    if path.len() == 0u64 || path == "/" {
+        return prefix.clone()
+    }
+    let left: str = if prefix.ends_with("/") {
+        prefix[0..prefix.len - 1u64].clone()
+    } else {
+        prefix.clone()
+    }
+    if path.starts_with("/") {
+        "${left}${path}"
+    } else {
+        "${left}/${path}"
+    }
+}
+
+/// Sequential route-id allocator so groups/resources get stable ids without
+/// hand-counting. Handlers `match` on these ids in `handle_ctx`.
+@derive(Copy)
+pub struct RouteIds {
+    priv next: u32,
+}
+
+/// Starts handing out ids at `start` (usually `0` or `1`).
+pub fn RouteIds.new(start: u32) -> RouteIds {
+    RouteIds { next: start }
+}
+
+/// The next id, advancing the counter.
+pub fn RouteIds.next_id(mut ids: RouteIds) -> u32 {
+    let current: u32 = ids.next
+    ids.next = current + 1u32
+    current
+}
+
+/// The id the next `next_id` call will return.
+pub fn RouteIds.peek(ids: RouteIds) -> u32 {
+    ids.next
+}
+
+/// A recording router: collects `(method, path, id, flags)` rows, then
+/// compiles them into an `http.Router` in one shot.
+///
+/// Blood handlers are matched by route id (the `http.App`/`Exchange`
+/// idiom), so this builder never stores closures: `routes` at the app layer
+/// records rows with `get`/`post`/… and `handle_ctx` dispatches on the id.
+/// Prefixes work two ways, mirroring `http.RouterBuilder`:
+/// `push_prefix`/`pop_prefix` on one router, or relocatable `RouteGroup`
+/// values mounted with `mount` (the `mount_auth(group)` style).
+pub struct WebRouter {
+    priv routes: Vec<RouteRec>,
+    priv prefix: str,
+    priv prefix_stack: Vec<str>,
+    priv flags: MiddlewareMask,
+    priv fallback_route_id: Option<u32>,
+}
+
+/// An empty router with no prefix and the default mask.
+pub fn WebRouter.new() -> WebRouter {
+    WebRouter {
+        routes: Vec.new(),
+        prefix: "",
+        prefix_stack: Vec.new(),
+        flags: MiddlewareMask.default(),
+        fallback_route_id: Option.None,
+    }
+}
+
+/// Number of recorded routes.
+pub fn WebRouter.len(router: WebRouter) -> u64 {
+    router.routes.len()
+}
+
+/// Registered route ids in registration order.
+pub fn WebRouter.route_ids(router: WebRouter) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(router.routes.len())
+    for i in 0..router.routes.len() {
+        out.push(router.routes[i].id)
+    }
+    out
+}
+
+/// The mask recorded for `id`, if that route exists.
+pub fn WebRouter.flags_for(router: WebRouter, id: u32) -> Option<MiddlewareMask> {
+    for i in 0..router.routes.len() {
+        if router.routes[i].id == id {
+            return Option.Some(router.routes[i].flags)
+        }
+    }
+    Option.None
+}
+
+/// The fallback route id, when `fallback` was registered.
+pub fn WebRouter.fallback_id(router: WebRouter) -> Option<u32> {
+    router.fallback_route_id
+}
+
+/// Sets the mask applied by subsequent `get`/`post`/… calls on this router
+/// (the group-via-prefix style; pair with `push_prefix`/`pop_prefix`).
+pub fn WebRouter.set_flags(mut router: WebRouter, flags: MiddlewareMask) {
+    router.flags = flags
+}
+
+/// The mask subsequent registrations will use.
+pub fn WebRouter.current_flags(router: WebRouter) -> MiddlewareMask {
+    router.flags
+}
+
+/// Current group prefix (`""` outside any `push_prefix`).
+pub fn WebRouter.current_prefix(router: WebRouter) -> str {
+    router.prefix.clone()
+}
+
+/// Pushes a group `prefix` (joined with the current prefix). Pair with
+/// `pop_prefix`. Returns the joined prefix.
+pub fn WebRouter.push_prefix(mut router: WebRouter, prefix: str) -> str {
+    router.prefix_stack.push(router.prefix.clone())
+    router.prefix = join_paths(router.prefix, prefix)
+    router.prefix.clone()
+}
+
+/// Pops one `push_prefix` level, restoring the previous prefix and
+/// returning whether one was active. Popping past the root is a no-op
+/// returning `false`.
+pub fn WebRouter.pop_prefix(mut router: WebRouter) -> bool {
+    match (try router.prefix_stack.pop()) {
+        .Ok(previous) => {
+            router.prefix = previous
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Records one route under the current prefix and mask.
+pub fn WebRouter.add(mut router: WebRouter, method: http.Method, path: str, id: u32) {
+    let flags: MiddlewareMask = router.flags
+    let full: str = join_paths(router.prefix, path)
+    router.routes.push(RouteRec { method, path: full, id, flags })
+}
+
+/// Records one route with an explicit per-route `flags` mask (still under
+/// the current prefix).
+pub fn WebRouter.add_with_flags(mut router: WebRouter, method: http.Method, path: str, id: u32, flags: MiddlewareMask) {
+    let full: str = join_paths(router.prefix, path)
+    router.routes.push(RouteRec { method, path: full, id, flags })
+}
+
+/// Registers `GET path` as route `id` under the current prefix/mask.
+pub fn WebRouter.get(mut router: WebRouter, path: str, id: u32) {
+    router.add(http.Method.Get, path, id)
+}
+
+/// Registers `POST path` as route `id`.
+pub fn WebRouter.post(mut router: WebRouter, path: str, id: u32) {
+    router.add(http.Method.Post, path, id)
+}
+
+/// Registers `PUT path` as route `id`.
+pub fn WebRouter.put(mut router: WebRouter, path: str, id: u32) {
+    router.add(http.Method.Put, path, id)
+}
+
+/// Registers `PATCH path` as route `id`.
+pub fn WebRouter.patch(mut router: WebRouter, path: str, id: u32) {
+    router.add(http.Method.Patch, path, id)
+}
+
+/// Registers `DELETE path` as route `id`.
+pub fn WebRouter.delete(mut router: WebRouter, path: str, id: u32) {
+    router.add(http.Method.Delete, path, id)
+}
+
+/// Registers `path` for every method (useful for fallback-adjacent probes).
+pub fn WebRouter.any(mut router: WebRouter, method: http.Method, path: str, id: u32) {
+    router.add(method, path, id)
+}
+
+/// Registers the conventional six REST routes under `prefix`
+/// (`GET prefix`, `GET prefix/{id}`, `POST prefix`, `PUT prefix/{id}`,
+/// `PATCH prefix/{id}`, `DELETE prefix/{id}`) with consecutive ids
+/// starting at `base_id`, all carrying `flags`.
+/// Returns the next free id after the six.
+pub fn WebRouter.resource(mut router: WebRouter, prefix: str, base_id: u32, flags: MiddlewareMask) -> u32 {
+    let member: str = join_paths(prefix, "{id}")
+    router.add_with_flags(http.Method.Get, prefix, base_id, flags)
+    router.add_with_flags(http.Method.Get, member, base_id + 1u32, flags)
+    router.add_with_flags(http.Method.Post, prefix, base_id + 2u32, flags)
+    router.add_with_flags(http.Method.Put, member, base_id + 3u32, flags)
+    router.add_with_flags(http.Method.Patch, member, base_id + 4u32, flags)
+    router.add_with_flags(http.Method.Delete, member, base_id + 5u32, flags)
+    base_id + 6u32
+}
+
+/// Sets the fallback route id: unmatched (`404`) requests dispatch to the
+/// `handle_ctx` arm for this id instead of the router's plain 404
+/// (typically the SPA/static fallback). The id need not name a registered
+/// route; `flags_for` then falls back to the default mask at dispatch.
+pub fn WebRouter.fallback(mut router: WebRouter, id: u32) {
+    router.fallback_route_id = Option.Some(id)
+}
+
+/// Mounts every route of `sub` under `prefix`, merging `flags` over each
+/// sub-route's mask (`mask_merge` rules). `sub` is borrowed, not consumed,
+/// so one sub-router can mount at several prefixes.
+pub fn WebRouter.mount(mut router: WebRouter, prefix: str, sub: WebRouter, flags: MiddlewareMask) {
+    for i in 0..sub.routes.len() {
+        let rec: RouteRec = sub.routes[i].clone()
+        router.routes.push(RouteRec {
+            method: rec.method,
+            path: join_paths(join_paths(router.prefix, prefix), rec.path),
+            id: rec.id,
+            flags: mask_merge(flags, rec.flags),
+        })
+    }
+    match sub.fallback_route_id {
+        .Some(id) => router.fallback_route_id = Option.Some(id),
+        .None => (),
+    }
+}
+
+/// Registers the endpoints of a `@derive(http.Api)` contract under `prefix`
+/// with consecutive ids from `base_id`, carrying `flags`. Requests to those
+/// paths still dispatch by id in `handle_ctx`; to serve the derived typed
+/// client instead, mount the derived service as its own `http.App` and lift
+/// it with `http.Exchange.FromApp` outside `AsExchange` (see the README).
+pub fn WebRouter.mount_api(mut router: WebRouter, prefix: str, contract: http.ApiContract, base_id: u32, flags: MiddlewareMask) {
+    let endpoints: Vec<http.Endpoint> = contract.to_endpoints()
+    for i in 0..endpoints.len() {
+        let path: str = join_paths(prefix, endpoints[i].path.clone())
+        router.routes.push(RouteRec {
+            method: endpoints[i].method,
+            path,
+            id: base_id + i.to_u32(),
+            flags,
+        })
+    }
+}
+
+/// Compiles the recorded routes into `builder`, honoring per-route masks:
+/// `worker` routes become `BodyPlan.Worker`, others `BodyPlan.Buffer`, and
+/// `body_limit` becomes both the plan cap and `RoutePolicy.max_body`.
+pub fn WebRouter.compile_into(router: WebRouter, mut builder: http.RouterBuilder) -> () fails { http.RouteConflict } {
+    for i in 0..router.routes.len() {
+        let rec: RouteRec = router.routes[i].clone()
+        let plan: http.BodyPlan = if rec.flags.worker {
+            http.BodyPlan.Worker { max_bytes: rec.flags.body_limit }
+        } else {
+            http.BodyPlan.Buffer { max_bytes: rec.flags.body_limit }
+        }
+        let policy: http.RoutePolicy = http.RoutePolicy { body_plan: plan, max_body: rec.flags.body_limit }
+        builder.add(rec.method, rec.path, rec.id, policy)?
+    }
+}
+
+/// Compiles into a standalone `http.Router` (standalone routing/tests).
+pub fn WebRouter.compile(router: WebRouter) -> http.Router fails { http.RouteConflict } {
+    let builder: http.RouterBuilder = http.RouterBuilder.new()
+    router.compile_into(mut builder)?
+    builder.compile()?
+}
+
+/// A relocatable route group: a prefix plus a mask, mountable anywhere.
+///
+/// Mount functions in app code take a group, register their routes against a
+/// `WebRouter` through it, and the caller decides where the group lives:
+///
+/// ```blood
+/// fn mount_auth(group: neotales.web.RouteGroup, mut router: neotales.web.WebRouter) {
+///     group.post(router, "/sign-in", 10u32)
+///     group.post(router, "/sign-out", 11u32)
+/// }
+/// ```
+pub struct RouteGroup {
+    priv prefix: str,
+    priv flags: MiddlewareMask,
+}
+
+/// A group rooted at `prefix` applying `flags`.
+pub fn RouteGroup.new(prefix: str, flags: MiddlewareMask) -> RouteGroup {
+    RouteGroup { prefix: prefix.clone(), flags }
+}
+
+/// A group with the default mask.
+pub fn RouteGroup.with_default_mask(prefix: str) -> RouteGroup {
+    RouteGroup { prefix: prefix.clone(), flags: MiddlewareMask.default() }
+}
+
+/// The group's prefix.
+pub fn RouteGroup.prefix(group: RouteGroup) -> str {
+    group.prefix.clone()
+}
+
+/// The group's mask.
+pub fn RouteGroup.flags(group: RouteGroup) -> MiddlewareMask {
+    group.flags
+}
+
+/// A nested group: prefixes join, masks merge (`mask_merge` rules).
+pub fn RouteGroup.scoped(group: RouteGroup, prefix: str, flags: MiddlewareMask) -> RouteGroup {
+    RouteGroup {
+        prefix: join_paths(group.prefix, prefix),
+        flags: mask_merge(group.flags, flags),
+    }
+}
+
+/// Registers one route through this group into `router`.
+pub fn RouteGroup.add(group: RouteGroup, mut router: WebRouter, method: http.Method, path: str, id: u32) {
+    let full: str = join_paths(group.prefix, path)
+    router.routes.push(RouteRec { method, path: full, id, flags: group.flags })
+}
+
+/// Registers `GET path` through this group.
+pub fn RouteGroup.get(group: RouteGroup, mut router: WebRouter, path: str, id: u32) {
+    group.add(mut router, http.Method.Get, path, id)
+}
+
+/// Registers `POST path` through this group.
+pub fn RouteGroup.post(group: RouteGroup, mut router: WebRouter, path: str, id: u32) {
+    group.add(mut router, http.Method.Post, path, id)
+}
+
+/// Registers `PUT path` through this group.
+pub fn RouteGroup.put(group: RouteGroup, mut router: WebRouter, path: str, id: u32) {
+    group.add(mut router, http.Method.Put, path, id)
+}
+
+/// Registers `PATCH path` through this group.
+pub fn RouteGroup.patch(group: RouteGroup, mut router: WebRouter, path: str, id: u32) {
+    group.add(mut router, http.Method.Patch, path, id)
+}
+
+/// Registers `DELETE path` through this group.
+pub fn RouteGroup.delete(group: RouteGroup, mut router: WebRouter, path: str, id: u32) {
+    group.add(mut router, http.Method.Delete, path, id)
+}
+
+/// Mounts `sub` under this group (prefix joined, masks merged, sub-route
+/// masks further constrained by the group's mask).
+pub fn RouteGroup.mount(group: RouteGroup, mut router: WebRouter, sub: WebRouter) {
+    router.mount(group.prefix, sub, group.flags)
+}
+
+/// Registers a six-route REST resource under this group (see
+/// `WebRouter.resource`); returns the next free id.
+pub fn RouteGroup.resource(group: RouteGroup, mut router: WebRouter, prefix: str, base_id: u32) -> u32 {
+    router.resource(join_paths(group.prefix, prefix), base_id, group.flags)
+}
