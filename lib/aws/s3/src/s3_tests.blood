@@ -1,0 +1,743 @@
+namespace neotales.aws.s3
+
+// Unit tests: config/redaction, bucket & key validation, addressing
+// (virtual-hosted vs path style), the sans-I/O XML codec, HTTP/1.1
+// framing (HEAD zero-body, chunked, binary), HTTPS fail-closed,
+// presigned URLs, error mapping, and a loopback mock server driving
+// the real `S3Client` end to end.
+
+/// Static test credentials for the pure tests.
+priv fn test_credentials() -> neotales.aws.auth.AwsCredentials {
+    neotales.aws.auth.AwsCredentials.new("AKIATESTEXAMPLE", "test-secret-access-key")
+}
+
+/// The outcome kind of validating `name` as a bucket: `"ok"` or the
+/// `S3Error` kind tag.
+priv fn bucket_validation_kind(name: str) -> str {
+    let outcome: Result<(), S3Error> = try { validate_bucket_name(name)?; .Ok(()) } catch { e => .Err(e.clone()) }
+    match outcome {
+        .Ok(_) => "ok",
+        .Err(err) => err.kind(),
+    }
+}
+
+/// The outcome kind of validating `key` as an object key.
+priv fn key_validation_kind(key: str) -> str {
+    let outcome: Result<(), S3Error> = try { validate_object_key(key)?; .Ok(()) } catch { e => .Err(e.clone()) }
+    match outcome {
+        .Ok(_) => "ok",
+        .Err(err) => err.kind(),
+    }
+}
+
+/// First byte index of `needle` in `haystack`, if any (test helper).
+priv fn test_find_substr(haystack: str, needle: str) -> Option<u64> {
+    let hay = std.bytes.of_str(haystack)
+    let ned = std.bytes.of_str(needle)
+    if ned.is_empty() || ned.len() > hay.len() {
+        return .None
+    }
+    let i = 0u64
+    while i + ned.len() <= hay.len() {
+        let j = 0u64
+        let matched = true
+        while j < ned.len() {
+            if hay[i + j] != ned[j] {
+                matched = false
+            }
+            j = j + 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Lowercase hex of `value` (test helper for chunk sizes).
+priv fn test_hex(value: u64) -> str {
+    if value == 0u64 {
+        return "0"
+    }
+    let digits = "0123456789abcdef"
+    let out = ""
+    let remaining = value
+    while remaining > 0u64 {
+        let d = remaining % 16u64
+        out = "${digits[d..d + 1u64]}${out}"
+        remaining = remaining / 16u64
+    }
+    out
+}
+
+test "config defaults endpoint and describe redacts secrets" {
+    let cfg = S3Config.new("eu-west-1", test_credentials().with_session_token("session-token-xyz"))
+    assert cfg.endpoint_url() == "https://s3.eu-west-1.amazonaws.com"
+    assert cfg.force_path_style == false
+    assert cfg.timeout_ms == 30000u64
+    let text = cfg.describe()
+    assert text.contains("eu-west-1")
+    assert text.contains("AKIATESTEXAMPLE")
+    assert text.contains("[REDACTED]")
+    assert !text.contains("test-secret-access-key")
+    assert !text.contains("session-token-xyz")
+    let custom = cfg.with_endpoint("http://127.0.0.1:4566").with_force_path_style(true).with_timeout_ms(5000u64)
+    defer S3Config.close(move custom)
+    assert custom.endpoint_url() == "http://127.0.0.1:4566"
+    assert custom.force_path_style == true
+    assert custom.timeout_ms == 5000u64
+    assert custom.is_https()? == false
+    // Error descriptions never carry credential material either.
+    let err = S3Error.AccessDenied { message: "denied by server" }
+    assert !err.describe().contains("test-secret-access-key")
+    assert !err.describe().contains("session-token-xyz")
+    assert err.kind() == "access_denied"
+    assert err.message() == "denied by server"
+}
+
+test "bucket name validation" {
+    assert bucket_validation_kind("abc") == "ok"
+    assert bucket_validation_kind("my-bucket.1") == "ok"
+    assert bucket_validation_kind("a1b") == "ok"
+    assert bucket_validation_kind("ab") == "invalid_argument"
+    assert bucket_validation_kind("aBc") == "invalid_argument"
+    assert bucket_validation_kind("-abc") == "invalid_argument"
+    assert bucket_validation_kind("abc-") == "invalid_argument"
+    assert bucket_validation_kind("ab..cd") == "invalid_argument"
+    assert bucket_validation_kind("192.168.0.1") == "invalid_argument"
+    assert bucket_validation_kind("ab_cd") == "invalid_argument"
+    assert bucket_validation_kind("ab cd") == "invalid_argument"
+    assert bucket_validation_kind("") == "invalid_argument"
+    let long63 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert long63.len() == 63u64
+    assert bucket_validation_kind(long63.clone()) == "ok"
+    assert bucket_validation_kind("${long63}a") == "invalid_argument"
+}
+
+test "object key validation honors the 1024 byte limit" {
+    assert key_validation_kind("a") == "ok"
+    assert key_validation_kind("dir/sub dir/a+b.txt") == "ok"
+    assert key_validation_kind("") == "invalid_argument"
+    let exactly: str = ""
+    let i = 0u64
+    while i < 1024u64 {
+        exactly = "${exactly}a"
+        i = i + 1u64
+    }
+    assert key_validation_kind(exactly.clone()) == "ok"
+    assert key_validation_kind("${exactly}a") == "invalid_argument"
+}
+
+test "build target virtual hosted path style ports and base paths" {
+    let creds = test_credentials()
+    // Virtual-hosted is the default against the AWS host.
+    let cfg = S3Config.new("us-east-1", creds.clone())
+    defer S3Config.close(move cfg)
+    let target = build_target(cfg, .Some("my-bucket"), .Some("dir/a file.txt"))?
+    assert target.host_header == "my-bucket.s3.us-east-1.amazonaws.com"
+    assert target.raw_path == "/dir/a file.txt"
+    assert target.wire_path == "/dir/a%20file.txt"
+    assert target.endpoint.port == 443u64
+    // Path style: custom port kept, bucket in the path.
+    let local = S3Config.new("us-east-1", creds.clone()).with_endpoint("http://127.0.0.1:4566").with_force_path_style(true)
+    defer S3Config.close(move local)
+    let local_target = build_target(local, .Some("my-bucket"), .Some("dir/a file.txt"))?
+    assert local_target.host_header == "127.0.0.1:4566"
+    assert local_target.raw_path == "/my-bucket/dir/a file.txt"
+    assert local_target.wire_path == "/my-bucket/dir/a%20file.txt"
+    // Bucket-only and service-level targets.
+    let bucket_target = build_target(local, .Some("my-bucket"), .None)?
+    assert bucket_target.raw_path == "/my-bucket"
+    let service_target = build_target(local, .None, .None)?
+    assert service_target.raw_path == "/"
+    assert service_target.host_header == "127.0.0.1:4566"
+    // Base path prefixes both styles.
+    let based = S3Config.new("us-east-1", creds.clone()).with_endpoint("http://127.0.0.1:9000/base/").with_force_path_style(true)
+    defer S3Config.close(move based)
+    let based_target = build_target(based, .Some("my-bucket"), .Some("k.txt"))?
+    assert based_target.raw_path == "/base/my-bucket/k.txt"
+    assert based_target.host_header == "127.0.0.1:9000"
+    let based_virtual = S3Config.new("us-east-1", creds.clone()).with_endpoint("http://s3.local:9000/base")
+    defer S3Config.close(move based_virtual)
+    let based_virtual_target = build_target(based_virtual, .Some("my-bucket"), .Some("k.txt"))?
+    assert based_virtual_target.host_header == "my-bucket.s3.local:9000"
+    assert based_virtual_target.raw_path == "/base/k.txt"
+    // Special characters encode on the wire, stay raw for signing.
+    let special = build_target(local, .Some("my-bucket"), .Some("a+b & c?d#e.txt"))?
+    assert special.raw_path == "/my-bucket/a+b & c?d#e.txt"
+    assert special.wire_path == "/my-bucket/a%2Bb%20%26%20c%3Fd%23e.txt"
+    assert encode_object_key("a/b c") == "a/b%20c"
+}
+
+test "xml escape and unescape round trip numeric references" {
+    assert xml_escape("a<b>&\"'") == "a&lt;b&gt;&amp;&quot;&apos;"
+    assert xml_unescape("a&lt;b&gt;&amp;&quot;&apos;") == "a<b>&\"'"
+    assert xml_unescape("&#65;&#x42;&#x1F600;") == "AB😀"
+    assert xml_unescape("plain &unknown; text") == "plain &unknown; text"
+    assert xml_unescape("no refs") == "no refs"
+}
+
+test "xml list buckets parsing with declaration and namespace" {
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListAllMyBucketsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Owner><ID>owner-1</ID><DisplayName>tester</DisplayName></Owner><Buckets><Bucket><Name>alpha</Name><CreationDate>2024-01-01T00:00:00.000Z</CreationDate></Bucket><Bucket><Name>beta &amp; co</Name><CreationDate>2024-02-02T00:00:00.000Z</CreationDate></Bucket></Buckets></ListAllMyBucketsResult>"
+    let buckets = parse_list_buckets(xml)?
+    assert buckets.len() == 2u64
+    assert buckets[0].clone().name == "alpha"
+    assert buckets[0].clone().creation_date == "2024-01-01T00:00:00.000Z"
+    assert buckets[1].clone().name == "beta & co"
+    let empty = parse_list_buckets("<ListAllMyBucketsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Buckets/></ListAllMyBucketsResult>")?
+    assert empty.is_empty()
+    let bad = try { parse_list_buckets("<Nope/>")?; "ran" } catch { S3Error.Protocol { .. } => "protocol", _ => ? }
+    assert bad == "protocol"
+}
+
+test "xml list objects v2 parsing prefixes truncation and defaults" {
+    let xml = "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>my-bucket</Name><Prefix>dir/</Prefix><KeyCount>3</KeyCount><MaxKeys>2</MaxKeys><Delimiter>/</Delimiter><IsTruncated>true</IsTruncated><Contents><Key>dir/a&#32;file.txt</Key><LastModified>2025-01-01T00:00:00.000Z</LastModified><ETag>\"etag-a\"</ETag><Size>12</Size><StorageClass>STANDARD_IA</StorageClass></Contents><Contents><Key>dir/b.txt</Key><LastModified>2025-01-02T00:00:00.000Z</LastModified><ETag>\"etag-b\"</ETag><Size>0</Size></Contents><CommonPrefixes><Prefix>dir/sub/</Prefix></CommonPrefixes><NextContinuationToken>tok-2</NextContinuationToken></ListBucketResult>"
+    let page = parse_list_objects_v2(xml)?
+    assert page.name == "my-bucket"
+    assert page.contents.len() == 2u64
+    assert page.contents[0].clone().key == "dir/a file.txt"
+    assert page.contents[0].clone().etag == "etag-a"
+    assert page.contents[0].clone().size == 12u64
+    assert page.contents[0].clone().storage_class == "STANDARD_IA"
+    assert page.contents[1].clone().storage_class == "STANDARD"
+    assert page.common_prefixes == ["dir/sub/"]
+    assert page.is_truncated == true
+    assert page.next_continuation_token == .Some("tok-2")
+    assert page.key_count == 3u64
+    // Prefixed names parse the same way.
+    let prefixed = parse_list_objects_v2("<s3:ListBucketResult xmlns:s3=\"http://s3.amazonaws.com/doc/2006-03-01/\"><s3:Name>b</s3:Name><s3:IsTruncated>false</s3:IsTruncated><s3:KeyCount>0</s3:KeyCount></s3:ListBucketResult>")?
+    assert prefixed.name == "b"
+    assert prefixed.is_truncated == false
+    assert prefixed.contents.is_empty()
+    assert prefixed.next_continuation_token == .None
+}
+
+test "xml multipart copy and delete result parsing" {
+    let initiated = parse_initiate_multipart_upload("<InitiateMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>my-bucket</Bucket><Key>dir/a.bin</Key><UploadId>upload-9</UploadId></InitiateMultipartUploadResult>")?
+    assert initiated.bucket == "my-bucket"
+    assert initiated.key == "dir/a.bin"
+    assert initiated.upload_id == "upload-9"
+    let missing_id = try { parse_initiate_multipart_upload("<InitiateMultipartUploadResult><Bucket>b</Bucket></InitiateMultipartUploadResult>")?; "ran" } catch { S3Error.Protocol { .. } => "protocol", _ => ? }
+    assert missing_id == "protocol"
+    let completed = parse_complete_multipart_upload("<CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Location>http://s3.local/my-bucket/dir/a.bin</Location><Bucket>my-bucket</Bucket><Key>dir/a.bin</Key><ETag>\"final-etag\"</ETag></CompleteMultipartUploadResult>")?
+    assert completed.location == "http://s3.local/my-bucket/dir/a.bin"
+    assert completed.etag == "final-etag"
+    let copied = parse_copy_object("<CopyObjectResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ETag>\"copy-etag\"</ETag><LastModified>2025-03-03T00:00:00.000Z</LastModified></CopyObjectResult>")?
+    assert copied.etag == "copy-etag"
+    assert copied.last_modified == "2025-03-03T00:00:00.000Z"
+    let deleted = parse_delete_objects("<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Deleted><Key>a.txt</Key></Deleted><Deleted><Key>b.txt</Key><VersionId>v-2</VersionId></Deleted><Error><Key>c.txt</Key><Code>AccessDenied</Code><Message>nope</Message></Error></DeleteResult>")?
+    assert deleted.deleted.len() == 2u64
+    assert deleted.deleted[0].clone().key == "a.txt"
+    assert deleted.deleted[0].clone().version_id == .None
+    assert deleted.deleted[1].clone().version_id == .Some("v-2")
+    assert deleted.errors.len() == 1u64
+    assert deleted.errors[0].clone().key == "c.txt"
+    assert deleted.errors[0].clone().code == "AccessDenied"
+    assert deleted.errors[0].clone().message == "nope"
+}
+
+test "xml s3 error parsing" {
+    let parsed = parse_s3_error("<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><Resource>/my-bucket/k</Resource></Error>")
+    assert parsed.is_some()
+    match parsed.clone() {
+        .Some(pair) => {
+            assert pair.0 == "NoSuchKey"
+            assert pair.1 == "The specified key does not exist."
+        }
+        .None => assert false,
+    }
+    assert parse_s3_error("<ListBucketResult/>").is_none()
+    assert parse_s3_error("").is_none()
+}
+
+test "xml request building escaping sorting and config" {
+    let config = build_create_bucket_config("eu-west-1")
+    assert config.contains("<CreateBucketConfiguration")
+    assert config.contains("<LocationConstraint>eu-west-1</LocationConstraint>")
+    let deletion = build_delete_objects(["a<b>.txt", "c&d.txt"])
+    assert deletion.contains("<Key>a&lt;b&gt;.txt</Key>")
+    assert deletion.contains("<Key>c&amp;d.txt</Key>")
+    assert deletion.starts_with("<?xml")
+    let completion = build_complete_multipart_upload([CompletedPart.new(2u64, "two"), CompletedPart.new(1u64, "\"one\"")])
+    let first_at = test_find_substr(completion.clone(), "<PartNumber>1</PartNumber>")
+    let second_at = test_find_substr(completion.clone(), "<PartNumber>2</PartNumber>")
+    assert first_at.is_some()
+    assert second_at.is_some()
+    match (first_at, second_at) {
+        (.Some(a), .Some(b)) => assert a < b,
+        _ => assert false,
+    }
+    assert completion.contains("<ETag>one</ETag>")
+    assert completion.contains("<ETag>two</ETag>")
+}
+
+test "http framing content length binary chunked and head zero body" {
+    let body = "hello"
+    let resp = parse_response_text_s3("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n${body}")?
+    assert resp.status == 200u64
+    assert resp.body_text() == "hello"
+    // Binary bytes survive untouched (never routed through UTF-8).
+    let binary_wire = std.bytes.Bytes.new()
+    binary_wire.push_str("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")
+    binary_wire.push_bytes([0u8, 255u8, 10u8, 65u8])
+    let binary = parse_response_s3(binary_wire.view_of())?
+    assert binary.body == [0u8, 255u8, 10u8, 65u8]
+    // Chunked with an extension and binary chunk content.
+    let chunked_bytes = std.bytes.Bytes.new()
+    chunked_bytes.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    chunked_bytes.push_str("3;ext=1\r\n")
+    chunked_bytes.push_bytes([0u8, 255u8, 65u8])
+    chunked_bytes.push_str("\r\n2\r\nBC\r\n0\r\n\r\n")
+    let chunked = parse_response_s3(chunked_bytes.view_of())?
+    assert chunked.body == [0u8, 255u8, 65u8, 66u8, 67u8]
+    // HEAD: Content-Length describes a body that is never sent.
+    let head = parse_response_for_method("HEAD", std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 12345\r\nETag: \"x\"\r\n\r\n"))?
+    assert head.status == 200u64
+    assert head.body.is_empty()
+    assert head.header("content-length") == "12345"
+    assert head.header("etag") == "\"x\""
+    // 204/304 are zero-body too, even with a Content-Length header.
+    let no_content = parse_response_for_method("GET", std.bytes.of_str("HTTP/1.1 204 No Content\r\nContent-Length: 9\r\n\r\n"))?
+    assert no_content.body.is_empty()
+    let truncated = try { parse_response_text_s3("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort")?; "ran" } catch { S3Error.Protocol { .. } => "protocol", _ => ? }
+    assert truncated == "protocol"
+    // Connection-close framing: everything after the head is the body.
+    let eof = parse_response_text_s3("HTTP/1.1 200 OK\r\n\r\nrest of it")?
+    assert eof.body_text() == "rest of it"
+}
+
+test "http request encoding redaction and mock parse round trip" {
+    let req = HttpRequest.put("/my-bucket/k%20ey?x=1")
+        .with_host("127.0.0.1:4566")
+        .with_header("Authorization", "AWS4-HMAC-SHA256 Credential=AKIA, Signature=deadbeef")
+        .with_header("X-Amz-Security-Token", "tok-secret")
+        .with_header("Content-Type", "application/octet-stream")
+        .with_body([0u8, 255u8, 65u8])
+    let wire = req.to_bytes()
+    let wire_text = std.text.from_utf8_lossy(wire.clone())
+    assert wire_text.starts_with("PUT /my-bucket/k%20ey?x=1 HTTP/1.1\r\nHost: 127.0.0.1:4566\r\n")
+    assert wire_text.contains("Authorization: AWS4-HMAC-SHA256")
+    assert wire_text.contains("Content-Length: 3\r\n")
+    assert wire_text.contains("Connection: close\r\n")
+    assert req.describe() == "PUT /my-bucket/k%20ey?x=1"
+    assert !req.describe().contains("tok-secret")
+    let redacted = req.redacted_headers()
+    assert redacted[0].1 == "[REDACTED]"
+    assert redacted[1].1 == "[REDACTED]"
+    assert redacted[2].1 == "application/octet-stream"
+    let parsed = parse_request_s3(wire.clone())?
+    assert parsed.method == "PUT"
+    assert parsed.body == [0u8, 255u8, 65u8]
+    assert request_complete_s3(wire.clone())
+}
+
+test "https endpoints fail closed with tls not supported" {
+    provide { std.sys.Host } {
+        let parsed = neotales.aws.auth.AwsEndpoint.parse("https://s3.us-east-1.amazonaws.com")?
+        let tag = try { require_plain_http_s3(parsed.clone())?; "ran" } catch { S3Error.TlsNotSupported { message } => message.clone(), _ => ? }
+        assert tag.contains("https")
+        assert tag.contains("refusing")
+        // The client refuses before sending anything.
+        let secure = S3Client.new(S3Config.new("us-east-1", test_credentials()))
+        defer S3Client.close(move secure)
+        let client_tag = try { secure.list_buckets()?; "ran" } catch { S3Error.TlsNotSupported { .. } => "tls", _ => ? }
+        assert client_tag == "tls"
+        assert !secure.describe().contains("test-secret-access-key")
+    }
+}
+
+test "presigned urls deterministic encoded and session aware" {
+    provide { std.sys.Host } {
+        let creds = neotales.aws.auth.AwsCredentials.new("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+        let client = S3Client.new(S3Config.new("us-east-1", creds.clone()))
+        defer S3Client.close(move client)
+        let get_url = client.presign_get_object_at("examplebucket", "test.txt", 86400u64, "20130524T000000Z")?
+        assert get_url.starts_with("https://examplebucket.s3.us-east-1.amazonaws.com/test.txt?")
+        assert get_url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256")
+        assert get_url.contains("X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request")
+        assert get_url.contains("X-Amz-Date=20130524T000000Z")
+        assert get_url.contains("X-Amz-Expires=86400")
+        assert get_url.contains("X-Amz-SignedHeaders=host")
+        assert get_url.contains("X-Amz-Signature=")
+        // The client must produce exactly what the auth signer
+        // produces for the same host (wiring check, no hard-coded
+        // signature).
+        let direct = neotales.aws.auth.presign_url(neotales.aws.auth.AwsCredentials.new("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"), "us-east-1", "s3", "GET", "https://examplebucket.s3.us-east-1.amazonaws.com/test.txt", "20130524T000000Z", 86400u64, [])?
+        assert get_url == direct
+        let put_url = client.presign_put_object_at("examplebucket", "test.txt", 3600u64, "20130524T000000Z")?
+        assert put_url.starts_with("https://examplebucket.s3.us-east-1.amazonaws.com/test.txt?")
+        assert put_url.contains("X-Amz-Expires=3600")
+        assert put_url != get_url
+        let delete_url = client.presign_delete_object_at("examplebucket", "test.txt", 60u64, "20130524T000000Z")?
+        assert delete_url.contains("X-Amz-Expires=60")
+        // Special characters: final URL carries %20, never raw space
+        // or a double-encoded %2520, and its signature matches the
+        // auth signer over the raw-path URL.
+        let spaced = client.presign_get_object_at("examplebucket", "a file.txt", 3600u64, "20130524T000000Z")?
+        assert spaced.contains("/a%20file.txt?")
+        assert !spaced.contains("a file.txt")
+        assert !spaced.contains("%2520")
+        let spaced_direct = neotales.aws.auth.presign_url(creds.clone(), "us-east-1", "s3", "GET", "https://examplebucket.s3.us-east-1.amazonaws.com/a file.txt", "20130524T000000Z", 3600u64, [])?
+        assert spaced.contains(spaced_direct[test_find_substr(spaced_direct.clone(), "?") ?? 0u64..].clone())
+        // Nested path and session token survive into the query.
+        let token_client = S3Client.new(S3Config.new("us-east-1", creds.clone().with_session_token("token-abc-123")))
+        defer S3Client.close(move token_client)
+        let nested = token_client.presign_get_object_at("examplebucket", "dir/sub/test.txt", 3600u64, "20130524T000000Z")?
+        assert nested.contains("/dir/sub/test.txt?")
+        assert nested.contains("X-Amz-Security-Token=token-abc-123")
+        // Path-style presign against a local endpoint (Floci shape).
+        let local_client = S3Client.new(S3Config.new("us-east-1", creds.clone()).with_endpoint("http://127.0.0.1:4566").with_force_path_style(true))
+        defer S3Client.close(move local_client)
+        let local_url = local_client.presign_get_object_at("my-bucket", "k.txt", 3600u64, "20130524T000000Z")?
+        assert local_url.starts_with("http://127.0.0.1:4566/my-bucket/k.txt?")
+    }
+}
+
+test "status error mapping table" {
+    assert map_status_error(404u64, "NoSuchKey", "gone", "key").kind() == "no_such_key"
+    assert map_status_error(404u64, "NoSuchBucket", "gone", "bucket").kind() == "no_such_bucket"
+    assert map_status_error(409u64, "BucketAlreadyOwnedByYou", "mine", "bucket").kind() == "bucket_already_exists"
+    assert map_status_error(409u64, "BucketNotEmpty", "full", "bucket").kind() == "bucket_not_empty"
+    assert map_status_error(403u64, "SignatureDoesNotMatch", "bad sig", "key").kind() == "access_denied"
+    assert map_status_error(403u64, "", "", "key").kind() == "access_denied"
+    assert map_status_error(412u64, "", "", "key").kind() == "precondition_failed"
+    assert map_status_error(304u64, "", "", "key").kind() == "precondition_failed"
+    assert map_status_error(400u64, "InvalidBucketName", "bad", "bucket").kind() == "invalid_argument"
+    assert map_status_error(404u64, "", "", "key").kind() == "no_such_key"
+    assert map_status_error(404u64, "", "", "bucket").kind() == "no_such_bucket"
+    let other = map_status_error(500u64, "InternalError", "boom", "key")
+    assert other.kind() == "http"
+    match other.clone() {
+        .Http { status, code, message } => {
+            assert status == 500u64
+            assert code == "InternalError"
+            assert message == "boom"
+        }
+        _ => assert false,
+    }
+}
+
+test "etag stripping and content md5 known vectors" {
+    assert strip_etag_quotes("\"abc123\"") == "abc123"
+    assert strip_etag_quotes("  \"abc123\"  ") == "abc123"
+    assert strip_etag_quotes("abc123") == "abc123"
+    assert content_md5_base64([]) == "1B2M2Y8AsgTpgAmY7PhCfg=="
+    assert content_md5_base64(std.bytes.of_str("abc")) == "kAFQmDzST7DWlj99KOF/cg=="
+}
+
+// ---------------------------------------------------------------------
+// Loopback mock S3 server + end-to-end client flows
+// ---------------------------------------------------------------------
+
+/// Reads one complete HTTP request from `fd`, or `.None` on EOF.
+priv fn s3mock_read_request(fd: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let rounds: u64 = 0u64
+    while rounds < 1000u64 {
+        rounds += 1u64
+        if request_complete_s3(buf.view_of()) {
+            break
+        }
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut buf, 65536u64)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match got {
+            .None => break,
+            .Some(0u64) => break,
+            .Some(_) => (),
+        }
+    }
+    if buf.view_of().is_empty() {
+        .None
+    } else {
+        .Some(buf.view_of().to_vec())
+    }
+}
+
+/// A small XML text response.
+priv fn s3mock_xml(status: u64, body: str) -> Vec<u8> {
+    HttpResponse.text(status, body).with_header("Content-Type", "application/xml").to_bytes()
+}
+
+/// A canned S3 `<Error>` response.
+priv fn s3mock_error(status: u64, code: str, message: str) -> Vec<u8> {
+    s3mock_xml(status, "<Error><Code>${code}</Code><Message>${message}</Message></Error>")
+}
+
+/// A manually chunked wire response (two chunks) carrying `body`.
+priv fn s3mock_chunked(body: str) -> Vec<u8> {
+    let bytes = std.bytes.of_str(body)
+    let half = bytes.len() / 2u64
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+    wire.push_str("${test_hex(half)}\r\n")
+    wire.push_bytes(bytes[0u64..half].to_vec())
+    wire.push_str("\r\n${test_hex(bytes.len() - half)}\r\n")
+    wire.push_bytes(bytes[half..bytes.len()].to_vec())
+    wire.push_str("\r\n0\r\n\r\n")
+    wire.into_vec()
+}
+
+/// Routes one mock request. The mock is stateless: each route
+/// answers the canned shape the client flow expects, and checks
+/// the headers the flow must have sent (metadata on put, copy
+/// source on copy, Content-MD5 on batch delete) so a client that
+/// stops sending them fails the test.
+priv fn s3mock_handle(req: HttpRequest) -> Vec<u8> {
+    let path = req.path.clone()
+    if req.method == "PUT" && path == "/my-bucket" {
+        return HttpResponse.empty(200u64).to_bytes()
+    }
+    if req.method == "HEAD" && path == "/my-bucket" {
+        return HttpResponse.empty(200u64).to_bytes()
+    }
+    if req.method == "DELETE" && path == "/my-bucket" {
+        return HttpResponse.empty(204u64).to_bytes()
+    }
+    if req.method == "GET" && path == "/" {
+        return s3mock_xml(200u64, "<ListAllMyBucketsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Buckets><Bucket><Name>my-bucket</Name><CreationDate>2025-01-01T00:00:00.000Z</CreationDate></Bucket></Buckets></ListAllMyBucketsResult>")
+    }
+    if path.contains("list-type=2") {
+        return s3mock_chunked("<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>my-bucket</Name><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>dir/hello.txt</Key><LastModified>2025-01-01T00:00:00.000Z</LastModified><ETag>\"abc\"</ETag><Size>4</Size></Contents></ListBucketResult>")
+    }
+    if req.method == "POST" && path.contains("?delete") {
+        if req.header("Content-MD5").is_empty() || !req.body_text().contains("<Key>dir/hello.txt</Key>") {
+            return s3mock_error(400u64, "InvalidArgument", "bad delete batch")
+        }
+        return s3mock_xml(200u64, "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Deleted><Key>dir/hello.txt</Key></Deleted><Error><Key>stuck.txt</Key><Code>AccessDenied</Code><Message>locked</Message></Error></DeleteResult>")
+    }
+    if req.method == "POST" && path.contains("uploads=") {
+        return s3mock_xml(200u64, "<InitiateMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>my-bucket</Bucket><Key>multi.bin</Key><UploadId>mock-upload-1</UploadId></InitiateMultipartUploadResult>")
+    }
+    if req.method == "POST" && path.contains("uploadId=") {
+        if !req.body_text().contains("<PartNumber>1</PartNumber>") {
+            return s3mock_error(400u64, "InvalidArgument", "bad completion document")
+        }
+        return s3mock_xml(200u64, "<CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Location>http://127.0.0.1/my-bucket/multi.bin</Location><Bucket>my-bucket</Bucket><Key>multi.bin</Key><ETag>\"done-etag\"</ETag></CompleteMultipartUploadResult>")
+    }
+    if req.method == "PUT" && path.contains("partNumber=") {
+        return HttpResponse.empty(200u64).with_header("ETag", "\"part-etag\"").to_bytes()
+    }
+    if req.method == "DELETE" && path.contains("uploadId=") {
+        return HttpResponse.empty(204u64).to_bytes()
+    }
+    if req.method == "PUT" && !req.header("x-amz-copy-source").is_empty() {
+        if req.header("x-amz-copy-source") != "/my-bucket/dir/hello.txt" {
+            return s3mock_error(400u64, "InvalidArgument", "bad copy source")
+        }
+        return s3mock_xml(200u64, "<CopyObjectResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ETag>\"copy-etag\"</ETag><LastModified>2025-02-02T00:00:00.000Z</LastModified></CopyObjectResult>")
+    }
+    if req.method == "PUT" && path == "/my-bucket/dir/hello.txt" {
+        if req.header("x-amz-meta-author") != "tester" || req.header("Content-Type") != "application/octet-stream" {
+            return s3mock_error(400u64, "InvalidArgument", "missing put headers")
+        }
+        return HttpResponse.empty(200u64).with_header("ETag", "\"put-etag\"").to_bytes()
+    }
+    if req.method == "HEAD" && path == "/my-bucket/dir/hello.txt" {
+        // Content-Length advertises a body that is never sent.
+        return std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nETag: \"abc\"\r\nContent-Length: 12345\r\nLast-Modified: Wed, 01 Jan 2025 00:00:00 GMT\r\nx-amz-meta-author: tester\r\nConnection: close\r\n\r\n")
+    }
+    if req.method == "HEAD" && path == "/my-bucket/missing.txt" {
+        return std.bytes.of_str("HTTP/1.1 404 Not Found\r\nContent-Length: 218\r\nConnection: close\r\n\r\n")
+    }
+    if req.method == "GET" && path == "/my-bucket/missing.txt" {
+        return s3mock_error(404u64, "NoSuchKey", "The specified key does not exist.")
+    }
+    if req.method == "GET" && path == "/my-bucket/forbidden.txt" {
+        return HttpResponse.empty(403u64).to_bytes()
+    }
+    if req.method == "GET" && path == "/my-bucket/dir/hello.txt" {
+        if req.header("Range") == "bytes=0-1" {
+            let resp = HttpResponse { status: 206, reason: "Partial Content", headers: [("Content-Type", "text/plain"), ("ETag", "\"abc\"")], body: [0u8, 255u8] }
+            return resp.to_bytes()
+        }
+        let resp = HttpResponse { status: 200, reason: "", headers: [("Content-Type", "text/plain"), ("ETag", "\"abc\""), ("Last-Modified", "Wed, 01 Jan 2025 00:00:00 GMT"), ("x-amz-meta-author", "tester")], body: [0u8, 255u8, 10u8, 65u8] }
+        return resp.to_bytes()
+    }
+    if req.method == "DELETE" && path == "/my-bucket/dir/hello.txt" {
+        return HttpResponse.empty(204u64).to_bytes()
+    }
+    s3mock_error(404u64, "NoSuchKey", "mock route not found")
+}
+
+/// Accepts and answers mock connections until the scope cancels.
+priv fn s3mock_serve_with_counter(raw_listener: i32) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let counter: u64 = 0u64
+    while !std.tasks.scope_cancelled() {
+        let lfd = std.os.from_raw(raw_listener)
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(lfd)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move lfd)
+        match next {
+            .Some(client_fd) => {
+                // On macOS/BSD, accept() inherits O_NONBLOCK from the
+                // listening socket; restore blocking mode so recv does
+                // not fail with WouldBlock before the client sends.
+                let _: Option<bool> = try {
+                    std.sys.Net.set_nonblocking(client_fd, false)?
+                    .Some(true)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                match s3mock_read_request(client_fd) {
+                    .Some(bytes) => {
+                        let parsed: Option<HttpRequest> = try { .Some(parse_request_s3(bytes)?) } catch {
+                            S3Error.NoSuchBucket { .. } | S3Error.NoSuchKey { .. } | S3Error.BucketAlreadyExists { .. } | S3Error.BucketNotEmpty { .. } | S3Error.AccessDenied { .. } | S3Error.PreconditionFailed { .. } | S3Error.InvalidArgument { .. } | S3Error.TlsNotSupported { .. } | S3Error.Auth { .. } | S3Error.Http { .. } | S3Error.Protocol { .. } | S3Error.Io { .. } => .None,
+                        }
+                        let wire = match parsed {
+                            .Some(req) => s3mock_handle(req.clone()),
+                            .None => s3mock_error(400u64, "Protocol", "malformed request"),
+                        }
+                        counter = counter + 1u64
+                        let sent_ok: bool = try {
+                            std.sys.Net.send(client_fd, wire.clone())?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        let _ = sent_ok
+                    }
+                    .None => (),
+                }
+                std.sys.Net.close_quiet(move client_fd)
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(2)),
+        }
+    }
+    counter
+}
+
+/// Server entry run in the forked task.
+priv fn s3mock_serve(listener: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let borrowed = listener.borrow()
+    let raw_listener = borrowed.raw_fd()
+    let ready: Option<bool> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .Some(true)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match ready {
+        .None => 0u64,
+        .Some(_) => s3mock_serve_with_counter(raw_listener),
+    }
+}
+
+/// The end-to-end mock flow: buckets, objects (binary, metadata,
+/// range, HEAD), copy, list (chunked), batch delete, multipart.
+priv fn s3mock_work(port: u16) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.test.Asserts } fails { S3Error } {
+    let creds = neotales.aws.auth.AwsCredentials.new("test", "test-secret-do-not-log")
+    let cfg = S3Config.new("us-east-1", creds.clone()).with_endpoint("http://127.0.0.1:${port}").with_force_path_style(true)
+    let client = S3Client.new(move cfg)
+    defer S3Client.close(move client)
+    client.create_bucket("my-bucket")?
+    assert client.bucket_exists("my-bucket")?
+    let buckets = client.list_buckets()?
+    assert buckets.len() == 1u64
+    assert buckets[0].clone().name == "my-bucket"
+
+    let put_opts = PutObjectOptions.new().with_content_type("application/octet-stream").with_metadata("Author", "tester")
+    let put_result = client.put_object("my-bucket", "dir/hello.txt", [0u8, 255u8, 10u8, 65u8], put_opts.clone())?
+    assert put_result.etag == "put-etag"
+
+    let got = client.get_object("my-bucket", "dir/hello.txt", GetObjectOptions.new())?
+    assert got.body == [0u8, 255u8, 10u8, 65u8]
+    assert got.content_type == "text/plain"
+    assert got.etag == "abc"
+    assert got.metadata.len() == 1u64
+    assert got.metadata[0].1 == "tester"
+
+    let ranged = client.get_object("my-bucket", "dir/hello.txt", GetObjectOptions.new().with_range("bytes=0-1"))?
+    assert ranged.body == [0u8, 255u8]
+
+    let head = client.head_object("my-bucket", "dir/hello.txt")?
+    assert head.content_length == 12345u64
+    assert head.etag == "abc"
+    assert head.metadata.len() == 1u64
+
+    let copied = client.copy_object("my-bucket", "dir/hello.txt", "my-bucket", "dir/copied.txt")?
+    assert copied.etag == "copy-etag"
+
+    let page = client.list_objects_v2("my-bucket", ListObjectsV2Options.new().with_prefix("dir/"))?
+    assert page.contents.len() == 1u64
+    assert page.contents[0].clone().key == "dir/hello.txt"
+    assert page.is_truncated == false
+
+    let deleted = client.delete_objects("my-bucket", ["dir/hello.txt", "stuck.txt"])?
+    assert deleted.deleted.len() == 1u64
+    assert deleted.errors.len() == 1u64
+    assert deleted.errors[0].clone().code == "AccessDenied"
+
+    let upload = client.create_multipart_upload("my-bucket", "multi.bin", PutObjectOptions.new())?
+    assert upload.upload_id == "mock-upload-1"
+    let part = client.upload_part("my-bucket", "multi.bin", upload.upload_id.clone(), 1u64, [1u8, 2u8, 3u8])?
+    assert part.etag == "part-etag"
+    let completed = client.complete_multipart_upload("my-bucket", "multi.bin", upload.upload_id.clone(), [CompletedPart.new(1u64, part.etag.clone())])?
+    assert completed.etag == "done-etag"
+    assert completed.key == "multi.bin"
+
+    client.delete_object("my-bucket", "dir/hello.txt")?
+    client.delete_bucket("my-bucket")?
+    assert !client.describe().contains("test-secret-do-not-log")
+    1u64
+}
+
+/// Error mapping end to end: XML-coded 404, empty-body HEAD 404,
+/// and empty-body 403 all land on the right variants, with no
+/// secret material in the messages.
+priv fn s3mock_error_work(port: u16) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.test.Asserts } fails { S3Error } {
+    let creds = neotales.aws.auth.AwsCredentials.new("test", "test-secret-do-not-log")
+    let cfg = S3Config.new("us-east-1", creds.clone()).with_endpoint("http://127.0.0.1:${port}").with_force_path_style(true)
+    let client = S3Client.new(move cfg)
+    defer S3Client.close(move client)
+    let tag1 = try { client.get_object("my-bucket", "missing.txt", GetObjectOptions.new())?; "ran" } catch { S3Error.NoSuchKey { .. } => "no_such_key", _ => ? }
+    assert tag1 == "no_such_key"
+    let tag2 = try { client.head_object("my-bucket", "missing.txt")?; "ran" } catch { S3Error.NoSuchKey { message } => message.clone(), _ => ? }
+    assert tag2 != "test-secret-do-not-log"
+    let tag3 = try { client.get_object("my-bucket", "forbidden.txt", GetObjectOptions.new())?; "ran" } catch { S3Error.AccessDenied { .. } => "access_denied", _ => ? }
+    assert tag3 == "access_denied"
+    1u64
+}
+
+/// Runs one mock scenario (0 = end-to-end flow, 1 = error mapping)
+/// against a fresh ephemeral-port server.
+priv fn s3mock_scenario(kind: u64) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { S3Error, std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    assert port != 0u16
+    scope {
+        let tok = std.tasks.scope_token()
+        let server = fork { s3mock_serve(listener) }
+        let outcome: Result<u64, S3Error> = try {
+            .Ok(if kind == 0u64 {
+                s3mock_work(port)?
+            } else {
+                s3mock_error_work(port)?
+            })
+        } catch {
+            e => .Err(e.clone()),
+        }
+        tok.cancel()
+        assert server.join().is_ok()
+        match outcome {
+            .Ok(_) => (),
+            .Err(err) => fail err,
+        }
+    }
+    1u64
+}
+
+test "live loopback mock s3 client end to end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert s3mock_scenario(0u64)? == 1u64
+    }
+}
+
+test "live loopback mock s3 error mapping" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert s3mock_scenario(1u64)? == 1u64
+    }
+}
