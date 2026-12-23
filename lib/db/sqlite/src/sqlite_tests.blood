@@ -441,3 +441,138 @@ test "read-only query rejects insert returning" {
         assert conn.query("SELECT \"name\" FROM \"items\"")?.len() == 2u64
     }
 }
+
+test "pool rejects zero max_size and memory max_size above one" {
+    provide { std.sys.Host } {
+        let bad_zero = try {
+            let rejected = SqlitePool.new(SqlitePoolConfig.new(SqliteConfig.new("app.db")).with_max_size(0u64))?
+            SqlitePool.close_all(move rejected)
+            "ran"
+        } catch {
+            neotales.db.DbError.InvalidConfig { .. } => "invalid",
+            _ => ?,
+        }
+        assert bad_zero == "invalid"
+        let bad_memory = try {
+            let rejected_mem = SqlitePool.new(SqlitePoolConfig.new(SqliteConfig.in_memory()).with_max_size(2u64))?
+            SqlitePool.close_all(move rejected_mem)
+            "ran"
+        } catch {
+            neotales.db.DbError.InvalidConfig { message } => message.clone(),
+            _ => ?,
+        }
+        assert bad_memory.contains(":memory:")
+        // A file-backed config defaults to 4 and pools above 1 fine.
+        let file_cfg = SqlitePoolConfig.new(SqliteConfig.new("app.db"))
+        assert file_cfg.max_size == 4u64
+        let pool = SqlitePool.new(file_cfg.with_max_size(2u64))?
+        assert pool.max_size() == 2u64
+        assert pool.idle_count() == 0u64
+        assert pool.in_use_count() == 0u64
+        assert pool.config().conn.path == "app.db"
+        SqlitePool.close_all(move pool)
+    }
+}
+
+test "pool memory reuse preserves tables across acquire and release" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let pool = SqlitePool.new(SqlitePoolConfig.new(SqliteConfig.in_memory()))?
+        defer SqlitePool.close_all(move pool)
+        assert pool.max_size() == 1u64
+        assert pool.config().conn.is_memory()
+        assert pool.idle_count() == 0u64
+        assert pool.in_use_count() == 0u64
+        let conn = pool.acquire()?
+        assert pool.in_use_count() == 1u64
+        let seeded = try {
+            conn.execute("CREATE TABLE \"items\" (\"id\" INTEGER PRIMARY KEY, \"name\" TEXT NOT NULL)")?
+            conn.execute_params("INSERT INTO \"items\" (\"name\") VALUES (?)", [neotales.db.Value.text("widget")])?
+            ()
+        }
+        pool.release(move conn)
+        seeded?
+        assert pool.idle_count() == 1u64
+        assert pool.in_use_count() == 0u64
+        // The same single connection comes back, tables intact:
+        // a fresh :memory: open would be an isolated empty db.
+        let again = pool.acquire()?
+        let queried = try again.query("SELECT \"name\" FROM \"items\"")
+        pool.release(move again)
+        let rows = queried?
+        assert rows.len() == 1u64
+        assert rows[0].clone().get_str("name")? == "widget"
+        assert pool.idle_count() == 1u64
+        // While the single connection is checked out, the pool
+        // is exhausted.
+        let held = pool.acquire()?
+        let extra_acquired = try pool.acquire()
+        let exhausted: str = match extra_acquired {
+            .Ok(extra) => {
+                pool.release(move extra)
+                "ran"
+            }
+            .Err(neotales.db.DbError.Connection { message }) => message.clone(),
+            .Err(e) => e.describe(),
+        }
+        pool.release(move held)
+        assert exhausted == "pool exhausted"
+        assert pool.idle_count() == 1u64
+        assert pool.in_use_count() == 0u64
+    }
+}
+
+test "pool file-backed multi-connection acquire release exhaustion and close_all" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("neotales-sqlite-pool")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("pool.db")?
+        let pool = SqlitePool.new(SqlitePoolConfig.new(SqliteConfig.new(path)).with_max_size(2u64))?
+        defer SqlitePool.close_all(move pool)
+        assert pool.max_size() == 2u64
+        let a = pool.acquire()?
+        // Both connections are live at once against the same file.
+        let acquired_b = try pool.acquire()
+        match acquired_b {
+            .Ok(b) => {
+                assert pool.in_use_count() == 2u64
+                assert pool.idle_count() == 0u64
+                // `a` creates the table, `b` sees it and inserts.
+                let created = try a.execute("CREATE TABLE \"items\" (\"id\" INTEGER PRIMARY KEY, \"name\" TEXT NOT NULL)")
+                let seen_empty = try b.query("SELECT \"name\" FROM \"items\"")
+                let inserted = try b.execute_params("INSERT INTO \"items\" (\"name\") VALUES (?)", [neotales.db.Value.text("widget")])
+                let extra_acquired = try pool.acquire()
+                let exhausted: str = match extra_acquired {
+                    .Ok(extra) => {
+                        pool.release(move extra)
+                        "ran"
+                    }
+                    .Err(neotales.db.DbError.Connection { message }) => message.clone(),
+                    .Err(e) => e.describe(),
+                }
+                pool.release(move a)
+                assert pool.idle_count() == 1u64
+                assert pool.in_use_count() == 1u64
+                pool.release(move b)
+                assert pool.idle_count() == 2u64
+                assert pool.in_use_count() == 0u64
+                created?
+                assert seen_empty?.is_empty()
+                inserted?
+                assert exhausted == "pool exhausted"
+                // A re-acquired connection sees the committed row.
+                let c = pool.acquire()?
+                let queried = try c.query("SELECT \"name\" FROM \"items\"")
+                pool.release(move c)
+                let rows = queried?
+                assert rows.len() == 1u64
+                assert rows[0].clone().get_str("name")? == "widget"
+                assert pool.idle_count() == 2u64
+                assert pool.in_use_count() == 0u64
+            }
+            .Err(e) => {
+                pool.release(move a)
+                fail e
+            }
+        }
+    }
+}

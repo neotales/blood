@@ -90,6 +90,34 @@ The same methods ride a transport as `ping_via` / `query_via` /
 requests inspectable via `ClickhouseTransport.recorded()`) in tests,
 or `ClickhouseTransport.Tcp("127.0.0.1:8123")` against a live server.
 
+## Connection pool
+
+A bounded, single-owner pool of `ClickhouseClient`s. Clients are
+stateless (config only — each request opens its own short-lived
+connection), so the pool simply bounds how many clients are
+checked out at once and reuses idle ones:
+
+```blood
+provide { std.sys.Host } {
+    let pool = neotales.clickhouse.ClickhousePool.new(
+        neotales.clickhouse.ClickhousePoolConfig.new(cfg).with_max_size(2u64))?
+    let client = pool.acquire()?
+    assert client.ping()?
+    client.execute("INSERT INTO items VALUES (?, ?)",
+        [neotales.clickhouse.ClickhouseValue.Int(1i64), neotales.clickhouse.ClickhouseValue.Str("widget")])?
+    pool.release(move client)
+    // A later acquire() reuses the idle client after a ping()
+    // validation probe (validate_on_acquire, default on).
+    pool.close_all()
+}
+```
+
+Defaults: `max_size` 4, `validate_on_acquire` true. At capacity,
+`acquire` fails with `Connection("pool exhausted")` instead of
+blocking; unhealthy idle clients are transparently discarded and
+replaced. The pool is a single-owner value (not shared across
+tasks).
+
 ## Wire codec (sans-I/O)
 
 - `ClickhouseRequest` / `ClickhouseResponse`: HTTP/1.1 with
