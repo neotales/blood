@@ -158,7 +158,7 @@ blood test lib/audit/web/
 blood lint lib/audit/web/   # expect: ok: 0 lint findings
 ```
 
-Commit on the task branch (`layer-audit-web` here; never
+Commit on the current task branch (never
 `main`/`master`). Known upstream gap (outside this package's scope):
 `neotales.web`'s spine emits `RateLimited`/`Error` only to
 `EventSink`, never to `AuditEventHook` (`lib/web/src/app.blood`);

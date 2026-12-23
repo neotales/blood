@@ -250,7 +250,7 @@ test "pure event mapping rate limited csrf error access" {
         }
         let named_key: Option<neotales.audit.AuditRecord> = record_from_web_event(neotales.web.WebEvent.RateLimited { key: "user-9", retry_after_secs: 1u64 }, cfg)
         match named_key {
-            .Some(r) => assert json_str_field(r.dimensions, "key") == Option.Some("user-9"),
+            .Some(r) => assert json_str_field(r.dimensions, "key") == Option.Some("[redacted]"),
             .None => assert false,
         }
         // CsrfRejected.
@@ -334,6 +334,41 @@ test "pure event mapping rate limited csrf error access" {
         assert is_sink_only_event(neotales.web.WebEvent.RateLimited { key: "k", retry_after_secs: 1u64 })
         assert is_sink_only_event(neotales.web.WebEvent.Error { status: 500u16, message: "x" })
         assert !is_sink_only_event(neotales.web.WebEvent.CsrfRejected { method: "POST", path: "/x" })
+    }
+}
+
+/// The sanitized `key` dimension of a rate-limited record for `key`.
+priv fn limited_dimension_key(key: str, cfg: AuditWebConfig) -> Option<str> needs { std.sys.Clock, std.sys.Random } {
+    match record_from_web_event(neotales.web.WebEvent.RateLimited { key: key.clone(), retry_after_secs: 1u64 }, cfg) {
+        .Some(r) => json_str_field(r.dimensions, "key"),
+        .None => Option.None,
+    }
+}
+
+test "rate limit key sanitization ipv6 omitted email and opaque keys" {
+    provide { std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let subnet: AuditWebConfig = audit_cfg(false)
+        let omitted_ip: AuditWebConfig = subnet.clone().with_privacy(neotales.audit.PrivacyPolicy.with_modes(.Masked, .Omitted))
+        let full_ip: AuditWebConfig = subnet.clone().with_privacy(neotales.audit.PrivacyPolicy.with_modes(.Masked, .Full))
+        let omitted_pii: AuditWebConfig = subnet.clone().with_privacy(neotales.audit.PrivacyPolicy.with_modes(.Omitted, .Subnet))
+        // IPv6 honours the IP mode exactly like IPv4.
+        assert limited_dimension_key("2001:db8:85a3:1:2:3:4:5", subnet) == Option.Some("2001:db8:85a3::/48")
+        assert limited_dimension_key("2001:db8:85a3:1:2:3:4:5", omitted_ip) == Option.Some("[redacted]")
+        assert limited_dimension_key("2001:db8:85a3:1:2:3:4:5", full_ip) == Option.Some("2001:db8:85a3:1:2:3:4:5")
+        assert limited_dimension_key("203.0.113.87", omitted_ip) == Option.Some("[redacted]")
+        // Email keys honour PiiLogMode.Omitted; Masked still masks.
+        assert limited_dimension_key("alice@example.com", subnet) == Option.Some("al***@example.com")
+        assert limited_dimension_key("alice@example.com", omitted_pii) == Option.Some("[redacted]")
+        // Opaque keys (e.g. a raw X-Api-Key bucket key) never land verbatim.
+        let opaque: Option<neotales.audit.AuditRecord> = record_from_web_event(neotales.web.WebEvent.RateLimited { key: "raw-api-key-value-12345", retry_after_secs: 1u64 }, subnet)
+        match opaque {
+            .Some(r) => {
+                assert json_str_field(r.dimensions, "key") == Option.Some("[redacted]")
+                assert !neotales.audit.canonical_encode(r.dimensions).contains("raw-api-key")
+            },
+            .None => assert false,
+        }
+        assert limited_dimension_key("", subnet) == Option.Some("[redacted]")
     }
 }
 
@@ -575,6 +610,70 @@ priv fn panic_router() -> http.Router {
     }
 }
 
+/// Test app exposing `parse_audit_query` directly: `?forced=blank|
+/// space|none|acme` (default `acme`) selects the forced tenant, so
+/// blank/whitespace and timestamp-bound handling are regression
+/// tested without a database.
+layer ForcedTenantProbeApp: neotales.web.WebApp {
+    fn register(mut router: neotales.web.WebRouter) {
+        router.get("/probe-forced", 42u32)
+    }
+
+    fn handle_ctx(mut ctx: neotales.web.Ctx) -> http.Response {
+        let mode: str = ctx.query("forced") ?? "acme"
+        let forced: Option<str> = if mode == "blank" {
+            Option.Some("")
+        } else if mode == "space" {
+            Option.Some("  ")
+        } else if mode == "none" {
+            Option.None
+        } else {
+            Option.Some("acme")
+        }
+        match (try parse_audit_query(ctx, audit_cfg(false), forced)) {
+            .Ok(q) => match q.tenant_id {
+                .Some(t) => neotales.web.Reply.text(200u16, "tenant=${t}").into_response(),
+                .None => neotales.web.Reply.text(200u16, "tenant=<none>").into_response(),
+            },
+            .Err(e) => err_response(e),
+        }
+    }
+}
+
+test "parse_audit_query blank forced tenant fails closed and timestamp bounds never trap" {
+    let wcfg: neotales.web.WebConfig = web_cfg()
+    provide { ForcedTenantProbeApp, neotales.web.AsExchange(move wcfg), neotales.web.SessionStore.Memory, neotales.web.EventSink.None, neotales.web.AuditEventHook.None, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let client: neotales.web.TestClient = neotales.web.TestClient.new()?
+        // Blank/whitespace forced tenant is 403, never silent None.
+        let blank: http.TestRes = client.get("/probe-forced?forced=blank")
+        assert blank.status == 403u16
+        assert blank.body_text()?.contains("tenant mismatch")
+        assert client.get("/probe-forced?forced=space").status == 403u16
+        // Explicit None stays the cross-tenant opt-out; Some(acme) scopes.
+        let none_res: http.TestRes = client.get("/probe-forced?forced=none&tenant_id=other")
+        assert none_res.status == 200u16
+        assert none_res.body_text()? == "tenant=other"
+        assert client.get("/probe-forced?forced=none").body_text()? == "tenant=<none>"
+        assert client.get("/probe-forced").body_text()? == "tenant=acme"
+        assert client.get("/probe-forced?tenant_id=other").status == 403u16
+        // Timestamp overflow/wrap regression: all clean 400, never a trap.
+        assert client.get("/probe-forced?since=1000000000000").status == 400u16
+        assert client.get("/probe-forced?since=9223372037").status == 400u16
+        assert client.get("/probe-forced?since=18446744074").status == 400u16
+        assert client.get("/probe-forced?since=9223372036854775808").status == 400u16
+        assert client.get("/probe-forced?since=18446744073709551615").status == 400u16
+        assert client.get("/probe-forced?until=1000000000000").status == 400u16
+        assert client.get("/probe-forced?until=18446744073709551615").status == 400u16
+        let bad_ts: http.TestRes = client.get("/probe-forced?since=1000000000000")
+        assert !bad_ts.body_text()?.contains("1000000000000")
+        // Boundary values that fit i64 still parse.
+        assert client.get("/probe-forced?since=9223372036").status == 200u16
+        assert client.get("/probe-forced?since=9223372036854775807").status == 200u16
+        assert client.get("/probe-forced?since=1700000005&until=1700000016").status == 200u16
+        assert client.get("/probe-forced?since_unix=1700000005&until_unix=1700000016").status == 200u16
+    }
+}
+
 /// Test app serving only the audit list behind a forced tenant, over
 /// the provided `DbAuditSink` prop.
 layer AuditListTestApp(move sink: neotales.audit.DbAuditSink): neotales.web.WebApp needs { neotales.db.Db } {
@@ -618,6 +717,7 @@ test "GET audit over sqlite tenant isolation filters clamping pagination" {
         // Default page: forced tenant acme only, newest first, no foreign rows.
         let all: http.TestRes = client.get("/audit")
         assert all.status == 200u16
+        assert all.header("Cache-Control") == .Some("no-store")
         let all_body: str = all.body_text()?
         assert count_substr(all_body, "\"id\":") == 4u64
         assert all_body.contains("\"total\":4")

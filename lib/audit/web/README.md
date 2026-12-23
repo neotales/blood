@@ -210,7 +210,8 @@ Everything dispatches in-memory through `neotales.web.TestClient`
 ```blood
 test "csrf rejection is audited" {
     let state = neotales.db.MemoryState.affected(.Sqlite, 1u64)
-    let bridge = neotales.audit.web.test_bridge(...)  // build via AuditPipeline above
+    let pipe = neotales.audit.AuditPipeline.new(Option.None, [neotales.audit.Sink.memory()], [], neotales.audit.PipelineConfig.new())?
+    let bridge = neotales.audit.web.WebAuditBridge.new(pipe, cfg)
     defer bridge.release()
     provide { neotales.db.Db.Memory(move state), MyApp,
               neotales.web.AsExchange(web_cfg),

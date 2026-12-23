@@ -127,5 +127,5 @@ blood test lib/config/web/
 blood lint lib/config/web/   # expect: ok: 0 lint findings
 ```
 
-Commit on the task branch (`layer-config-web`; never
+Commit on the current task branch (never
 `main`/`master`; default branch is `dev` upstream).
