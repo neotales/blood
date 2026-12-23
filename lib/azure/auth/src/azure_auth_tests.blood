@@ -1,0 +1,626 @@
+namespace neotales.azure.auth
+
+// Unit tests: redaction, token cache, environment dispatch, scope
+// conversion, base64url, PEM/DER parsing, certificate thumbprints,
+// RFC 7523 RS256 assertions (sign + verify), token-response and
+// Azure CLI parsing with a mock runner, managed-identity URL and
+// Arc challenge handling, and fail-closed HTTPS.
+
+/// Builds an `Environment` snapshot from `pairs` (test helper).
+priv fn test_environment(pairs: Vec<(str, str)>) -> neotales.os.env.Environment {
+    let env = neotales.os.env.Environment.new(.Unix)
+    for pair in pairs.clone() {
+        let inserted = env.insert(pair.0, pair.1) ?? .None
+        let _ = inserted
+    }
+    env
+}
+
+/// A JSON string field of `text`, or "" (test helper).
+priv fn json_str_field(text: str, key: str) -> str {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(root) => match root.get_view(key) {
+            .Some(child) => child.to_owned().as_str() ?? "",
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+/// A JSON integer field of `text`, or -1 (test helper).
+priv fn json_int_field(text: str, key: str) -> i64 {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(root) => match root.get_view(key) {
+            .Some(child) => match child.to_owned().as_i64() {
+                .Some(value) => value,
+                .None => -1i64,
+            },
+            .None => -1i64,
+        },
+        .None => -1i64,
+    }
+}
+
+// ---------------------------------------------------------------------
+// DER/PKCS#8/PKCS#1 test-fixture encoding (independent of the parser)
+// ---------------------------------------------------------------------
+
+/// DER length bytes for `len`.
+priv fn fixture_der_length(len: u64) -> Vec<u8> {
+    if len < 128u64 {
+        return [len.to_u8()]
+    }
+    let bytes: Vec<u8> = []
+    let remaining = len
+    while remaining > 0u64 {
+        bytes.push((remaining % 256u64).to_u8())
+        remaining = remaining / 256u64
+    }
+    let out: Vec<u8> = [(128u64 + bytes.len()).to_u8()]
+    let i = bytes.len()
+    while i > 0u64 {
+        out.push(bytes[i - 1u64])
+        i = i - 1u64
+    }
+    out
+}
+
+/// DER TLV with `tag` around `content`.
+priv fn fixture_der_tlv(tag: u8, content: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(tag)
+    out.push_bytes(fixture_der_length(content.len()))
+    out.push_bytes(content.clone())
+    out.into_vec()
+}
+
+/// Concatenates byte strings.
+priv fn fixture_concat(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for part in parts.clone() {
+        out.push_bytes(part.clone())
+    }
+    out.into_vec()
+}
+
+/// DER INTEGER for a minimal big-endian magnitude.
+priv fn fixture_der_integer(magnitude: Vec<u8>) -> Vec<u8> {
+    let content: Vec<u8> = if magnitude.is_empty() {
+        [0u8]
+    } else if magnitude[0u64] >= 128u8 {
+        fixture_concat([[0u8], magnitude.clone()])
+    } else {
+        magnitude.clone()
+    }
+    fixture_der_tlv(2u8, content)
+}
+
+/// A PKCS#1 RSAPrivateKey DER encoding of `key`.
+priv fn fixture_pkcs1_der(key: neotales.crypto.RsaPrivateKey) -> Vec<u8> {
+    let body = fixture_concat([
+        fixture_der_integer([0u8]),
+        fixture_der_integer(neotales.crypto.RsaPrivateKey.n_bytes(key.clone())),
+        fixture_der_integer(neotales.crypto.RsaPrivateKey.e_bytes(key.clone())),
+        fixture_der_integer(neotales.crypto.RsaPrivateKey.d_bytes(key.clone())),
+        fixture_der_integer(neotales.crypto.RsaPrivateKey.p_bytes(key.clone())),
+        fixture_der_integer(neotales.crypto.RsaPrivateKey.q_bytes(key.clone())),
+        fixture_der_integer(neotales.crypto.RsaPrivateKey.dp_bytes(key.clone())),
+        fixture_der_integer(neotales.crypto.RsaPrivateKey.dq_bytes(key.clone())),
+        fixture_der_integer(neotales.crypto.RsaPrivateKey.qinv_bytes(key)),
+    ])
+    fixture_der_tlv(0x30u8, body)
+}
+
+/// A PKCS#8 PrivateKeyInfo DER encoding of `key` (rsaEncryption).
+priv fn fixture_pkcs8_der(key: neotales.crypto.RsaPrivateKey) -> Vec<u8> {
+    let alg = fixture_der_tlv(0x30u8, fixture_concat([
+        fixture_der_tlv(0x06u8, [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x01u8, 0x01u8]),
+        fixture_der_tlv(0x05u8, []),
+    ]))
+    let body = fixture_concat([
+        fixture_der_integer([0u8]),
+        alg,
+        fixture_der_tlv(0x04u8, fixture_pkcs1_der(key)),
+    ])
+    fixture_der_tlv(0x30u8, body)
+}
+
+/// PEM text for `label`/`der` with 64-column base64 lines.
+priv fn fixture_pem(label: str, der: Vec<u8>) -> str {
+    let encoded = base64_encode(der)
+    let body = ""
+    let at = 0u64
+    while at < encoded.len() {
+        let end = if at + 64u64 < encoded.len() { at + 64u64 } else { encoded.len() }
+        body = "${body}${encoded[at..end].clone()}\n"
+        at = end
+    }
+    "-----BEGIN ${label}-----\n${body}-----END ${label}-----\n"
+}
+
+test "access token describe redacts and expiry semantics" {
+    let tok = AccessToken.new("super-access-token-value", 1893456000i64)
+    let text = tok.describe()
+    assert text.contains("[REDACTED]")
+    assert !text.contains("super-access-token-value")
+    assert text.contains("1893456000")
+    assert !tok.is_expired(1893455999i64)
+    assert tok.is_expired(1893456000i64)
+    assert tok.needs_refresh(1893456000i64 - 60i64, 120i64)
+    assert !tok.needs_refresh(1893456000i64 - 3600i64, 120i64)
+}
+
+test "error describe redacts credential shapes" {
+    let cases = [
+        AzureAuthError.MissingCredentials { message: "none configured" },
+        AzureAuthError.InvalidConfig { message: "bad tenant" },
+        AzureAuthError.Http { message: "http status 401" },
+        AzureAuthError.Protocol { message: "bad json" },
+        AzureAuthError.Io { message: "read failed" },
+        AzureAuthError.Signing { message: "bad key" },
+        AzureAuthError.Cli { message: "az failed" },
+        AzureAuthError.UnsupportedTls { message: "https unsupported" },
+    ]
+    let kinds = ["missing_credentials", "invalid_config", "http", "protocol", "io", "signing", "cli", "unsupported_tls"]
+    let i = 0u64
+    while i < cases.len() {
+        let err = cases[i].clone()
+        assert err.kind() == kinds[i]
+        assert err.describe().contains(err.message())
+        i = i + 1u64
+    }
+    // Secrets smuggled into a message are scrubbed by describe():
+    // client_secret=, access_token=, and Authorization: Basic ...
+    let leaky = AzureAuthError.Http { message: "boom client_secret=topsecretvalue&other=1 access_token=tokvalue123 Authorization: Basic escl-key-9 end" }
+    let described = leaky.describe()
+    assert !described.contains("topsecretvalue")
+    assert !described.contains("tokvalue123")
+    assert !described.contains("escl-key-9")
+    let bearer_leak = AzureAuthError.Http { message: "Authorization: Bearer bearertok1 end" }
+    assert !bearer_leak.describe().contains("bearertok1")
+    assert described.contains("[REDACTED]")
+    assert redact_secret("token is abc123 ok", "abc123") == "token is [REDACTED] ok"
+    assert redact_secret("unchanged", "") == "unchanged"
+}
+
+test "token cache per scope caching and early refresh" {
+    let cache = TokenCache.new()
+    defer TokenCache.close(move cache)
+    assert cache.refresh_window_s() == 120i64
+    let now = 1700000000i64
+    let vault_tok = AccessToken.new("vault-token", now + 3600i64)
+    let graph_tok = AccessToken.new("graph-token", now + 3600i64)
+    cache.store("https://vault.azure.net/.default", vault_tok.clone())
+    cache.store("https://graph.microsoft.com/.default", graph_tok.clone())
+    assert cache.lookup("https://vault.azure.net/.default", now) == .Some(vault_tok.clone())
+    assert cache.lookup("https://graph.microsoft.com/.default", now) == .Some(graph_tok.clone())
+    assert cache.lookup("https://other.example/.default", now).is_none()
+    // 60s before expiry is inside the 120s window: stale for lookup
+    // but still retrievable unfreshened via get().
+    let near = now + 3600i64 - 60i64
+    assert cache.lookup("https://vault.azure.net/.default", near).is_none()
+    assert cache.get("https://vault.azure.net/.default") == .Some(vault_tok.clone())
+    assert !cache.is_fresh("https://vault.azure.net/.default", near)
+    // invalidate is per-scope.
+    cache.invalidate("https://vault.azure.net/.default")
+    assert cache.get("https://vault.azure.net/.default").is_none()
+    assert cache.get("https://graph.microsoft.com/.default") == .Some(graph_tok.clone())
+    // store replaces; clear drops all.
+    let replacement = AccessToken.new("vault-token-2", now + 7200i64)
+    cache.store("https://vault.azure.net/.default", replacement.clone())
+    assert cache.lookup("https://vault.azure.net/.default", now) == .Some(replacement.clone())
+    assert !cache.describe().contains("vault-token")
+    cache.clear()
+    assert cache.get("https://graph.microsoft.com/.default").is_none()
+    // Custom window.
+    let tight = TokenCache.with_refresh_window(10i64)
+    defer TokenCache.close(move tight)
+    tight.store("s", AccessToken.new("t", now + 100i64))
+    assert tight.lookup("s", now + 95i64).is_none()
+    assert tight.lookup("s", now + 50i64).is_some()
+}
+
+test "base64url encode decode vectors and invalid input" {
+    assert base64url_encode([]) == ""
+    assert base64url_encode(std.bytes.of_str("f")) == "Zg"
+    assert base64url_encode(std.bytes.of_str("fo")) == "Zm8"
+    assert base64url_encode(std.bytes.of_str("foo")) == "Zm9v"
+    assert base64url_encode(std.bytes.of_str("foob")) == "Zm9vYg"
+    assert base64url_encode([0xFBu8, 0xFFu8]) == "-_8"
+    assert base64url_decode("Zm9v")? == std.bytes.of_str("foo")
+    assert base64url_decode("Zg")? == std.bytes.of_str("f")
+    assert base64url_decode("Zg==")? == std.bytes.of_str("f")
+    assert base64url_decode("-_8")? == [0xFBu8, 0xFFu8]
+    assert base64url_encode(base64url_decode("aGVsbG8td29ybGQ")?) == "aGVsbG8td29ybGQ"
+    let tag = try {
+        base64url_decode("a*b=")?
+        "ran"
+    } catch {
+        AzureAuthError.Protocol { .. } => "protocol",
+        _ => ?,
+    }
+    assert tag == "protocol"
+    let tag2 = try {
+        base64url_decode("abcde")?
+        "ran"
+    } catch {
+        AzureAuthError.Protocol { .. } => "protocol",
+        _ => ?,
+    }
+    assert tag2 == "protocol"
+}
+
+test "scope to resource and ensure scope conversion" {
+    assert scope_to_resource("https://vault.azure.net/.default") == "https://vault.azure.net"
+    assert scope_to_resource("https://management.azure.com/.default") == "https://management.azure.com"
+    assert scope_to_resource("https://vault.azure.net") == "https://vault.azure.net"
+    assert scope_to_resource("https://vault.azure.net/") == "https://vault.azure.net"
+    assert scope_to_resource("") == "https://vault.azure.net"
+    assert ensure_scope("https://vault.azure.net/.default") == "https://vault.azure.net/.default"
+    assert ensure_scope("https://vault.azure.net") == "https://vault.azure.net/.default"
+    assert ensure_scope("") == "https://vault.azure.net/.default"
+    assert ensure_scope(scope_to_resource("https://graph.microsoft.com/.default")) == "https://graph.microsoft.com/.default"
+}
+
+test "environment credential dispatch" {
+    let secret_env = test_environment([
+        ("AZURE_TENANT_ID", "tenant-1"),
+        ("AZURE_CLIENT_ID", "client-1"),
+        ("AZURE_CLIENT_SECRET", "env-secret-value"),
+        ("AZURE_FEDERATED_TOKEN_FILE", "/tmp/fed.jwt"),
+    ])
+    let cred = EnvironmentCredential.from_environment(secret_env)
+    assert cred.kind_name() == "client_secret"
+    let described = cred.describe()
+    assert described.contains("client-1")
+    assert !described.contains("env-secret-value")
+
+    let cert_env = test_environment([
+        ("AZURE_TENANT_ID", "tenant-1"),
+        ("AZURE_CLIENT_ID", "client-1"),
+        ("AZURE_CLIENT_CERTIFICATE_PATH", "/tmp/cert.pem"),
+        ("AZURE_FEDERATED_TOKEN_FILE", "/tmp/fed.jwt"),
+    ])
+    assert EnvironmentCredential.from_environment(cert_env).kind_name() == "client_certificate"
+
+    let workload_env = test_environment([
+        ("AZURE_TENANT_ID", "tenant-1"),
+        ("AZURE_CLIENT_ID", "client-1"),
+        ("AZURE_FEDERATED_TOKEN_FILE", "/tmp/fed.jwt"),
+        ("AZURE_AUTHORITY_HOST", "login.microsoftonline.com"),
+    ])
+    let workload_cred = EnvironmentCredential.from_environment(workload_env.clone())
+    assert workload_cred.kind_name() == "workload_identity"
+    // The pure dispatch helper agrees, and a workload credential
+    // built from the same snapshot carries the https authority.
+    match environment_credential_kind_from_env(workload_env.clone()) {
+        .WorkloadIdentity(inner) => assert inner.endpoint() == "https://login.microsoftonline.com/tenant-1/oauth2/v2.0/token",
+        _ => assert false,
+    }
+
+    let missing_env = test_environment([("AZURE_TENANT_ID", "tenant-1")])
+    assert EnvironmentCredential.from_environment(missing_env).kind_name() == "missing"
+    assert EnvironmentCredential.from_environment(test_environment([])).kind_name() == "missing"
+}
+
+test "pem extraction and certificate thumbprints" {
+    let der = std.bytes.of_str("test-certificate-der-bytes-0123456789")
+    let pem = fixture_pem("CERTIFICATE", der.clone())
+    assert certificate_der_from_pem(pem.clone())? == der
+    let expected_x5t = base64url_encode(std.crypto.sha1(der.clone()).to_vec())
+    let expected_s256 = base64url_encode(std.crypto.sha256(der.clone()).to_vec())
+    assert cert_x5t(der.clone()) == expected_x5t
+    assert cert_x5t_from_pem(pem.clone())? == expected_x5t
+    assert cert_x5t_s256(der.clone()) == expected_s256
+    assert cert_x5t_s256_from_pem(pem.clone())? == expected_s256
+    assert !expected_x5t.contains("=")
+    assert !expected_x5t.contains("+")
+    let tag = try {
+        certificate_der_from_pem("no pem here")?
+        "ran"
+    } catch {
+        AzureAuthError.Signing { .. } => "signing",
+        _ => ?,
+    }
+    assert tag == "signing"
+}
+
+test "rfc7523 rs256 assertion signing and verification" {
+    provide { std.sys.Host } {
+        let key = neotales.crypto.RsaPrivateKey.generate(2048u64)?
+        let cert_der = std.bytes.of_str("assertion-certificate-der-bytes")
+        // PKCS#8 and PKCS#1 PEM forms parse back to the same key.
+        let pkcs8_pem = fixture_pem("PRIVATE KEY", fixture_pkcs8_der(key.clone()))
+        let pkcs1_pem = fixture_pem("RSA PRIVATE KEY", fixture_pkcs1_der(key.clone()))
+        let parsed8 = rsa_private_key_from_pem(pkcs8_pem)?
+        let parsed1 = rsa_private_key_from_pem(pkcs1_pem)?
+        assert neotales.crypto.RsaPrivateKey.n_bytes(parsed8.clone()) == neotales.crypto.RsaPrivateKey.n_bytes(key.clone())
+        assert neotales.crypto.RsaPrivateKey.d_bytes(parsed8.clone()) == neotales.crypto.RsaPrivateKey.d_bytes(key.clone())
+        assert neotales.crypto.RsaPrivateKey.n_bytes(parsed1.clone()) == neotales.crypto.RsaPrivateKey.n_bytes(key.clone())
+        assert neotales.crypto.RsaPrivateKey.qinv_bytes(parsed1.clone()) == neotales.crypto.RsaPrivateKey.qinv_bytes(key.clone())
+
+        let endpoint = "https://login.microsoftonline.com/tenant-1/oauth2/v2.0/token"
+        let jwt = build_client_assertion(parsed8.clone(), cert_der.clone(), endpoint, "client-1", "jti-fixed-1", 1700000000i64)?
+        let parts = jwt.split(".")
+        assert parts.len() == 3u64
+        let header = std.text.from_utf8_lossy(base64url_decode(parts[0u64].clone())?)
+        assert json_str_field(header.clone(), "alg") == "RS256"
+        assert json_str_field(header.clone(), "typ") == "JWT"
+        assert json_str_field(header.clone(), "x5t") == cert_x5t(cert_der.clone())
+        assert json_str_field(header.clone(), "x5t#S256") == cert_x5t_s256(cert_der.clone())
+        let claims = std.text.from_utf8_lossy(base64url_decode(parts[1u64].clone())?)
+        assert json_str_field(claims.clone(), "aud") == endpoint
+        assert json_str_field(claims.clone(), "iss") == "client-1"
+        assert json_str_field(claims.clone(), "sub") == "client-1"
+        assert json_str_field(claims.clone(), "jti") == "jti-fixed-1"
+        assert json_int_field(claims.clone(), "nbf") == 1700000000i64
+        assert json_int_field(claims.clone(), "exp") == 1700000600i64
+        let public_key = neotales.crypto.RsaPrivateKey.public_key(key.clone())
+        assert verify_rs256_jwt(public_key.clone(), jwt.clone())
+        // A tampered signature does not verify.
+        let signature = base64url_decode(parts[2u64].clone())?
+        let tampered_sig: Vec<u8> = signature.clone()
+        tampered_sig[0u64] = tampered_sig[0u64] ^ 1u8
+        let forged = "${parts[0u64]}.${parts[1u64]}.${base64url_encode(tampered_sig.clone())}"
+        assert !verify_rs256_jwt(public_key.clone(), forged)
+        assert !verify_rs256_jwt(public_key.clone(), "not-a-jwt")
+    }
+}
+
+test "token response parsing expires variants" {
+    let now = 1700000000i64
+    let by_in_number = parse_token_response("{\"access_token\":\"tok-a\",\"expires_in\":3599}", now)?
+    assert by_in_number.token == "tok-a"
+    assert by_in_number.expires_on_epoch_s == now + 3599i64
+    let by_in_string = parse_token_response("{\"access_token\":\"tok-b\",\"expires_in\":\"1800\"}", now)?
+    assert by_in_string.expires_on_epoch_s == now + 1800i64
+    let by_on_number = parse_token_response("{\"access_token\":\"tok-c\",\"expires_on\":1893456000}", now)?
+    assert by_on_number.expires_on_epoch_s == 1893456000i64
+    let by_on_string = parse_token_response("{\"access_token\":\"tok-d\",\"expires_on\":\"1893456000\"}", now)?
+    assert by_on_string.expires_on_epoch_s == 1893456000i64
+    let by_on_iso = parse_token_response("{\"access_token\":\"tok-e\",\"expires_on\":\"2030-01-01T00:00:00Z\"}", now)?
+    assert by_on_iso.expires_on_epoch_s == 1893456000i64
+    let no_expiry = parse_token_response("{\"access_token\":\"tok-f\"}", now)?
+    assert no_expiry.expires_on_epoch_s == now + 3600i64
+    let tag = try {
+        parse_token_response("{\"expires_in\":10}", now)?
+        "ran"
+    } catch {
+        AzureAuthError.Protocol { message } => message.clone(),
+        _ => ?,
+    }
+    assert !tag.contains("1893")
+    let bad = try {
+        parse_token_response("not json", now)?
+        "ran"
+    } catch {
+        AzureAuthError.Protocol { .. } => "protocol",
+        _ => ?,
+    }
+    assert bad == "protocol"
+}
+
+test "azure cli credential with mock runner" {
+    provide { std.sys.Host } {
+        let now = 1700000000i64
+        let cred = AzureCliCredential.new()
+            .with_mock_output("{\"accessToken\":\"cli-token-value\",\"expires_on\":1893456000}")
+        let tok = cred.token_at("https://vault.azure.net/.default", now)?
+        assert tok.token == "cli-token-value"
+        assert tok.expires_on_epoch_s == 1893456000i64
+        assert !tok.describe().contains("cli-token-value")
+        // Exact argv shape, including tenant/subscription.
+        let args = cred.command_args("https://vault.azure.net")
+        assert args.len() == 6u64
+        assert args[0u64] == "account"
+        assert args[1u64] == "get-access-token"
+        assert args[2u64] == "--resource"
+        assert args[3u64] == "https://vault.azure.net"
+        assert args[4u64] == "--output"
+        assert args[5u64] == "json"
+        let scoped = AzureCliCredential.new().with_tenant("tenant-9").with_subscription("sub-9")
+        let scoped_args = scoped.command_args("https://graph.microsoft.com")
+        assert scoped_args.len() == 10u64
+        assert scoped_args[6u64] == "--tenant"
+        assert scoped_args[7u64] == "tenant-9"
+        assert scoped_args[8u64] == "--subscription"
+        assert scoped_args[9u64] == "sub-9"
+        // expiresOn ISO-8601 form.
+        let iso_cred = AzureCliCredential.new().with_mock_output("{\"accessToken\":\"cli-iso\",\"expiresOn\":\"2030-01-01T00:00:00Z\"}")
+        assert iso_cred.token_at("https://vault.azure.net/.default", now)?.expires_on_epoch_s == 1893456000i64
+        // Non-zero mock exit -> Cli error that never echoes output.
+        let failing = AzureCliCredential.new().with_mock_runner("{\"accessToken\":\"leaked-token\"}", 3i32)
+        let tag = try {
+            failing.token_at("https://vault.azure.net/.default", now)?
+            "ran"
+        } catch {
+            AzureAuthError.Cli { message } => message.clone(),
+            _ => ?,
+        }
+        assert tag.contains("3")
+        assert !tag.contains("leaked-token")
+        // Invalid tenant values fail closed before any run.
+        let bad_tenant = AzureCliCredential.new().with_tenant("--evil").with_mock_output("{}")
+        let tag2 = try {
+            bad_tenant.token_at("https://vault.azure.net/.default", now)?
+            "ran"
+        } catch {
+            AzureAuthError.InvalidConfig { .. } => "invalid",
+            _ => ?,
+        }
+        assert tag2 == "invalid"
+        assert is_valid_cli_option_value("tenant-1")
+        assert !is_valid_cli_option_value("")
+        assert !is_valid_cli_option_value("-x")
+        assert !is_valid_cli_option_value("a b")
+    }
+}
+
+test "managed identity urls arc challenge and form encoding" {
+    let imds = managed_identity_imds_url("http://169.254.169.254", "https://vault.azure.net", .Some("client-1"), .None, .None)
+    assert imds.contains("http://169.254.169.254/metadata/identity/oauth2/token?")
+    assert imds.contains("api-version=2018-02-01")
+    assert imds.contains("resource=https%3A%2F%2Fvault.azure.net")
+    assert imds.contains("client_id=client-1")
+    let imds_res = managed_identity_imds_url("http://127.0.0.1:9", "https://vault.azure.net", .None, .None, .Some("/subscriptions/s/resourceGroups/rg"))
+    assert imds_res.contains("msi_res_id=%2Fsubscriptions%2Fs%2FresourceGroups%2Frg")
+    let app = managed_identity_app_service_url("http://127.0.0.1:9/token", "https://vault.azure.net", .None, .Some("object-1"), .None)
+    assert app.contains("api-version=2019-08-01")
+    assert app.contains("object_id=object-1")
+    let app_res = managed_identity_app_service_url("http://127.0.0.1:9/token", "https://vault.azure.net", .None, .None, .Some("/subscriptions/s/rg/r"))
+    assert app_res.contains("mi_res_id=")
+    let arc = managed_identity_arc_url("http://localhost:40342/metadata/identity/oauth2/token", "https://vault.azure.net")
+    assert arc.contains("api-version=2020-06-01")
+    assert arc.contains("resource=https%3A%2F%2Fvault.azure.net")
+
+    let bare = arc_challenge_path("Basic realm=/var/opt/azcmagent/tokens/challenge-1")?
+    assert bare == "/var/opt/azcmagent/tokens/challenge-1"
+    let quoted = arc_challenge_path("Basic realm=\"/tmp/x/challenge-2\"")?
+    assert quoted == "/tmp/x/challenge-2"
+    assert validate_arc_challenge_path(bare.clone(), "/var/opt/azcmagent/tokens")
+    assert validate_arc_challenge_path(quoted.clone(), "/tmp/x")
+    assert !validate_arc_challenge_path("/etc/passwd", "/var/opt/azcmagent/tokens")
+    assert !validate_arc_challenge_path("relative/path", "/var/opt/azcmagent/tokens")
+    assert !validate_arc_challenge_path("/var/opt/azcmagent/tokens/../secret", "/var/opt/azcmagent/tokens")
+    assert !validate_arc_challenge_path("/var/opt/azcmagent/tokens", "/var/opt/azcmagent/tokens")
+    assert !validate_arc_challenge_path("/var/opt/azcmagent/tokens2/file", "/var/opt/azcmagent/tokens")
+    let tag = try {
+        arc_challenge_path("Basic")?
+        "ran"
+    } catch {
+        AzureAuthError.Protocol { .. } => "protocol",
+        _ => ?,
+    }
+    assert tag == "protocol"
+
+    // Form bodies percent-encode credential values.
+    assert percent_encode("a/b:c") == "a%2Fb%3Ac"
+    let body = form_encode([("client_secret", "p@ss/w:rd"), ("scope", "https://vault.azure.net/.default")])
+    assert body.contains("client_secret=p%40ss%2Fw%3Ard")
+    assert body.contains("scope=https%3A%2F%2Fvault.azure.net%2F.default")
+    assert !body.contains("p@ss")
+}
+
+test "http codec parsing and header redaction" {
+    let body = "{\"ok\":true}"
+    let resp = parse_response_text("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}")?
+    assert resp.status == 200u64
+    assert resp.body_text() == body
+    let chunked = parse_response_text("HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")?
+    assert chunked.status == 201u64
+    assert chunked.body_text() == "hello"
+    let req = AzureHttpRequest.get("/metadata/identity/oauth2/token")
+        .with_header("Authorization", "Basic arc-secret-key")
+        .with_header("X-IDENTITY-HEADER", "identity-secret-header")
+        .with_header("Metadata", "true")
+    assert !req.describe().contains("arc-secret-key")
+    let redacted = req.redacted_headers()
+    assert redacted[0].1 == "[REDACTED]"
+    assert redacted[1].1 == "[REDACTED]"
+    assert redacted[2].1 == "true"
+    // The wire carries the real values; only descriptions redact.
+    let wire = std.text.from_utf8_lossy(req.to_bytes())
+    assert wire.contains("Authorization: Basic arc-secret-key\r\n")
+}
+
+test "endpoint parsing for loopback and imds" {
+    let local = AzureEndpoint.parse("http://127.0.0.1:8787/metadata/identity/oauth2/token")?
+    assert !AzureEndpoint.is_https(local.clone())
+    assert local.host == "127.0.0.1"
+    assert local.port == 8787u64
+    assert local.host_header() == "127.0.0.1:8787"
+    let imds = AzureEndpoint.parse("http://169.254.169.254")?
+    assert imds.port == 80u64
+    assert imds.base_path == ""
+    assert DEFAULT_IMDS_ENDPOINT == "http://169.254.169.254"
+}
+
+test "https endpoints fail closed without tls downgrade" {
+    provide { std.sys.Host } {
+        let tag = try {
+            http_request_url("https://login.microsoftonline.com/tenant/oauth2/v2.0/token", AzureHttpRequest.post("/"))?
+            "ran"
+        } catch {
+            AzureAuthError.UnsupportedTls { message } => message.clone(),
+            _ => ?,
+        }
+        assert tag.contains("https")
+        assert tag.contains("refusing")
+
+        let secret_cred = ClientSecretCredential.new("tenant-1", "client-1", "secret-value")
+        let tag2 = try {
+            secret_cred.token_at("https://vault.azure.net/.default", 1700000000i64)?
+            "ran"
+        } catch {
+            AzureAuthError.UnsupportedTls { .. } => "tls",
+            _ => ?,
+        }
+        assert tag2 == "tls"
+
+        let mi = ManagedIdentityCredential.new().with_imds_endpoint("https://169.254.169.254")
+        let tag3 = try {
+            mi.token_at("https://vault.azure.net/.default", 1700000000i64)?
+            "ran"
+        } catch {
+            AzureAuthError.UnsupportedTls { .. } => "tls",
+            _ => ?,
+        }
+        assert tag3 == "tls"
+
+        let app = ManagedIdentityCredential.for_app_service("https://127.0.0.1/token", "header-value")
+        let tag4 = try {
+            app.token_at("https://vault.azure.net/.default", 1700000000i64)?
+            "ran"
+        } catch {
+            AzureAuthError.UnsupportedTls { .. } => "tls",
+            _ => ?,
+        }
+        assert tag4 == "tls"
+    }
+}
+
+test "chain with mock cli source and empty chain" {
+    provide { std.sys.Host } {
+        let cli = AzureCliCredential.new().with_mock_output("{\"accessToken\":\"chain-token\",\"expires_on\":1893456000}")
+        let chain = DefaultAzureCredential.new([.AzureCli(cli)])
+        defer DefaultAzureCredential.close(move chain)
+        assert chain.sources().len() == 1u64
+        assert chain.refresh_window_s() == 120i64
+        let tok = chain.token_at("https://vault.azure.net/.default", 1700000000i64)?
+        assert tok.token == "chain-token"
+        assert chain.cached_fresh_token("https://vault.azure.net/.default", 1700000000i64) == .Some(tok.clone())
+        assert chain.cached_token("https://vault.azure.net") == .Some(tok.clone())
+        chain.invalidate("https://vault.azure.net/.default")
+        assert chain.cached_token("https://vault.azure.net/.default").is_none()
+        assert !chain.describe().contains("chain-token")
+
+        let empty = DefaultAzureCredential.new([])
+        defer DefaultAzureCredential.close(move empty)
+        let tag = try {
+            empty.token_at("https://vault.azure.net/.default", 1700000000i64)?
+            "ran"
+        } catch {
+            AzureAuthError.MissingCredentials { .. } => "missing",
+            _ => ?,
+        }
+        assert tag == "missing"
+    }
+}
+
+test "provider describes never carry secrets" {
+    let secret_cred = ClientSecretCredential.new("tenant-1", "client-1", "do-not-print-secret")
+    assert !secret_cred.describe().contains("do-not-print-secret")
+    assert secret_cred.describe().contains("[REDACTED]")
+    let mi = ManagedIdentityCredential.for_app_service("http://127.0.0.1/token", "do-not-print-header")
+    assert !mi.describe().contains("do-not-print-header")
+    let workload = WorkloadIdentityCredential.new("tenant-1", "client-1", "/tmp/token.jwt").with_token("do-not-print-jwt")
+    assert !workload.describe().contains("do-not-print-jwt")
+    let cli = AzureCliCredential.new().with_mock_output("{\"accessToken\":\"do-not-print-token\"}")
+    assert !cli.describe().contains("do-not-print-token")
+    assert normalize_authority("login.microsoftonline.com") == "https://login.microsoftonline.com"
+    assert normalize_authority("https://login.microsoftonline.com/") == "https://login.microsoftonline.com"
+    assert normalize_authority("") == DEFAULT_AUTHORITY
+    assert token_endpoint("", "tenant-1") == "https://login.microsoftonline.com/tenant-1/oauth2/v2.0/token"
+}

@@ -1,0 +1,703 @@
+namespace neotales.gcp.auth
+
+// Unit tests: redaction, token cache, scope normalization, base64url,
+// PEM/DER parsing, service-account RS256 JWT bearer assertions and
+// self-signed JWTs (sign + verify), authorized-user and token
+// response parsing, ADC well-known path resolution, metadata URL
+// building, gcloud CLI mock runner, and fail-closed HTTPS.
+
+priv fn test_environment(pairs: Vec<(str, str)>) -> neotales.os.env.Environment {
+    let env = neotales.os.env.Environment.new(.Unix)
+    for pair in pairs.clone() {
+        let inserted = env.insert(pair.0, pair.1) ?? .None
+        let _ = inserted
+    }
+    env
+}
+
+/// A JSON string field of `text`, or "" (test helper).
+priv fn json_str_field(text: str, key: str) -> str {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(root) => match root.get_view(key) {
+            .Some(child) => child.to_owned().as_str() ?? "",
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+/// A JSON integer field of `text`, or -1 (test helper).
+priv fn json_int_field(text: str, key: str) -> i64 {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(root) => match root.get_view(key) {
+            .Some(child) => match child.to_owned().as_i64() {
+                .Some(value) => value,
+                .None => -1i64,
+            },
+            .None => -1i64,
+        },
+        .None => -1i64,
+    }
+}
+
+// ---------------------------------------------------------------------
+// DER/PKCS#8/PKCS#1 test-fixture encoding (independent of the parser)
+// ---------------------------------------------------------------------
+
+/// DER length bytes for `len`.
+priv fn fixture_der_length(len: u64) -> Vec<u8> {
+    if len < 128u64 {
+        return [len.to_u8()]
+    }
+    let bytes: Vec<u8> = []
+    let remaining = len
+    while remaining > 0u64 {
+        bytes.push((remaining % 256u64).to_u8())
+        remaining = remaining / 256u64
+    }
+    let out: Vec<u8> = [(128u64 + bytes.len()).to_u8()]
+    let i = bytes.len()
+    while i > 0u64 {
+        out.push(bytes[i - 1u64])
+        i = i - 1u64
+    }
+    out
+}
+
+/// DER TLV with `tag` around `content`.
+priv fn fixture_der_tlv(tag: u8, content: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(tag)
+    out.push_bytes(fixture_der_length(content.len()))
+    out.push_bytes(content.clone())
+    out.into_vec()
+}
+
+/// Concatenates byte strings.
+priv fn fixture_concat(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for part in parts.clone() {
+        out.push_bytes(part.clone())
+    }
+    out.into_vec()
+}
+
+/// DER INTEGER for a minimal big-endian magnitude.
+priv fn fixture_der_integer(magnitude: Vec<u8>) -> Vec<u8> {
+    let content: Vec<u8> = if magnitude.is_empty() {
+        [0u8]
+    } else if magnitude[0u64] >= 128u8 {
+        fixture_concat([[0u8], magnitude.clone()])
+    } else {
+        magnitude.clone()
+    }
+    fixture_der_tlv(2u8, content)
+}
+
+/// A PKCS#1 RSAPrivateKey DER encoding of `key`.
+priv fn fixture_pkcs1_der(key: neotales.crypto.RsaPrivateKey) -> Vec<u8> {
+    let body = fixture_concat([
+        fixture_der_integer([0u8]),
+        fixture_der_integer(neotales.crypto.RsaPrivateKey.n_bytes(key.clone())),
+        fixture_der_integer(neotales.crypto.RsaPrivateKey.e_bytes(key.clone())),
+        fixture_der_integer(neotales.crypto.RsaPrivateKey.d_bytes(key.clone())),
+        fixture_der_integer(neotales.crypto.RsaPrivateKey.p_bytes(key.clone())),
+        fixture_der_integer(neotales.crypto.RsaPrivateKey.q_bytes(key.clone())),
+        fixture_der_integer(neotales.crypto.RsaPrivateKey.dp_bytes(key.clone())),
+        fixture_der_integer(neotales.crypto.RsaPrivateKey.dq_bytes(key.clone())),
+        fixture_der_integer(neotales.crypto.RsaPrivateKey.qinv_bytes(key)),
+    ])
+    fixture_der_tlv(0x30u8, body)
+}
+
+/// A PKCS#8 PrivateKeyInfo DER encoding of `key` (rsaEncryption).
+priv fn fixture_pkcs8_der(key: neotales.crypto.RsaPrivateKey) -> Vec<u8> {
+    let alg = fixture_der_tlv(0x30u8, fixture_concat([
+        fixture_der_tlv(0x06u8, [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x01u8, 0x01u8]),
+        fixture_der_tlv(0x05u8, []),
+    ]))
+    let body = fixture_concat([
+        fixture_der_integer([0u8]),
+        alg,
+        fixture_der_tlv(0x04u8, fixture_pkcs1_der(key)),
+    ])
+    fixture_der_tlv(0x30u8, body)
+}
+
+/// PEM text for `label`/`der` with 64-column base64 lines.
+priv fn fixture_pem(label: str, der: Vec<u8>) -> str {
+    let encoded = base64_encode(der)
+    let body = ""
+    let at = 0u64
+    while at < encoded.len() {
+        let end = if at + 64u64 < encoded.len() { at + 64u64 } else { encoded.len() }
+        body = "${body}${encoded[at..end].clone()}\n"
+        at = end
+    }
+    "-----BEGIN ${label}-----\n${body}-----END ${label}-----\n"
+}
+
+/// Builds a service-account JSON keyfile for `pem` (test helper).
+priv fn fixture_service_account_json(pem: str, token_uri: str) -> str {
+    "{\"type\":\"service_account\",\"project_id\":\"demo-project\",\"private_key_id\":\"key-123\",\"private_key\":\"${json_escape(pem)}\",\"client_email\":\"svc@demo-project.iam.gserviceaccount.com\",\"client_id\":\"111\",\"auth_uri\":\"https://accounts.google.com/o/oauth2/auth\",\"token_uri\":\"${token_uri}\"}"
+}
+
+test "access token describe redacts and expiry semantics" {
+    let tok = GcpAccessToken.new("super-access-token-value", 1893456000i64)
+    let text = tok.describe()
+    assert text.contains("[REDACTED]")
+    assert !text.contains("super-access-token-value")
+    assert text.contains("1893456000")
+    assert text.contains("Bearer")
+    assert !tok.is_expired(1893455999i64)
+    assert tok.is_expired(1893456000i64)
+    assert tok.needs_refresh(1893456000i64 - 60i64, 120i64)
+    assert !tok.needs_refresh(1893456000i64 - 3600i64, 120i64)
+    let typed = GcpAccessToken.new_with_type("tok", 1893456000i64, "MAC")
+    assert typed.token_type == "MAC"
+    assert typed.describe().contains("MAC")
+    assert !typed.describe().contains("tok,")
+    let untyped = GcpAccessToken.new_with_type("tok", 1893456000i64, "")
+    assert untyped.token_type_name() == "Bearer"
+}
+
+test "error describe redacts credential shapes" {
+    let cases = [
+        GcpAuthError.MissingCredentials { message: "none configured" },
+        GcpAuthError.InvalidConfig { message: "bad client" },
+        GcpAuthError.Http { message: "http status 401" },
+        GcpAuthError.Protocol { message: "bad json" },
+        GcpAuthError.Io { message: "read failed" },
+        GcpAuthError.Signing { message: "bad key" },
+        GcpAuthError.Cli { message: "gcloud failed" },
+        GcpAuthError.UnsupportedTls { message: "https unsupported" },
+    ]
+    let kinds = ["missing_credentials", "invalid_config", "http", "protocol", "io", "signing", "cli", "unsupported_tls"]
+    let i = 0u64
+    while i < cases.len() {
+        let err = cases[i].clone()
+        assert err.kind() == kinds[i]
+        assert err.describe().contains(err.message())
+        i = i + 1u64
+    }
+    // Secrets smuggled into a message are scrubbed by describe():
+    // private_key=, refresh_token=, client_secret=, assertion=,
+    // access_token=, token=, Authorization: Bearer ...
+    let leaky = GcpAuthError.Http { message: "boom private_key=-----BEGIN-KEY----- refresh_token=refresh-abc&x=1 client_secret=topsecretvalue assertion=eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJzIn0.sig access_token=tokvalue123 token=plain-456 Authorization: Bearer bearertok1 end" }
+    let described = leaky.describe()
+    assert !described.contains("-----BEGIN-KEY-----")
+    assert !described.contains("refresh-abc")
+    assert !described.contains("topsecretvalue")
+    assert !described.contains("eyJhbGciOiJSUzI1NiJ9")
+    assert !described.contains("tokvalue123")
+    assert !described.contains("plain-456")
+    assert !described.contains("bearertok1")
+    assert described.contains("[REDACTED]")
+    assert redact_secret("token is abc123 ok", "abc123") == "token is [REDACTED] ok"
+    assert redact_secret("unchanged", "") == "unchanged"
+}
+
+test "token cache per scope caching and early refresh" {
+    let cache = TokenCache.new()
+    defer TokenCache.close(move cache)
+    assert cache.refresh_window_s() == 120i64
+    let now = 1700000000i64
+    let cloud_tok = GcpAccessToken.new("cloud-token", now + 3600i64)
+    let storage_tok = GcpAccessToken.new("storage-token", now + 3600i64)
+    cache.store("https://www.googleapis.com/auth/cloud-platform", cloud_tok.clone())
+    cache.store("https://www.googleapis.com/auth/devstorage.read_only", storage_tok.clone())
+    assert cache.lookup("https://www.googleapis.com/auth/cloud-platform", now) == .Some(cloud_tok.clone())
+    assert cache.lookup("https://www.googleapis.com/auth/devstorage.read_only", now) == .Some(storage_tok.clone())
+    assert cache.lookup("https://www.googleapis.com/auth/other", now).is_none()
+    // 60s before expiry is inside the 120s window: stale for lookup
+    // but still retrievable unfreshened via get().
+    let near = now + 3600i64 - 60i64
+    assert cache.lookup("https://www.googleapis.com/auth/cloud-platform", near).is_none()
+    assert cache.get("https://www.googleapis.com/auth/cloud-platform") == .Some(cloud_tok.clone())
+    assert !cache.is_fresh("https://www.googleapis.com/auth/cloud-platform", near)
+    // invalidate is per-scope.
+    cache.invalidate("https://www.googleapis.com/auth/cloud-platform")
+    assert cache.get("https://www.googleapis.com/auth/cloud-platform").is_none()
+    assert cache.get("https://www.googleapis.com/auth/devstorage.read_only") == .Some(storage_tok.clone())
+    let replacement = GcpAccessToken.new("cloud-token-2", now + 7200i64)
+    cache.store("https://www.googleapis.com/auth/cloud-platform", replacement.clone())
+    assert cache.lookup("https://www.googleapis.com/auth/cloud-platform", now) == .Some(replacement.clone())
+    assert !cache.describe().contains("cloud-token")
+    cache.clear()
+    assert cache.get("https://www.googleapis.com/auth/devstorage.read_only").is_none()
+    // Custom window, and a negative window clamps to zero.
+    let tight = TokenCache.with_refresh_window(10i64)
+    defer TokenCache.close(move tight)
+    tight.store("s", GcpAccessToken.new("t", now + 100i64))
+    assert tight.lookup("s", now + 95i64).is_none()
+    assert tight.lookup("s", now + 50i64).is_some()
+    let clamped = TokenCache.with_refresh_window(-5i64)
+    defer TokenCache.close(move clamped)
+    assert clamped.refresh_window_s() == 0i64
+}
+
+test "scope normalization and parsing" {
+    assert normalize_scopes([]) == [DEFAULT_SCOPE.clone()]
+    assert normalize_scopes(["", "  "]) == [DEFAULT_SCOPE.clone()]
+    assert normalize_scopes(["https://www.googleapis.com/auth/cloud-platform", " https://www.googleapis.com/auth/devstorage.read_only ", "https://www.googleapis.com/auth/cloud-platform"]) == ["https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/devstorage.read_only"]
+    assert scopes_to_string([]) == DEFAULT_SCOPE
+    assert scopes_to_string(["a", "b"]) == "a b"
+    assert scopes_cache_key(["a", "b"]) == "a b"
+    assert parse_scopes("a b,c;d\te") == ["a", "b", "c", "d", "e"]
+    assert parse_scopes("").is_empty()
+    assert parse_scopes("https://www.googleapis.com/auth/cloud-platform") == ["https://www.googleapis.com/auth/cloud-platform"]
+    assert scopes_to_comma_string([]) == ""
+    assert scopes_to_comma_string(["a", "", "b"]) == "a,b"
+    assert DEFAULT_SCOPE == "https://www.googleapis.com/auth/cloud-platform"
+}
+
+test "base64 and base64url encode decode vectors and invalid input" {
+    assert base64url_encode([]) == ""
+    assert base64url_encode(std.bytes.of_str("f")) == "Zg"
+    assert base64url_encode(std.bytes.of_str("fo")) == "Zm8"
+    assert base64url_encode(std.bytes.of_str("foo")) == "Zm9v"
+    assert base64url_encode([0xFBu8, 0xFFu8]) == "-_8"
+    assert base64_encode(std.bytes.of_str("foo")) == "Zm9v"
+    assert base64url_decode("Zm9v")? == std.bytes.of_str("foo")
+    assert base64url_decode("Zg==")? == std.bytes.of_str("f")
+    assert base64url_decode("-_8")? == [0xFBu8, 0xFFu8]
+    assert base64url_encode(base64url_decode("aGVsbG8td29ybGQ")?) == "aGVsbG8td29ybGQ"
+    let tag = try {
+        base64url_decode("a*b=")?
+        "ran"
+    } catch {
+        GcpAuthError.Protocol { .. } => "protocol",
+        _ => ?,
+    }
+    assert tag == "protocol"
+}
+
+test "pem and der rsa key parsing pkcs8 and pkcs1" {
+    provide { std.sys.Host } {
+        let key = neotales.crypto.RsaPrivateKey.generate(2048u64)?
+        let pkcs8_pem = fixture_pem("PRIVATE KEY", fixture_pkcs8_der(key.clone()))
+        let pkcs1_pem = fixture_pem("RSA PRIVATE KEY", fixture_pkcs1_der(key.clone()))
+        let parsed8 = rsa_private_key_from_pem(pkcs8_pem)?
+        let parsed1 = rsa_private_key_from_pem(pkcs1_pem)?
+        assert neotales.crypto.RsaPrivateKey.n_bytes(parsed8.clone()) == neotales.crypto.RsaPrivateKey.n_bytes(key.clone())
+        assert neotales.crypto.RsaPrivateKey.d_bytes(parsed8.clone()) == neotales.crypto.RsaPrivateKey.d_bytes(key.clone())
+        assert neotales.crypto.RsaPrivateKey.n_bytes(parsed1.clone()) == neotales.crypto.RsaPrivateKey.n_bytes(key.clone())
+        assert neotales.crypto.RsaPrivateKey.qinv_bytes(parsed1.clone()) == neotales.crypto.RsaPrivateKey.qinv_bytes(key.clone())
+        // DER entry point agrees with the PEM entry point.
+        let der8 = fixture_pkcs8_der(key.clone())
+        assert neotales.crypto.RsaPrivateKey.n_bytes(rsa_private_key_from_der(der8)?) == neotales.crypto.RsaPrivateKey.n_bytes(key.clone())
+        let tag = try {
+            rsa_private_key_from_pem("no pem here")?
+            "ran"
+        } catch {
+            GcpAuthError.Signing { .. } => "signing",
+            _ => ?,
+        }
+        assert tag == "signing"
+    }
+}
+
+test "service account jwt bearer and self-signed jwt signing" {
+    provide { std.sys.Host } {
+        let key = neotales.crypto.RsaPrivateKey.generate(2048u64)?
+        let pem = fixture_pem("PRIVATE KEY", fixture_pkcs8_der(key.clone()))
+        let token_uri = "https://oauth2.googleapis.com/token"
+        let cred = ServiceAccountCredential.from_json(fixture_service_account_json(pem.clone(), token_uri))?
+        assert cred.client_email() == "svc@demo-project.iam.gserviceaccount.com"
+        assert cred.private_key_id() == "key-123"
+        assert cred.token_uri() == token_uri
+        assert cred.project_id() == "demo-project"
+        assert cred.impersonated_subject() == "svc@demo-project.iam.gserviceaccount.com"
+        let described = cred.describe()
+        assert described.contains("[REDACTED]")
+        assert !described.contains("PRIVATE KEY")
+        assert !described.contains("key-123-----")
+
+        let now = 1700000000i64
+        let scopes: Vec<str> = ["https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/devstorage.read_only"]
+        let jwt = cred.jwt_bearer_assertion_at(scopes.clone(), now)?
+        let parts = jwt.split(".")
+        assert parts.len() == 3u64
+        let header = std.text.from_utf8_lossy(base64url_decode(parts[0u64].clone())?)
+        assert json_str_field(header.clone(), "alg") == "RS256"
+        assert json_str_field(header.clone(), "typ") == "JWT"
+        assert json_str_field(header.clone(), "kid") == "key-123"
+        let claims = std.text.from_utf8_lossy(base64url_decode(parts[1u64].clone())?)
+        assert json_str_field(claims.clone(), "iss") == "svc@demo-project.iam.gserviceaccount.com"
+        assert json_str_field(claims.clone(), "sub") == "svc@demo-project.iam.gserviceaccount.com"
+        assert json_str_field(claims.clone(), "aud") == token_uri
+        assert json_str_field(claims.clone(), "scope") == "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/devstorage.read_only"
+        assert json_int_field(claims.clone(), "iat") == now
+        assert json_int_field(claims.clone(), "exp") == now + 3600i64
+        let public_key = neotales.crypto.RsaPrivateKey.public_key(key.clone())
+        assert verify_rs256_jwt(public_key.clone(), jwt.clone())
+        // Signature verifies directly via neotales.crypto too.
+        let signature = base64url_decode(parts[2u64].clone())?
+        let signing_input = "${parts[0u64]}.${parts[1u64]}"
+        assert neotales.crypto.RsaPublicKey.verify_pkcs1v15_sha256(public_key.clone(), std.bytes.of_str(signing_input.clone()), signature.clone())
+        let tampered_sig: Vec<u8> = signature.clone()
+        tampered_sig[0u64] = tampered_sig[0u64] ^ 1u8
+        let forged = "${parts[0u64]}.${parts[1u64]}.${base64url_encode(tampered_sig.clone())}"
+        assert !verify_rs256_jwt(public_key.clone(), forged)
+        assert !verify_rs256_jwt(public_key.clone(), "not-a-jwt")
+
+        // Impersonation changes sub only; kid is omitted when empty.
+        let impersonated = cred.clone().with_impersonated_subject("user@demo-project.example")
+        let jwt2 = impersonated.jwt_bearer_assertion_at(scopes.clone(), now)?
+        let claims2 = std.text.from_utf8_lossy(base64url_decode(jwt2.split(".")[1u64].clone())?)
+        assert json_str_field(claims2.clone(), "iss") == "svc@demo-project.iam.gserviceaccount.com"
+        assert json_str_field(claims2.clone(), "sub") == "user@demo-project.example"
+        let no_kid = ServiceAccountCredential.from_rsa_key("svc@demo-project.iam.gserviceaccount.com", key.clone(), "", token_uri)
+        let jwt3 = no_kid.jwt_bearer_assertion_at(scopes.clone(), now)?
+        let header3 = std.text.from_utf8_lossy(base64url_decode(jwt3.split(".")[0u64].clone())?)
+        assert !header3.contains("kid")
+        assert verify_rs256_jwt(public_key.clone(), jwt3.clone())
+
+        // Self-signed JWT for a target audience.
+        let audience = "https://my-service-abc.a.run.app/"
+        let self_signed = cred.self_signed_jwt(audience, now)?
+        assert self_signed.expires_on_epoch_s == now + 3600i64
+        assert self_signed.token_type == "Bearer"
+        assert self_signed.token == cred.build_self_signed_jwt_at(audience, now)?
+        let sc_parts = self_signed.token.split(".")
+        let sc_claims = std.text.from_utf8_lossy(base64url_decode(sc_parts[1u64].clone())?)
+        assert json_str_field(sc_claims.clone(), "aud") == audience
+        assert json_str_field(sc_claims.clone(), "iss") == "svc@demo-project.iam.gserviceaccount.com"
+        assert !sc_claims.contains("scope")
+        assert json_int_field(sc_claims.clone(), "exp") == now + 3600i64
+        assert verify_rs256_jwt(public_key.clone(), self_signed.token.clone())
+        assert !self_signed.describe().contains(self_signed.token.clone())
+    }
+}
+
+test "service account json parsing failures" {
+    let wrong_type = try {
+        ServiceAccountCredential.from_json("{\"type\":\"authorized_user\",\"client_email\":\"a@b\",\"private_key\":\"x\"}")?
+        "ran"
+    } catch {
+        GcpAuthError.InvalidConfig { .. } => "invalid",
+        _ => ?,
+    }
+    assert wrong_type == "invalid"
+    let no_email = try {
+        ServiceAccountCredential.from_json("{\"type\":\"service_account\",\"private_key\":\"x\"}")?
+        "ran"
+    } catch {
+        GcpAuthError.InvalidConfig { .. } => "invalid",
+        _ => ?,
+    }
+    assert no_email == "invalid"
+    let bad_json = try {
+        ServiceAccountCredential.from_json("not json")?
+        "ran"
+    } catch {
+        GcpAuthError.Protocol { .. } => "protocol",
+        _ => ?,
+    }
+    assert bad_json == "protocol"
+    assert credential_kind_from_json_text("{\"type\":\"service_account\"}") == "service_account"
+    assert credential_kind_from_json_text("{\"type\":\"authorized_user\"}") == "authorized_user"
+    assert credential_kind_from_json_text("not json") == ""
+    let detected = detect_credential_from_json("{\"type\":\"authorized_user\",\"client_id\":\"cid\",\"client_secret\":\"sec-value-9\",\"refresh_token\":\"ref-value-9\"}")?
+    match detected.clone() {
+        .AuthorizedUser(inner) => assert inner.client_id() == "cid",
+        .ServiceAccount(_) => assert false,
+    }
+    assert !detected.describe().contains("sec-value-9")
+    assert !detected.describe().contains("ref-value-9")
+}
+
+test "authorized user json parsing" {
+    let cred = AuthorizedUserCredential.from_json("{\"type\":\"authorized_user\",\"client_id\":\"cid-1\",\"client_secret\":\"do-not-print-secret\",\"refresh_token\":\"do-not-print-refresh\",\"quota_project_id\":\"quota-proj\"}")?
+    assert cred.client_id() == "cid-1"
+    assert cred.quota_project_id() == "quota-proj"
+    assert cred.token_uri() == "https://oauth2.googleapis.com/token"
+    let described = cred.describe()
+    assert described.contains("[REDACTED]")
+    assert !described.contains("do-not-print-secret")
+    assert !described.contains("do-not-print-refresh")
+    let custom = cred.clone().with_token_uri("http://127.0.0.1:9/token")
+    assert custom.token_uri() == "http://127.0.0.1:9/token"
+    let wrong_type = try {
+        AuthorizedUserCredential.from_json("{\"type\":\"service_account\",\"client_id\":\"c\",\"client_secret\":\"s\",\"refresh_token\":\"r\"}")?
+        "ran"
+    } catch {
+        GcpAuthError.InvalidConfig { .. } => "invalid",
+        _ => ?,
+    }
+    assert wrong_type == "invalid"
+    let no_refresh = try {
+        AuthorizedUserCredential.from_json("{\"type\":\"authorized_user\",\"client_id\":\"c\",\"client_secret\":\"s\"}")?
+        "ran"
+    } catch {
+        GcpAuthError.InvalidConfig { .. } => "invalid",
+        _ => ?,
+    }
+    assert no_refresh == "invalid"
+}
+
+test "adc well-known path resolution" {
+    assert well_known_adc_path("/cfg", "/home/u", "/appdata") == "/cfg/application_default_credentials.json"
+    assert well_known_adc_path("", "/home/u", "/appdata") == "/home/u/.config/gcloud/application_default_credentials.json"
+    assert well_known_adc_path("", "", "C:\\Users\\u\\AppData\\Roaming") == "C:\\Users\\u\\AppData\\Roaming\\gcloud\\application_default_credentials.json"
+    assert well_known_adc_path("", "", "") == ""
+    assert well_known_adc_path("/cfg/", "", "") == "/cfg/application_default_credentials.json"
+    let unix_env = test_environment([("HOME", "/home/u"), ("CLOUDSDK_CONFIG", "/cfg")])
+    assert well_known_adc_path_from_env(unix_env.clone()) == "/cfg/application_default_credentials.json"
+    let home_env = test_environment([("HOME", "/home/u")])
+    assert well_known_adc_path_from_env(home_env) == "/home/u/.config/gcloud/application_default_credentials.json"
+    let win_env = {
+        let env = neotales.os.env.Environment.new(.Windows)
+        let a = env.insert("APPDATA", "C:\\Users\\u\\AppData\\Roaming") ?? .None
+        let _ = a
+        env
+    }
+    assert well_known_adc_path_from_env(win_env) == "C:\\Users\\u\\AppData\\Roaming\\gcloud\\application_default_credentials.json"
+    assert well_known_adc_path_from_env(test_environment([])) == ""
+    assert google_application_credentials_path_from_env(test_environment([("GOOGLE_APPLICATION_CREDENTIALS", "/keys/sa.json")])) == "/keys/sa.json"
+    assert google_application_credentials_path_from_env(test_environment([])) == ""
+}
+
+test "metadata server url building" {
+    assert metadata_token_url_for("metadata.google.internal", "default", []) == "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+    assert metadata_token_url_for("", "", []) == "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+    assert metadata_token_url_for("127.0.0.1:8080", "default", ["https://www.googleapis.com/auth/cloud-platform"]) == "http://127.0.0.1:8080/computeMetadata/v1/instance/service-accounts/default/token?scopes=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform"
+    assert metadata_token_url_for("http://127.0.0.1:9999/", "my-acct", ["a", "b"]) == "http://127.0.0.1:9999/computeMetadata/v1/instance/service-accounts/my-acct/token?scopes=a,b"
+    let cred = MetadataServerCredential.new().with_account("builder")
+    assert cred.account() == "builder"
+    assert MetadataServerCredential.new().account() == "default"
+    assert cred.describe().contains("builder")
+    assert DEFAULT_METADATA_HOST == "metadata.google.internal"
+}
+
+test "token response parsing" {
+    let now = 1700000000i64
+    let tok = parse_token_response("{\"access_token\":\"tok-a\",\"expires_in\":3599,\"token_type\":\"Bearer\"}", now)?
+    assert tok.token == "tok-a"
+    assert tok.token_type == "Bearer"
+    assert tok.expires_on_epoch_s == now + 3599i64
+    let no_type = parse_token_response("{\"access_token\":\"tok-b\",\"expires_in\":\"1800\"}", now)?
+    assert no_type.token_type == "Bearer"
+    assert no_type.expires_on_epoch_s == now + 1800i64
+    let no_expiry = parse_token_response("{\"access_token\":\"tok-c\"}", now)?
+    assert no_expiry.expires_on_epoch_s == now + 3600i64
+    let tag = try {
+        parse_token_response("{\"expires_in\":10}", now)?
+        "ran"
+    } catch {
+        GcpAuthError.Protocol { .. } => "protocol",
+        _ => ?,
+    }
+    assert tag == "protocol"
+    let bad = try {
+        parse_token_response("not json", now)?
+        "ran"
+    } catch {
+        GcpAuthError.Protocol { .. } => "protocol",
+        _ => ?,
+    }
+    assert bad == "protocol"
+}
+
+test "gcloud cli credential with mock runner" {
+    provide { std.sys.Host } {
+        let now = 1700000000i64
+        let cred = GcloudCliCredential.new().with_mock_output("ya29.raw-token-value\n")
+        let tok = cred.token_at([], now)?
+        assert tok.token == "ya29.raw-token-value"
+        assert tok.token_type == "Bearer"
+        assert tok.expires_on_epoch_s == now + 3600i64
+        assert !tok.describe().contains("ya29.raw-token-value")
+        let args = cred.command_args()
+        assert args.len() == 3u64
+        assert args[0u64] == "auth"
+        assert args[1u64] == "application-default"
+        assert args[2u64] == "print-access-token"
+        let plain = GcloudCliCredential.for_print_access_token()
+        let plain_args = plain.command_args()
+        assert plain_args.len() == 2u64
+        assert plain_args[0u64] == "auth"
+        assert plain_args[1u64] == "print-access-token"
+        let toggled = plain.clone().with_adc(true)
+        assert toggled.command_args().len() == 3u64
+        // JSON output shape is also accepted.
+        let json_cred = GcloudCliCredential.new().with_mock_output("{\"access_token\":\"json-tok\",\"expires_in\":600}")
+        assert json_cred.token_at([], now)?.token == "json-tok"
+        // Non-zero mock exit -> Cli error that never echoes output.
+        let failing = GcloudCliCredential.new().with_mock_runner("leaked-token", 3i32)
+        let tag = try {
+            failing.token_at([], now)?
+            "ran"
+        } catch {
+            GcpAuthError.Cli { message } => message.clone(),
+            _ => ?,
+        }
+        assert tag.contains("3")
+        assert !tag.contains("leaked-token")
+        let empty = GcloudCliCredential.new().with_mock_output("  \n")
+        let tag2 = try {
+            empty.token_at([], now)?
+            "ran"
+        } catch {
+            GcpAuthError.Protocol { .. } => "protocol",
+            _ => ?,
+        }
+        assert tag2 == "protocol"
+    }
+}
+
+test "http codec parsing and header redaction" {
+    let body = "{\"ok\":true}"
+    let resp = parse_response_text("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}")?
+    assert resp.status == 200u64
+    assert resp.body_text() == body
+    let chunked = parse_response_text("HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")?
+    assert chunked.status == 201u64
+    assert chunked.body_text() == "hello"
+    let req = GcpHttpRequest.get("/computeMetadata/v1/instance/service-accounts/default/token")
+        .with_header("Authorization", "Bearer secret-token-value")
+        .with_header("Metadata-Flavor", "Google")
+    assert !req.describe().contains("secret-token-value")
+    let redacted = req.redacted_headers()
+    assert redacted[0].1 == "[REDACTED]"
+    assert redacted[1].1 == "Google"
+    let wire = std.text.from_utf8_lossy(req.to_bytes())
+    assert wire.contains("Metadata-Flavor: Google\r\n")
+    let local = GcpEndpoint.parse("http://127.0.0.1:8787/token")?
+    assert !GcpEndpoint.is_https(local.clone())
+    assert local.host == "127.0.0.1"
+    assert local.port == 8787u64
+    assert local.host_header() == "127.0.0.1:8787"
+}
+
+test "https endpoints fail closed without tls downgrade" {
+    provide { std.sys.Host } {
+        let tag = try {
+            http_request_url("https://oauth2.googleapis.com/token", GcpHttpRequest.post("/"))?
+            "ran"
+        } catch {
+            GcpAuthError.UnsupportedTls { message } => message.clone(),
+            _ => ?,
+        }
+        assert tag.contains("https")
+        assert tag.contains("refusing")
+
+        let key = neotales.crypto.RsaPrivateKey.generate(2048u64)?
+        let sa = ServiceAccountCredential.from_rsa_key("svc@demo-project.iam.gserviceaccount.com", key.clone(), "kid-1", "https://oauth2.googleapis.com/token")
+        let tag2 = try {
+            sa.token_at([DEFAULT_SCOPE.clone()], 1700000000i64)?
+            "ran"
+        } catch {
+            GcpAuthError.UnsupportedTls { .. } => "tls",
+            _ => ?,
+        }
+        assert tag2 == "tls"
+
+        let au = AuthorizedUserCredential.new("cid", "secret", "refresh")
+        let tag3 = try {
+            au.token_at([], 1700000000i64)?
+            "ran"
+        } catch {
+            GcpAuthError.UnsupportedTls { .. } => "tls",
+            _ => ?,
+        }
+        assert tag3 == "tls"
+
+        let meta = MetadataServerCredential.new().with_host("https://metadata.google.internal")
+        let tag4 = try {
+            meta.token_at([], 1700000000i64)?
+            "ran"
+        } catch {
+            GcpAuthError.UnsupportedTls { .. } => "tls",
+            _ => ?,
+        }
+        assert tag4 == "tls"
+        assert meta.metadata_url([]) == "https://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+    }
+}
+
+test "chain with mock cli source and empty chain" {
+    provide { std.sys.Host } {
+        let cli = GcloudCliCredential.new().with_mock_output("chain-token-value\n")
+        let chain = DefaultGcpCredentialChain.new([.GcloudCli(cli)])
+        defer DefaultGcpCredentialChain.close(move chain)
+        assert chain.sources().len() == 1u64
+        assert chain.refresh_window_s() == 120i64
+        let tok = chain.token_at(["https://www.googleapis.com/auth/cloud-platform"], 1700000000i64)?
+        assert tok.token == "chain-token-value"
+        assert chain.cached_fresh_token(["https://www.googleapis.com/auth/cloud-platform"], 1700000000i64) == .Some(tok.clone())
+        assert chain.cached_token_for_scope("https://www.googleapis.com/auth/cloud-platform") == .Some(tok.clone())
+        chain.invalidate_scope("https://www.googleapis.com/auth/cloud-platform")
+        assert chain.cached_token(["https://www.googleapis.com/auth/cloud-platform"]).is_none()
+        assert !chain.describe().contains("chain-token-value")
+        // Standard chain shape: env file, well-known file, metadata, cli.
+        let standard = DefaultGcpCredentialChain.standard()
+        defer DefaultGcpCredentialChain.close(move standard)
+        assert standard.sources().len() == 4u64
+
+        let empty = DefaultGcpCredentialChain.new([])
+        defer DefaultGcpCredentialChain.close(move empty)
+        let tag = try {
+            empty.token_at([], 1700000000i64)?
+            "ran"
+        } catch {
+            GcpAuthError.MissingCredentials { .. } => "missing",
+            _ => ?,
+        }
+        assert tag == "missing"
+    }
+}
+
+test "provider describes never carry secrets" {
+    let au = AuthorizedUserCredential.new("cid", "do-not-print-secret", "do-not-print-refresh")
+    assert !au.describe().contains("do-not-print-secret")
+    assert !au.describe().contains("do-not-print-refresh")
+    assert au.describe().contains("[REDACTED]")
+    let cli = GcloudCliCredential.new().with_mock_output("do-not-print-token")
+    assert !cli.describe().contains("do-not-print-token")
+    let meta = MetadataServerCredential.from_process_env().with_account("default")
+    assert meta.describe().contains("metadata.google.internal")
+    assert form_encode([("grant_type", "refresh_token"), ("client_secret", "p@ss/w:rd")]).contains("client_secret=p%40ss%2Fw%3Ard")
+    assert percent_encode("a/b:c") == "a%2Fb%3Ac"
+}
+
+test "credential files and standard chain order" {
+    provide { std.sys.Host } {
+        let key = neotales.crypto.RsaPrivateKey.generate(2048u64)?
+        let pem = fixture_pem("PRIVATE KEY", fixture_pkcs8_der(key.clone()))
+        let dir = try { std.test.TempDir.with_prefix("neotales-gcp-auth")? } catch { std.sys.IoError { .. } => fail GcpAuthError.Io { message: "could not create temp dir" } }
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = try { dir.join("sa.json")? } catch { std.sys.IoError { .. } => fail GcpAuthError.Io { message: "could not build credential path" } }
+        try { std.sys.write_text(path.clone(), fixture_service_account_json(pem.clone(), "https://oauth2.googleapis.com/token"))? } catch { std.sys.IoError { .. } => fail GcpAuthError.Io { message: "could not write credential file" } }
+        let cred = ServiceAccountCredential.from_file(path.clone())?
+        assert cred.client_email() == "svc@demo-project.iam.gserviceaccount.com"
+        let detected = credential_from_json_file(path.clone())?
+        match detected.clone() {
+            .ServiceAccount(inner) => assert inner.client_email() == "svc@demo-project.iam.gserviceaccount.com",
+            .AuthorizedUser(_) => assert false,
+        }
+        // Standard ADC order: env file, well-known file, metadata, CLI.
+        let standard = DefaultGcpCredentialChain.standard()
+        defer DefaultGcpCredentialChain.close(move standard)
+        let srcs = standard.sources()
+        assert srcs.len() == 4u64
+        match srcs[0u64].clone() {
+            .FromEnvironmentVariable => (),
+            _ => assert false,
+        }
+        match srcs[1u64].clone() {
+            .FromWellKnownFile => (),
+            _ => assert false,
+        }
+        match srcs[2u64].clone() {
+            .MetadataServer(_) => (),
+            _ => assert false,
+        }
+        match srcs[3u64].clone() {
+            .GcloudCli(_) => (),
+            _ => assert false,
+        }
+    }
+}
