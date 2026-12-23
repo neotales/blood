@@ -1,0 +1,233 @@
+namespace neotales.auth
+
+// MFA: RFC 4226 HOTP / RFC 6238 TOTP over `std.crypto.hmac_sha1`,
+// BLAKE3-digested recovery codes, and AES-256-GCM sealing of the
+// TOTP seed (`std.crypto.AesGcmKey`) with a caller-managed `key_id`
+// so keys can rotate: old ciphertexts keep decrypting under their
+// recorded `key_id` until re-sealed.
+//
+// Replay guard: verification returns the matched counter; the
+// caller/store persists it and rejects any counter `<=` the last
+// accepted one. `verify_totp` enforces that check directly.
+
+/// Default TOTP step, seconds.
+pub const TOTP_PERIOD: u64 = 30u64
+/// Default OTP digit count.
+pub const OTP_DIGITS: u32 = 6u32
+
+/// `10^digits` for `digits <= 10`.
+priv fn pow10(digits: u32) -> u64 {
+    let out: u64 = 1u64
+    let i: u32 = 0u32
+    while i < digits {
+        out = out * 10u64
+        i = i + 1u32
+    }
+    out
+}
+
+/// Zero-pads `reduced` to `digits` characters.
+priv fn pad_code(reduced: u64, digits: u32) -> str {
+    let text: str = ""
+    std.text.push_u64(mut text, reduced)
+    let want: u64 = digits.to_u64()
+    let out: str = ""
+    let pad: u64 = if want > text.len() { want - text.len() } else { 0u64 }
+    let i = 0u64
+    while i < pad {
+        out.push("0")
+        i = i + 1u64
+    }
+    out.push(text)
+    out
+}
+
+/// Computes an HOTP code (RFC 4226): HMAC-SHA1 of the 8-byte
+/// big-endian counter, dynamic truncation, modulo `10^digits`.
+pub fn hotp(secret: [u8], counter: u64, digits: u32) -> str fails { AuthError } {
+    if digits == 0u32 || digits > 10u32 {
+        fail .Crypto
+    }
+    let counter_bytes: Vec<u8> = []
+    var_shift_push(mut counter_bytes, counter)
+    let hash: [u8; 20] = std.crypto.hmac_sha1(secret, counter_bytes.clone())
+    let offset: u64 = (hash[19u64] & 15u8).to_u64()
+    let code: u64 = (((hash[offset] & 127u8).to_u64() << 24u64) | (hash[offset + 1u64].to_u64() << 16u64) | (hash[offset + 2u64].to_u64() << 8u64) | hash[offset + 3u64].to_u64())
+    pad_code(code % pow10(digits), digits)
+}
+
+priv fn var_shift_push(mut bytes: Vec<u8>, counter: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        bytes.push(((counter >> (56u64 - i * 8u64)) & 0xFFu64).to_u8())
+        i = i + 1u64
+    }
+}
+
+/// Computes a TOTP code (RFC 6238) for `now_unix` (30s step, 6 digits).
+pub fn totp(secret: [u8], now_unix: u64) -> str fails { AuthError } {
+    hotp(secret, now_unix / TOTP_PERIOD, OTP_DIGITS)?
+}
+
+/// Whether `code` is exactly `digits` ASCII digits.
+priv fn code_shape_ok(code: str, digits: u32) -> bool {
+    if code.len() != digits.to_u64() {
+        return false
+    }
+    let bytes = std.bytes.of_str(code)
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] < 48u8 || bytes[i] > 57u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// HOTP or `None` on primitive failure (verify path never traps).
+priv fn hotp_or_none(secret: [u8], counter: u64) -> Option<str> {
+    let r = try { .Some(hotp(secret, counter, OTP_DIGITS)?) } catch { e => hotp_failed(e) }
+    r
+}
+
+priv fn hotp_failed(err: AuthError) -> Option<str> {
+    match err {
+        .InvalidCredentials => .None,
+        .Locked => .None,
+        .Unverified => .None,
+        .Expired => .None,
+        .Revoked => .None,
+        .MfaRequired => .None,
+        .Forbidden => .None,
+        .NotFound => .None,
+        .Conflict => .None,
+        .RateLimited => .None,
+        .InvalidToken => .None,
+        .UnsupportedAlg => .None,
+        .Crypto => .None,
+        .Db => .None,
+    }
+}
+
+/// Verifies `code` against HOTP counters in
+/// `[counter - window, counter + window]` (saturating at 0),
+/// excluding any counter `<= last_counter` (replay guard).
+/// Returns the matched counter, or `None`.
+pub fn verify_hotp(secret: [u8], code: str, counter: u64, window: u64, last_counter: u64) -> Option<u64> {
+    if !code_shape_ok(code, OTP_DIGITS) {
+        return .None
+    }
+    let lo: u64 = if counter > window { counter - window } else { 0u64 }
+    let hi: u64 = counter + window
+    let c: u64 = lo
+    while c <= hi {
+        if c > last_counter {
+            let want = hotp_or_none(secret, c) ?? return .None
+            if std.crypto.ct_eq(std.bytes.of_str(want).view_of(), std.bytes.of_str(code).view_of()) {
+                return .Some(c)
+            }
+        }
+        if c == hi {
+            break
+        }
+        c = c + 1u64
+    }
+    .None
+}
+
+/// Verifies a TOTP `code` at `now_unix` allowing `skew_steps` steps
+/// of clock skew either side, rejecting replays (`<= last_counter`).
+/// Returns the matched counter, or `None`.
+pub fn verify_totp(secret: [u8], code: str, now_unix: u64, skew_steps: u64, last_counter: u64) -> Option<u64> {
+    verify_hotp(secret, code, now_unix / TOTP_PERIOD, skew_steps, last_counter)
+}
+
+/// An AES-256-GCM sealed TOTP seed plus the id of the key that sealed it.
+pub struct SealedSecret {
+    /// `nonce(12) || ciphertext || tag(16)`.
+    pub crypt: Vec<u8>,
+    /// Key identifier for rotation (stored beside the ciphertext).
+    pub key_id: str,
+}
+
+/// Seals `secret` under `key` (32 bytes) with `user_id` as AAD,
+/// binding the ciphertext to its owner. `nonce` is CSPRNG-fresh.
+pub fn seal_secret(key: [u8], key_id: str, user_id: str, secret: [u8]) -> SealedSecret needs { std.sys.Random } fails { AuthError } {
+    if key.len() != 32u64 {
+        fail .Crypto
+    }
+    let nonce = random_bytes(12u64)?
+    let k = try { std.crypto.AesGcmKey.new(key)? } catch { _ => fail .Crypto }
+    let out = std.bytes.Bytes.new()
+    let r = try { k.seal(nonce.clone(), std.bytes.of_str(user_id), secret, mut out)? } catch { _ => fail .Crypto }
+    let _ = r
+    let sealed: Vec<u8> = out.view_of().to_vec()
+    let crypt: Vec<u8> = nonce.clone()
+    for b in sealed {
+        crypt.push(b)
+    }
+    SealedSecret { crypt, key_id: key_id.clone() }
+}
+
+/// Opens a value produced by `seal_secret` under the same key + owner.
+pub fn open_secret(key: [u8], user_id: str, crypt: [u8]) -> Vec<u8> fails { AuthError } {
+    if key.len() != 32u64 || crypt.len() < 28u64 {
+        fail .Crypto
+    }
+    let k = try { std.crypto.AesGcmKey.new(key)? } catch { _ => fail .Crypto }
+    let nonce: Vec<u8> = []
+    let i = 0u64
+    while i < 12u64 {
+        nonce.push(crypt[i])
+        i = i + 1u64
+    }
+    let rest: Vec<u8> = crypt[12u64..crypt.len()].to_vec()
+    let out = std.bytes.Bytes.new()
+    let r = try { k.open(nonce.clone(), std.bytes.of_str(user_id), rest.clone(), mut out)? } catch { _ => fail .Crypto }
+    let _ = r
+    out.view_of().to_vec()
+}
+
+/// Normalizes a recovery code for digesting: trim, uppercase, drop
+/// `-` and spaces. Users may paste any grouping.
+pub fn normalize_recovery_code(code: str) -> str {
+    let bytes = std.bytes.of_str(code.trim())
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 45u8 || b == 32u8 || b == 9u8 {
+            // drop separators
+        } else if b >= 97u8 && b <= 122u8 {
+            out.push(b - 32u8)
+        } else {
+            out.push(b)
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Keyed BLAKE3 digest of a recovery code (domain + user separated).
+pub fn recovery_digest(digest_key: [u8], user_id: str, code: str) -> Vec<u8> {
+    token_digest(digest_key, "recovery:${user_id}", normalize_recovery_code(code))
+}
+
+/// Mints one recovery code: 12 hex characters grouped `XXXX-XXXX-XXXX`.
+pub fn new_recovery_code() -> str needs { std.sys.Random } fails { AuthError } {
+    let bytes = random_bytes(6u64)?
+    let hex: str = std.enc.hex_str(bytes.clone()).upper()
+    "${hex[0u64..4u64]}-${hex[4u64..8u64]}-${hex[8u64..12u64]}"
+}
+
+/// Mints `count` fresh recovery codes (raw values shown once).
+pub fn new_recovery_codes(count: u64) -> Vec<str> needs { std.sys.Random } fails { AuthError } {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < count {
+        out.push(new_recovery_code()?)
+        i = i + 1u64
+    }
+    out
+}

@@ -1,0 +1,672 @@
+namespace neotales.auth
+
+// `AuthEngine`: password/session/MFA/API-key/invitation workflows
+// over the provided `AuthStore` + `AuditHook` services.
+//
+// The engine is stateless (policy + keys only) and takes `now`
+// (Unix seconds) explicitly on every call — no ambient clock, so
+// tests are deterministic. Blocking password hashing happens on
+// the caller's thread: at the web layer run sign-in routes on a
+// `BodyPlan.Worker` lane (see README.md). Raw tokens are returned
+// to the caller exactly once and never logged or stored.
+
+/// Lockout / proof policy defaults and lifetimes (seconds).
+pub struct AuthPolicy {
+    /// Session lifetime.
+    pub session_ttl: u64,
+    /// Consecutive failures before lockout.
+    pub failure_limit: u64,
+    /// Lockout duration once the limit is hit.
+    pub lockout_secs: u64,
+    /// One-time proof lifetime.
+    pub proof_ttl: u64,
+    /// Failed redemption attempts allowed per proof.
+    pub max_proof_attempts: u64,
+    /// Require a verified email for password sign-in.
+    pub require_verified: bool,
+}
+
+/// Default policy: 24h sessions, 5 failures -> 15min lock, 30min proofs.
+pub fn AuthPolicy.default() -> AuthPolicy {
+    AuthPolicy { session_ttl: 86400u64, failure_limit: 5u64, lockout_secs: 900u64, proof_ttl: 1800u64, max_proof_attempts: 5u64, require_verified: false }
+}
+
+/// A freshly issued session: raw bearer token (show once) + row.
+pub struct IssuedSession {
+    /// Raw bearer token. Never log or persist.
+    pub token: str,
+    /// Stored session row (digest only, no raw value).
+    pub session: Session,
+}
+
+/// Outcome of a password sign-in.
+pub enum SignInOutcome {
+    /// Fully authenticated: a session was issued.
+    Session(IssuedSession),
+    /// Password accepted; a TOTP/recovery step-up challenge (raw
+    /// token) must be completed via `verify_mfa`.
+    MfaRequired(str),
+}
+
+/// Successful API-key verification (the authenticated principal).
+pub struct ApiKeyPrincipal {
+    /// Key id.
+    pub key_id: str,
+    /// Owning tenant.
+    pub tenant_id: str,
+    /// Owning user, when user-owned.
+    pub user_id: Option<str>,
+    /// Owning service account, when service-owned.
+    pub service_account_id: Option<str>,
+    /// Granted scopes.
+    pub scopes: Vec<str>,
+}
+
+/// MFA enrollment material handed to the authenticator app.
+pub struct MfaEnrollment {
+    /// Base32 (unpadded) TOTP secret — show once, never store raw.
+    pub secret_base32: str,
+    /// `otpauth://` provisioning URI.
+    pub otpauth_uri: str,
+}
+
+/// The workflow engine. Construct with `AuthEngine.new`, optionally
+/// replace `hasher`/`policy` fields, and provide `AuthStore` +
+/// `AuditHook` layers at the root.
+pub struct AuthEngine {
+    /// Stable 32-byte token-digest key (secret; from the app vault).
+    pub digest_key: Vec<u8>,
+    /// 32-byte AES-256-GCM key for TOTP secrets.
+    pub mfa_key: Vec<u8>,
+    /// Identifier of `mfa_key` (rotation bookkeeping).
+    pub mfa_key_id: str,
+    /// Password hasher costs.
+    pub hasher: PasswordHasher,
+    /// Policy values.
+    pub policy: AuthPolicy,
+}
+
+/// Builds an engine with default hasher + policy.
+pub fn AuthEngine.new(digest_key: Vec<u8>, mfa_key: Vec<u8>, mfa_key_id: str) -> AuthEngine {
+    AuthEngine { digest_key: digest_key.clone(), mfa_key: mfa_key.clone(), mfa_key_id: mfa_key_id.clone(), hasher: PasswordHasher.default(), policy: AuthPolicy.default() }
+}
+
+priv fn audit_event(name: str, outcome: str, now: u64, tenant_id: Option<str>, user_id: Option<str>, email: Option<str>) -> AuditHookEvent {
+    AuditHookEvent {
+        id: "",
+        name: name.clone(),
+        outcome: outcome.clone(),
+        timestamp: now,
+        tenant_id: tenant_id.clone(),
+        user_id: user_id.clone(),
+        user_name: match email.clone() {
+            .Some(e) => .Some(redact_email(e)),
+            .None => .None,
+        },
+        ip: .None,
+        user_agent: .None,
+    }
+}
+
+priv fn emit(engine: AuthEngine, event: AuditHookEvent, now: u64) -> () needs { AuditHook, AuthStore, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let _ = engine
+    let ev = event.clone()
+    if ev.id.is_empty() {
+        ev.id = new_id()?
+    }
+    let audit_r: Result<(), AuthError> = try { AuthStore.append_audit(ev.clone())?; Result.Ok(()) } catch { e => Result.Err(e) }
+    match audit_r {
+        Result.Ok(_) => (),
+        Result.Err(AuthError.Conflict) => (),
+        Result.Err(AuthError.Db) => (),
+        Result.Err(e) => fail e,
+    }
+    emit_audit(ev.clone())
+    let _ = now
+}
+
+/// Creates a tenant plus the seeded roles (`owner`, `admin`, `member`).
+pub fn AuthEngine.create_tenant(engine: AuthEngine, name: str, now: u64) -> Tenant needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    if name.trim().is_empty() {
+        fail .InvalidToken
+    }
+    let tenant = Tenant { id: new_id()?, name: name.trim().clone(), created_at: now }
+    AuthStore.create_tenant(tenant.clone())?
+    for role_name in seeded_roles() {
+        AuthStore.create_role(Role { id: new_id()?, tenant_id: tenant.id.clone(), name: role_name.clone() })?
+    }
+    emit(engine.clone(), audit_event("auth.tenant.created", "ok", now, .Some(tenant.id.clone()), .None, .None), now)?
+    tenant
+}
+
+/// Registers a user with a password. Returns the unverified user;
+/// issue a VerifyEmail proof with `issue_verify_email`.
+pub fn AuthEngine.register(engine: AuthEngine, tenant_id: str, email: str, password: str, now: u64) -> User needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let normalized = normalize_email(email)
+    if !valid_email_shape(normalized.clone()) {
+        fail .InvalidToken
+    }
+    let _ = AuthStore.tenant(tenant_id.clone())?
+    let hash = engine.hasher.hash(std.bytes.of_str(password))?
+    let user = User { id: new_id()?, tenant_id: tenant_id.clone(), email: normalized.clone(), email_verified: false, disabled: false, created_at: now, last_login_at: .None }
+    let cred = PasswordCredential { user_id: user.id.clone(), password_hash: hash.clone(), failed_attempts: 0u64, locked_until: .None }
+    let r = try { AuthStore.create_user(user.clone(), cred)? } catch { e => fail e }
+    let _ = r
+    emit(engine.clone(), audit_event("auth.user.registered", "ok", now, .Some(tenant_id.clone()), .Some(user.id.clone()), .Some(normalized.clone())), now)?
+    user
+}
+
+/// Issues a VerifyEmail one-time proof; returns the raw token.
+pub fn AuthEngine.issue_verify_email(engine: AuthEngine, user_id: str, now: u64) -> str needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    engine.issue_proof(user_id.clone(), .VerifyEmail, now)?
+}
+
+/// Issues a one-time proof for `purpose`; returns the raw token (once).
+pub fn AuthEngine.issue_proof(engine: AuthEngine, user_id: str, purpose: OneTimePurpose, now: u64) -> str needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let user = AuthStore.user_by_id(user_id.clone())?
+    let issued = issue_token(engine.digest_key.clone(), purpose_domain(purpose), 32u64)?
+    let proof = OneTime {
+        id: new_id()?,
+        user_id: user.id.clone(),
+        tenant_id: user.tenant_id.clone(),
+        purpose,
+        token_digest: issued.digest.clone(),
+        expires_at: now + engine.policy.proof_ttl,
+        attempts: 0u64,
+        consumed_at: .None,
+        created_at: now,
+    }
+    AuthStore.create_one_time(proof)?
+    issued.raw.clone()
+}
+
+/// Redeems a VerifyEmail proof and marks the address verified.
+pub fn AuthEngine.verify_email(engine: AuthEngine, raw_token: str, now: u64) -> User needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let digest = one_time_digest(engine.digest_key.clone(), .VerifyEmail, raw_token.clone())
+    let consumed = AuthStore.consume_one_time(.VerifyEmail, digest, now, engine.policy.max_proof_attempts)?
+    let user = AuthStore.user_by_id(consumed.user_id.clone())?
+    user.email_verified = true
+    AuthStore.update_user(user.clone())?
+    emit(engine.clone(), audit_event("auth.email.verified", "ok", now, .Some(user.tenant_id.clone()), .Some(user.id.clone()), .Some(user.email.clone())), now)?
+    user
+}
+
+priv fn engine_mfa_enabled(engine: AuthEngine, user_id: str) -> bool needs { AuthStore } fails { AuthError } {
+    let factor: Option<MfaFactor> = try { .Some(AuthStore.load_mfa(user_id.clone())?) } catch { AuthError.NotFound => .None, _ => ? }
+    match factor.clone() {
+        .Some(f) => f.enabled_at.is_some(),
+        .None => false,
+    }
+}
+
+priv fn engine_issue_session(engine: AuthEngine, user: User, now: u64) -> IssuedSession needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let issued = issue_token(engine.digest_key.clone(), "session", 32u64)?
+    let sess = Session {
+        id: new_id()?,
+        user_id: user.id.clone(),
+        tenant_id: user.tenant_id.clone(),
+        token_digest: issued.digest.clone(),
+        expires_at: now + engine.policy.session_ttl,
+        revoked_at: .None,
+        created_at: now,
+        last_seen_at: .Some(now),
+    }
+    AuthStore.create_session(sess.clone())?
+    let updated = user.clone()
+    updated.last_login_at = .Some(now)
+    let upd_r: Result<(), AuthError> = try { AuthStore.update_user(updated)?; Result.Ok(()) } catch { e => Result.Err(e) }
+    match upd_r {
+        Result.Ok(_) => (),
+        Result.Err(AuthError.NotFound) => (),
+        Result.Err(e) => fail e,
+    }
+    IssuedSession { token: issued.raw.clone(), session: sess.clone() }
+}
+
+/// Password sign-in with lockout, optional verified-email gate, and
+/// MFA challenge issuance. Unknown users cost a dummy verify.
+pub fn AuthEngine.sign_in(engine: AuthEngine, tenant_id: str, email: str, password: str, now: u64) -> SignInOutcome needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let normalized = normalize_email(email)
+    let found: Option<User> = try { .Some(AuthStore.find_user(tenant_id.clone(), normalized.clone())?) } catch { AuthError.NotFound => .None, _ => ? }
+    let user = match found.clone() {
+        .Some(u) => u.clone(),
+        .None => {
+            let _ = verify_dummy_password(std.bytes.of_str(password))
+            fail .InvalidCredentials
+        }
+    }
+    if user.disabled {
+        let _ = verify_dummy_password(std.bytes.of_str(password))
+        fail .InvalidCredentials
+    }
+    let cred = AuthStore.password(user.id.clone())?
+    if cred.is_locked(now) {
+        let _ = try { engine.hasher.verify(std.bytes.of_str(password), cred.password_hash.clone())? } catch { AuthError.Crypto => false, _ => ? }
+        fail .Locked
+    }
+    let ok = try { engine.hasher.verify(std.bytes.of_str(password), cred.password_hash.clone())? } catch { AuthError.Crypto => false, _ => ? }
+    if !ok {
+        let updated = AuthStore.record_failure(user.id.clone(), now, engine.policy.lockout_secs, engine.policy.failure_limit)?
+        emit(engine.clone(), audit_event("auth.sign_in.failed", "denied", now, .Some(tenant_id.clone()), .Some(user.id.clone()), .Some(normalized.clone())), now)?
+        if updated.is_locked(now) {
+            fail .Locked
+        }
+        fail .InvalidCredentials
+    }
+    if engine.policy.require_verified && !user.email_verified {
+        fail .Unverified
+    }
+    let replacement: Option<str> = if engine.hasher.needs_rehash(cred.password_hash.clone()) {
+        .Some(engine.hasher.hash(std.bytes.of_str(password))?)
+    } else {
+        .None
+    }
+    AuthStore.record_success(user.id.clone(), replacement.clone())?
+    if engine_mfa_enabled(engine.clone(), user.id.clone())? {
+        let challenge = engine.issue_proof(user.id.clone(), .StepUp, now)?
+        emit(engine.clone(), audit_event("auth.sign_in.mfa_required", "ok", now, .Some(tenant_id.clone()), .Some(user.id.clone()), .Some(normalized.clone())), now)?
+        return .MfaRequired(challenge.clone())
+    }
+    let issued = engine_issue_session(engine.clone(), user.clone(), now)?
+    emit(engine.clone(), audit_event("auth.sign_in.ok", "ok", now, .Some(tenant_id.clone()), .Some(user.id.clone()), .Some(normalized.clone())), now)?
+    .Session(issued)
+}
+
+/// Completes an MFA challenge with a TOTP code (1-step skew, replay
+/// guarded). On failure the challenge's attempt count advances.
+pub fn AuthEngine.verify_mfa(engine: AuthEngine, challenge_raw: str, code: str, now: u64) -> IssuedSession needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let digest = one_time_digest(engine.digest_key.clone(), .StepUp, challenge_raw.clone())
+    let proof = AuthStore.one_time_by_digest(digest.clone())?
+    let user = AuthStore.user_by_id(proof.user_id.clone())?
+    let factor = AuthStore.load_mfa(user.id.clone())?
+    if factor.enabled_at.is_none() {
+        fail .InvalidToken
+    }
+    let secret = open_secret(engine.mfa_key.clone(), user.id.clone(), factor.secret_crypt.clone())?
+    let matched = verify_totp(secret.clone(), code.clone(), now, 1u64, factor.counter)
+    match matched {
+        .Some(counter) => {
+            let _ = AuthStore.consume_one_time(.StepUp, digest.clone(), now, engine.policy.max_proof_attempts)?
+            AuthStore.update_mfa_counter(user.id.clone(), counter)?
+            let issued = engine_issue_session(engine.clone(), user.clone(), now)?
+            emit(engine.clone(), audit_event("auth.mfa.verified", "ok", now, .Some(user.tenant_id.clone()), .Some(user.id.clone()), .Some(user.email.clone())), now)?
+            issued
+        }
+        .None => {
+            AuthStore.record_one_time_attempt(proof.id.clone())?
+            if proof.attempts + 1u64 >= engine.policy.max_proof_attempts {
+                fail .RateLimited
+            }
+            fail .InvalidCredentials
+        }
+    }
+}
+
+/// Completes an MFA challenge with a single-use recovery code.
+pub fn AuthEngine.verify_recovery_code(engine: AuthEngine, challenge_raw: str, code: str, now: u64) -> IssuedSession needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let digest = one_time_digest(engine.digest_key.clone(), .StepUp, challenge_raw.clone())
+    let proof = AuthStore.one_time_by_digest(digest.clone())?
+    let user = AuthStore.user_by_id(proof.user_id.clone())?
+    let rdigest = recovery_digest(engine.digest_key.clone(), user.id.clone(), code.clone())
+    let consumed = try { AuthStore.consume_recovery_code(user.id.clone(), rdigest.clone(), now)? } catch { e => fail e }
+    let _ = consumed
+    let _ = AuthStore.consume_one_time(.StepUp, digest.clone(), now, engine.policy.max_proof_attempts)?
+    let issued = engine_issue_session(engine.clone(), user.clone(), now)?
+    emit(engine.clone(), audit_event("auth.mfa.recovery_used", "ok", now, .Some(user.tenant_id.clone()), .Some(user.id.clone()), .Some(user.email.clone())), now)?
+    issued
+}
+
+/// Starts TOTP enrollment: generates a secret, seals it under the
+/// engine MFA key (bound to the user), stores it unconfirmed, and
+/// returns the authenticator material. Confirm with `confirm_mfa`.
+pub fn AuthEngine.enroll_mfa(engine: AuthEngine, user_id: str, now: u64) -> MfaEnrollment needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let user = AuthStore.user_by_id(user_id.clone())?
+    let secret = random_bytes(20u64)?
+    let sealed = seal_secret(engine.mfa_key.clone(), engine.mfa_key_id.clone(), user.id.clone(), secret.clone())?
+    let factor = MfaFactor { user_id: user.id.clone(), secret_crypt: sealed.crypt.clone(), key_id: sealed.key_id.clone(), enabled_at: .None, counter: 0u64, created_at: now }
+    AuthStore.save_mfa(factor)?
+    let b32: str = std.enc.base32_str(secret.clone(), std.enc.Base32.StandardNoPad)
+    MfaEnrollment {
+        secret_base32: b32.clone(),
+        otpauth_uri: "otpauth://totp/neotales?secret=${b32}&issuer=neotales&account=${user.id.clone()}".clone(),
+    }
+}
+
+/// Confirms enrollment with a live TOTP code, enables the factor,
+/// and returns fresh recovery codes (shown once; digests stored).
+pub fn AuthEngine.confirm_mfa(engine: AuthEngine, user_id: str, code: str, now: u64) -> Vec<str> needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let user = AuthStore.user_by_id(user_id.clone())?
+    let factor = AuthStore.load_mfa(user.id.clone())?
+    let secret = open_secret(engine.mfa_key.clone(), user.id.clone(), factor.secret_crypt.clone())?
+    let matched = verify_totp(secret.clone(), code.clone(), now, 1u64, factor.counter)
+    match matched {
+        .Some(counter) => {
+            AuthStore.enable_mfa(user.id.clone(), now)?
+            AuthStore.update_mfa_counter(user.id.clone(), counter)?
+            let codes = engine.regenerate_recovery_codes(user.id.clone(), now)?
+            emit(engine.clone(), audit_event("auth.mfa.enabled", "ok", now, .Some(user.tenant_id.clone()), .Some(user.id.clone()), .Some(user.email.clone())), now)?
+            codes
+        }
+        .None => fail .InvalidCredentials,
+    }
+}
+
+/// Regenerates recovery codes (invalidates all previous ones).
+/// Returns the raw codes exactly once.
+pub fn AuthEngine.regenerate_recovery_codes(engine: AuthEngine, user_id: str, now: u64) -> Vec<str> needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let user = AuthStore.user_by_id(user_id.clone())?
+    AuthStore.clear_recovery_codes(user.id.clone())?
+    let codes = new_recovery_codes(10u64)?
+    let digest_key = engine.digest_key.clone()
+    let uid = user.id.clone()
+    for code in codes {
+        let digest = recovery_digest(digest_key, uid, code)
+        AuthStore.insert_recovery_code(RecoveryCode { id: new_id()?, user_id: uid.clone(), digest: digest.clone(), consumed_at: .None, created_at: now })?
+    }
+    codes
+}
+
+/// Rotates a live session token: the old token is revoked and a
+/// fresh `IssuedSession` (new token + expiry window) is returned.
+pub fn AuthEngine.rotate_session(engine: AuthEngine, raw_token: str, now: u64) -> IssuedSession needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let digest = session_digest(engine.digest_key.clone(), raw_token.clone())
+    let current = AuthStore.session_by_digest(digest.clone())?
+    if current.revoked_at.is_some() {
+        fail .Revoked
+    }
+    if now >= current.expires_at {
+        fail .Expired
+    }
+    let user = AuthStore.user_by_id(current.user_id.clone())?
+    if user.disabled {
+        fail .InvalidCredentials
+    }
+    let issued = issue_token(engine.digest_key.clone(), "session", 32u64)?
+    let sess = Session {
+        id: new_id()?,
+        user_id: user.id.clone(),
+        tenant_id: user.tenant_id.clone(),
+        token_digest: issued.digest.clone(),
+        expires_at: now + engine.policy.session_ttl,
+        revoked_at: .None,
+        created_at: now,
+        last_seen_at: .Some(now),
+    }
+    let created = AuthStore.rotate_session(digest.clone(), sess.clone(), now)?
+    emit(engine.clone(), audit_event("auth.session.rotated", "ok", now, .Some(user.tenant_id.clone()), .Some(user.id.clone()), .Some(user.email.clone())), now)?
+    IssuedSession { token: issued.raw.clone(), session: created.clone() }
+}
+
+/// Revokes the session behind `raw_token` (idempotent).
+pub fn AuthEngine.sign_out(engine: AuthEngine, raw_token: str, now: u64) -> () needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let digest = session_digest(engine.digest_key.clone(), raw_token.clone())
+    let current: Option<Session> = try { .Some(AuthStore.session_by_digest(digest.clone())?) } catch { AuthError.NotFound => .None, _ => ? }
+    AuthStore.revoke_session(digest.clone(), now)?
+    match current.clone() {
+        .Some(sess) => {
+            emit(engine.clone(), audit_event("auth.session.revoked", "ok", now, .Some(sess.tenant_id.clone()), .Some(sess.user_id.clone()), .None), now)?
+        }
+        .None => (),
+    }
+}
+
+/// Resolves a raw session token to its live row, mapping
+/// revoked/expired/disabled states to fail-closed errors.
+pub fn AuthEngine.resolve_session(engine: AuthEngine, raw_token: str, now: u64) -> Session needs { AuthStore } fails { AuthError } {
+    let digest = session_digest(engine.digest_key.clone(), raw_token.clone())
+    let sess = AuthStore.session_by_digest(digest.clone())?
+    if sess.revoked_at.is_some() {
+        fail .Revoked
+    }
+    if now >= sess.expires_at {
+        fail .Expired
+    }
+    let user = AuthStore.user_by_id(sess.user_id.clone())?
+    if user.disabled {
+        fail .InvalidCredentials
+    }
+    sess
+}
+
+/// Issues a MagicLink proof for `email` in `tenant_id`. Unknown
+/// emails still return a (useless, unstored) token so callers
+/// cannot enumerate accounts from the response shape.
+pub fn AuthEngine.magic_link(engine: AuthEngine, tenant_id: str, email: str, now: u64) -> str needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let normalized = normalize_email(email)
+    let found: Option<User> = try { .Some(AuthStore.find_user(tenant_id.clone(), normalized.clone())?) } catch { AuthError.NotFound => .None, _ => ? }
+    match found.clone() {
+        .Some(user) => engine.issue_proof(user.id.clone(), .MagicLink, now)?,
+        .None => {
+            let issued = issue_token(engine.digest_key.clone(), purpose_domain(.MagicLink), 32u64)?
+            issued.raw.clone()
+        }
+    }
+}
+
+/// Redeems a MagicLink proof and issues a session.
+pub fn AuthEngine.sign_in_with_magic_link(engine: AuthEngine, raw_token: str, now: u64) -> IssuedSession needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let digest = one_time_digest(engine.digest_key.clone(), .MagicLink, raw_token.clone())
+    let consumed = AuthStore.consume_one_time(.MagicLink, digest.clone(), now, engine.policy.max_proof_attempts)?
+    let user = AuthStore.user_by_id(consumed.user_id.clone())?
+    if user.disabled {
+        fail .InvalidCredentials
+    }
+    let issued = engine_issue_session(engine.clone(), user.clone(), now)?
+    emit(engine.clone(), audit_event("auth.magic_link.ok", "ok", now, .Some(user.tenant_id.clone()), .Some(user.id.clone()), .Some(user.email.clone())), now)?
+    issued
+}
+
+/// Issues a ResetPassword proof for `email` (same anti-enumeration
+/// shape as `magic_link`).
+pub fn AuthEngine.request_password_reset(engine: AuthEngine, tenant_id: str, email: str, now: u64) -> str needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let normalized = normalize_email(email)
+    let found: Option<User> = try { .Some(AuthStore.find_user(tenant_id.clone(), normalized.clone())?) } catch { AuthError.NotFound => .None, _ => ? }
+    match found.clone() {
+        .Some(user) => engine.issue_proof(user.id.clone(), .ResetPassword, now)?,
+        .None => {
+            let issued = issue_token(engine.digest_key.clone(), purpose_domain(.ResetPassword), 32u64)?
+            issued.raw.clone()
+        }
+    }
+}
+
+/// Redeems a ResetPassword proof: replaces the hash, clears
+/// lockout, and revokes every session of the account.
+pub fn AuthEngine.reset_password(engine: AuthEngine, raw_token: str, new_password: str, now: u64) -> () needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let digest = one_time_digest(engine.digest_key.clone(), .ResetPassword, raw_token.clone())
+    let consumed = AuthStore.consume_one_time(.ResetPassword, digest.clone(), now, engine.policy.max_proof_attempts)?
+    let user = AuthStore.user_by_id(consumed.user_id.clone())?
+    let hash = engine.hasher.hash(std.bytes.of_str(new_password.clone()))?
+    AuthStore.set_password(PasswordCredential { user_id: user.id.clone(), password_hash: hash.clone(), failed_attempts: 0u64, locked_until: .None })?
+    AuthStore.revoke_all_sessions(user.id.clone(), .None, now)?
+    emit(engine.clone(), audit_event("auth.password.reset", "ok", now, .Some(user.tenant_id.clone()), .Some(user.id.clone()), .Some(user.email.clone())), now)?
+}
+
+/// Creates a service account in a tenant.
+pub fn AuthEngine.create_service_account(engine: AuthEngine, tenant_id: str, name: str, now: u64) -> ServiceAccount needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let _ = AuthStore.tenant(tenant_id.clone())?
+    let sa = ServiceAccount { id: new_id()?, tenant_id: tenant_id.clone(), name: name.trim().clone(), disabled: false, created_at: now }
+    AuthStore.create_service_account(sa.clone())?
+    sa
+}
+
+/// Issues an API key for exactly one owner (user XOR service
+/// account; pass `""` for the absent side). Returns the summary
+/// and the presented `<prefix>_<secret>` value (shown once).
+pub fn AuthEngine.create_api_key(engine: AuthEngine, tenant_id: str, user_id: str, service_account_id: str, name: str, prefix: str, scopes: Vec<str>, ttl_secs: u64, now: u64) -> (ApiKeySummary, str) needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let has_user = !user_id.is_empty()
+    let has_sa = !service_account_id.is_empty()
+    if has_user == has_sa {
+        fail .InvalidToken
+    }
+    if has_user {
+        let owner = AuthStore.user_by_id(user_id.clone())?
+        if owner.tenant_id != tenant_id {
+            fail .NotFound
+        }
+    } else {
+        let owner = AuthStore.service_account(service_account_id.clone())?
+        if owner.tenant_id != tenant_id {
+            fail .NotFound
+        }
+    }
+    let issued = issue_api_key(engine.digest_key.clone(), prefix.clone())?
+    let expires: Option<u64> = if ttl_secs == 0u64 { .None } else { .Some(now + ttl_secs) }
+    let key = ApiKey {
+        id: new_id()?,
+        tenant_id: tenant_id.clone(),
+        user_id: if has_user { .Some(user_id.clone()) } else { .None },
+        service_account_id: if has_sa { .Some(service_account_id.clone()) } else { .None },
+        name: name.clone(),
+        prefix: issued.prefix.clone(),
+        secret_digest: issued.digest.clone(),
+        scopes: scopes.clone(),
+        expires_at: expires,
+        revoked_at: .None,
+        last_used_at: .None,
+        created_at: now,
+    }
+    AuthStore.create_api_key(key.clone())?
+    emit(engine.clone(), audit_event("auth.api_key.issued", "ok", now, .Some(tenant_id.clone()), if has_user { .Some(user_id.clone()) } else { .None }, .None), now)?
+    (ApiKeySummary.of(key.clone()), issued.presented.clone())
+}
+
+/// Verifies a presented API key: digest lookup, prefix pin,
+/// expiry/revocation, and owner-active checks. Touches
+/// `last_used_at` on success only.
+pub fn AuthEngine.verify_api_key(engine: AuthEngine, presented: str, now: u64) -> ApiKeyPrincipal needs { AuthStore } fails { AuthError } {
+    let digest = token_digest(engine.digest_key.clone(), "api_key", presented.clone())
+    let key = AuthStore.api_key_by_digest(digest.clone())?
+    if !api_key_matches(engine.digest_key.clone(), presented.clone(), key.prefix.clone(), key.secret_digest.clone()) {
+        fail .InvalidToken
+    }
+    if key.revoked_at.is_some() {
+        fail .Revoked
+    }
+    match key.expires_at {
+        .Some(exp) => {
+            if now >= exp {
+                fail .Expired
+            }
+        }
+        .None => (),
+    }
+    match key.user_id.clone() {
+        .Some(uid) => {
+            let user = AuthStore.user_by_id(uid.clone())?
+            if user.disabled {
+                fail .InvalidCredentials
+            }
+        }
+        .None => {
+            match key.service_account_id.clone() {
+                .Some(sid) => {
+                    let sa = AuthStore.service_account(sid.clone())?
+                    if sa.disabled {
+                        fail .InvalidCredentials
+                    }
+                }
+                .None => fail .InvalidToken,
+            }
+        }
+    }
+    AuthStore.touch_api_key(key.id.clone(), now)?
+    ApiKeyPrincipal { key_id: key.id.clone(), tenant_id: key.tenant_id.clone(), user_id: key.user_id.clone(), service_account_id: key.service_account_id.clone(), scopes: key.scopes.clone() }
+}
+
+/// Revokes an API key by id.
+pub fn AuthEngine.revoke_api_key(engine: AuthEngine, tenant_id: str, key_id: str, now: u64) -> () needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    AuthStore.revoke_api_key(key_id.clone(), now)?
+    emit(engine.clone(), audit_event("auth.api_key.revoked", "ok", now, .Some(tenant_id.clone()), .None, .None), now)?
+}
+
+/// Issues a tenant invitation for `email` granting `role_ids`
+/// (each must belong to the tenant). Returns the raw token once.
+pub fn AuthEngine.invite(engine: AuthEngine, tenant_id: str, email: str, role_ids: Vec<str>, now: u64) -> (Invitation, str) needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let normalized = normalize_email(email)
+    if !valid_email_shape(normalized.clone()) {
+        fail .InvalidToken
+    }
+    for rid in role_ids.clone() {
+        let role = AuthStore.role_by_id(rid.clone())?
+        if role.tenant_id != tenant_id {
+            fail .NotFound
+        }
+    }
+    let issued = issue_token(engine.digest_key.clone(), "invitation", 32u64)?
+    let inv = Invitation {
+        id: new_id()?,
+        tenant_id: tenant_id.clone(),
+        email: normalized.clone(),
+        token_digest: issued.digest.clone(),
+        expires_at: now + engine.policy.proof_ttl,
+        role_ids: role_ids.clone(),
+        accepted_at: .None,
+        created_at: now,
+    }
+    AuthStore.create_invitation(inv.clone())?
+    emit(engine.clone(), audit_event("auth.invitation.issued", "ok", now, .Some(tenant_id.clone()), .None, .Some(normalized.clone())), now)?
+    (inv.clone(), issued.raw.clone())
+}
+
+/// Accepts an invitation as the already-registered `user_id`:
+/// creates (or activates) the membership and grants its roles.
+pub fn AuthEngine.accept_invitation(engine: AuthEngine, raw_token: str, user_id: str, now: u64) -> Membership needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError } {
+    let digest = token_digest(engine.digest_key.clone(), "invitation", raw_token.clone())
+    let inv = AuthStore.invitation_by_digest(digest.clone())?
+    if inv.accepted_at.is_some() {
+        fail .Conflict
+    }
+    if now >= inv.expires_at {
+        fail .Expired
+    }
+    let user = AuthStore.user_by_id(user_id.clone())?
+    if user.tenant_id != inv.tenant_id || user.email != inv.email {
+        fail .Forbidden
+    }
+    AuthStore.accept_invitation_record(inv.id.clone(), now)?
+    let existing: Option<Membership> = try { .Some(AuthStore.membership(inv.tenant_id.clone(), user.id.clone())?) } catch { AuthError.NotFound => .None, _ => ? }
+    let membership = match existing.clone() {
+        .Some(m) => {
+            AuthStore.set_membership_status(inv.tenant_id.clone(), user.id.clone(), .Active)?
+            Membership { id: m.id.clone(), tenant_id: m.tenant_id.clone(), user_id: m.user_id.clone(), status: .Active }
+        }
+        .None => {
+            let m = Membership { id: new_id()?, tenant_id: inv.tenant_id.clone(), user_id: user.id.clone(), status: .Active }
+            AuthStore.create_membership(m.clone())?
+            m.clone()
+        }
+    }
+    let inv_tenant = inv.tenant_id.clone()
+    let inv_user = user.id.clone()
+    for rid in inv.role_ids {
+        AuthStore.grant_membership_role(inv_tenant, inv_user, rid)?
+    }
+    emit(engine.clone(), audit_event("auth.invitation.accepted", "ok", now, .Some(inv.tenant_id.clone()), .Some(user.id.clone()), .Some(user.email.clone())), now)?
+    membership
+}
+
+/// Fail-closed permission check for (`tenant_id`, `user_id`).
+pub fn AuthEngine.check_permission(engine: AuthEngine, tenant_id: str, user_id: str, permission: str) -> bool needs { AuthStore } fails { AuthError } {
+    let _ = engine
+    let access = try { AuthStore.effective_access(tenant_id.clone(), user_id.clone())? } catch { AuthError.NotFound => return false, _ => ? }
+    access.has_permission(permission.clone())
+}
+
+/// Role check (see `check_permission`).
+pub fn AuthEngine.check_role(engine: AuthEngine, tenant_id: str, user_id: str, role: str) -> bool needs { AuthStore } fails { AuthError } {
+    let _ = engine
+    let access = try { AuthStore.effective_access(tenant_id.clone(), user_id.clone())? } catch { AuthError.NotFound => return false, _ => ? }
+    access.has_role(role.clone())
+}
+
+/// Lists a user's live sessions (newest first) as safe summaries.
+pub fn AuthEngine.list_sessions(engine: AuthEngine, user_id: str, current_session_id: str, now: u64) -> Vec<SessionInfo> needs { AuthStore } fails { AuthError } {
+    let _ = engine
+    let rows = AuthStore.list_sessions(user_id.clone(), now)?
+    let out: Vec<SessionInfo> = []
+    for sess in rows {
+        out.push(SessionInfo.of(sess, current_session_id))
+    }
+    out
+}
