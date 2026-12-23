@@ -1,0 +1,246 @@
+namespace neotales.nats
+
+// Live integration tests against a `nats:2-alpine` container
+// (JetStream enabled with `-js`). Every test is gated on
+// `neotales.test_containers_lite.is_available()` and always
+// stops its container with `defer container.stop()`.
+
+/// Connects, retrying briefly while the container boots.
+priv fn connect_when_ready(cfg: NatsConfig) -> NatsClient needs { std.sys.Net, std.sys.Clock } fails { NatsError } {
+    let client: Option<NatsClient> = .None
+    let tries: u64 = 0u64
+    while client.is_none() && tries < 150u64 {
+        tries += 1u64
+        let attempt: Option<NatsClient> = try {
+            .Some(NatsClient.connect(cfg)?)
+        } catch {
+            NatsError.Connection { .. } | NatsError.Timeout { .. } | NatsError.Protocol { .. } | NatsError.Auth { .. } => .None,
+            _ => ?,
+        }
+        match attempt {
+            .Some(ready) => client = .Some(ready),
+            .None => std.sys.Clock.sleep(std.time.millis(200)),
+        }
+    }
+    match client {
+        .Some(ready) => ready,
+        .None => fail NatsError.Connection { message: "nats did not become ready in time" },
+    }
+}
+
+/// Responder for the request-reply test: its own client, one
+/// round trip on `live.rpc`, replies `answer:<payload>`.
+priv fn responder_work(cfg: NatsConfig) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let outcome: Option<u64> = try { .Some(responder_work_inner(cfg)?) } catch {
+        NatsError.InvalidConfig { .. } | NatsError.Connection { .. } | NatsError.Tls { .. } | NatsError.Auth { .. } | NatsError.Timeout { .. } | NatsError.Protocol { .. } | NatsError.Server { .. } | NatsError.Limit { .. } | NatsError.Closed { .. } | NatsError.NotFound { .. } => .None,
+    }
+    outcome ?? 0u64
+}
+
+/// The responder round trip itself.
+priv fn responder_work_inner(cfg: NatsConfig) -> u64 needs { std.sys.Net, std.sys.Clock } fails { NatsError } {
+    let client = connect_when_ready(cfg)?
+    let sub = client.subscribe("live.rpc")?
+    client.flush()?
+    let msg = sub.next_message(mut client, 15000u64)?
+    match msg {
+        .Some(found) => {
+            match found.reply_to.clone() {
+                .Some(reply) => {
+                    client.publish(reply.clone(), std.bytes.of_str("answer:${found.payload_text()}"))?
+                    client.flush()?
+            client.close()
+                    1u64
+                },
+                .None => fail NatsError.Protocol { message: "request without reply subject" },
+            }
+        },
+        .None => fail NatsError.Timeout { message: "responder timed out" },
+    }
+}
+
+test "live nats core pubsub headers queue request and jetstream" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if neotales.test_containers_lite.is_available() {
+            let req = neotales.test_containers_lite.ContainerRequest.new("nats:2-alpine")
+                .args(["-js"])
+                .publish(4222u16)
+                .wait_tcp(4222u16, 30000u64)
+            let container = req.start()?
+            defer container.stop()
+            let host_port = container.mapped_port(4222u16)?
+            assert host_port != 0u16
+            let cfg = NatsConfig.new()
+                .with_host(container.host())
+                .with_port(host_port)
+                .with_name("blood-live")
+            let client = connect_when_ready(cfg.clone())?
+            let info = client.server_info()
+            assert !info.version.is_empty()
+            assert info.max_payload > 0u64
+            assert info.jetstream
+            client.flush()?
+
+            // Plain pub/sub.
+            let echo_sub = client.subscribe("live.echo")?
+            client.flush()?
+            client.publish("live.echo", std.bytes.of_str("hello"))?
+            client.flush()?
+            match echo_sub.next_message(mut client, 5000u64)? {
+                .Some(msg) => {
+                    assert msg.subject == "live.echo"
+                    assert msg.payload_text() == "hello"
+                },
+                .None => assert false,
+            }
+            echo_sub.unsubscribe(mut client, .None)?
+
+            // Headers over HPUB/HMSG.
+            let hdr_sub = client.subscribe("live.hdr")?
+            client.flush()?
+            client.publish_with_headers("live.hdr", [("X-Test", "yes"), ("Content-Type", "text/plain")], std.bytes.of_str("hdrs"))?
+            client.flush()?
+            match hdr_sub.next_message(mut client, 5000u64)? {
+                .Some(msg) => {
+                    assert msg.payload_text() == "hdrs"
+                    assert msg.header("X-Test") == "yes"
+                    assert msg.header("content-type") == "text/plain"
+                },
+                .None => assert false,
+            }
+            hdr_sub.unsubscribe(mut client, .None)?
+
+            // Queue group: exactly one of the two members per message.
+            let qa = client.subscribe_queue("live.jobs", "workers")?
+            let qb = client.subscribe_queue("live.jobs", "workers")?
+            client.flush()?
+            client.publish("live.jobs", std.bytes.of_str("job-one"))?
+            client.publish("live.jobs", std.bytes.of_str("job-two"))?
+            client.flush()?
+            // Collect across both members: each message must be
+            // delivered to exactly one of them (the split is the
+            // server's choice, so poll alternately).
+            let got: Vec<str> = []
+            let rounds = 0u64
+            while got.len() < 2u64 && rounds < 20u64 {
+                rounds = rounds + 1u64
+                match qa.next_message(mut client, 300u64)? {
+                    .Some(msg) => got.push(msg.payload_text()),
+                    .None => (),
+                }
+                if got.len() < 2u64 {
+                    match qb.next_message(mut client, 300u64)? {
+                        .Some(msg) => got.push(msg.payload_text()),
+                        .None => (),
+                    }
+                }
+            }
+            assert got.len() == 2u64
+            assert got.contains("job-one")
+            assert got.contains("job-two")
+            assert qa.next_message(mut client, 400u64)?.is_none()
+            assert qb.next_message(mut client, 400u64)?.is_none()
+            qa.unsubscribe(mut client, .None)?
+            qb.unsubscribe(mut client, .None)?
+
+            // Unsubscribe with a max-messages limit.
+            let max_sub = client.subscribe("live.max")?
+            client.flush()?
+            max_sub.unsubscribe(mut client, .Some(1u64))?
+            client.publish("live.max", std.bytes.of_str("first"))?
+            client.publish("live.max", std.bytes.of_str("second"))?
+            client.flush()?
+            match max_sub.next_message(mut client, 5000u64)? {
+                .Some(msg) => assert msg.payload_text() == "first",
+                .None => assert false,
+            }
+            assert max_sub.next_message(mut client, 700u64)?.is_none()
+
+            // Request-reply with a forked responder on its own client.
+            scope {
+                let responder = fork { responder_work(cfg.clone()) }
+                // The responder task subscribes asynchronously, so
+                // retry while it may not be registered yet (a request
+                // published before its SUB lands gets an immediate 503).
+                let outcome: Result<NatsMessage, NatsError> = .Err(NatsError.Timeout { message: "nats request timed out" })
+                let tries = 0u64
+                let done = false
+                while !done && tries < 25u64 {
+                    tries = tries + 1u64
+                    let attempt: Result<NatsMessage, NatsError> = try {
+                        .Ok(client.request("live.rpc", std.bytes.of_str("question"), 3000u64)?)
+                    } catch {
+                        e => .Err(e.clone()),
+                    }
+                    match attempt {
+                        .Ok(reply) => {
+                            outcome = .Ok(reply)
+                            done = true
+                        },
+                        .Err(err) => {
+                            if err.kind() == "not_found" && tries < 25u64 {
+                                std.sys.Clock.sleep(std.time.millis(200))
+                            } else {
+                                outcome = .Err(err)
+                                done = true
+                            }
+                        },
+                    }
+                }
+                let joined = responder.join()
+                match outcome {
+                    .Ok(reply) => assert reply.payload_text() == "answer:question",
+                    .Err(err) => fail err,
+                }
+                match joined {
+                    .Ok(n) => assert n == 1u64,
+                    .Err(_) => assert false,
+                }
+            }
+
+            // Request with no responders surfaces NotFound.
+            let no_responders = try { client.request("live.nobody", std.bytes.of_str("anyone?"), 5000u64)?; "ran" } catch {
+                NatsError.NotFound { .. } => "not_found",
+                _ => ?,
+            }
+            assert no_responders == "not_found"
+
+            // JetStream: create, publish (ack), info, consume, fetch, delete.
+            let stream_cfg = StreamConfig.new("ORDERS")
+                .with_subjects(["orders.>"])
+                .with_storage("memory")
+            let created = js_create_stream(mut client, stream_cfg, 10000u64)?
+            assert created.name == "ORDERS"
+            let ack1 = js_publish(mut client, "orders.created", std.bytes.of_str("order-1"), 10000u64)?
+            assert ack1.stream == "ORDERS"
+            assert ack1.seq == 1u64
+            assert !ack1.duplicate
+            let ack2 = js_publish_with_headers(mut client, "orders.created", [("X-Order", "2")], std.bytes.of_str("order-2"), 10000u64)?
+            assert ack2.seq == 2u64
+            let sinfo = js_stream_info(mut client, "ORDERS", 10000u64)?
+            assert sinfo.name == "ORDERS"
+            assert sinfo.messages == 2u64
+            assert sinfo.last_seq == 2u64
+            let consumer_cfg = ConsumerConfig.new("worker1")
+                .with_filter_subject("orders.created")
+            let cinfo = js_create_consumer(mut client, "ORDERS", consumer_cfg, 10000u64)?
+            assert cinfo.stream_name == "ORDERS"
+            assert cinfo.name == "worker1"
+            let fetched = js_fetch_next(mut client, "ORDERS", "worker1", 2u64, 5000u64)?
+            assert fetched.len() == 2u64
+            assert fetched[0u64].clone().payload_text() == "order-1"
+            assert fetched[1u64].clone().payload_text() == "order-2"
+            assert js_delete_stream(mut client, "ORDERS", 10000u64)?
+            let gone = try { js_stream_info(mut client, "ORDERS", 10000u64)?; "ran" } catch {
+                NatsError.NotFound { .. } => "not_found",
+                _ => ?,
+            }
+            assert gone == "not_found"
+            client.close()
+            assert client.is_closed()
+            client.close()
+        } else {
+            assert !neotales.test_containers_lite.is_available()
+        }
+    }
+}
