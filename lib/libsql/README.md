@@ -150,6 +150,32 @@ Using a transaction after `commit`/`rollback` (check with
 ("libsql transaction is closed"). `tx.baton()` and `tx.base_url()`
 expose the refreshed session state.
 
+## Connection pool
+
+A bounded, single-owner pool of `LibsqlClient`s. Clients are
+stateless (config only — each operation is one short-lived
+pipeline request), so the pool bounds how many clients are
+checked out at once and reuses idle ones:
+
+```blood
+provide { std.sys.Host } {
+    let pool = neotales.libsql.LibsqlPool.new(
+        neotales.libsql.LibsqlPoolConfig.new(cfg).with_max_size(2u64))?
+    let client = pool.acquire()?
+    client.execute("INSERT INTO \"items\" (\"name\") VALUES (?)", [neotales.libsql.HranaValue.text("widget")])?
+    pool.release(move client)
+    // A later acquire() reuses the idle client after a
+    // SELECT 1 validation probe (validate_on_acquire, default on).
+    pool.close_all()
+}
+```
+
+Defaults: `max_size` 4, `validate_on_acquire` true. At capacity,
+`acquire` fails with `Connection("pool exhausted")` instead of
+blocking; unhealthy idle clients are transparently discarded
+and replaced. The pool is a single-owner value (not shared
+across tasks).
+
 ## Wire format (`wire.blood`)
 
 Pure-Blood, sans-I/O Hrana pipeline codec plus HTTP/1.1 framing:

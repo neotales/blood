@@ -152,6 +152,30 @@ The `*_tcp` twins (`execute_tcp`, `query_tcp`, `query_raw_tcp`,
 directly with `std.sys.Net` — no `D1Transport` needed — and fail
 closed on `https://` endpoints as described in the scope note.
 
+## Connection pool
+
+A bounded, single-owner pool of `D1Client`s. Clients hold only
+their config (and optional session bookmark); there is no socket
+to close, so the pool bounds how many clients are checked out at
+once and reuses idle ones as-is, session bookmark included:
+
+```blood
+provide { std.sys.Host, neotales.d1.D1Transport.Tcp("127.0.0.1:8787") } {
+    let pool = neotales.d1.D1Pool.new(
+        neotales.d1.D1PoolConfig.new(cfg).with_max_size(2u64))?
+    let client = pool.acquire()?
+    client.execute("INSERT INTO t (name) VALUES (?)", [neotales.d1.D1Value.text("a")])?
+    pool.release(move client)
+    // A later acquire() reuses the idle client.
+    pool.close_all()
+}
+```
+
+Default: `max_size` 4. At capacity, `acquire` fails with
+`Connection("pool exhausted")` instead of blocking. The pool is
+a single-owner value (not shared across tasks), and a pooled
+client keeps its session bookmark across release/acquire.
+
 ## Local emulator testing
 
 ```sh

@@ -5,10 +5,11 @@ pure-Blood SQLite 3 engine, `bsqlite` (v0.0.19): real `.db` files,
 `:memory:` databases, WAL, transactions, and typed `?` parameter
 binding. No FFI and no C SQLite.
 
-> **Scope:** `SqliteConnection` wraps one linear `bsqlite.Database`.
-> There is no connection pool here — one connection, used from one
-> place at a time (or through the single-connection `SqliteDb`
-> layer below). Values are bound as typed parameters, never
+> **Scope:** `SqliteConnection` wraps one linear `bsqlite.Database`:
+> one connection, used from one place at a time (or through the
+> single-connection `SqliteDb` layer below). `SqlitePool` below
+> pools such connections; a `:memory:` pool is capped at one
+> connection. Values are bound as typed parameters, never
 > interpolated into SQL text. Booleans bind as SQLite integers
 > `1`/`0` and read back as `Int(1)`/`Int(0)`.
 
@@ -131,6 +132,37 @@ layer.)
 
 Per the `Db` service contract, `execute` discards `RETURNING`
 rows; use `query` to keep them.
+
+## Connection pool
+
+A bounded, single-owner, linear pool of `SqliteConnection`s.
+`close_all` consumes the pool, mirroring
+`SqliteConnection.close(move conn)`:
+
+```blood
+provide { std.sys.Host } {
+    let pool = neotales.db.sqlite.SqlitePool.new(
+        neotales.db.sqlite.SqlitePoolConfig.new(
+            neotales.db.sqlite.SqliteConfig.new("app.db")).with_max_size(2u64))?
+    defer neotales.db.sqlite.SqlitePool.close_all(move pool)
+
+    let conn = pool.acquire()?
+    conn.execute("CREATE TABLE IF NOT EXISTS \"items\" (\"id\" INTEGER PRIMARY KEY, \"name\" TEXT)")?
+    pool.release(move conn)
+    // A later acquire() reuses the idle connection.
+}
+```
+
+Defaults: `max_size` 4 for file-backed paths. At capacity,
+`acquire` fails with `DbError.Connection("pool exhausted")`
+instead of blocking. A `:memory:` pool is capped at
+`max_size` 1 (`SqlitePoolConfig.new` defaults it to 1, and a
+larger value fails with `InvalidConfig`): every `:memory:` open
+is a private, isolated empty database, so a second pooled
+connection could not see the first one's tables. Reuse of the
+single connection is what preserves a `:memory:` pool's tables
+across acquire/release; file-backed `.db` paths pool up to
+`max_size` WAL connections against the same file safely.
 
 ## Tests
 
