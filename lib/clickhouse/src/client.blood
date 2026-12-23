@@ -102,6 +102,7 @@ priv fn loopback_address(address: str) -> str {
 /// `DEFAULT_MAX_RESPONSE_BYTES`), and parses one HTTP/1.1
 /// response. `timeout_ms` bounds the connect when positive.
 priv fn tcp_round_trip(address: str, request: ClickhouseRequest, timeout_ms: u64) -> ClickhouseResponse needs { std.sys.Net } fails { ClickhouseError } {
+    request.validate()?
     let dial = loopback_address(address)
     let addr = try { std.sys.SocketAddr.parse(dial)? } catch { std.Malformed { .. } => fail ClickhouseError.Connection { message: "invalid clickhouse tcp address" } }
     let fd = try { std.sys.Net.connect(addr, connect_timeout(timeout_ms))? } catch { std.sys.IoError { .. } => fail ClickhouseError.Connection { message: "could not connect to clickhouse" } }
@@ -169,8 +170,13 @@ pub fn ClickhouseClient.config(client: ClickhouseClient) -> ClickhouseConfig {
     client.config_state.clone()
 }
 
-/// Builds an authenticated request for `cfg` against `path`.
-priv fn build_request(cfg: ClickhouseConfig, method: str, path: str) -> ClickhouseRequest {
+/// Builds an authenticated request for `cfg` against `path`,
+/// rejecting CR/LF in the path, host, or any header name/value
+/// (CRLF header injection) before anything reaches the wire.
+priv fn build_request(cfg: ClickhouseConfig, method: str, path: str) -> ClickhouseRequest fails { ClickhouseError } {
+    if contains_crlf(path) {
+        fail ClickhouseError.InvalidConfig { message: "clickhouse request path must not contain CR or LF" }
+    }
     let req = ClickhouseRequest.new(method, path)
         .with_host(cfg.authority())
         .with_header("X-ClickHouse-User", cfg.user)
@@ -178,6 +184,7 @@ priv fn build_request(cfg: ClickhouseConfig, method: str, path: str) -> Clickhou
     if !cfg.password.is_empty() {
         req = req.with_header("X-ClickHouse-Key", cfg.password)
     }
+    req.validate()?
     req
 }
 
@@ -194,7 +201,7 @@ priv fn settings_pairs(cfg: ClickhouseConfig, extra: Vec<(str, str)>) -> Vec<(st
 /// Truncates/sanitizes a server error body for an error
 /// message: first line only, control characters stripped, and
 /// capped at 256 bytes on a character boundary.
-priv fn sanitized_error_message(text: str) -> str {
+priv fn sanitized_error_message(text: str, password: str) -> str {
     let bytes = std.bytes.of_str(text)
     let clean: Vec<u8> = []
     let i = 0u64
@@ -209,6 +216,13 @@ priv fn sanitized_error_message(text: str) -> str {
         i += 1u64
     }
     let decoded = std.text.from_utf8_lossy(clean)
+    // A server or proxy may echo the configured password back in
+    // an error body; scrub it like d1's scrub_error does.
+    let decoded = if !password.is_empty() && decoded.contains(password) {
+        decoded.replace(password, "<redacted>")
+    } else {
+        decoded.clone()
+    }
     let trimmed = decoded.trim().clone()
     if trimmed.len() > 256u64 {
         trimmed[0u64..trimmed.floor_char_boundary(256u64)].clone()
@@ -221,11 +235,11 @@ priv fn sanitized_error_message(text: str) -> str {
 /// from `X-ClickHouse-Exception-Code` when present and the
 /// sanitized (first line, capped, control-stripped) body text
 /// as the message.
-priv fn check_ok(resp: ClickhouseResponse) -> () fails { ClickhouseError } {
+priv fn check_ok(resp: ClickhouseResponse, password: str) -> () fails { ClickhouseError } {
     if resp.status >= 400u64 {
         let code = resp.exception_code()
         let code = if code != 0i64 { code } else { resp.status.to_i64() }
-        fail ClickhouseError.Server { code, message: sanitized_error_message(resp.body_text()) }
+        fail ClickhouseError.Server { code, message: sanitized_error_message(resp.body_text(), password.clone()) }
     }
 }
 
@@ -269,8 +283,8 @@ priv fn exchange(cfg: ClickhouseConfig, req: ClickhouseRequest) -> ClickhouseRes
 
 /// Handles a `/ping` response: `200` with body `Ok.` (the live
 /// server sends `"Ok.\n"`).
-priv fn handle_ping(resp: ClickhouseResponse) -> bool fails { ClickhouseError } {
-    check_ok(resp)?
+priv fn handle_ping(resp: ClickhouseResponse, password: str) -> bool fails { ClickhouseError } {
+    check_ok(resp, password)?
     let text = resp.body_text().trim().clone()
     if resp.status == 200u64 && (text == "Ok." || text == "Ok") {
         return true
@@ -280,16 +294,16 @@ priv fn handle_ping(resp: ClickhouseResponse) -> bool fails { ClickhouseError } 
 
 /// Handles an `execute` response: success is an (usually empty)
 /// body; `rows_count` comes from the summary header when present.
-priv fn handle_execute(resp: ClickhouseResponse) -> ClickhouseResult fails { ClickhouseError } {
-    check_ok(resp)?
+priv fn handle_execute(resp: ClickhouseResponse, password: str) -> ClickhouseResult fails { ClickhouseError } {
+    check_ok(resp, password)?
     let written = summary_rows(resp)
     ClickhouseResult { columns: [], rows: [], rows_count: written, statistics: ClickhouseStatistics.new() }
 }
 
 /// Handles a `query` response by decoding its `JSONCompact` body
 /// (an empty body is an empty result, for DDL run through `query`).
-priv fn handle_query(resp: ClickhouseResponse) -> ClickhouseResult fails { ClickhouseError } {
-    check_ok(resp)?
+priv fn handle_query(resp: ClickhouseResponse, password: str) -> ClickhouseResult fails { ClickhouseError } {
+    check_ok(resp, password)?
     let text = resp.body_text()
     if text.trim().is_empty() {
         return ClickhouseResult.empty()
@@ -300,14 +314,14 @@ priv fn handle_query(resp: ClickhouseResponse) -> ClickhouseResult fails { Click
 /// Pings the server (`GET /ping` over direct TCP). Returns
 /// `true` on the expected `200 "Ok.\n"` answer.
 pub fn ClickhouseClient.ping(client: ClickhouseClient) -> bool needs { std.sys.Net } fails { ClickhouseError } {
-    let req = build_request(client.config_state, "GET", "/ping")
-    handle_ping(exchange(client.config_state, req)?)?
+    let req = build_request(client.config_state, "GET", "/ping")?
+    handle_ping(exchange(client.config_state, req)?, client.config_state.password)?
 }
 
 /// Pings the server over the provided `ClickhouseTransport`.
 pub fn ClickhouseClient.ping_via(client: ClickhouseClient) -> bool needs { ClickhouseTransport } fails { ClickhouseError } {
-    let req = build_request(client.config_state, "GET", "/ping")
-    handle_ping(ClickhouseTransport.round_trip(req)?)?
+    let req = build_request(client.config_state, "GET", "/ping")?
+    handle_ping(ClickhouseTransport.round_trip(req)?, client.config_state.password)?
 }
 
 /// Builds the `execute` request: `POST /` with rewritten typed
@@ -320,20 +334,20 @@ priv fn execute_request(cfg: ClickhouseConfig, sql: str, params: Vec<ClickhouseV
     for pair in rewritten.1.clone() {
         pairs.push(pair.clone())
     }
-    build_request(cfg, "POST", path_with_query("/", pairs)).with_text(rewritten.0)
+    build_request(cfg, "POST", path_with_query("/", pairs))?.with_text(rewritten.0)
 }
 
 /// Runs a statement that needs no rows back (DDL, INSERT,
 /// DELETE, ...) with positional `?` parameters, over direct TCP.
 pub fn ClickhouseClient.execute(client: ClickhouseClient, sql: str, params: Vec<ClickhouseValue>) -> ClickhouseResult needs { std.sys.Net } fails { ClickhouseError } {
     let req = execute_request(client.config_state, sql, params)?
-    handle_execute(exchange(client.config_state, req)?)?
+    handle_execute(exchange(client.config_state, req)?, client.config_state.password)?
 }
 
 /// Runs `execute` over the provided `ClickhouseTransport`.
 pub fn ClickhouseClient.execute_via(client: ClickhouseClient, sql: str, params: Vec<ClickhouseValue>) -> ClickhouseResult needs { ClickhouseTransport } fails { ClickhouseError } {
     let req = execute_request(client.config_state, sql, params)?
-    handle_execute(ClickhouseTransport.round_trip(req)?)?
+    handle_execute(ClickhouseTransport.round_trip(req)?, client.config_state.password)?
 }
 
 /// Builds the `query` request: `POST /` with
@@ -344,20 +358,20 @@ priv fn query_request(cfg: ClickhouseConfig, sql: str, params: Vec<ClickhouseVal
     for pair in rewritten.1.clone() {
         pairs.push(pair.clone())
     }
-    build_request(cfg, "POST", path_with_query("/", pairs)).with_text(rewritten.0)
+    build_request(cfg, "POST", path_with_query("/", pairs))?.with_text(rewritten.0)
 }
 
 /// Runs a query with positional `?` parameters and decodes the
 /// `JSONCompact` result, over direct TCP.
 pub fn ClickhouseClient.query(client: ClickhouseClient, sql: str, params: Vec<ClickhouseValue>) -> ClickhouseResult needs { std.sys.Net } fails { ClickhouseError } {
     let req = query_request(client.config_state, sql, params)?
-    handle_query(exchange(client.config_state, req)?)?
+    handle_query(exchange(client.config_state, req)?, client.config_state.password)?
 }
 
 /// Runs `query` over the provided `ClickhouseTransport`.
 pub fn ClickhouseClient.query_via(client: ClickhouseClient, sql: str, params: Vec<ClickhouseValue>) -> ClickhouseResult needs { ClickhouseTransport } fails { ClickhouseError } {
     let req = query_request(client.config_state, sql, params)?
-    handle_query(ClickhouseTransport.round_trip(req)?)?
+    handle_query(ClickhouseTransport.round_trip(req)?, client.config_state.password)?
 }
 
 /// Builds a named-parameter request; `sql` already carries
@@ -372,7 +386,7 @@ priv fn named_request(cfg: ClickhouseConfig, sql: str, params: Vec<(str, Clickho
     for pair in encode_named_params(params)? {
         pairs.push(pair.clone())
     }
-    build_request(cfg, "POST", path_with_query("/", pairs)).with_text(sql)
+    build_request(cfg, "POST", path_with_query("/", pairs))?.with_text(sql)
 }
 
 /// Runs a query with named `{name:Type}` parameters (for
@@ -381,26 +395,26 @@ priv fn named_request(cfg: ClickhouseConfig, sql: str, params: Vec<(str, Clickho
 /// direct TCP.
 pub fn ClickhouseClient.query_named(client: ClickhouseClient, sql: str, params: Vec<(str, ClickhouseValue)>) -> ClickhouseResult needs { std.sys.Net } fails { ClickhouseError } {
     let req = named_request(client.config_state, sql, params, true)?
-    handle_query(exchange(client.config_state, req)?)?
+    handle_query(exchange(client.config_state, req)?, client.config_state.password)?
 }
 
 /// Runs `query_named` over the provided `ClickhouseTransport`.
 pub fn ClickhouseClient.query_named_via(client: ClickhouseClient, sql: str, params: Vec<(str, ClickhouseValue)>) -> ClickhouseResult needs { ClickhouseTransport } fails { ClickhouseError } {
     let req = named_request(client.config_state, sql, params, true)?
-    handle_query(ClickhouseTransport.round_trip(req)?)?
+    handle_query(ClickhouseTransport.round_trip(req)?, client.config_state.password)?
 }
 
 /// Runs a statement with named `{name:Type}` parameters and no
 /// rows expected, over direct TCP.
 pub fn ClickhouseClient.execute_named(client: ClickhouseClient, sql: str, params: Vec<(str, ClickhouseValue)>) -> ClickhouseResult needs { std.sys.Net } fails { ClickhouseError } {
     let req = named_request(client.config_state, sql, params, false)?
-    handle_execute(exchange(client.config_state, req)?)?
+    handle_execute(exchange(client.config_state, req)?, client.config_state.password)?
 }
 
 /// Runs `execute_named` over the provided `ClickhouseTransport`.
 pub fn ClickhouseClient.execute_named_via(client: ClickhouseClient, sql: str, params: Vec<(str, ClickhouseValue)>) -> ClickhouseResult needs { ClickhouseTransport } fails { ClickhouseError } {
     let req = named_request(client.config_state, sql, params, false)?
-    handle_execute(ClickhouseTransport.round_trip(req)?)?
+    handle_execute(ClickhouseTransport.round_trip(req)?, client.config_state.password)?
 }
 
 /// Builds the JSONEachRow insert request:
@@ -409,7 +423,7 @@ pub fn ClickhouseClient.execute_named_via(client: ClickhouseClient, sql: str, pa
 priv fn insert_request(cfg: ClickhouseConfig, table: str, rows: Vec<Vec<(str, ClickhouseValue)>>) -> ClickhouseRequest fails { ClickhouseError } {
     let quoted = quote_table_name(table)
     let pairs: Vec<(str, str)> = settings_pairs(cfg, [("query", "INSERT INTO ${quoted} FORMAT JSONEachRow"), ("mutations_sync", "1")])
-    build_request(cfg, "POST", path_with_query("/", pairs)).with_text(encode_json_each_row(rows)?)
+    build_request(cfg, "POST", path_with_query("/", pairs))?.with_text(encode_json_each_row(rows)?)
 }
 
 /// Backtick-quotes a (possibly dotted) table name, doubling any
@@ -437,7 +451,7 @@ priv fn quote_table_name(table: str) -> str {
 pub fn ClickhouseClient.insert_json_rows(client: ClickhouseClient, table: str, rows: Vec<Vec<(str, ClickhouseValue)>>) -> u64 needs { std.sys.Net } fails { ClickhouseError } {
     let count = rows.len()
     let req = insert_request(client.config_state, table, rows)?
-    let done = handle_execute(exchange(client.config_state, req)?)?
+    let done = handle_execute(exchange(client.config_state, req)?, client.config_state.password)?
     if done.rows_count > 0u64 {
         done.rows_count
     } else {
@@ -450,7 +464,7 @@ pub fn ClickhouseClient.insert_json_rows(client: ClickhouseClient, table: str, r
 pub fn ClickhouseClient.insert_json_rows_via(client: ClickhouseClient, table: str, rows: Vec<Vec<(str, ClickhouseValue)>>) -> u64 needs { ClickhouseTransport } fails { ClickhouseError } {
     let count = rows.len()
     let req = insert_request(client.config_state, table, rows)?
-    let done = handle_execute(ClickhouseTransport.round_trip(req)?)?
+    let done = handle_execute(ClickhouseTransport.round_trip(req)?, client.config_state.password)?
     if done.rows_count > 0u64 {
         done.rows_count
     } else {
