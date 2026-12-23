@@ -56,6 +56,41 @@ static int utf8_to_wide(const char *src, size_t len, wchar_t **out) {
     return 0;
 }
 
+/* Convert a length-delimited UTF-8 path to a NUL-terminated wide
+ * string, normalized for GetNamedSecurityInfoW/SetNamedSecurityInfoW:
+ * forward slashes become backslashes, and the extended-length prefix
+ * is stripped (\\?\UNC\<server>\<share> -> \\<server>\<share>,
+ * \\?\C:\... -> C:\...). Those APIs treat any path starting with \\
+ * as a UNC machine path, so a canonicalized \\?\C:\... from
+ * std.r#test.TempDir would otherwise fail with ERROR_ACCESS_DENIED.
+ * Returns 0 on success (caller frees *out). */
+static int path_to_wide(const char *src, size_t len, wchar_t **out) {
+    wchar_t *wide = NULL;
+    size_t i;
+    size_t wlen = 0;
+
+    if (utf8_to_wide(src, len, &wide) != 0) {
+        return -1;
+    }
+    for (i = 0; wide[i] != L'\0'; i++) {
+        if (wide[i] == L'/') {
+            wide[i] = L'\\';
+        }
+    }
+    wlen = i;
+    if (wlen >= 8 && wide[0] == L'\\' && wide[1] == L'\\' &&
+        wide[2] == L'?' && wide[3] == L'\\' && wide[4] == L'U' &&
+        wide[5] == L'N' && wide[6] == L'C' && wide[7] == L'\\') {
+        memmove(wide, wide + 6, (wlen - 6 + 1) * sizeof(wchar_t));
+        wide[0] = L'\\';
+    } else if (wlen >= 4 && wide[0] == L'\\' && wide[1] == L'\\' &&
+               wide[2] == L'?' && wide[3] == L'\\') {
+        memmove(wide, wide + 4, (wlen - 4 + 1) * sizeof(wchar_t));
+    }
+    *out = wide;
+    return 0;
+}
+
 static int has_embedded_nul(const char *s, size_t len) {
     size_t i;
     for (i = 0; i < len; i++) {
@@ -87,7 +122,7 @@ int blood_win_acl_get_sddl(const char *path, size_t path_len, char *out,
     if (out == NULL || out_cap == 0) {
         return -(1000 + (int)ERROR_INVALID_PARAMETER);
     }
-    if (utf8_to_wide(path, path_len, &wide_path) != 0) {
+    if (path_to_wide(path, path_len, &wide_path) != 0) {
         return -4;
     }
 
@@ -154,7 +189,7 @@ int blood_win_acl_set_dacl_sddl(const char *path, size_t path_len,
     if (sddl == NULL || sddl_len == 0 || has_embedded_nul(sddl, sddl_len)) {
         return -5;
     }
-    if (utf8_to_wide(path, path_len, &wide_path) != 0) {
+    if (path_to_wide(path, path_len, &wide_path) != 0) {
         return -4;
     }
     if (utf8_to_wide(sddl, sddl_len, &wide_sddl) != 0) {
