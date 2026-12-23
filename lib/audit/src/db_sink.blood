@@ -1,0 +1,557 @@
+namespace neotales.audit
+
+/// Default audit table name.
+pub const DEFAULT_AUDIT_TABLE: str = "vaelx_audit"
+
+/// Stable module identifier recorded in migration module ledgers.
+pub const AUDIT_MIGRATION_MODULE: str = "vaelx_audit"
+
+/// Stable schema fingerprint for version 1 of the audit DDL.
+pub const AUDIT_MIGRATION_FINGERPRINT: str = "vaelx-audit/v1/vaelx_audit"
+
+/// Default standalone migration ledger table for audit-owned migrations.
+pub const DEFAULT_MIGRATION_LEDGER: str = "vaelx_audit_schema_history"
+
+/// Maximum length of a generic SQL identifier (PostgreSQL parity).
+pub const MAX_AUDIT_IDENTIFIER_BYTES: u64 = 63u64
+
+/// Maximum audit table identifier length, so derived index and trigger
+/// names stay within 63 bytes on every engine.
+pub const MAX_AUDIT_TABLE_BYTES: u64 = 49u64
+
+/// Maximum migration ledger identifier length, so `{ledger}_modules`
+/// and `{ledger}_meta` stay within 63 bytes.
+pub const MAX_MIGRATION_LEDGER_BYTES: u64 = 55u64
+
+/// The 18 stored columns, in INSERT order.
+priv fn audit_columns() -> Vec<str> {
+    ["id", "name", "outcome", "timestamp", "tenant_id", "user_id", "user_name", "ip", "user_agent", "node", "trace_id", "span_id", "parent_span_id", "trace_flags", "trace_state", "service_name", "metadata_json", "dimensions_json"]
+}
+
+/// Fails when `value` is not a safe lowercase SQL identifier
+/// (`^[a-z_][a-z0-9_]{0,62}$`, not a reserved word).
+pub fn validate_identifier(value: str) -> () fails { AuditError } {
+    let bytes = std.bytes.of_str(value)
+    if bytes.is_empty() || bytes.len() > MAX_AUDIT_IDENTIFIER_BYTES {
+        fail .Validation { message: "invalid SQL identifier: must match ^[a-z_][a-z0-9_]{0,62}$" }
+    }
+    let first = bytes[0]
+    if !(first >= 97u8 && first <= 122u8) && first != 95u8 {
+        fail .Validation { message: "invalid SQL identifier: must match ^[a-z_][a-z0-9_]{0,62}$" }
+    }
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok {
+            fail .Validation { message: "invalid SQL identifier: must match ^[a-z_][a-z0-9_]{0,62}$" }
+        }
+        i += 1u64
+    }
+    if is_reserved_word(value) {
+        fail .Validation { message: "invalid SQL identifier: reserved SQL keyword" }
+    }
+}
+
+/// Whether `word` is a reserved SQL word that must not name a table.
+priv fn is_reserved_word(word: str) -> bool {
+    word == "alter" || word == "and" || word == "as" || word == "begin" || word == "by" || word == "case" || word == "check" || word == "constraint" || word == "create" || word == "database" || word == "default" || word == "delete" || word == "drop" || word == "else" || word == "end" || word == "exec" || word == "execute" || word == "false" || word == "from" || word == "function" || word == "grant" || word == "group" || word == "if" || word == "in" || word == "index" || word == "insert" || word == "into" || word == "join" || word == "key" || word == "like" || word == "limit" || word == "not" || word == "null" || word == "offset" || word == "on" || word == "or" || word == "order" || word == "primary" || word == "procedure" || word == "revoke" || word == "schema" || word == "select" || word == "set" || word == "table" || word == "then" || word == "trigger" || word == "true" || word == "update" || word == "user" || word == "values" || word == "view" || word == "when" || word == "where"
+}
+
+/// Validates an audit table identifier (generic rules plus <= 49 bytes).
+pub fn validate_table_identifier(table: str) -> () fails { AuditError } {
+    validate_identifier(table)?
+    if table.len() > MAX_AUDIT_TABLE_BYTES {
+        fail .Validation { message: "audit table identifier exceeds 49 bytes (required for bounded index names)" }
+    }
+}
+
+/// Validates a migration ledger identifier (generic rules plus <= 55 bytes).
+pub fn validate_ledger_identifier(ledger: str) -> () fails { AuditError } {
+    validate_identifier(ledger)?
+    if ledger.len() > MAX_MIGRATION_LEDGER_BYTES {
+        fail .Validation { message: "migration ledger identifier exceeds 55 bytes" }
+    }
+}
+
+/// Validates a schema qualifier for `dialect`: PostgreSQL and MSSQL
+/// only, never a system catalog; anything else is `Unsupported`.
+priv fn validate_schema_identifier(dialect: neotales.db.Dialect, schema: str) -> () fails { AuditError } {
+    validate_identifier(schema)?
+    match dialect {
+        .Postgres => if schema.starts_with("pg_") || schema == "information_schema" {
+            fail .Validation { message: "PostgreSQL schema cannot target system catalogs" }
+        } else { () },
+        .Mssql => if schema == "sys" || schema == "information_schema" {
+            fail .Validation { message: "MSSQL schema cannot target system catalogs" }
+        } else { () },
+        _ => fail .Unsupported { message: "explicit schema qualification is not supported for this dialect" },
+    }
+}
+
+/// The four canonical secondary index names for `table`.
+pub fn audit_index_names(table: str) -> Vec<str> fails { AuditError } {
+    validate_table_identifier(table)?
+    ["idx_${table}_ts", "idx_${table}_tenant_ts", "idx_${table}_user_ts", "idx_${table}_trace"]
+}
+
+/// Quotes one (already validated) identifier for `dialect`.
+priv fn quote_ident(dialect: neotales.db.Dialect, ident: str) -> str {
+    match dialect {
+        .Mysql | .Clickhouse => "`${ident}`",
+        .Mssql => "[${ident}]",
+        _ => "\"${ident}\"",
+    }
+}
+
+/// The qualified, quoted table name for DML/DDL on `dialect`.
+priv fn qualified_table(dialect: neotales.db.Dialect, schema: Option<str>, table: str) -> str {
+    match schema.clone() {
+        .Some(s) => "${quote_ident(dialect, s)}.${quote_ident(dialect, table)}",
+        .None => quote_ident(dialect, table),
+    }
+}
+
+/// Generates dialect-appropriate audit DDL (`CREATE TABLE` + indexes,
+/// plus append-only triggers on SQLite/Postgres/MySQL/MSSQL). ClickHouse
+/// and D1 produce DDL only — runtime writes there fail `Unsupported`.
+pub fn audit_schema_sql(dialect: neotales.db.Dialect, table: str) -> str fails { AuditError } {
+    audit_schema_sql_in_schema(dialect, .None, table)?
+}
+
+/// Generates audit DDL optionally qualified within `schema`
+/// (PostgreSQL/MSSQL only; other dialects fail `Unsupported`).
+pub fn audit_schema_sql_in_schema(dialect: neotales.db.Dialect, schema: Option<str>, table: str) -> str fails { AuditError } {
+    validate_table_identifier(table)?
+    match schema.clone() {
+        .Some(s) => validate_schema_identifier(dialect, s)?,
+        .None => (),
+    }
+    match dialect {
+        .Sqlite => sqlite_family_schema_sql(dialect, schema, table, true),
+        .Libsql => sqlite_family_schema_sql(dialect, schema, table, true),
+        .D1 => sqlite_family_schema_sql(dialect, schema, table, false),
+        .Postgres => postgres_schema_sql(schema, table),
+        .Mysql => mysql_schema_sql(table),
+        .Mssql => mssql_schema_sql(schema, table),
+        .Clickhouse => clickhouse_schema_sql(table),
+    }
+}
+
+/// SQLite-family DDL (quoted `"ident"`), with append-only triggers
+/// unless `with_triggers` is false (D1 is DDL-only).
+priv fn sqlite_family_schema_sql(dialect: neotales.db.Dialect, schema: Option<str>, table: str, with_triggers: bool) -> str {
+    let q = qualified_table(dialect, schema, table)
+    let base = "CREATE TABLE IF NOT EXISTS ${q} (\"id\" TEXT PRIMARY KEY, \"name\" TEXT NOT NULL, \"outcome\" TEXT NOT NULL, \"timestamp\" INTEGER NOT NULL, \"tenant_id\" TEXT, \"user_id\" TEXT, \"user_name\" TEXT, \"ip\" TEXT, \"user_agent\" TEXT, \"node\" TEXT, \"trace_id\" TEXT, \"span_id\" TEXT, \"parent_span_id\" TEXT, \"trace_flags\" INTEGER, \"trace_state\" TEXT, \"service_name\" TEXT, \"metadata_json\" TEXT NOT NULL, \"dimensions_json\" TEXT NOT NULL);\nCREATE INDEX IF NOT EXISTS \"idx_${table}_ts\" ON ${q} (\"timestamp\" DESC, \"id\" DESC);\nCREATE INDEX IF NOT EXISTS \"idx_${table}_tenant_ts\" ON ${q} (\"tenant_id\", \"timestamp\" DESC);\nCREATE INDEX IF NOT EXISTS \"idx_${table}_user_ts\" ON ${q} (\"user_id\", \"timestamp\" DESC);\nCREATE INDEX IF NOT EXISTS \"idx_${table}_trace\" ON ${q} (\"trace_id\")"
+    if with_triggers {
+        "${base};\nCREATE TRIGGER IF NOT EXISTS \"${table}_no_upd\" BEFORE UPDATE ON ${q} BEGIN SELECT RAISE(ABORT, 'audit table is append-only'); END;\nCREATE TRIGGER IF NOT EXISTS \"${table}_no_del\" BEFORE DELETE ON ${q} BEGIN SELECT RAISE(ABORT, 'audit table is append-only'); END"
+    } else {
+        base
+    }
+}
+
+/// PostgreSQL DDL with a `RAISE EXCEPTION` append-only trigger function.
+priv fn postgres_schema_sql(schema: Option<str>, table: str) -> str {
+    let dialect = neotales.db.Dialect.Postgres
+    let q = qualified_table(dialect, schema, table)
+    let fn_name = match schema.clone() {
+        .Some(s) => "${quote_ident(dialect, s)}.\"vaelx_audit_no_mutate\"",
+        .None => "\"vaelx_audit_no_mutate\"",
+    }
+    "CREATE TABLE IF NOT EXISTS ${q} (\"id\" VARCHAR(36) PRIMARY KEY, \"name\" VARCHAR(256) NOT NULL, \"outcome\" VARCHAR(16) NOT NULL, \"timestamp\" BIGINT NOT NULL, \"tenant_id\" VARCHAR(128), \"user_id\" VARCHAR(128), \"user_name\" VARCHAR(320), \"ip\" VARCHAR(128), \"user_agent\" TEXT, \"node\" VARCHAR(255), \"trace_id\" VARCHAR(64), \"span_id\" VARCHAR(32), \"parent_span_id\" VARCHAR(32), \"trace_flags\" BIGINT, \"trace_state\" TEXT, \"service_name\" VARCHAR(128), \"metadata_json\" TEXT NOT NULL, \"dimensions_json\" TEXT NOT NULL);\nCREATE INDEX IF NOT EXISTS \"idx_${table}_ts\" ON ${q} (\"timestamp\" DESC, \"id\" DESC);\nCREATE INDEX IF NOT EXISTS \"idx_${table}_tenant_ts\" ON ${q} (\"tenant_id\", \"timestamp\" DESC);\nCREATE INDEX IF NOT EXISTS \"idx_${table}_user_ts\" ON ${q} (\"user_id\", \"timestamp\" DESC);\nCREATE INDEX IF NOT EXISTS \"idx_${table}_trace\" ON ${q} (\"trace_id\");\nCREATE OR REPLACE FUNCTION ${fn_name}() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'audit table is append-only'; END; $$ LANGUAGE plpgsql;\nCREATE OR REPLACE TRIGGER \"${table}_no_upd\" BEFORE UPDATE ON ${q} FOR EACH ROW EXECUTE FUNCTION ${fn_name}();\nCREATE OR REPLACE TRIGGER \"${table}_no_del\" BEFORE DELETE ON ${q} FOR EACH ROW EXECUTE FUNCTION ${fn_name}()"
+}
+
+/// MySQL/MariaDB DDL with `SIGNAL` append-only triggers.
+priv fn mysql_schema_sql(table: str) -> str {
+    let dialect = neotales.db.Dialect.Mysql
+    let q = quote_ident(dialect, table)
+    "CREATE TABLE IF NOT EXISTS ${q} (`id` VARCHAR(36) PRIMARY KEY, `name` VARCHAR(256) NOT NULL, `outcome` VARCHAR(16) NOT NULL, `timestamp` BIGINT NOT NULL, `tenant_id` VARCHAR(128), `user_id` VARCHAR(128), `user_name` VARCHAR(320), `ip` VARCHAR(128), `user_agent` TEXT, `node` VARCHAR(255), `trace_id` VARCHAR(64), `span_id` VARCHAR(32), `parent_span_id` VARCHAR(32), `trace_flags` BIGINT, `trace_state` TEXT, `service_name` VARCHAR(128), `metadata_json` LONGTEXT NOT NULL, `dimensions_json` LONGTEXT NOT NULL, INDEX `idx_${table}_ts` (`timestamp`, `id`), INDEX `idx_${table}_tenant_ts` (`tenant_id`, `timestamp`), INDEX `idx_${table}_user_ts` (`user_id`, `timestamp`), INDEX `idx_${table}_trace` (`trace_id`));\nCREATE TRIGGER `${table}_no_upd` BEFORE UPDATE ON ${q} FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'audit table is append-only';\nCREATE TRIGGER `${table}_no_del` BEFORE DELETE ON ${q} FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'audit table is append-only'"
+}
+
+/// SQL Server DDL: guarded create/index forms (MSSQL has no
+/// CREATE ... IF NOT EXISTS), triggers installed via `EXEC` so the
+/// `CREATE TRIGGER` batch-first rule is honoured.
+priv fn mssql_schema_sql(schema: Option<str>, table: str) -> str {
+    let dialect = neotales.db.Dialect.Mssql
+    let schema_name: str = match schema.clone() {
+        .Some(s) => s.clone(),
+        .None => "dbo",
+    }
+    let q = qualified_table(dialect, .Some(schema_name.clone()), table)
+    let plain = "[${schema_name}].[${table}]"
+    "IF OBJECT_ID(N'${plain}', N'U') IS NULL CREATE TABLE ${q} ([id] NVARCHAR(36) PRIMARY KEY, [name] NVARCHAR(256) NOT NULL, [outcome] NVARCHAR(16) NOT NULL, [timestamp] BIGINT NOT NULL, [tenant_id] NVARCHAR(128) NULL, [user_id] NVARCHAR(128) NULL, [user_name] NVARCHAR(320) NULL, [ip] NVARCHAR(128) NULL, [user_agent] NVARCHAR(MAX) NULL, [node] NVARCHAR(255) NULL, [trace_id] NVARCHAR(64) NULL, [span_id] NVARCHAR(32) NULL, [parent_span_id] NVARCHAR(32) NULL, [trace_flags] BIGINT NULL, [trace_state] NVARCHAR(MAX) NULL, [service_name] NVARCHAR(128) NULL, [metadata_json] NVARCHAR(MAX) NOT NULL, [dimensions_json] NVARCHAR(MAX) NOT NULL);\nIF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'${plain}', N'U') AND name = N'idx_${table}_ts') CREATE INDEX [idx_${table}_ts] ON ${q} ([timestamp] DESC, [id] DESC);\nIF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'${plain}', N'U') AND name = N'idx_${table}_tenant_ts') CREATE INDEX [idx_${table}_tenant_ts] ON ${q} ([tenant_id], [timestamp] DESC);\nIF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'${plain}', N'U') AND name = N'idx_${table}_user_ts') CREATE INDEX [idx_${table}_user_ts] ON ${q} ([user_id], [timestamp] DESC);\nIF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'${plain}', N'U') AND name = N'idx_${table}_trace') CREATE INDEX [idx_${table}_trace] ON ${q} ([trace_id]);\nIF NOT EXISTS (SELECT 1 FROM sys.triggers WHERE name = N'${table}_no_upd') EXEC(N'CREATE TRIGGER [${table}_no_upd] ON ${plain} FOR UPDATE AS BEGIN RAISERROR(''audit table is append-only'', 16, 1); ROLLBACK TRANSACTION; END');\nIF NOT EXISTS (SELECT 1 FROM sys.triggers WHERE name = N'${table}_no_del') EXEC(N'CREATE TRIGGER [${table}_no_del] ON ${plain} FOR DELETE AS BEGIN RAISERROR(''audit table is append-only'', 16, 1); ROLLBACK TRANSACTION; END')"
+}
+
+/// ClickHouse DDL (MergeTree; DDL-only at runtime).
+priv fn clickhouse_schema_sql(table: str) -> str {
+    let q = quote_ident(neotales.db.Dialect.Clickhouse, table)
+    "CREATE TABLE IF NOT EXISTS ${q} (`id` String, `name` String, `outcome` String, `timestamp` Int64, `tenant_id` Nullable(String), `user_id` Nullable(String), `user_name` Nullable(String), `ip` Nullable(String), `user_agent` Nullable(String), `node` Nullable(String), `trace_id` Nullable(String), `span_id` Nullable(String), `parent_span_id` Nullable(String), `trace_flags` Nullable(Int64), `trace_state` Nullable(String), `service_name` Nullable(String), `metadata_json` String, `dimensions_json` String) ENGINE = MergeTree() ORDER BY (`timestamp`, `id`)"
+}
+
+/// Schema-management descriptor for the audit table: validated table
+/// and ledger names plus (optionally) a schema qualifier, rendering
+/// the `neotales.db.MigrationModule` an application applies through
+/// its own `MigrationRunner`. The sink itself never runs DDL.
+pub struct AuditMigrationSpec {
+    /// Target audit table name (<= 49 bytes).
+    pub table: str,
+    /// Optional schema (PostgreSQL/MSSQL branches only).
+    pub schema: Option<str> = .None,
+    /// Migration ledger name (<= 55 bytes).
+    pub ledger: str = "vaelx_audit_schema_history",
+}
+
+/// Creates a spec for `table` under the default standalone ledger.
+pub fn AuditMigrationSpec.new(table: str) -> AuditMigrationSpec fails { AuditError } {
+    validate_table_identifier(table)?
+    AuditMigrationSpec { table: table.clone(), schema: .None, ledger: DEFAULT_MIGRATION_LEDGER.clone() }
+}
+
+/// Creates a schema-qualified spec (`schema` applies to the
+/// PostgreSQL/MSSQL DDL branches).
+pub fn AuditMigrationSpec.in_schema(schema: str, table: str) -> AuditMigrationSpec fails { AuditError } {
+    validate_identifier(schema)?
+    validate_table_identifier(table)?
+    AuditMigrationSpec { table: table.clone(), schema: .Some(schema.clone()), ledger: DEFAULT_MIGRATION_LEDGER.clone() }
+}
+
+/// Returns the spec recording migrations in `ledger`.
+pub fn AuditMigrationSpec.with_ledger(move s: AuditMigrationSpec, ledger: str) -> AuditMigrationSpec fails { AuditError } {
+    validate_ledger_identifier(ledger)?
+    s.ledger = ledger.clone()
+    s
+}
+
+/// The spec's DDL for one dialect.
+pub fn AuditMigrationSpec.schema_sql(spec: AuditMigrationSpec, dialect: neotales.db.Dialect) -> str fails { AuditError } {
+    audit_schema_sql_in_schema(dialect, spec.schema, spec.table)?
+}
+
+/// The `MigrationConfig` this spec applies under: its ledger, module
+/// ledgers on, and its schema qualifier when present.
+pub fn AuditMigrationSpec.config(spec: AuditMigrationSpec) -> neotales.db.MigrationConfig {
+    let base = neotales.db.MigrationConfig.new().with_ledger(spec.ledger).with_module_ledger(true)
+    match spec.schema.clone() {
+        .Some(s) => base.with_schema(s),
+        .None => base,
+    }
+}
+
+/// The multi-dialect `MigrationModule` for this spec: one `"0001"`
+/// version carrying every dialect branch (SQLite/libSQL with
+/// triggers, D1 without, PostgreSQL/MySQL/MSSQL with triggers,
+/// ClickHouse DDL-only). A schema qualifier applies to the
+/// PostgreSQL/MSSQL branches.
+pub fn AuditMigrationSpec.module(spec: AuditMigrationSpec) -> neotales.db.MigrationModule fails { AuditError } {
+    let up = neotales.db.DialectSql.new()
+        .sqlite(audit_schema_sql_in_schema(neotales.db.Dialect.Sqlite, .None, spec.table)?)
+        .libsql(audit_schema_sql_in_schema(neotales.db.Dialect.Libsql, .None, spec.table)?)
+        .d1(audit_schema_sql_in_schema(neotales.db.Dialect.D1, .None, spec.table)?)
+        .postgres(audit_schema_sql_in_schema(neotales.db.Dialect.Postgres, spec.schema, spec.table)?)
+        .mysql(audit_schema_sql_in_schema(neotales.db.Dialect.Mysql, .None, spec.table)?)
+        .mssql(audit_schema_sql_in_schema(neotales.db.Dialect.Mssql, spec.schema, spec.table)?)
+        .clickhouse(audit_schema_sql_in_schema(neotales.db.Dialect.Clickhouse, .None, spec.table)?)
+    let migration = neotales.db.DialectMigration.simple("0001", "create_audit_table", up)
+    neotales.db.MigrationModule.new(AUDIT_MIGRATION_MODULE.clone(), AUDIT_MIGRATION_FINGERPRINT.clone(), [migration])
+}
+
+/// A `neotales.db`-backed audit sink over one table (the table must
+/// already exist — apply `AuditMigrationSpec` first; this sink never
+/// runs DDL implicitly). Runtime writes/queries work on SQLite,
+/// libSQL, PostgreSQL, MySQL, and MSSQL; ClickHouse and D1 fail
+/// closed with `Unsupported` (DDL-only there).
+pub struct DbAuditSink {
+    priv table_name: str,
+    priv schema_name: Option<str>,
+}
+
+/// Creates a sink over `table` in the connection's default schema.
+pub fn DbAuditSink.new(table: str) -> DbAuditSink fails { AuditError } {
+    validate_table_identifier(table)?
+    DbAuditSink { table_name: table.clone(), schema_name: .None }
+}
+
+/// Creates a sink over `schema.table` (PostgreSQL/MSSQL connections;
+/// other dialects fail `Unsupported` at write time).
+pub fn DbAuditSink.in_schema(schema: str, table: str) -> DbAuditSink fails { AuditError } {
+    validate_identifier(schema)?
+    validate_table_identifier(table)?
+    DbAuditSink { table_name: table.clone(), schema_name: .Some(schema.clone()) }
+}
+
+/// The sink's table name.
+pub fn DbAuditSink.table(sink: DbAuditSink) -> str {
+    sink.table_name.clone()
+}
+
+/// The sink's schema qualifier, if any.
+pub fn DbAuditSink.schema(sink: DbAuditSink) -> Option<str> {
+    sink.schema_name.clone()
+}
+
+/// The sink's logical name, e.g. `"db:vaelx_audit"`.
+pub fn DbAuditSink.sink_name(sink: DbAuditSink) -> str {
+    "db:${sink.table_name}"
+}
+
+/// Whether runtime DML is supported on `dialect` for this sink
+/// (DDL-only dialects and schema mismatches fail `Unsupported`).
+priv fn check_runtime_dialect(sink: DbAuditSink, dialect: neotales.db.Dialect) -> () fails { AuditError } {
+    match dialect {
+        .Clickhouse | .D1 => fail .Unsupported { message: "audit sink runtime is DDL-only on this dialect; apply the migration spec instead" },
+        _ => (),
+    }
+    match sink.schema_name.clone() {
+        .Some(_) => match dialect {
+            .Postgres | .Mssql => (),
+            _ => fail .Unsupported { message: "schema-qualified audit sink requires a PostgreSQL or MSSQL connection" },
+        },
+        .None => (),
+    }
+}
+
+/// An optional text field as a `Value` (`Null` when absent).
+priv fn opt_db_value(v: Option<str>) -> neotales.db.Value {
+    match v {
+        .Some(s) => neotales.db.Value.Text(s.clone()),
+        .None => neotales.db.Value.Null,
+    }
+}
+
+/// The INSERT parameters for `record`, in column order.
+priv fn insert_params(record: AuditRecord) -> Vec<neotales.db.Value> {
+    let flags: neotales.db.Value = match record.otel.trace_flags {
+        .Some(f) => neotales.db.Value.Int(f.to_i64()),
+        .None => neotales.db.Value.Null,
+    }
+    [
+        neotales.db.Value.Text(record.id.to_string()),
+        neotales.db.Value.Text(record.name.clone()),
+        neotales.db.Value.Text(record.outcome.as_str().clone()),
+        neotales.db.Value.Int(record.timestamp_unix_ns),
+        opt_db_value(record.tenant_id),
+        opt_db_value(record.user_id),
+        opt_db_value(record.user_name),
+        opt_db_value(record.ip),
+        opt_db_value(record.user_agent),
+        opt_db_value(record.node),
+        opt_db_value(record.otel.trace_id),
+        opt_db_value(record.otel.span_id),
+        opt_db_value(record.otel.parent_span_id),
+        flags,
+        opt_db_value(record.otel.trace_state),
+        opt_db_value(record.otel.service_name),
+        neotales.db.Value.Text(canonical_encode(record.metadata)),
+        neotales.db.Value.Text(canonical_encode(record.dimensions)),
+    ]
+}
+
+/// Executes `sql` on the provided `Db`, narrowing failures by
+/// delivery safety (see `AuditError.from_db`).
+priv fn db_execute(sql: str, params: Vec<neotales.db.Value>) -> () needs { neotales.db.Db } fails { AuditError } {
+    try { neotales.db.Db.execute(sql, params)?; () } catch { e => fail AuditError.from_db(e) }
+}
+
+/// Queries `sql` on the provided `Db`, narrowing failures likewise.
+priv fn db_query(sql: str, params: Vec<neotales.db.Value>) -> neotales.db.QueryResult needs { neotales.db.Db } fails { AuditError } {
+    try { neotales.db.Db.query(sql, params)? } catch { e => fail AuditError.from_db(e) }
+}
+
+/// Validates and inserts one record. ClickHouse/D1 fail
+/// `Unsupported` before any statement runs; DDL is never implicit.
+pub fn DbAuditSink.write_record(sink: DbAuditSink, record: AuditRecord) -> () needs { neotales.db.Db } fails { AuditError } {
+    record.validate()?
+    let dialect = neotales.db.Db.dialect()
+    check_runtime_dialect(sink, dialect)?
+    let cols: Vec<str> = []
+    let marks: Vec<str> = []
+    let i = 1u64
+    while i <= 18u64 {
+        marks.push(dialect.placeholder(i))
+        i += 1u64
+    }
+    for col in audit_columns() {
+        cols.push(quote_ident(dialect, col))
+    }
+    let sql: str = "INSERT INTO ${qualified_table(dialect, sink.schema_name, sink.table_name)} (${std.text.join(cols, ", ")}) VALUES (${std.text.join(marks, ", ")})"
+    db_execute(sql, insert_params(record))?
+}
+
+/// Validates every record first, then inserts them in order. An empty
+/// batch is a no-op (still `Unsupported` on DDL-only dialects).
+pub fn DbAuditSink.write_batch(sink: DbAuditSink, records: Vec<AuditRecord>) -> () needs { neotales.db.Db } fails { AuditError } {
+    for record in records.clone() {
+        record.validate()?
+    }
+    let dialect = neotales.db.Db.dialect()
+    check_runtime_dialect(sink, dialect)?
+    for record in records {
+        sink.write_record(record)?
+    }
+}
+
+/// Decodes one TEXT-or-NULL cell as optional text.
+priv fn row_opt_text(row: neotales.db.Row, column: str) -> Option<str> fails { AuditError } {
+    let is_null: bool = try { row.is_null(column)? } catch { e => fail AuditError.from_db(e) }
+    if is_null {
+        return .None
+    }
+    let text: str = try { row.get_str(column)? } catch { e => fail AuditError.from_db(e) }
+    .Some(text)
+}
+
+/// Decodes a required TEXT cell.
+priv fn row_text(row: neotales.db.Row, column: str) -> str fails { AuditError } {
+    let text: str = try { row.get_str(column)? } catch { e => fail AuditError.from_db(e) }
+    text
+}
+
+/// Parses a stored JSON payload back into a value, requiring an object.
+priv fn row_json_object(row: neotales.db.Row, column: str) -> std.json.Value fails { AuditError } {
+    let text = row_text(row, column)?
+    let parsed: std.json.Value = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail .Validation { message: "audit row JSON payload is malformed" } }
+    if !parsed.is_object() {
+        fail .Validation { message: "audit row JSON payload must be an object" }
+    }
+    parsed
+}
+
+/// Decodes one stored row back into a record, rejecting malformed
+/// rows (bad ID/outcome, out-of-range flags, non-object JSON) with
+/// `Validation` instead of returning partial records.
+priv fn decode_row(row: neotales.db.Row) -> AuditRecord fails { AuditError } {
+    let id_text = row_text(row, "id")?
+    let id: neotales.uuid.Uuid = try { neotales.uuid.Uuid.parse(id_text)? } catch { e => fail .Validation { message: "audit row has an invalid record id" } }
+    let outcome_text = row_text(row, "outcome")?
+    let outcome = match AuditOutcome.parse(outcome_text) {
+        .Some(o) => o,
+        .None => fail .Validation { message: "audit row has an invalid outcome" },
+    }
+    let ts: i64 = try { row.get_i64("timestamp")? } catch { e => fail AuditError.from_db(e) }
+    let flags_null: bool = try { row.is_null("trace_flags")? } catch { e => fail AuditError.from_db(e) }
+    let flags: Option<u8> = if flags_null {
+        .None
+    } else {
+        let raw: i64 = try { row.get_i64("trace_flags")? } catch { e => fail AuditError.from_db(e) }
+        if raw < 0i64 || raw > 255i64 {
+            fail .Validation { message: "audit row trace_flags is out of range" }
+        } else {
+            .Some(raw.to_u8())
+        }
+    }
+    let record = AuditRecord.new_at(row_text(row, "name")?, id, ts).with_outcome(outcome)
+    record.tenant_id = row_opt_text(row, "tenant_id")?
+    record.user_id = row_opt_text(row, "user_id")?
+    record.user_name = row_opt_text(row, "user_name")?
+    record.ip = row_opt_text(row, "ip")?
+    record.user_agent = row_opt_text(row, "user_agent")?
+    record.node = row_opt_text(row, "node")?
+    record.otel.trace_id = row_opt_text(row, "trace_id")?
+    record.otel.span_id = row_opt_text(row, "span_id")?
+    record.otel.parent_span_id = row_opt_text(row, "parent_span_id")?
+    record.otel.trace_flags = flags
+    record.otel.trace_state = row_opt_text(row, "trace_state")?
+    record.otel.service_name = row_opt_text(row, "service_name")?
+    record.metadata = row_json_object(row, "metadata_json")?
+    record.dimensions = row_json_object(row, "dimensions_json")?
+    record
+}
+
+/// The SELECT column list for `dialect` (quoted, comma-joined).
+priv fn select_columns(dialect: neotales.db.Dialect) -> str {
+    let cols: Vec<str> = []
+    for col in audit_columns() {
+        cols.push(quote_ident(dialect, col))
+    }
+    std.text.join(cols, ", ")
+}
+
+/// Fetches one record by canonical ID text, or absent.
+pub fn DbAuditSink.get_by_id(sink: DbAuditSink, id: str) -> Option<AuditRecord> needs { neotales.db.Db } fails { AuditError } {
+    let dialect = neotales.db.Db.dialect()
+    check_runtime_dialect(sink, dialect)?
+    let sql: str = "SELECT ${select_columns(dialect)} FROM ${qualified_table(dialect, sink.schema_name, sink.table_name)} WHERE ${quote_ident(dialect, "id")} = ${dialect.placeholder(1u64)}"
+    let result = db_query(sql, [neotales.db.Value.Text(id.clone())])?
+    if result.rows.is_empty() {
+        return .None
+    }
+    .Some(decode_row(result.rows[0].clone())?)
+}
+
+/// Runs `query` against the table: SQL filters (tenant/user/name/
+/// outcome/time range) narrow the fetch, then the shared in-memory
+/// filter/cursor/page step produces the page newest-first.
+pub fn DbAuditSink.query_sink(sink: DbAuditSink, query: AuditQuery) -> AuditPage needs { neotales.db.Db } fails { AuditError } {
+    query.validate()?
+    let dialect = neotales.db.Db.dialect()
+    check_runtime_dialect(sink, dialect)?
+    let conditions: Vec<str> = []
+    let params: Vec<neotales.db.Value> = []
+    match query.tenant_id.clone() {
+        .Some(t) => {
+            params.push(neotales.db.Value.Text(t))
+            conditions.push("${quote_ident(dialect, "tenant_id")} = ${dialect.placeholder(params.len())}")
+        },
+        .None => (),
+    }
+    match query.user_id.clone() {
+        .Some(u) => {
+            params.push(neotales.db.Value.Text(u))
+            conditions.push("${quote_ident(dialect, "user_id")} = ${dialect.placeholder(params.len())}")
+        },
+        .None => (),
+    }
+    match query.name.clone() {
+        .Some(n) => {
+            params.push(neotales.db.Value.Text(n))
+            conditions.push("${quote_ident(dialect, "name")} = ${dialect.placeholder(params.len())}")
+        },
+        .None => (),
+    }
+    match query.outcome {
+        .Some(o) => {
+            params.push(neotales.db.Value.Text(o.as_str().clone()))
+            conditions.push("${quote_ident(dialect, "outcome")} = ${dialect.placeholder(params.len())}")
+        },
+        .None => (),
+    }
+    match query.since_unix {
+        .Some(since) => {
+            params.push(neotales.db.Value.Int(since))
+            conditions.push("${quote_ident(dialect, "timestamp")} >= ${dialect.placeholder(params.len())}")
+        },
+        .None => (),
+    }
+    match query.until_unix {
+        .Some(until) => {
+            params.push(neotales.db.Value.Int(until))
+            conditions.push("${quote_ident(dialect, "timestamp")} < ${dialect.placeholder(params.len())}")
+        },
+        .None => (),
+    }
+    let where_sql: str = if conditions.is_empty() {
+        ""
+    } else {
+        " WHERE ${std.text.join(conditions, " AND ")}"
+    }
+    let sql: str = "SELECT ${select_columns(dialect)} FROM ${qualified_table(dialect, sink.schema_name, sink.table_name)}${where_sql} ORDER BY ${quote_ident(dialect, "timestamp")} DESC, ${quote_ident(dialect, "id")} DESC"
+    let result = db_query(sql, params)?
+    let rows: Vec<AuditRecord> = []
+    for row in result.rows {
+        rows.push(decode_row(row)?)
+    }
+    query_records(rows, query)?
+}
+
+/// Every record in the table, newest-first.
+pub fn DbAuditSink.all_records(sink: DbAuditSink) -> Vec<AuditRecord> needs { neotales.db.Db } fails { AuditError } {
+    let dialect = neotales.db.Db.dialect()
+    check_runtime_dialect(sink, dialect)?
+    let sql: str = "SELECT ${select_columns(dialect)} FROM ${qualified_table(dialect, sink.schema_name, sink.table_name)} ORDER BY ${quote_ident(dialect, "timestamp")} DESC, ${quote_ident(dialect, "id")} DESC"
+    let result = db_query(sql, [])?
+    let rows: Vec<AuditRecord> = []
+    for row in result.rows {
+        rows.push(decode_row(row)?)
+    }
+    rows
+}
