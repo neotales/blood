@@ -13,7 +13,7 @@ Blood workspace monorepo for Neotales libraries under [`lib/`](lib/README.md).
 | [`env`](lib/env/README.md) | 47 | Expand templates, manage environments/PATH, render shell diffs |
 | [`exec`](lib/exec/README.md) | 21 | Run commands/pipelines and find executables |
 | [`exec_script`](lib/exec_script/README.md) | 24 | Parse and run a constrained shell-like language |
-| [`run_scripts`](lib/run_scripts/README.md) | 19 | Build runtime commands and manage temporary scripts |
+| [`run_script`](lib/run_script/README.md) | 19 | Build runtime commands and manage temporary scripts |
 | [`x509`](lib/x509/README.md) | 11 | Build and inspect certificates, CSRs, CRLs, and key containers |
 
 Counts are the current `test` blocks in package `src/` files; run `blood test`

@@ -1,4 +1,4 @@
-# run_scripts (Blood)
+# run_script (Blood)
 
 Builds [`exec`](../exec) commands for 28 script runtimes: argument
 passing without inserting arguments into source, safe defaults, and
@@ -9,14 +9,14 @@ per-runtime validation. A Blood port of
 
 ## Install
 
-This package lives at `lib/run_scripts` in the `neotales/blood` workspace:
+This package lives at `lib/run_script` in the `neotales/blood` workspace:
 
 ```blood
-Package { name: "run_scripts" }
+Package { name: "run_script" }
 ```
 
 Consume it from another Blood project with
-`blood pkg add github:neotales/blood@v0.1.0 --path lib/run_scripts`.
+`blood pkg add github:neotales/blood@v0.1.0 --path lib/run_script`.
 
 Builders are pure construction: they fail with `RunScriptError` and
 need no services, except the temp-backed forms, which also need
@@ -171,9 +171,9 @@ text or captured output.
 ## Develop
 
 ```sh
-blood test lib/run_scripts
-blood check lib/run_scripts
-blood lint lib/run_scripts
+blood test lib/run_script
+blood check lib/run_script
+blood lint lib/run_script
 ```
 
 ## Licence

@@ -11,7 +11,7 @@ Workspace member packages in `neotales/blood`. Every directory under `lib/` with
 | `env` | [`lib/env`](env/README.md) | none | Bounded template expansion, platform-aware `Environment`/PATH, `EnvDiff`, 6-shell rendering (port of `neotales/rs-env`) |
 | `exec` | [`lib/exec`](exec/README.md) | `args` | Process commands, pipelines, captured output, and executable lookup |
 | `exec_script` | [`lib/exec_script`](exec_script/README.md) | `args`, `dotenv`, `env`, `exec` | Shell-like script parser and runner |
-| `run_scripts` | [`lib/run_scripts`](run_scripts/README.md) | `exec` | Runtime-specific commands for scripts, with managed temporary files |
+| `run_script` | [`lib/run_script`](run_script/README.md) | `exec` | Runtime-specific commands for scripts, with managed temporary files |
 | `x509` | [`lib/x509`](x509/README.md) | `asn1`, `crypto` | X.509 v3 certificates, `Issuer`, PKCS#10 CSRs, v2 CRLs, PKCS#8 (plain & encrypted), PKCS#12/PFX, OpenSSH public keys |
 
 > **Pre-alpha notice:** `crypto` and `x509` (along with Blood's own `std.crypto`) are unaudited and not constant-time — do not use them in production.
@@ -41,7 +41,7 @@ files; `blood test` remains the authoritative workspace test command.
 | [`env`](env/README.md) | 47 | expansion, environment/path changes, shell output |
 | [`exec`](exec/README.md) | 21 | commands, pipelines, executable search |
 | [`exec_script`](exec_script/README.md) | 24 | parsing and script evaluation |
-| [`run_scripts`](run_scripts/README.md) | 19 | runtime command construction and temp scripts |
+| [`run_script`](run_script/README.md) | 19 | runtime command construction and temp scripts |
 | [`x509`](x509/README.md) | 11 | certificates, requests, revocation, key formats |
 
 ## Adding a new library
