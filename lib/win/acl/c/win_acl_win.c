@@ -95,7 +95,7 @@ int blood_win_acl_get_sddl(const char *path, size_t path_len, char *out,
         wide_path, SE_FILE_OBJECT,
         OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
             DACL_SECURITY_INFORMATION,
-        &owner, &group, NULL, &dacl, &sd);
+        &owner, &group, &dacl, NULL, &sd);
     /* owner/group/dacl point into sd; only sd itself is freed. */
     (void)owner;
     (void)group;
