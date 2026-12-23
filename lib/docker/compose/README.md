@@ -30,7 +30,8 @@ All symbols live in the `neotales.docker.compose` namespace.
   services/networks/volumes keep declaration order.
 - `ServiceSpec` — `name`, `image`, `command`/`entrypoint` argv,
   `environment` (ordered pairs; a `.None` value is a pass-through
-  entry such as bare `environment: [TOKEN]`), `ports`
+  entry such as bare `environment: [TOKEN]`), `env_file` (paths as
+  written; contents are merged only by `apply_env_files`), `ports`
   (`PortMapping`), `volumes` (`VolumeMount`), `depends_on`
   (`DependsOn`), `networks`, `labels`, `container_name`,
   `working_dir`, `user`, `hostname`, `tty`, `stdin_open`,
@@ -97,15 +98,20 @@ pub fn resolved(doc: ComposeProject) -> ComposeProject fails { ComposeError } {
 ```
 
 `resolve(project, env)` expands every interpolable string (project
-and service names, image, argv, environment keys/values, labels,
-mounts, ports, conditions, healthcheck/restart fields, top-level
-network/volume names and drivers) and returns a new project; the
-input is unchanged.
+and service names, image, argv, environment keys/values, `env_file`
+paths, labels, mounts, ports, conditions, healthcheck/restart
+fields, top-level network/volume names and drivers) and returns a
+new project; the input is unchanged.
 
 - Expansion is `neotales.os.env.expand` against `env` only: a plain
   `${VAR}` missing from the map expands to empty text, `${VAR:-default}`
-  uses the default, and `${VAR:?message}` missing fails with
-  `Interpolation` (value-free — the message never echoes env values).
+  uses the default for missing *or empty* values (plain `${VAR-default}`
+  only for missing), `${VAR:+alt}`/`${VAR+alt}` select the alternate
+  only when set (non-empty with the colon), nested defaults such as
+  `${A:-${B}}` resolve, `$$` is a literal dollar, and
+  `${VAR:?message}` missing-or-empty fails with `Interpolation`
+  (value-free — the message never echoes env values; plain
+  `${VAR?message}` only fails when unset).
 - Pass-through environment entries (`.None`) are filled from `env`,
   defaulting to an explicit empty string, so "absent" and "set to
   empty" stay distinguishable only where the template says so.
@@ -136,8 +142,52 @@ let plan = neotales.docker.compose.plan(doc)?
   services plus networks/volumes: top-level declarations first, then
   any service-referenced network or named volume that was not
   declared, in encounter order.
-- Profiles are carried on each service but not selected here;
-  profile-based filtering is the caller's policy.
+- Profiles are carried on each service; `select_profiles(project,
+  active)` filters to the active set (see below).
+
+## Multi-file merge
+
+`merge_projects(base, overlay)` layers an overlay document over a
+base with Compose-style rules: non-empty overlay scalars replace,
+`environment`/`labels` upsert by key, `ports` upsert by
+`(target, protocol)`, `volumes` by `target`, `depends_on` by service,
+list fields (`env_file`, `profiles`, `expose`, service `networks`)
+union in declaration order, an overlay `healthcheck`/`restart`
+replaces wholesale, and boolean flags can only be turned on by an
+overlay (a default `false` is indistinguishable from "unset").
+Services union by name in declaration order; top-level
+networks/volumes union by name with the same label/driver rules.
+The merged project is checked with `validate_project` (every service
+has an image, names are unique).
+
+`merge_yaml_documents(base, overlay)` / `merge_json_documents`
+parse the base strictly and the overlay as a *partial* document —
+overlay services may omit `image` (the base supplies it), which is
+how real override files are written.
+
+## env_file contents
+
+Nothing reads files from disk: callers supply contents.
+`parse_env_file(content)` parses dotenv text (comments, `export `,
+single/double quoting with `\n`/`\t` escapes, bare pass-through
+keys, trailing ` #` comments). `apply_env_files(project, files)`
+merges `(path, content)` pairs under each service's `environment`
+with Compose precedence — files in `env_file` order (later wins),
+then the service's own `environment` on top, pass-through entries
+included; a declared path with no supplied content fails `Invalid`.
+`resolve_with_env_files(project, env, files)` resolves interpolation
+first (so `env_file` paths may contain `${...}`) and then applies
+the files. The long mapping form of `env_file` (`{path, required}`)
+is outside the bounded model; scalar and list path forms parse.
+
+## Profiles
+
+`available_profiles(project)` lists declared profile names, sorted.
+`select_profiles(project, active)` keeps unconditional services and
+services whose profiles intersect `active` (or every service when
+`active` contains `"*"`), then pulls in `depends_on` targets of kept
+services even when their own profile is inactive. `plan_with_profiles
+(project, active)` plans the selected project.
 
 ## Errors
 

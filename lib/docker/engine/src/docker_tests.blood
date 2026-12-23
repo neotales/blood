@@ -197,6 +197,110 @@ test "multiplexed log framing round trip and truncation" {
     assert try { decode_log_frames(bad.view_of())?; false } catch { DockerError.Malformed { .. } => true, _ => ? }
 }
 
+test "client network and volume lifecycle against fixture" {
+    let scripted: Vec<DockerResponse> = [
+        DockerResponse.json(201, r#"{"Id":"net1","Warning":""}"#),
+        DockerResponse.json(200, r#"[{"Id":"net1","Name":"appnet","Driver":"bridge","Scope":"local","Internal":false,"Attachable":false,"Created":"2024-01-01T00:00:00Z","Labels":{},"Options":{}}]"#),
+        DockerResponse.empty(204),
+        DockerResponse.json(201, r#"{"Name":"data","Driver":"local","Mountpoint":"/var/lib/docker/volumes/data","CreatedAt":"2024-01-01T00:00:00Z","Labels":{},"Options":{}}"#),
+        DockerResponse.json(200, r#"{"Volumes":[{"Name":"data","Driver":"local","Mountpoint":"/var/lib/docker/volumes/data","CreatedAt":"2024-01-01T00:00:00Z","Labels":{},"Options":{}}]}"#),
+        DockerResponse.empty(204),
+    ]
+    provide { DockerTransport.Fixture(scripted) } {
+        let client = DockerClient.new()
+        let net_req = CreateNetworkRequest.new("appnet")
+        net_req.driver = "bridge"
+        net_req.labels = [("tier", "test")]
+        let net_id = client.create_network(net_req)?
+        assert net_id == "net1"
+        assert client.list_networks()?[0u64].name == "appnet"
+        client.remove_network(net_id)?
+        let vol_req = CreateVolumeRequest.new("data")
+        assert vol_req.to_json().contains("\"Name\":\"data\"")
+        let volume = client.create_volume(vol_req)?
+        assert volume.name == "data"
+        assert volume.mountpoint == "/var/lib/docker/volumes/data"
+        assert client.list_volumes()?[0u64].name == "data"
+        client.remove_volume("data", true)?
+        let recorded = DockerTransport.recorded()
+        assert recorded[0u64].method == "POST"
+        assert recorded[0u64].path == "/v1.47/networks/create"
+        assert recorded[2u64].method == "DELETE"
+        assert recorded[2u64].path == "/v1.47/networks/net1"
+        assert recorded[3u64].path == "/v1.47/volumes/create"
+        assert recorded[5u64].path == "/v1.47/volumes/data?force=true"
+    }
+}
+
+test "client pull wait exec start and inspect against fixture" {
+    let stdout_frame = LogFrame { stream: .Stdout, payload: std.bytes.of_str("hello-exec\n") }
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(stdout_frame.encode())
+    let exec_resp = DockerResponse { status: 200u64, reason: "", headers: [], body: wire.into_vec() }
+    let scripted: Vec<DockerResponse> = [
+        DockerResponse.text(200, "{\"status\":\"Pulling from library/alpine\"}\n{\"status\":\"Download complete\"}\n"),
+        DockerResponse.json(200, r#"[{"Id":"sha256:i1","RepoTags":["alpine:3.21"],"RepoDigests":[],"Created":1700000000,"Size":10,"VirtualSize":10,"Labels":{}}]"#),
+        DockerResponse.json(200, r#"{"StatusCode":0}"#),
+        DockerResponse.json(201, r#"{"Id":"exec9"}"#),
+        exec_resp,
+        DockerResponse.json(200, r#"{"Id":"exec9","Running":false,"ExitCode":0}"#),
+        DockerResponse.empty(204),
+    ]
+    provide { DockerTransport.Fixture(scripted) } {
+        let client = DockerClient.new()
+        client.pull_image("alpine:3.21")?
+        assert client.list_images()?[0u64].repo_tags == ["alpine:3.21"]
+        let waited = client.wait_container("c1")?
+        assert waited.status_code == 0i64
+        let exec_id = client.exec_create("c1", ExecConfig.new(["echo", "hello-exec"]))?
+        assert exec_id == "exec9"
+        let parts = client.exec_start_demuxed(exec_id)?
+        assert std.text.from_utf8_lossy(parts.0.clone()) == "hello-exec\n"
+        assert parts.1.is_empty()
+        let inspected = client.exec_inspect(exec_id)?
+        assert !inspected.running
+        assert inspected.exit_code == 0i64
+        client.remove_image("alpine:3.21", true)?
+        let recorded = DockerTransport.recorded()
+        assert recorded[0u64].path == "/v1.47/images/create?fromImage=alpine&tag=3.21"
+        assert recorded[2u64].path == "/v1.47/containers/c1/wait?condition=not-running"
+        assert recorded[4u64].path == "/v1.47/exec/exec9/start"
+        assert recorded[6u64].path == "/v1.47/images/alpine:3.21?force=true"
+    }
+}
+
+test "client pull surfaces in stream errors and image tag split keeps registry ports" {
+    let scripted: Vec<DockerResponse> = [
+        DockerResponse.text(200, "{\"status\":\"Pulling\"}\n{\"errorDetail\":{\"message\":\"manifest unknown\"},\"error\":\"manifest unknown\"}\n"),
+    ]
+    provide { DockerTransport.Fixture(scripted) } {
+        let outcome = try { DockerClient.new().pull_image("alpine:9.99")?; "ok" } catch { e => e.describe() }
+        assert outcome.contains("manifest unknown")
+        let recorded = DockerTransport.recorded()
+        assert recorded[0u64].path == "/v1.47/images/create?fromImage=alpine&tag=9.99"
+    }
+    let with_port = split_image_tag("localhost:5000/team/app")
+    assert with_port == ("localhost:5000/team/app", "")
+    let with_tag = split_image_tag("localhost:5000/team/app:v2")
+    assert with_tag == ("localhost:5000/team/app", "v2")
+}
+
+test "demux_docker_stream splits stdout and stderr" {
+    let out1 = LogFrame { stream: .Stdout, payload: std.bytes.of_str("he") }
+    let err1 = LogFrame { stream: .Stderr, payload: std.bytes.of_str("oops") }
+    let out2 = LogFrame { stream: .Stdout, payload: std.bytes.of_str("llo\n") }
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(out1.encode())
+    wire.push_bytes(err1.encode())
+    wire.push_bytes(out2.encode())
+    let parts = demux_docker_stream(wire.view_of())?
+    assert std.text.from_utf8_lossy(parts.0.clone()) == "hello\n"
+    assert std.text.from_utf8_lossy(parts.1.clone()) == "oops"
+    assert demux_docker_stream_text(wire.view_of())? == "hello\noops"
+    assert demux_docker_stream([])? == ([], [])
+    assert try { demux_docker_stream(std.bytes.of_str("bad!"))?; false } catch { DockerError.Malformed { .. } => true, _ => ? }
+}
+
 test "tar builder writes valid ustar headers" {
     let builder = TarBuilder.new()
     builder.add_file("Dockerfile", std.bytes.of_str("FROM alpine\n"), 420u64)?

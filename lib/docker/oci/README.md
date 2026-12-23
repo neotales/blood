@@ -188,4 +188,12 @@ The suite covers digest canonicalization and header verification, reference
 defaulting/rejection rules, endpoint prefix and location handling, media
 type matching and `Accept` negotiation, policy verification, credential
 validation/redaction, challenge parsing, and provider scoping — mirroring
-the Rust crate's conformance cases.
+the Rust crate's conformance cases. Edge coverage includes the manifests
+policy accepting OCI indexes and Docker manifest lists (and rejecting
+layer/config types), the blob policy's opaque-content path,
+quality-ordered negotiation between index and manifest types, SHA-512
+header verification against a SHA-256 header, bearer challenges carrying
+`error=` parameters (service/scope preserved in the header value but
+absent from diagnostics), loopback-realm policy boundaries, provider
+entry replacement across pull/push/delete scopes, and
+`Authorization:`-assignment redaction.
