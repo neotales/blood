@@ -1,0 +1,380 @@
+namespace neotales.audit
+
+/// The genesis previous-hash anchor: 64 lowercase `'0'` hex characters.
+pub const GENESIS_CHAIN_HASH: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+/// Metadata key holding the previous record's chain hash.
+pub const META_CHAIN_PREV_HASH: str = "chain_prev_hash"
+
+/// Metadata key holding the current record's chain hash.
+pub const META_CHAIN_HASH: str = "chain_hash"
+
+/// Domain separator prefixed (with a NUL byte) to every chain-hash input.
+const CHAIN_HASH_DOMAIN: str = "vaelx-audit/chain-hash/v1"
+
+/// Lifecycle state of a `HashChainSink`.
+@derive(Eq)
+pub enum ChainState {
+    /// Chain is active, anchored at `head_hash` after `appended_count`
+    /// confirmed writes.
+    Active { head_hash: str, appended_count: u64 },
+    /// An in-flight append failed with an unknown persistence outcome.
+    /// Later appends fail with `Halted` until `reconcile` is called with
+    /// an externally verified persisted head.
+    Halted { last_confirmed_head: str, confirmed_count: u64, reason: str },
+}
+
+/// Encodes a JSON value canonically: object keys sorted (duplicates
+/// collapsed last-wins), compact separators, no whitespace. This is
+/// the one serializer used for chain hashes, DB JSON columns, log
+/// lines, and encoded-size accounting, so every surface agrees.
+pub fn canonical_encode(v: std.json.Value) -> str {
+    match v.clone() {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        .Str { value } => std.json.Value.Str { value }.encode(),
+        .List { items } => {
+            let parts: Vec<str> = []
+            let i = 0u64
+            while i < items.len() {
+                parts.push(canonical_encode(items[i].clone()))
+                i += 1u64
+            }
+            "[${std.text.join(parts, ",")}]"
+        },
+        .Object { keys, values } => canonical_object_text(keys, values),
+    }
+}
+
+/// Canonical text for one JSON object (sorted, de-duplicated keys).
+priv fn canonical_object_text(keys: buf<str>, values: buf<std.json.Value>) -> str {
+    let pairs: Vec<(str, std.json.Value)> = []
+    let i = 0u64
+    while i < keys.len() {
+        if i < values.len() {
+            let key = keys[i].clone()
+            let value = values[i].clone()
+            let at: Option<u64> = .None
+            let j = 0u64
+            while j < pairs.len() {
+                if pairs[j].0 == key {
+                    at = .Some(j)
+                }
+                j += 1u64
+            }
+            match at {
+                .Some(idx) => pairs[idx] = (key, value),
+                .None => pairs.push((key, value)),
+            }
+        }
+        i += 1u64
+    }
+    sort_pairs(mut pairs)
+    let parts: Vec<str> = []
+    for pair in pairs {
+        parts.push("${std.json.Value.Str { value: pair.0.clone() }.encode()}:${canonical_encode(pair.1)}")
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Insertion-sorts key/value pairs by key (payloads are small).
+priv fn sort_pairs(mut pairs: Vec<(str, std.json.Value)>) {
+    let i = 1u64
+    while i < pairs.len() {
+        let j = i
+        while j > 0u64 && pairs[j - 1u64].0 > pairs[j].0 {
+            let tmp = pairs[j].clone()
+            pairs[j] = pairs[j - 1u64].clone()
+            pairs[j - 1u64] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Whether `value` is a 64-character lowercase hex SHA-256 digest.
+pub fn is_valid_chain_hash(value: str) -> bool {
+    if value.len() != 64u64 {
+        return false
+    }
+    for b in std.bytes.of_str(value) {
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Fails with `Validation` when `value` is not a chain hash.
+priv fn validate_chain_hash(value: str) -> () fails { AuditError } {
+    if !is_valid_chain_hash(value) {
+        fail .Validation { message: "chain hash must be 64 lowercase hexadecimal characters" }
+    }
+}
+
+/// An optional text field as a JSON value (`null` when absent).
+priv fn opt_json_value(v: Option<str>) -> std.json.Value {
+    match v {
+        .Some(s) => std.json.Value.Str { value: s.clone() },
+        .None => .Null,
+    }
+}
+
+/// The `otel` object for canonical encoding: absent fields omitted,
+/// `trace_flags` as a number (matching `vaelx-audit` serialization).
+priv fn otel_json_value(otel: AuditOtelContext) -> std.json.Value {
+    let builder = std.json.object()
+    match otel.trace_id.clone() {
+        .Some(s) => builder.push("trace_id", std.json.Value.Str { value: s }),
+        .None => (),
+    }
+    match otel.span_id.clone() {
+        .Some(s) => builder.push("span_id", std.json.Value.Str { value: s }),
+        .None => (),
+    }
+    match otel.parent_span_id.clone() {
+        .Some(s) => builder.push("parent_span_id", std.json.Value.Str { value: s }),
+        .None => (),
+    }
+    match otel.trace_flags {
+        .Some(f) => builder.push("trace_flags", std.json.Value.from_u64(f.to_u64())),
+        .None => (),
+    }
+    match otel.trace_state.clone() {
+        .Some(s) => builder.push("trace_state", std.json.Value.Str { value: s }),
+        .None => (),
+    }
+    match otel.service_name.clone() {
+        .Some(s) => builder.push("service_name", std.json.Value.Str { value: s }),
+        .None => (),
+    }
+    builder.finish()
+}
+
+/// The canonical JSON object for a record: every record field plus
+/// `prev_hash` (the chain link being computed). `metadata` is used
+/// as given — callers hashing a candidate pass it already sanitized
+/// of chain keys. Optional record fields serialize as JSON `null`.
+pub fn record_chain_json_value(prev_hash: str, record: AuditRecord) -> std.json.Value {
+    let builder = std.json.object()
+    builder.push("prev_hash", std.json.Value.Str { value: prev_hash.clone() })
+    builder.push("id", std.json.Value.Str { value: record.id.to_string() })
+    builder.push("name", std.json.Value.Str { value: record.name.clone() })
+    builder.push("outcome", std.json.Value.Str { value: record.outcome.as_str().clone() })
+    builder.push("timestamp", std.json.Value.Str { value: "${record.timestamp_unix_ns}" })
+    builder.push("tenant_id", opt_json_value(record.tenant_id))
+    builder.push("user_id", opt_json_value(record.user_id))
+    builder.push("user_name", opt_json_value(record.user_name))
+    builder.push("ip", opt_json_value(record.ip))
+    builder.push("user_agent", opt_json_value(record.user_agent))
+    builder.push("node", opt_json_value(record.node))
+    builder.push("otel", otel_json_value(record.otel))
+    builder.push("metadata", record.metadata)
+    builder.push("dimensions", record.dimensions)
+    builder.finish()
+}
+
+/// Computes the deterministic, versioned SHA-256 chain digest linking
+/// `prev_hash` to `record`: `SHA256("vaelx-audit/chain-hash/v1" || NUL
+/// || canonical_json)`, lowercase hex. `chain_prev_hash`/`chain_hash`
+/// keys are stripped from the hashed metadata, so re-hashing a sealed
+/// record reproduces its digest.
+pub fn compute_chain_hash(prev_hash: str, record: AuditRecord) -> str fails { AuditError } {
+    validate_chain_hash(prev_hash)?
+    if !record.metadata.is_object() {
+        fail .Validation { message: "record metadata must be a JSON object" }
+    }
+    if !record.dimensions.is_object() {
+        fail .Validation { message: "record dimensions must be a JSON object" }
+    }
+    let sanitized_meta = json_object_remove(json_object_remove(record.metadata, META_CHAIN_PREV_HASH), META_CHAIN_HASH)
+    let candidate = record.clone()
+    candidate.metadata = sanitized_meta
+    let canonical = canonical_encode(record_chain_json_value(prev_hash, candidate))
+    let input: Vec<u8> = []
+    for b in std.bytes.of_str(CHAIN_HASH_DOMAIN) {
+        input.push(b)
+    }
+    input.push(0u8)
+    for b in std.bytes.of_str(canonical) {
+        input.push(b)
+    }
+    std.enc.hex_str(std.crypto.sha256(input.clone()))
+}
+
+/// The string value of a metadata key, failing when the key is absent
+/// or not a string (fixed messages naming the missing key only).
+priv fn chain_meta_string(record: AuditRecord, key: str, what: str) -> str fails { AuditError } {
+    match json_object_get(record.metadata, key) {
+        .Some(v) => match v {
+            .Str { value } => value.clone(),
+            _ => fail .Validation { message: "hash chain record ${what} must be a string" },
+        },
+        .None => fail .Validation { message: "hash chain record is missing ${what}" },
+    }
+}
+
+/// Verifies an ordered slice of chained records starting from
+/// `initial_prev_hash`, returning the terminal chain head (the initial
+/// hash for an empty slice). Fails with `Validation` on the first
+/// broken link (missing/non-string hash fields, discontinuity, or
+/// digest mismatch). A prefix check cannot detect tail truncation —
+/// use `verify_chain_with_head` with a trusted head and count.
+pub fn verify_chain_head(records: Vec<AuditRecord>, initial_prev_hash: str) -> str fails { AuditError } {
+    validate_chain_hash(initial_prev_hash)?
+    let expected: str = initial_prev_hash.clone()
+    let i = 0u64
+    while i < records.len() {
+        let record = records[i].clone()
+        let prev = chain_meta_string(record, META_CHAIN_PREV_HASH, META_CHAIN_PREV_HASH)?
+        let hash = chain_meta_string(record, META_CHAIN_HASH, META_CHAIN_HASH)?
+        validate_chain_hash(prev)?
+        validate_chain_hash(hash)?
+        if prev != expected {
+            fail .Validation { message: "hash chain discontinuity: record does not link to the expected previous hash" }
+        }
+        let recomputed = compute_chain_hash(prev, record)?
+        if hash != recomputed {
+            fail .Validation { message: "hash chain digest mismatch" }
+        }
+        expected = hash.clone()
+        i += 1u64
+    }
+    expected
+}
+
+/// Verifies an ordered slice against both `initial_prev_hash` and a
+/// trusted terminal `expected_head_hash`/`expected_count`.
+pub fn verify_chain_with_head(records: Vec<AuditRecord>, initial_prev_hash: str, expected_head_hash: str, expected_count: u64) -> () fails { AuditError } {
+    validate_chain_hash(expected_head_hash)?
+    if records.len() != expected_count {
+        fail .Validation { message: "hash chain length mismatch against the expected count" }
+    }
+    let terminal = verify_chain_head(records, initial_prev_hash)?
+    if terminal != expected_head_hash {
+        fail .Validation { message: "hash chain terminal head mismatch" }
+    }
+}
+
+/// Whether `records` form a valid chain starting at
+/// `initial_prev_hash` (see `verify_chain_head` for the fallible form).
+pub fn verify_chain(records: Vec<AuditRecord>, initial_prev_hash: str) -> bool {
+    let outcome: Result<str, AuditError> = try { .Ok(verify_chain_head(records, initial_prev_hash)?) } catch {
+        e => .Err(e.clone()),
+    }
+    outcome.is_ok()
+}
+
+/// Serialized authoritative hash-chaining wrapper around one inner
+/// sink (a concrete `Sink`). Fail-closed rules, matching
+/// `vaelx-audit`:
+///
+/// - `head_hash` advances **only** after the inner sink confirms `Ok`.
+/// - Known-unapplied failures (`Permanent`/`Transient`/`Validation`)
+///   keep the prior head, so the next append re-links from it.
+/// - `Uncertain` outcomes halt the chain: later appends fail with
+///   `Halted` until `reconcile` installs an externally verified head.
+pub struct HashChainSink {
+    priv inner: Sink,
+    priv head: str,
+    priv count: u64,
+    priv halted_reason: Option<str>,
+}
+
+/// Creates a chain sink anchored at `GENESIS_CHAIN_HASH` with count 0.
+pub fn HashChainSink.new(move inner: Sink) -> HashChainSink {
+    HashChainSink { inner, head: GENESIS_CHAIN_HASH.clone(), count: 0u64, halted_reason: .None }
+}
+
+/// Creates a chain sink resuming from a persisted 64-lowercase-hex
+/// `seed_hash` (count 0).
+pub fn HashChainSink.with_seed(move inner: Sink, seed_hash: str) -> HashChainSink fails { AuditError } {
+    HashChainSink.with_seed_and_count(move inner, seed_hash, 0u64)?
+}
+
+/// Creates a chain sink resuming from `seed_hash` and a confirmed
+/// `appended_count`.
+pub fn HashChainSink.with_seed_and_count(move inner: Sink, seed_hash: str, appended_count: u64) -> HashChainSink fails { AuditError } {
+    validate_chain_hash(seed_hash)?
+    HashChainSink { inner, head: seed_hash.clone(), count: appended_count, halted_reason: .None }
+}
+
+/// The wrapped inner sink.
+pub fn HashChainSink.inner(chain: HashChainSink) -> Sink {
+    chain.inner.clone()
+}
+
+/// A snapshot of the current `ChainState`.
+pub fn HashChainSink.state(chain: HashChainSink) -> ChainState {
+    match chain.halted_reason.clone() {
+        .Some(reason) => .Halted { last_confirmed_head: chain.head.clone(), confirmed_count: chain.count, reason },
+        .None => .Active { head_hash: chain.head.clone(), appended_count: chain.count },
+    }
+}
+
+/// The most recently confirmed chain head, failing with `Halted`
+/// while the chain awaits reconciliation.
+pub fn HashChainSink.head_hash(chain: HashChainSink) -> str fails { AuditError } {
+    match chain.halted_reason.clone() {
+        .Some(reason) => fail .Halted { message: "hash chain halted pending reconciliation: ${reason}" },
+        .None => chain.head.clone(),
+    }
+}
+
+/// Resets the chain to an externally verified persisted head and
+/// count, clearing any halted state. Call after inspecting the store
+/// that an uncertain write may or may not have landed in.
+pub fn HashChainSink.reconcile(mut chain: HashChainSink, confirmed_head_hash: str, confirmed_count: u64) -> () fails { AuditError } {
+    validate_chain_hash(confirmed_head_hash)?
+    chain.head = confirmed_head_hash.clone()
+    chain.count = confirmed_count
+    chain.halted_reason = .None
+}
+
+/// Validates, seals (`chain_prev_hash`/`chain_hash` in `metadata`),
+/// and persists `record` serially through the inner sink. On success
+/// `record` is replaced by the sealed candidate and the head advances.
+/// On known-unapplied failure the head is unchanged; on `Uncertain`
+/// the chain halts. Needs `neotales.db.Db` because the inner sink may
+/// be a `Db` sink (other sink kinds ignore it).
+pub fn HashChainSink.append(mut chain: HashChainSink, mut record: AuditRecord) -> () needs { neotales.db.Db } fails { AuditError } {
+    match chain.halted_reason.clone() {
+        .Some(reason) => fail .Halted { message: "hash chain halted pending reconciliation: ${reason}" },
+        .None => (),
+    }
+    record.validate()?
+    let prev = chain.head.clone()
+    let next = compute_chain_hash(prev, record)?
+    let candidate = record.clone()
+    candidate.metadata = json_object_set(candidate.metadata, META_CHAIN_PREV_HASH, std.json.Value.Str { value: prev.clone() })
+    candidate.metadata = json_object_set(candidate.metadata, META_CHAIN_HASH, std.json.Value.Str { value: next.clone() })
+    candidate.validate()?
+    let outcome: Result<(), AuditError> = try {
+        chain.inner.write(candidate)?
+        .Ok(())
+    } catch {
+        e => .Err(e.clone()),
+    }
+    match outcome {
+        .Ok(()) => {
+            chain.head = next.clone()
+            chain.count = chain.count + 1u64
+            record = candidate
+        },
+        .Err(e) => {
+            if e.is_outcome_unknown() {
+                chain.halted_reason = .Some(e.describe())
+            }
+            fail e
+        },
+    }
+}
+
+/// Writes one record through the chain, discarding the sealed copy
+/// (use `append` when the caller needs it, as the pipeline does).
+pub fn HashChainSink.write_record(mut chain: HashChainSink, record: AuditRecord) -> () needs { neotales.db.Db } fails { AuditError } {
+    let owned = record.clone()
+    chain.append(mut owned)?
+}
