@@ -1,0 +1,402 @@
+namespace neotales.resilience
+
+/// Why a circuit breaker configuration cannot be used.
+@derive(Copy, Eq)
+pub enum BreakerError {
+    /// The consecutive-failure threshold must be at least 1.
+    ZeroThreshold,
+    /// A failure-rate window must hold at least one outcome.
+    ZeroWindowSize,
+    /// The failure-rate percent must be within `0..=100`.
+    BadFailureRate { percent: u64 },
+    /// At least one half-open probe must be allowed.
+    ZeroProbes,
+}
+
+/// Renders the error as a short human-readable message.
+pub fn BreakerError.message(e: BreakerError) -> str {
+    match e {
+        BreakerError.ZeroThreshold => "circuit breaker failure threshold must be at least 1",
+        BreakerError.ZeroWindowSize => "circuit breaker window size must be at least 1",
+        BreakerError.BadFailureRate { percent } => "circuit breaker failure rate percent $percent must be within 0..=100",
+        BreakerError.ZeroProbes => "circuit breaker must allow at least one half-open probe",
+    }
+}
+
+/// Closed, open, or half-open.
+@derive(Copy, Eq)
+pub enum BreakerState {
+    /// Calls are admitted; failures accumulate toward the trip condition.
+    Closed,
+    /// Calls are rejected and the operation is not invoked.
+    Open,
+    /// The cooldown has elapsed (or a probe is in flight): up to
+    /// `half_open_max_probes` probe calls are admitted.
+    HalfOpen,
+}
+
+/// When a `CircuitBreaker` trips.
+///
+/// Two trip conditions, selected by `failure_rate_percent`:
+///
+/// - Consecutive mode (`failure_rate_percent == 0`, the default): trips
+///   after `failure_threshold` failures in a row; any success resets the run.
+/// - Failure-rate mode (`failure_rate_percent > 0`): trips when failures are
+///   at least that percent of the last `window_size` recorded outcomes, once
+///   at least `min_calls` outcomes are in the window (`min_calls == 0` is
+///   treated as 1).
+///
+/// After tripping, the breaker stays open for `open_ms` milliseconds of
+/// injected-clock time, then admits probe calls.
+@derive(Copy, Eq)
+pub struct CircuitBreakerConfig {
+    /// Consecutive failures that trip the breaker (consecutive mode).
+    pub failure_threshold: u64,
+    /// How long the breaker stays open, in milliseconds.
+    pub open_ms: u64,
+    /// Concurrent probe calls allowed while half-open.
+    pub half_open_max_probes: u64,
+    /// Outcomes retained for the failure-rate calculation; `0` in
+    /// consecutive mode.
+    pub window_size: u64,
+    /// Minimum outcomes in the window before the rate can trip.
+    pub min_calls: u64,
+    /// Failure-rate percent that trips the breaker; `0` selects consecutive
+    /// mode.
+    pub failure_rate_percent: u64,
+}
+
+/// Consecutive-failure mode: trips at `failure_threshold`, stays open
+/// `open_ms`, then admits a single probe at a time.
+pub fn CircuitBreakerConfig.new(failure_threshold: u64, open_ms: u64) -> CircuitBreakerConfig {
+    CircuitBreakerConfig {
+        failure_threshold,
+        open_ms,
+        half_open_max_probes: 1u64,
+        window_size: 0u64,
+        min_calls: 0u64,
+        failure_rate_percent: 0u64,
+    }
+}
+
+/// Returns a copy allowing `n` concurrent half-open probes.
+pub fn CircuitBreakerConfig.with_half_open_probes(move c: CircuitBreakerConfig, n: u64) -> CircuitBreakerConfig {
+    CircuitBreakerConfig { half_open_max_probes: n, ..c }
+}
+
+/// Returns a copy tripping on a failure rate: at least `percent` failures
+/// among the last `window_size` outcomes, with at least `min_calls` recorded.
+pub fn CircuitBreakerConfig.with_failure_rate(move c: CircuitBreakerConfig, window_size: u64, min_calls: u64, percent: u64) -> CircuitBreakerConfig {
+    CircuitBreakerConfig { window_size, min_calls, failure_rate_percent: percent, ..c }
+}
+
+/// Returns `Some(error)` when this configuration cannot be used.
+pub fn CircuitBreakerConfig.validate(c: CircuitBreakerConfig) -> Option<BreakerError> {
+    if c.half_open_max_probes == 0u64 {
+        return .Some(BreakerError.ZeroProbes)
+    }
+    if c.failure_rate_percent > 100u64 {
+        return .Some(BreakerError.BadFailureRate { percent: c.failure_rate_percent })
+    }
+    if c.failure_rate_percent > 0u64 {
+        if c.window_size == 0u64 {
+            .Some(BreakerError.ZeroWindowSize)
+        } else {
+            .None
+        }
+    } else if c.failure_threshold == 0u64 {
+        .Some(BreakerError.ZeroThreshold)
+    } else {
+        .None
+    }
+}
+
+/// An admission token handed out by `CircuitBreaker.try_acquire`.
+///
+/// The token remembers whether it admitted a half-open probe and the
+/// breaker generation it belongs to. Settling with a stale generation (the
+/// breaker tripped or was reset since) is ignored, so a slow call finishing
+/// late can neither close a freshly opened breaker nor reopen a closed one.
+/// Tokens are plain values: settle exactly once with `record_success` or
+/// `record_failure`, or drop the token to release a probe slot neutrally
+/// only if you also account for it — prefer recording the real outcome.
+@derive(Copy, Eq)
+pub struct BreakerPermit {
+    /// Whether this admission owns a half-open probe slot.
+    pub probe: bool,
+    /// The breaker generation at admission time.
+    pub generation: u64,
+}
+
+/// One circuit breaker, driven by an injected clock.
+///
+/// Every time-sensitive method takes `now_ms` explicitly (from a
+/// `neotales.retry.ManualClock`, `std.sys.Clock.Test`, or
+/// `neotales.retry.system_now_ms()`), so tests never sleep. The breaker is
+/// a plain value: the caller owns it and drives it with `mut` methods, or
+/// hands it to a `Pipeline`. One value is one breaker; keep any map of
+/// breakers bounded yourself.
+pub struct CircuitBreaker {
+    priv config: CircuitBreakerConfig,
+    priv is_open: bool,
+    priv opened_at_ms: u64,
+    priv consecutive_failures: u64,
+    priv probes_in_flight: u64,
+    priv generation: u64,
+    priv window: Vec<bool>,
+    priv total_recorded: u64,
+}
+
+/// Builds a breaker from `config`.
+///
+/// Fails with a `BreakerError` when the configuration is invalid (see
+/// `CircuitBreakerConfig.validate`).
+pub fn CircuitBreaker.new(config: CircuitBreakerConfig) -> CircuitBreaker fails { BreakerError } {
+    match config.validate() {
+        .Some(e) => fail e,
+        .None => {}
+    }
+    CircuitBreaker {
+        config,
+        is_open: false,
+        opened_at_ms: 0u64,
+        consecutive_failures: 0u64,
+        probes_in_flight: 0u64,
+        generation: 0u64,
+        window: [],
+        total_recorded: 0u64,
+    }
+}
+
+/// Builds a consecutive-mode breaker: trips after `failure_threshold`
+/// failures in a row and stays open for `open_ms`.
+pub fn CircuitBreaker.with_threshold(failure_threshold: u64, open_ms: u64) -> CircuitBreaker fails { BreakerError } {
+    CircuitBreaker.new(CircuitBreakerConfig.new(failure_threshold, open_ms))?
+}
+
+/// Returns the configuration this breaker was built with.
+pub fn CircuitBreaker.config(b: CircuitBreaker) -> CircuitBreakerConfig {
+    b.config
+}
+
+/// Returns the effective state at `now_ms`.
+///
+/// An open breaker whose cooldown has elapsed (or that has a probe in
+/// flight) reports `HalfOpen`.
+pub fn CircuitBreaker.state_at(b: CircuitBreaker, now_ms: u64) -> BreakerState {
+    if !b.is_open {
+        BreakerState.Closed
+    } else if b.probes_in_flight > 0u64 || cooldown_elapsed(b, now_ms) {
+        BreakerState.HalfOpen
+    } else {
+        BreakerState.Open
+    }
+}
+
+/// Returns the stored phase without a clock reading: `Closed`, or `Open`
+/// once tripped (even past the cooldown). Prefer `state_at` with a real
+/// reading when deciding whether a probe will be admitted.
+pub fn CircuitBreaker.state(b: CircuitBreaker) -> BreakerState {
+    if b.is_open {
+        BreakerState.Open
+    } else {
+        BreakerState.Closed
+    }
+}
+
+/// Returns consecutive failures counted toward the next trip.
+pub fn CircuitBreaker.consecutive_failures(b: CircuitBreaker) -> u64 {
+    b.consecutive_failures
+}
+
+/// Returns probe calls currently in flight (admitted, not yet settled).
+pub fn CircuitBreaker.probes_in_flight(b: CircuitBreaker) -> u64 {
+    b.probes_in_flight
+}
+
+/// Returns outcomes currently retained in the failure-rate window.
+pub fn CircuitBreaker.window_calls(b: CircuitBreaker) -> u64 {
+    b.window.len()
+}
+
+/// Admits one call at `now_ms`, or returns `None` while open/cooldown or
+/// while every half-open probe slot is busy.
+///
+/// The returned permit must be settled exactly once with `record_success`
+/// or `record_failure` at the same `now_ms` scale.
+pub fn CircuitBreaker.try_acquire(mut b: CircuitBreaker, now_ms: u64) -> Option<BreakerPermit> {
+    if !b.is_open {
+        return .Some(BreakerPermit { probe: false, generation: b.generation })
+    }
+    if cooldown_elapsed(b, now_ms) && b.probes_in_flight < b.config.half_open_max_probes {
+        b.probes_in_flight = sat_add(b.probes_in_flight, 1u64)
+        return .Some(BreakerPermit { probe: true, generation: b.generation })
+    }
+    .None
+}
+
+/// Settles an admitted call as a success at `now_ms`.
+///
+/// A successful probe closes the breaker and clears the failure window. A
+/// non-probe success resets the consecutive-failure run. Stale permits and
+/// permits settling while the breaker is open are ignored.
+pub fn CircuitBreaker.record_success(mut b: CircuitBreaker, now_ms: u64, permit: BreakerPermit) {
+    if permit.generation != b.generation {
+        return
+    }
+    if permit.probe {
+        b.close()
+        return
+    }
+    if b.is_open {
+        return
+    }
+    b.consecutive_failures = 0u64
+    if b.config.failure_rate_percent > 0u64 {
+        b.window_push(false)
+        b.total_recorded = sat_add(b.total_recorded, 1u64)
+    }
+}
+
+/// Settles an admitted call as a handled failure at `now_ms`.
+///
+/// A failed probe reopens the breaker for a full cooldown. In consecutive
+/// mode the failure increments the run toward `failure_threshold`; in
+/// failure-rate mode it enters the window and may trip the breaker.
+pub fn CircuitBreaker.record_failure(mut b: CircuitBreaker, now_ms: u64, permit: BreakerPermit) {
+    if permit.generation != b.generation {
+        return
+    }
+    if permit.probe {
+        b.trip_open(now_ms)
+        return
+    }
+    if b.is_open {
+        return
+    }
+    if b.config.failure_rate_percent > 0u64 {
+        b.window_push(true)
+        b.total_recorded = sat_add(b.total_recorded, 1u64)
+        if b.rate_trips() {
+            b.trip_open(now_ms)
+        }
+        return
+    }
+    b.consecutive_failures = sat_add(b.consecutive_failures, 1u64)
+    if b.consecutive_failures >= b.config.failure_threshold {
+        b.trip_open(now_ms)
+    }
+}
+
+/// Manually trips the breaker open at `now_ms`, as if the trip condition
+/// had fired: probes are admitted after a full `open_ms` cooldown.
+pub fn CircuitBreaker.trip(mut b: CircuitBreaker, now_ms: u64) {
+    b.trip_open(now_ms)
+}
+
+/// Manually resets the breaker to closed, clearing every counter and
+/// invalidating outstanding permits.
+pub fn CircuitBreaker.reset(mut b: CircuitBreaker) {
+    b.generation = sat_add(b.generation, 1u64)
+    b.close()
+}
+
+/// Runs `f` under the breaker at `now_ms`, settling once with its outcome.
+///
+/// Returns `None` without calling `f` when no call is admitted.
+pub fn CircuitBreaker.execute_at<T, E>(mut b: CircuitBreaker, now_ms: u64, f: () -> Result<T, E>) -> Option<Result<T, E>> {
+    match b.try_acquire(now_ms) {
+        .None => .None,
+        .Some(permit) => {
+            match f() {
+                .Ok(v) => {
+                    b.record_success(now_ms, permit)
+                    .Some(.Ok(v))
+                }
+                .Err(e) => {
+                    b.record_failure(now_ms, permit)
+                    .Some(.Err(e))
+                }
+            }
+        }
+    }
+}
+
+/// A breaker that never trips, used as the inert component inside a
+/// `Pipeline` built without one (the pipeline's flag gates its use).
+priv fn disabled_breaker() -> CircuitBreaker {
+    CircuitBreaker {
+        config: CircuitBreakerConfig.new(18446744073709551615u64, 0u64),
+        is_open: false,
+        opened_at_ms: 0u64,
+        consecutive_failures: 0u64,
+        probes_in_flight: 0u64,
+        generation: 0u64,
+        window: [],
+        total_recorded: 0u64,
+    }
+}
+
+/// Whether the open cooldown has elapsed at `now_ms`.
+priv fn cooldown_elapsed(b: CircuitBreaker, now_ms: u64) -> bool {
+    sat_sub(now_ms, b.opened_at_ms) >= b.config.open_ms
+}
+
+/// Closes the breaker and clears counters, the window, and probe slots.
+priv fn CircuitBreaker.close(mut b: CircuitBreaker) {
+    b.is_open = false
+    b.opened_at_ms = 0u64
+    b.consecutive_failures = 0u64
+    b.probes_in_flight = 0u64
+    b.window.clear()
+}
+
+/// Opens the breaker at `now_ms` with a fresh generation.
+priv fn CircuitBreaker.trip_open(mut b: CircuitBreaker, now_ms: u64) {
+    b.is_open = true
+    b.opened_at_ms = now_ms
+    b.consecutive_failures = 0u64
+    b.probes_in_flight = 0u64
+    b.generation = sat_add(b.generation, 1u64)
+    b.window.clear()
+}
+
+/// Appends one outcome to the failure-rate window, dropping the oldest
+/// outcome once the window exceeds `window_size`.
+priv fn CircuitBreaker.window_push(mut b: CircuitBreaker, failure: bool) {
+    b.window.push(failure)
+    let excess = b.window.len() - min_u64(b.window.len(), b.config.window_size)
+    if excess > 0u64 {
+        let kept: Vec<bool> = []
+        let i = 0u64
+        for outcome in b.window.clone() {
+            if i >= excess {
+                kept.push(outcome)
+            }
+            i = i + 1u64
+        }
+        b.window = kept
+    }
+}
+
+/// Whether the retained window meets the failure-rate trip condition.
+priv fn CircuitBreaker.rate_trips(b: CircuitBreaker) -> bool {
+    let calls = b.window.len()
+    let min_calls = if b.config.min_calls == 0u64 { 1u64 } else { b.config.min_calls }
+    if calls < min_calls {
+        return false
+    }
+    let failures = count_failures(b.window)
+    sat_mul(failures, 100u64) >= sat_mul(b.config.failure_rate_percent, calls)
+}
+
+/// Counts failures (`true` entries) in a window snapshot.
+priv fn count_failures(window: Vec<bool>) -> u64 {
+    let failures = 0u64
+    for outcome in window {
+        if outcome {
+            failures = failures + 1u64
+        }
+    }
+    failures
+}
