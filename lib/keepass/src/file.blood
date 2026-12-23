@@ -1,0 +1,322 @@
+namespace neotales.keepass
+
+/// Options controlling how a database is written.
+@derive(Copy)
+pub struct WriteOptions {
+    /// Outer cipher (AES-256-CBC or ChaCha20).
+    pub outer_cipher: OuterCipher,
+    /// Key-derivation function family.
+    pub kdf_kind: KdfKind,
+    /// Inner protected-value stream cipher.
+    pub inner_cipher: InnerStreamCipher,
+    /// Payload compression.
+    pub compression: Compression,
+    /// Argon2 memory in kibibytes (Argon2 kinds only).
+    pub argon2_memory_kib: u32,
+    /// Argon2 iterations (Argon2 kinds only).
+    pub argon2_iterations: u32,
+    /// Argon2 parallelism/lanes (Argon2 kinds only).
+    pub argon2_parallelism: u32,
+    /// AES-KDF rounds (AES kind only).
+    pub aes_kdf_rounds: u64,
+    /// KDBX version word to write (4.x; non-4 values fall back to 4.0).
+    pub version: u32,
+}
+
+/// Returns secure defaults: KDBX 4.0, AES-256-CBC, Argon2id
+/// (64 MiB, 3 iterations, 2 lanes), ChaCha20 inner stream, gzip.
+pub fn WriteOptions.default() -> WriteOptions {
+    WriteOptions {
+        outer_cipher: .Aes256Cbc,
+        kdf_kind: .Argon2id,
+        inner_cipher: .ChaCha20,
+        compression: .Gzip,
+        argon2_memory_kib: 65536u32,
+        argon2_iterations: 3u32,
+        argon2_parallelism: 2u32,
+        aes_kdf_rounds: 100000u64,
+        version: VERSION_40,
+    }
+}
+
+/// Alias for `WriteOptions.default()`.
+pub fn WriteOptions.new() -> WriteOptions {
+    WriteOptions.default()
+}
+
+/// Deliberately cheap parameters for tests/fixtures only (tiny Argon2,
+/// few AES-KDF rounds). Never use for real vaults.
+pub fn WriteOptions.for_tests() -> WriteOptions {
+    WriteOptions {
+        outer_cipher: .Aes256Cbc,
+        kdf_kind: .Argon2id,
+        inner_cipher: .ChaCha20,
+        compression: .None,
+        argon2_memory_kib: 256u32,
+        argon2_iterations: 1u32,
+        argon2_parallelism: 1u32,
+        aes_kdf_rounds: 100u64,
+        version: VERSION_40,
+    }
+}
+
+priv fn file_random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { KeepassError } {
+    try { std.sys.Random.bytes(n)? } catch { e => fail .Io }
+}
+
+priv fn file_random32() -> [u8; 32] needs { std.sys.Random } fails { KeepassError } {
+    let bytes: Vec<u8> = file_random_bytes(32u64)?
+    array32_at(bytes.clone(), 0u64)
+}
+
+priv fn file_join(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = bytes_slice(a, 0u64, a.len())
+    let i: u64 = 0u64
+    while i < b.len() {
+        out.push(b[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn file_build_kdf(opts: WriteOptions, seed32: [u8; 32]) -> KdfParams {
+    let seed_vec: Vec<u8> = bytes_slice(seed32, 0u64, 32u64)
+    match opts.kdf_kind {
+        KdfKind.AesKdf => .AesKdf { seed: seed_vec, rounds: opts.aes_kdf_rounds },
+        KdfKind.Argon2d => .Argon2d { salt: seed_vec, parallelism: opts.argon2_parallelism, memory_kib: opts.argon2_memory_kib, iterations: opts.argon2_iterations, version: 19u32 },
+        KdfKind.Argon2id => .Argon2id { salt: seed_vec, parallelism: opts.argon2_parallelism, memory_kib: opts.argon2_memory_kib, iterations: opts.argon2_iterations, version: 19u32 },
+    }
+}
+
+/// Opens a KDBX database from memory bytes with explicit limits.
+pub fn KeePassDb.open_bytes_with_limits(bytes: [u8], creds: Credentials, limits: Limits) -> KeePassDb fails { KeepassError } {
+    Limits.validate(limits)?
+    let (header, consumed) = parse_outer_header(bytes, limits)?
+    let major: u32 = header.version >> 16u32
+    if major == 3u32 {
+        return file_open_kdbx3(bytes, header, consumed, creds, limits)?
+    }
+    if consumed + 64u64 > bytes.len() {
+        fail .Truncated
+    }
+    let header_bytes: Vec<u8> = bytes_slice(bytes, 0u64, consumed)
+    let expected_hash: [u8; 32] = std.crypto.sha256(header_bytes.clone())
+    if !std.crypto.ct_eq(expected_hash, bytes[consumed..consumed + 32u64]) {
+        fail .HeaderHashMismatch
+    }
+    let composite: [u8; 32] = Credentials.composite_key(creds)?
+    let transformed: [u8; 32] = derive_transformed_key(composite, header.kdf, limits)?
+    let cipher_key: [u8; 32] = master_key(header.master_seed, transformed)
+    let base: [u8; 64] = hmac_key(header.master_seed, transformed)
+    let expected_tag: [u8; 32] = header_hmac_tag(base, header_bytes.clone())
+    if !std.crypto.ct_eq(expected_tag, bytes[consumed + 32u64..consumed + 64u64]) {
+        fail .HeaderHmacMismatch
+    }
+    let blocks_data: Vec<u8> = bytes_slice(bytes, consumed + 64u64, bytes.len())
+    let ciphertext: Vec<u8> = decode_hmac_blocks(blocks_data.clone(), base, limits)?
+    let decrypted: Vec<u8> = outer_decrypt(header.cipher, cipher_key, header.iv.clone(), ciphertext.clone())?
+    let payload: Vec<u8> = decompress_payload(header.compression, decrypted.clone(), limits)?
+    let inner: InnerHeader = parse_inner_header(payload.clone(), limits)?
+    let xml_bytes: Vec<u8> = bytes_slice(payload.clone(), inner.consumed, payload.len())
+    let inner_cipher: InnerStreamCipher = match InnerStreamCipher.from_id(inner.stream_id) {
+        .Some(c) => c,
+        .None => fail .UnsupportedInnerStream,
+    }
+    let stream: InnerStream = InnerStream.new(inner_cipher, inner.stream_key.clone())
+    let pool: Vec<BinaryAttachment> = inner.binaries.clone()
+    let db: KeePassDb = parse_database_xml(xml_bytes.clone(), mut stream, mut pool, true, limits)?
+    db.public_custom_data = header.public_custom_data.clone()
+    db.binaries = pool.clone()
+    db
+}
+
+/// Opens a KDBX database from memory bytes with `Limits.default()`.
+pub fn KeePassDb.open_bytes(bytes: [u8], creds: Credentials) -> KeePassDb fails { KeepassError } {
+    KeePassDb.open_bytes_with_limits(bytes, creds, Limits.default())?
+}
+
+priv fn file_open_kdbx3(bytes: [u8], header: OuterHeader, consumed: u64, creds: Credentials, limits: Limits) -> KeePassDb fails { KeepassError } {
+    if header.stream_start.len() != 32u64 {
+        fail .Malformed
+    }
+    let composite: [u8; 32] = Credentials.composite_key(creds)?
+    let transformed: [u8; 32] = derive_transformed_key(composite, header.kdf, limits)?
+    let cipher_key: [u8; 32] = master_key(header.master_seed, transformed)
+    let ciphertext: Vec<u8> = bytes_slice(bytes, consumed, bytes.len())
+    if ciphertext.is_empty() || ciphertext.len() % 16u64 != 0u64 {
+        fail .Malformed
+    }
+    let decrypted: Vec<u8> = outer_decrypt(.Aes256Cbc, cipher_key, header.iv.clone(), ciphertext.clone())?
+    if decrypted.len() < 32u64 {
+        fail .Truncated
+    }
+    if !std.crypto.ct_eq(decrypted[0..32u64], header.stream_start.clone()) {
+        fail .AuthenticationFailed
+    }
+    let hashed_data: Vec<u8> = bytes_slice(decrypted.clone(), 32u64, decrypted.len())
+    let hashed: Vec<u8> = decode_hashed_blocks(hashed_data.clone(), limits)?
+    let payload: Vec<u8> = decompress_payload(header.compression, hashed.clone(), limits)?
+    let inner_cipher: InnerStreamCipher = match InnerStreamCipher.from_id(header.inner_stream_id) {
+        .Some(c) => c,
+        .None => fail .UnsupportedInnerStream,
+    }
+    let stream: InnerStream = InnerStream.new(inner_cipher, header.inner_stream_key.clone())
+    let pool: Vec<BinaryAttachment> = []
+    let db: KeePassDb = parse_database_xml(payload.clone(), mut stream, mut pool, false, limits)?
+    db.binaries = pool.clone()
+    db
+}
+
+/// Opens a KDBX database file with explicit limits.
+pub fn KeePassDb.open_file_with_limits(path: str, creds: Credentials, limits: Limits) -> KeePassDb needs { std.sys.Fs } fails { KeepassError } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { e => fail .Io }
+    KeePassDb.open_bytes_with_limits(bytes.clone(), creds, limits)?
+}
+
+/// Opens a KDBX database file with `Limits.default()`.
+pub fn KeePassDb.open_file(path: str, creds: Credentials) -> KeePassDb needs { std.sys.Fs } fails { KeepassError } {
+    KeePassDb.open_file_with_limits(path, creds, Limits.default())?
+}
+
+/// Serializes a database as KDBX 4.x in memory with explicit options.
+/// Fresh master seed, KDF seed/salt, IV, and inner-stream key are
+/// generated per call.
+pub fn KeePassDb.save_bytes_with_options(db: KeePassDb, creds: Credentials, opts: WriteOptions) -> Vec<u8> needs { std.sys.Random } fails { KeepassError } {
+    let limits: Limits = Limits.default()
+    let composite: [u8; 32] = Credentials.composite_key(creds)?
+    let master_seed: [u8; 32] = file_random32()?
+    let kdf_seed: [u8; 32] = file_random32()?
+    let iv_len: u64 = match opts.outer_cipher {
+        OuterCipher.Aes256Cbc => 16u64,
+        OuterCipher.ChaCha20 => 12u64,
+    }
+    let iv: Vec<u8> = file_random_bytes(iv_len)?
+    let inner_key: Vec<u8> = match opts.inner_cipher {
+        InnerStreamCipher.ChaCha20 => file_random_bytes(64u64)?,
+        _ => file_random_bytes(32u64)?,
+    }
+    let kdf: KdfParams = file_build_kdf(opts, kdf_seed)
+    let version: u32 = if (opts.version >> 16u32) == 4u32 { opts.version } else { VERSION_40 }
+    let header: OuterHeader = OuterHeader {
+        version: version,
+        cipher: opts.outer_cipher,
+        compression: opts.compression,
+        master_seed: master_seed,
+        iv: iv.clone(),
+        kdf: kdf.clone(),
+        public_custom_data: db.public_custom_data.clone(),
+        inner_stream_id: 0u32,
+        inner_stream_key: [],
+        stream_start: [],
+    }
+    let header_bytes: Vec<u8> = serialize_outer_header(header)?
+    let transformed: [u8; 32] = derive_transformed_key(composite, kdf, limits)?
+    let cipher_key: [u8; 32] = master_key(master_seed, transformed)
+    let base: [u8; 64] = hmac_key(master_seed, transformed)
+    let pool: Vec<BinaryAttachment> = db.binaries.clone()
+    collect_database_binaries(db, mut pool)
+    let stream: InnerStream = InnerStream.new(opts.inner_cipher, inner_key.clone())
+    let xml_text: str = serialize_database_xml(db, mut stream, pool, true)?
+    let xml_bytes: Vec<u8> = std.bytes.of_str(xml_text)
+    if xml_bytes.len() > limits.max_xml_bytes {
+        fail .LimitExceeded
+    }
+    let inner_header: Vec<u8> = serialize_inner_header(opts.inner_cipher.id(), inner_key.clone(), pool)
+    let payload: Vec<u8> = file_join(inner_header.clone(), xml_bytes.clone())
+    if payload.len() > limits.max_decompressed_bytes {
+        fail .LimitExceeded
+    }
+    let compressed: Vec<u8> = compress_payload(opts.compression, payload.clone())
+    let ciphertext: Vec<u8> = outer_encrypt(opts.outer_cipher, cipher_key, iv.clone(), compressed.clone())?
+    let blocks: Vec<u8> = encode_hmac_blocks(ciphertext.clone(), base, limits)?
+    let header_hash: [u8; 32] = std.crypto.sha256(header_bytes.clone())
+    let header_tag: [u8; 32] = header_hmac_tag(base, header_bytes.clone())
+    let out: Vec<u8> = header_bytes.clone()
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out.push(header_hash[i])
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < 32u64 {
+        out.push(header_tag[j])
+        j = j + 1u64
+    }
+    let k: u64 = 0u64
+    while k < blocks.len() {
+        out.push(blocks[k])
+        k = k + 1u64
+    }
+    out
+}
+
+/// Serializes a database as KDBX 4.x with `WriteOptions.default()`.
+pub fn KeePassDb.save_bytes(db: KeePassDb, creds: Credentials) -> Vec<u8> needs { std.sys.Random } fails { KeepassError } {
+    KeePassDb.save_bytes_with_options(db, creds, WriteOptions.default())?
+}
+
+/// Serializes a database as a legacy KDBX 3.1 container in memory
+/// (AES-256-CBC, AES-KDF, hashed-block stream, stream-start check).
+/// The `kdf_kind` and `outer_cipher` options are ignored for this
+/// format; `aes_kdf_rounds`, `inner_cipher`, and `compression` apply.
+pub fn KeePassDb.save_kdbx3_bytes_with_options(db: KeePassDb, creds: Credentials, opts: WriteOptions) -> Vec<u8> needs { std.sys.Random } fails { KeepassError } {
+    let limits: Limits = Limits.default()
+    let composite: [u8; 32] = Credentials.composite_key(creds)?
+    let rounds: u64 = if opts.aes_kdf_rounds == 0u64 { 100000u64 } else { opts.aes_kdf_rounds }
+    let master_seed: [u8; 32] = file_random32()?
+    let transform_seed: [u8; 32] = file_random32()?
+    let stream_start: [u8; 32] = file_random32()?
+    let iv: Vec<u8> = file_random_bytes(16u64)?
+    let inner_key: Vec<u8> = file_random_bytes(32u64)?
+    let kdf: KdfParams = .AesKdf { seed: bytes_slice(transform_seed, 0u64, 32u64), rounds: rounds }
+    let header: OuterHeader = OuterHeader {
+        version: VERSION_31,
+        cipher: .Aes256Cbc,
+        compression: opts.compression,
+        master_seed: master_seed,
+        iv: iv.clone(),
+        kdf: kdf.clone(),
+        public_custom_data: VariantDictionary.new(),
+        inner_stream_id: opts.inner_cipher.id(),
+        inner_stream_key: inner_key.clone(),
+        stream_start: bytes_slice(stream_start, 0u64, 32u64),
+    }
+    let header_bytes: Vec<u8> = serialize_outer_header_v3(header)?
+    let pool: Vec<BinaryAttachment> = db.binaries.clone()
+    collect_database_binaries(db, mut pool)
+    let stream: InnerStream = InnerStream.new(opts.inner_cipher, inner_key.clone())
+    let xml_text: str = serialize_database_xml(db, mut stream, pool, false)?
+    let xml_bytes: Vec<u8> = std.bytes.of_str(xml_text)
+    if xml_bytes.len() > limits.max_xml_bytes {
+        fail .LimitExceeded
+    }
+    let compressed: Vec<u8> = compress_payload(opts.compression, xml_bytes.clone())
+    let hashed: Vec<u8> = encode_hashed_blocks(compressed.clone(), limits)?
+    let start_vec: Vec<u8> = bytes_slice(stream_start, 0u64, 32u64)
+    let payload: Vec<u8> = file_join(start_vec.clone(), hashed.clone())
+    let transformed: [u8; 32] = derive_transformed_key(composite, kdf, limits)?
+    let cipher_key: [u8; 32] = master_key(master_seed, transformed)
+    let ciphertext: Vec<u8> = outer_encrypt(.Aes256Cbc, cipher_key, iv.clone(), payload.clone())?
+    file_join(header_bytes.clone(), ciphertext.clone())
+}
+
+/// Serializes a database as KDBX 3.1 with default options adjusted to
+/// the legacy format (AES-KDF, Salsa20 inner stream).
+pub fn KeePassDb.save_kdbx3_bytes(db: KeePassDb, creds: Credentials) -> Vec<u8> needs { std.sys.Random } fails { KeepassError } {
+    let opts: WriteOptions = WriteOptions.default()
+    opts.kdf_kind = .AesKdf
+    opts.inner_cipher = .Salsa20
+    KeePassDb.save_kdbx3_bytes_with_options(db, creds, opts)?
+}
+
+/// Writes a KDBX 4.x database file atomically (temp file + rename in
+/// the same directory) with explicit options.
+pub fn KeePassDb.save_file_with_options(db: KeePassDb, path: str, creds: Credentials, opts: WriteOptions) -> () needs { std.sys.Random, std.os.Libc } fails { KeepassError } {
+    let bytes: Vec<u8> = KeePassDb.save_bytes_with_options(db, creds, opts)?
+    try { std.fs_ops.write_atomic(path, bytes.clone())? } catch { e => fail .Io }
+}
+
+/// Writes a KDBX 4.x database file atomically with default options.
+pub fn KeePassDb.save_file(db: KeePassDb, path: str, creds: Credentials) -> () needs { std.sys.Random, std.os.Libc } fails { KeepassError } {
+    KeePassDb.save_file_with_options(db, path, creds, WriteOptions.default())?
+}
