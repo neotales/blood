@@ -491,7 +491,7 @@ int32_t blood_win_acct_add_group_member(const uint8_t *group,
                                         size_t member_len) {
     wchar_t *wgroup;
     wchar_t *wmember;
-    LOCALGROUP_MEMBERS_INFO_0 member_info;
+    LOCALGROUP_MEMBERS_INFO_3 member_info;
     DWORD rc;
     if (bad_name_arg(group, group_len) || bad_name_arg(member, member_len)) {
         return ST_INVALID_NAME;
@@ -503,8 +503,8 @@ int32_t blood_win_acct_add_group_member(const uint8_t *group,
         free(wmember);
         return ST_INVALID_NAME;
     }
-    member_info.lgrpmi0_name = wmember;
-    rc = NetLocalGroupAddMembers(NULL, wgroup, 0, (LPBYTE)&member_info, 1);
+    member_info.lgrmi3_domainandname = wmember;
+    rc = NetLocalGroupAddMembers(NULL, wgroup, 3, (LPBYTE)&member_info, 1);
     free(wgroup);
     free(wmember);
     if (rc != NERR_Success) {
@@ -519,7 +519,7 @@ int32_t blood_win_acct_remove_group_member(const uint8_t *group,
                                            size_t member_len) {
     wchar_t *wgroup;
     wchar_t *wmember;
-    LOCALGROUP_MEMBERS_INFO_0 member_info;
+    LOCALGROUP_MEMBERS_INFO_3 member_info;
     DWORD rc;
     if (bad_name_arg(group, group_len) || bad_name_arg(member, member_len)) {
         return ST_INVALID_NAME;
@@ -531,8 +531,8 @@ int32_t blood_win_acct_remove_group_member(const uint8_t *group,
         free(wmember);
         return ST_INVALID_NAME;
     }
-    member_info.lgrpmi0_name = wmember;
-    rc = NetLocalGroupDelMembers(NULL, wgroup, 0, (LPBYTE)&member_info, 1);
+    member_info.lgrmi3_domainandname = wmember;
+    rc = NetLocalGroupDelMembers(NULL, wgroup, 3, (LPBYTE)&member_info, 1);
     free(wgroup);
     free(wmember);
     if (rc != NERR_Success) {
@@ -564,20 +564,20 @@ int32_t blood_win_acct_list_group_members(const uint8_t *group,
     wr_u32(&w, 0);
     for (;;) {
         LPBYTE raw = NULL;
-        LOCALGROUP_MEMBERS_INFO_0 *members = NULL;
+        LOCALGROUP_MEMBERS_INFO_3 *members = NULL;
         DWORD entries_read = 0;
         DWORD total_entries = 0;
         DWORD i;
-        rc = NetLocalGroupGetMembers(NULL, wgroup, 0, &raw, (DWORD)-1,
+        rc = NetLocalGroupGetMembers(NULL, wgroup, 3, &raw, (DWORD)-1,
                                      &entries_read, &total_entries,
                                      &resume);
         if (rc != NERR_Success && rc != ERROR_MORE_DATA) {
             free(wgroup);
             return map_error(rc);
         }
-        members = (LOCALGROUP_MEMBERS_INFO_0 *)raw;
+        members = (LOCALGROUP_MEMBERS_INFO_3 *)raw;
         for (i = 0; i < entries_read; i++) {
-            wr_field_wide(&w, members[i].lgrpmi0_name);
+            wr_field_wide(&w, members[i].lgrmi3_domainandname);
             wr_bump_count(&w);
         }
         if (raw != NULL) {
