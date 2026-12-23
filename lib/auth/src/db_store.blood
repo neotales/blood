@@ -26,6 +26,13 @@ priv fn db_exec(sql: str, params: Vec<neotales.db.Value>) -> () needs { neotales
     let _ = r
 }
 
+/// Executes and returns `rows_affected` so single-use transitions can
+/// require exactly one affected row (the atomic TOCTOU guard).
+priv fn db_exec_rows(sql: str, params: Vec<neotales.db.Value>) -> u64 needs { neotales.db.Db } fails { AuthError } {
+    let r = try { neotales.db.Db.execute(sql, params)? } catch { _ => fail .Db }
+    r.rows_affected
+}
+
 priv fn db_query(sql: str, params: Vec<neotales.db.Value>) -> Vec<neotales.db.Row> needs { neotales.db.Db } fails { AuthError } {
     let r = try { neotales.db.Db.query(sql, params)? } catch { _ => fail .Db }
     r.rows.clone()
@@ -286,8 +293,8 @@ pub layer DbAuthStore(): AuthStore needs { neotales.db.Db } {
     fn touch_api_key(id: str, now: u64) fails { AuthError } {
         db_touch_api_key(id.clone(), now)?
     }
-    fn revoke_api_key(id: str, now: u64) fails { AuthError } {
-        db_revoke_api_key(id.clone(), now)?
+    fn revoke_api_key(tenant_id: str, id: str, now: u64) fails { AuthError } {
+        db_revoke_api_key(tenant_id.clone(), id.clone(), now)?
     }
     fn list_user_api_keys(tenant_id: str, user_id: str) -> Vec<ApiKeySummary> fails { AuthError } {
         db_list_user_api_keys(tenant_id.clone(), user_id.clone())?
@@ -388,10 +395,16 @@ pub layer DbAuthStore(): AuthStore needs { neotales.db.Db } {
 }
 
 priv fn db_create_tenant(t: Tenant) -> () needs { neotales.db.Db } fails { AuthError } {
+    // Duplicate id -> `Conflict`; real DB failures surface as `.Db`
+    // (preserving the distinction the UNIQUE constraint also gives).
+    let existing: Option<Tenant> = try { .Some(db_tenant(t.id.clone())?) } catch { AuthError.NotFound => .None, _ => ? }
+    match existing.clone() {
+        .Some(_) => fail .Conflict,
+        .None => (),
+    }
     let d = dialect()
     let sql: str = "INSERT INTO ${qi(d, "auth_tenant")?} (${qi(d, "id")?}, ${qi(d, "name")?}, ${qi(d, "created_at")?}) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)})"
-    let r = try { db_exec(sql.clone(), [vtext(t.id.clone()), vtext(t.name.clone()), vbig(t.created_at)])? } catch { _ => fail .Conflict }
-    let _ = r
+    db_exec(sql, [vtext(t.id.clone()), vtext(t.name.clone()), vbig(t.created_at)])?
 }
 
 priv fn db_tenant(id: str) -> Tenant needs { neotales.db.Db } fails { AuthError } {
@@ -423,10 +436,12 @@ priv fn db_create_user(user: User, cred: PasswordCredential) -> () needs { neota
         .Some(_) => fail .Conflict,
         .None => (),
     }
-    let clash: Result<User, AuthError> = try { Result.Ok(db_user_by_id(user.id.clone())?) } catch { _ => Result.Err(AuthError.NotFound) }
+    // Only a genuine `NotFound` means "id is free": DB outages must
+    // surface as `.Db`, not be swallowed as a free id.
+    let clash: Option<User> = try { .Some(db_user_by_id(user.id.clone())?) } catch { AuthError.NotFound => .None, _ => ? }
     match clash.clone() {
-        Result.Ok(_) => fail .Conflict,
-        Result.Err(_) => (),
+        .Some(_) => fail .Conflict,
+        .None => (),
     }
     let sql: str = "INSERT INTO ${qi(d, "auth_user")?} (${qi(d, "id")?}, ${qi(d, "tenant_id")?}, ${qi(d, "email")?}, ${qi(d, "email_verified")?}, ${qi(d, "disabled")?}, ${qi(d, "created_at")?}, ${qi(d, "last_login_at")?}) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, ${ph(d, 5u64)}, ${ph(d, 6u64)}, ${ph(d, 7u64)})"
     let r = try { db_exec(sql.clone(), [vtext(user.id.clone()), vtext(user.tenant_id.clone()), vtext(user.email.clone()), vbool(user.email_verified), vbool(user.disabled), vbig(user.created_at), vopt_u64(user.last_login_at)])? } catch { _ => fail .Db }
@@ -501,7 +516,15 @@ priv fn db_rotate_session(old_digest: Vec<u8>, new_session: Session, now: u64) -
     if now >= old.expires_at {
         fail .Expired
     }
-    db_revoke_session(old_digest.clone(), now)?
+    // Atomic compare-and-revoke: only succeed if the row is still
+    // live at `now` when the UPDATE runs (`rows_affected == 1`), so
+    // two concurrent rotations of the same token cannot both win.
+    let d = dialect()
+    let sql: str = "UPDATE ${qi(d, "auth_session")?} SET ${qi(d, "revoked_at")?} = ${ph(d, 1u64)} WHERE ${qi(d, "token_digest")?} = ${ph(d, 2u64)} AND ${qi(d, "revoked_at")?} IS NULL AND ${qi(d, "expires_at")?} > ${ph(d, 3u64)}"
+    let affected = db_exec_rows(sql, [vbig(now), vtext(hex_enc(old_digest.clone())), vbig(now)])?
+    if affected != 1u64 {
+        fail .Revoked
+    }
     db_create_session(new_session.clone())?
     new_session.clone()
 }
@@ -565,9 +588,16 @@ priv fn db_consume_one_time(purpose: OneTimePurpose, digest: Vec<u8>, now: u64, 
     if current.attempts >= max_attempts {
         fail .RateLimited
     }
+    // Atomic consume: the predicates are re-checked by the UPDATE
+    // itself and exactly one row must be affected, so a concurrent
+    // redemption that lands between the read above and this write
+    // loses instead of double-spending the proof.
     let d = dialect()
-    let sql: str = "UPDATE ${qi(d, "auth_one_time")?} SET ${qi(d, "consumed_at")?} = ${ph(d, 1u64)} WHERE ${qi(d, "id")?} = ${ph(d, 2u64)}"
-    db_exec(sql, [vbig(now), vtext(current.id.clone())])?
+    let sql: str = "UPDATE ${qi(d, "auth_one_time")?} SET ${qi(d, "consumed_at")?} = ${ph(d, 1u64)} WHERE ${qi(d, "id")?} = ${ph(d, 2u64)} AND ${qi(d, "purpose")?} = ${ph(d, 3u64)} AND ${qi(d, "consumed_at")?} IS NULL AND ${qi(d, "expires_at")?} > ${ph(d, 4u64)} AND ${qi(d, "attempts")?} < ${ph(d, 5u64)}"
+    let affected = db_exec_rows(sql, [vbig(now), vtext(current.id.clone()), vtext(purpose.name()), vbig(now), vbig(max_attempts)])?
+    if affected != 1u64 {
+        fail .InvalidToken
+    }
     OneTime { id: current.id.clone(), user_id: current.user_id.clone(), tenant_id: current.tenant_id.clone(), purpose: current.purpose, token_digest: current.token_digest.clone(), expires_at: current.expires_at, attempts: current.attempts, consumed_at: .Some(now), created_at: current.created_at }
 }
 
@@ -596,12 +626,16 @@ priv fn db_touch_api_key(id: str, now: u64) -> () needs { neotales.db.Db } fails
     db_exec(sql, [vbig(now), vtext(id.clone())])?
 }
 
-priv fn db_revoke_api_key(id: str, now: u64) -> () needs { neotales.db.Db } fails { AuthError } {
-    let rows = db_query("SELECT ${qi(dialect(), "id")?} FROM ${qi(dialect(), "auth_api_key")?} WHERE ${qi(dialect(), "id")?} = ${ph(dialect(), 1u64)}", [vtext(id.clone())])?
-    let _ = one_row(rows)?
+priv fn db_revoke_api_key(tenant_id: str, id: str, now: u64) -> () needs { neotales.db.Db } fails { AuthError } {
+    // Tenant-scoped atomic revoke: a key id belonging to another
+    // tenant affects zero rows and is reported `NotFound`, exactly
+    // like a key that does not exist (no cross-tenant existence leak).
     let d = dialect()
-    let sql: str = "UPDATE ${qi(d, "auth_api_key")?} SET ${qi(d, "revoked_at")?} = ${ph(d, 1u64)} WHERE ${qi(d, "id")?} = ${ph(d, 2u64)}"
-    db_exec(sql, [vbig(now), vtext(id.clone())])?
+    let sql: str = "UPDATE ${qi(d, "auth_api_key")?} SET ${qi(d, "revoked_at")?} = ${ph(d, 1u64)} WHERE ${qi(d, "id")?} = ${ph(d, 2u64)} AND ${qi(d, "tenant_id")?} = ${ph(d, 3u64)}"
+    let affected = db_exec_rows(sql, [vbig(now), vtext(id.clone()), vtext(tenant_id.clone())])?
+    if affected != 1u64 {
+        fail .NotFound
+    }
 }
 
 priv fn db_list_user_api_keys(tenant_id: str, user_id: str) -> Vec<ApiKeySummary> needs { neotales.db.Db } fails { AuthError } {
@@ -706,16 +740,15 @@ priv fn db_insert_recovery(rc: RecoveryCode) -> () needs { neotales.db.Db } fail
 }
 
 priv fn db_consume_recovery(user_id: str, digest: Vec<u8>, now: u64) -> () needs { neotales.db.Db } fails { AuthError } {
+    // Atomic spend: a single UPDATE keyed by (user, digest) with
+    // `consumed_at IS NULL`; concurrent redemptions of the same code
+    // cannot both affect a row.
     let d = dialect()
-    let sql: str = "SELECT ${qi(d, "id")?} FROM ${qi(d, "auth_recovery_code")?} WHERE ${qi(d, "user_id")?} = ${ph(d, 1u64)} AND ${qi(d, "digest")?} = ${ph(d, 2u64)} AND ${qi(d, "consumed_at")?} IS NULL"
-    let rows = db_query(sql, [vtext(user_id.clone()), vtext(hex_enc(digest.clone()))])?
-    if rows.is_empty() {
+    let upd: str = "UPDATE ${qi(d, "auth_recovery_code")?} SET ${qi(d, "consumed_at")?} = ${ph(d, 1u64)} WHERE ${qi(d, "user_id")?} = ${ph(d, 2u64)} AND ${qi(d, "digest")?} = ${ph(d, 3u64)} AND ${qi(d, "consumed_at")?} IS NULL"
+    let affected = db_exec_rows(upd, [vbig(now), vtext(user_id.clone()), vtext(hex_enc(digest.clone()))])?
+    if affected != 1u64 {
         fail .InvalidToken
     }
-    let row = rows[0u64].clone()
-    let id = rt(row, "id")?
-    let upd: str = "UPDATE ${qi(d, "auth_recovery_code")?} SET ${qi(d, "consumed_at")?} = ${ph(d, 1u64)} WHERE ${qi(d, "id")?} = ${ph(d, 2u64)}"
-    db_exec(upd, [vbig(now), vtext(id.clone())])?
 }
 
 priv fn db_recovery_count(user_id: str) -> u64 needs { neotales.db.Db } fails { AuthError } {
@@ -736,10 +769,19 @@ priv fn role_from_row(r: neotales.db.Row) -> Role fails { AuthError } {
 }
 
 priv fn db_create_role(role: Role) -> () needs { neotales.db.Db } fails { AuthError } {
+    let by_id: Option<Role> = try { .Some(db_role_by_id(role.id.clone())?) } catch { AuthError.NotFound => .None, _ => ? }
+    match by_id.clone() {
+        .Some(_) => fail .Conflict,
+        .None => (),
+    }
+    for existing in db_list_roles(role.tenant_id.clone())? {
+        if existing.name == role.name {
+            fail .Conflict
+        }
+    }
     let d = dialect()
     let sql: str = "INSERT INTO ${qi(d, "auth_role")?} (${qi(d, "id")?}, ${qi(d, "tenant_id")?}, ${qi(d, "name")?}) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)})"
-    let r = try { db_exec(sql.clone(), [vtext(role.id.clone()), vtext(role.tenant_id.clone()), vtext(role.name.clone())])? } catch { _ => fail .Conflict }
-    let _ = r
+    db_exec(sql, [vtext(role.id.clone()), vtext(role.tenant_id.clone()), vtext(role.name.clone())])?
 }
 
 priv fn db_role_by_id(id: str) -> Role needs { neotales.db.Db } fails { AuthError } {
@@ -761,10 +803,83 @@ priv fn db_list_roles(tenant_id: str) -> Vec<Role> needs { neotales.db.Db } fail
 }
 
 priv fn db_create_permission(perm: Permission) -> () needs { neotales.db.Db } fails { AuthError } {
+    let by_id: Option<Permission> = try { .Some(db_permission_by_id(perm.id.clone())?) } catch { AuthError.NotFound => .None, _ => ? }
+    match by_id.clone() {
+        .Some(_) => fail .Conflict,
+        .None => (),
+    }
+    let d0 = dialect()
+    let prows = db_query("SELECT ${qi(d0, "name")?} FROM ${qi(d0, "auth_permission")?} WHERE ${qi(d0, "tenant_id")?} = ${ph(d0, 1u64)}", [vtext(perm.tenant_id.clone())])?
+    for row in prows {
+        if rt(row, "name")? == perm.name {
+            fail .Conflict
+        }
+    }
     let d = dialect()
     let sql: str = "INSERT INTO ${qi(d, "auth_permission")?} (${qi(d, "id")?}, ${qi(d, "tenant_id")?}, ${qi(d, "name")?}) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)})"
-    let r = try { db_exec(sql.clone(), [vtext(perm.id.clone()), vtext(perm.tenant_id.clone()), vtext(perm.name.clone())])? } catch { _ => fail .Conflict }
-    let _ = r
+    db_exec(sql, [vtext(perm.id.clone()), vtext(perm.tenant_id.clone()), vtext(perm.name.clone())])?
+}
+
+/// Loads a permission row by id (for tenant checks on grants).
+priv fn db_permission_by_id(id: str) -> Permission needs { neotales.db.Db } fails { AuthError } {
+    let d = dialect()
+    let sql: str = "SELECT * FROM ${qi(d, "auth_permission")?} WHERE ${qi(d, "id")?} = ${ph(d, 1u64)}"
+    let rows = db_query(sql, [vtext(id.clone())])?
+    let row = one_row(rows)?
+    Permission { id: rt(row.clone(), "id")?, tenant_id: rt(row.clone(), "tenant_id")?, name: rt(row.clone(), "name")? }
+}
+
+/// Whether a `(cols = vals)` row already exists in `table`. Used to
+/// tell idempotent-duplicate inserts apart from real DB failures:
+/// a failed insert whose row now exists is a duplicate; anything
+/// else surfaces as `.Db` instead of being silently swallowed.
+priv fn db_link_exists(table: str, cols: Vec<str>, vals: Vec<str>) -> bool needs { neotales.db.Db } fails { AuthError } {
+    let d = dialect()
+    let preds: Vec<str> = []
+    let params: Vec<neotales.db.Value> = []
+    let i = 0u64
+    while i < cols.len() {
+        preds.push("${qi(d, cols[i].clone())?} = ${ph(d, i + 1u64)}")
+        params.push(vtext(vals[i].clone()))
+        i = i + 1u64
+    }
+    let sql: str = "SELECT ${qi(d, cols[0u64].clone())?} FROM ${qi(d, table.clone())?} WHERE ${join_with(preds, " AND ")}"
+    let rows = db_query(sql, params)?
+    !rows.is_empty()
+}
+
+/// Inserts a link row idempotently: success, or an already-present
+/// row, is `()`; any other failure (outage, missing table, ...)
+/// propagates instead of masquerading as success.
+priv fn db_link_insert(table: str, cols: Vec<str>, vals: Vec<str>) -> () needs { neotales.db.Db } fails { AuthError } {
+    if db_link_exists(table.clone(), cols.clone(), vals.clone())? {
+        return ()
+    }
+    let d = dialect()
+    let col_list: Vec<str> = []
+    let ph_list: Vec<str> = []
+    let params: Vec<neotales.db.Value> = []
+    let i = 0u64
+    while i < cols.len() {
+        col_list.push(qi(d, cols[i].clone())?)
+        ph_list.push(ph(d, i + 1u64))
+        params.push(vtext(vals[i].clone()))
+        i = i + 1u64
+    }
+    let sql: str = "INSERT INTO ${qi(d, table.clone())?} (${join_with(col_list, ", ")}) VALUES (${join_with(ph_list, ", ")})"
+    let insert_r: Result<(), AuthError> = try { db_exec(sql.clone(), params)?; Result.Ok(()) } catch { e => Result.Err(e) }
+    match insert_r {
+        Result.Ok(_) => (),
+        Result.Err(e) => {
+            // A concurrent duplicate may have landed first; that is
+            // idempotent success. Real failures surface.
+            let exists: bool = try { db_link_exists(table.clone(), cols.clone(), vals.clone())? } catch { AuthError.Db => false, _ => ? }
+            match exists {
+                true => (),
+                false => fail e,
+            }
+        }
+    }
 }
 
 priv fn db_grant_role_perm(tenant_id: str, role_id: str, permission_id: str) -> () needs { neotales.db.Db } fails { AuthError } {
@@ -772,17 +887,24 @@ priv fn db_grant_role_perm(tenant_id: str, role_id: str, permission_id: str) -> 
     if role.tenant_id != tenant_id {
         fail .NotFound
     }
-    let d = dialect()
-    let sql: str = "INSERT INTO ${qi(d, "auth_role_permission")?} (${qi(d, "tenant_id")?}, ${qi(d, "role_id")?}, ${qi(d, "permission_id")?}) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)})"
-    let insert_r: Result<(), AuthError> = try { db_exec(sql.clone(), [vtext(tenant_id.clone()), vtext(role_id.clone()), vtext(permission_id.clone())])?; Result.Ok(()) } catch { e => Result.Err(e) }
-    match insert_r { Result.Ok(_) => (), Result.Err(AuthError.Db) => (), Result.Err(e) => fail e }
+    let perm = db_permission_by_id(permission_id.clone())?
+    if perm.tenant_id != tenant_id {
+        fail .NotFound
+    }
+    db_link_insert("auth_role_permission", ["tenant_id", "role_id", "permission_id"], [tenant_id.clone(), role_id.clone(), permission_id.clone()])?
 }
 
 priv fn db_create_group(group: Group) -> () needs { neotales.db.Db } fails { AuthError } {
+    let d0 = dialect()
+    let grows = db_query("SELECT ${qi(d0, "id")?}, ${qi(d0, "name")?} FROM ${qi(d0, "auth_group")?} WHERE ${qi(d0, "tenant_id")?} = ${ph(d0, 1u64)}", [vtext(group.tenant_id.clone())])?
+    for row in grows {
+        if rt(row.clone(), "id")? == group.id || rt(row, "name")? == group.name {
+            fail .Conflict
+        }
+    }
     let d = dialect()
     let sql: str = "INSERT INTO ${qi(d, "auth_group")?} (${qi(d, "id")?}, ${qi(d, "tenant_id")?}, ${qi(d, "name")?}, ${qi(d, "created_at")?}) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)})"
-    let r = try { db_exec(sql.clone(), [vtext(group.id.clone()), vtext(group.tenant_id.clone()), vtext(group.name.clone()), vbig(group.created_at)])? } catch { _ => fail .Conflict }
-    let _ = r
+    db_exec(sql, [vtext(group.id.clone()), vtext(group.tenant_id.clone()), vtext(group.name.clone()), vbig(group.created_at)])?
 }
 
 priv fn db_group_row(tenant_id: str, group_id: str) -> () needs { neotales.db.Db } fails { AuthError } {
@@ -794,11 +916,11 @@ priv fn db_group_row(tenant_id: str, group_id: str) -> () needs { neotales.db.Db
 
 priv fn db_add_group_member(tenant_id: str, group_id: str, user_id: str) -> () needs { neotales.db.Db } fails { AuthError } {
     db_group_row(tenant_id.clone(), group_id.clone())?
-    let _ = db_user_by_id(user_id.clone())?
-    let d = dialect()
-    let sql: str = "INSERT INTO ${qi(d, "auth_group_member")?} (${qi(d, "tenant_id")?}, ${qi(d, "group_id")?}, ${qi(d, "user_id")?}) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)})"
-    let insert_r: Result<(), AuthError> = try { db_exec(sql.clone(), [vtext(tenant_id.clone()), vtext(group_id.clone()), vtext(user_id.clone())])?; Result.Ok(()) } catch { e => Result.Err(e) }
-    match insert_r { Result.Ok(_) => (), Result.Err(AuthError.Db) => (), Result.Err(e) => fail e }
+    let user = db_user_by_id(user_id.clone())?
+    if user.tenant_id != tenant_id {
+        fail .NotFound
+    }
+    db_link_insert("auth_group_member", ["tenant_id", "group_id", "user_id"], [tenant_id.clone(), group_id.clone(), user_id.clone()])?
 }
 
 priv fn db_grant_group_role(tenant_id: str, group_id: str, role_id: str) -> () needs { neotales.db.Db } fails { AuthError } {
@@ -807,10 +929,7 @@ priv fn db_grant_group_role(tenant_id: str, group_id: str, role_id: str) -> () n
     if role.tenant_id != tenant_id {
         fail .NotFound
     }
-    let d = dialect()
-    let sql: str = "INSERT INTO ${qi(d, "auth_group_role")?} (${qi(d, "tenant_id")?}, ${qi(d, "group_id")?}, ${qi(d, "role_id")?}) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)})"
-    let insert_r: Result<(), AuthError> = try { db_exec(sql.clone(), [vtext(tenant_id.clone()), vtext(group_id.clone()), vtext(role_id.clone())])?; Result.Ok(()) } catch { e => Result.Err(e) }
-    match insert_r { Result.Ok(_) => (), Result.Err(AuthError.Db) => (), Result.Err(e) => fail e }
+    db_link_insert("auth_group_role", ["tenant_id", "group_id", "role_id"], [tenant_id.clone(), group_id.clone(), role_id.clone()])?
 }
 
 priv fn membership_from_row(r: neotales.db.Row) -> Membership fails { AuthError } {
@@ -823,10 +942,14 @@ priv fn membership_from_row(r: neotales.db.Row) -> Membership fails { AuthError 
 }
 
 priv fn db_create_membership(m: Membership) -> () needs { neotales.db.Db } fails { AuthError } {
+    let existing: Option<Membership> = try { .Some(db_membership(m.tenant_id.clone(), m.user_id.clone())?) } catch { AuthError.NotFound => .None, _ => ? }
+    match existing.clone() {
+        .Some(_) => fail .Conflict,
+        .None => (),
+    }
     let d = dialect()
     let sql: str = "INSERT INTO ${qi(d, "auth_membership")?} (${qi(d, "id")?}, ${qi(d, "tenant_id")?}, ${qi(d, "user_id")?}, ${qi(d, "status")?}) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)})"
-    let r = try { db_exec(sql.clone(), [vtext(m.id.clone()), vtext(m.tenant_id.clone()), vtext(m.user_id.clone()), vtext(m.status.name())])? } catch { _ => fail .Conflict }
-    let _ = r
+    db_exec(sql, [vtext(m.id.clone()), vtext(m.tenant_id.clone()), vtext(m.user_id.clone()), vtext(m.status.name())])?
 }
 
 priv fn db_membership(tenant_id: str, user_id: str) -> Membership needs { neotales.db.Db } fails { AuthError } {
@@ -848,10 +971,7 @@ priv fn db_grant_membership_role(tenant_id: str, user_id: str, role_id: str) -> 
     if role.tenant_id != tenant_id {
         fail .NotFound
     }
-    let d = dialect()
-    let sql: str = "INSERT INTO ${qi(d, "auth_membership_role")?} (${qi(d, "tenant_id")?}, ${qi(d, "user_id")?}, ${qi(d, "role_id")?}) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)})"
-    let insert_r: Result<(), AuthError> = try { db_exec(sql.clone(), [vtext(tenant_id.clone()), vtext(user_id.clone()), vtext(role_id.clone())])?; Result.Ok(()) } catch { e => Result.Err(e) }
-    match insert_r { Result.Ok(_) => (), Result.Err(AuthError.Db) => (), Result.Err(e) => fail e }
+    db_link_insert("auth_membership_role", ["tenant_id", "user_id", "role_id"], [tenant_id.clone(), user_id.clone(), role_id.clone()])?
 }
 
 priv fn db_effective_access(tenant_id: str, user_id: str) -> EffectiveAccess needs { neotales.db.Db } fails { AuthError } {
@@ -931,9 +1051,7 @@ priv fn db_create_invitation(inv: Invitation) -> () needs { neotales.db.Db } fai
     db_exec(sql, [vtext(inv.id.clone()), vtext(inv.tenant_id.clone()), vtext(inv.email.clone()), vtext(hex_enc(inv.token_digest.clone())), vbig(inv.expires_at), vtext(join_lines(inv.role_ids.clone())), vopt_u64(inv.accepted_at), vbig(inv.created_at)])?
     let inv_id = inv.id.clone()
     for rid in inv.role_ids {
-        let sql2: str = "INSERT INTO ${qi(d, "auth_invitation_role")?} (${qi(d, "invitation_id")?}, ${qi(d, "role_id")?}) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)})"
-        let insert_r: Result<(), AuthError> = try { db_exec(sql2.clone(), [vtext(inv_id), vtext(rid)])?; Result.Ok(()) } catch { e => Result.Err(e) }
-        match insert_r { Result.Ok(_) => (), Result.Err(AuthError.Db) => (), Result.Err(e) => fail e }
+        db_link_insert("auth_invitation_role", ["invitation_id", "role_id"], [inv_id.clone(), rid.clone()])?
     }
 }
 
@@ -945,9 +1063,21 @@ priv fn db_invitation_by_digest(digest: Vec<u8>) -> Invitation needs { neotales.
 }
 
 priv fn db_accept_invitation(id: str, now: u64) -> () needs { neotales.db.Db } fails { AuthError } {
+    // Atomic accept: `accepted_at IS NULL AND expires_at > now` in
+    // the UPDATE, exactly one row affected (concurrent accepts lose).
     let d = dialect()
-    let sql: str = "UPDATE ${qi(d, "auth_invitation")?} SET ${qi(d, "accepted_at")?} = ${ph(d, 1u64)} WHERE ${qi(d, "id")?} = ${ph(d, 2u64)} AND ${qi(d, "accepted_at")?} IS NULL"
-    db_exec(sql, [vbig(now), vtext(id.clone())])?
+    let sql: str = "UPDATE ${qi(d, "auth_invitation")?} SET ${qi(d, "accepted_at")?} = ${ph(d, 1u64)} WHERE ${qi(d, "id")?} = ${ph(d, 2u64)} AND ${qi(d, "accepted_at")?} IS NULL AND ${qi(d, "expires_at")?} > ${ph(d, 3u64)}"
+    let affected = db_exec_rows(sql, [vbig(now), vtext(id.clone()), vbig(now)])?
+    if affected == 1u64 {
+        return ()
+    }
+    // Distinguish the losing reason for the caller (still fail-closed).
+    let rows = db_query("SELECT ${qi(d, "accepted_at")?}, ${qi(d, "expires_at")?} FROM ${qi(d, "auth_invitation")?} WHERE ${qi(d, "id")?} = ${ph(d, 1u64)}", [vtext(id.clone())])?
+    let row = one_row(rows)?
+    if opt_u64(row.clone(), "accepted_at")?.is_some() {
+        fail .Conflict
+    }
+    fail .Expired
 }
 
 priv fn db_append_audit(e: AuditHookEvent) -> () needs { neotales.db.Db } fails { AuthError } {

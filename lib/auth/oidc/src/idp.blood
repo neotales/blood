@@ -765,6 +765,28 @@ priv fn authenticate_client(p: OidcProvider, client_id: str, secret: Option<str>
     }
 }
 
+/// Whether `uri` is a loopback plaintext redirect with the host
+/// EXACTLY `localhost`, `127.0.0.1`, or `[::1]`: the byte right
+/// after the host must be end-of-string, `:`, `/`, or `?`. This
+/// rejects lookalikes such as `http://localhost.evil.com/cb`,
+/// `http://127.0.0.1.evil.com/cb`, and userinfo tricks like
+/// `http://localhost@evil.com/cb`, all of which a bare
+/// `starts_with("http://localhost")` prefix check would accept.
+priv fn loopback_http_redirect_ok(uri: str) -> bool {
+    let hosts: Vec<str> = ["http://localhost", "http://127.0.0.1", "http://[::1]"]
+    for host in hosts.view_of() {
+        if uri.starts_with(host.clone()) {
+            let at = host.len()
+            if at >= uri.len() {
+                return true
+            }
+            let b = uri.byte(at)
+            return b == 58u8 || b == 47u8 || b == 63u8
+        }
+    }
+    false
+}
+
 /// Builds (but does not store) a client record from registration
 /// input; `secret_raw` is the freshly minted secret when confidential.
 priv fn build_client(p: OidcProvider, input: ClientInput, generated_id: str, strict_redirects: bool) -> (OidcClientRecord, Option<str>) needs { std.sys.Random } fails { OidcError } {
@@ -776,7 +798,7 @@ priv fn build_client(p: OidcProvider, input: ClientInput, generated_id: str, str
             fail .InvalidRequest
         }
         if strict_redirects {
-            let ok = uri.starts_with("https://") || uri.starts_with("http://localhost") || uri.starts_with("http://127.0.0.1")
+            let ok = uri.starts_with("https://") || loopback_http_redirect_ok(uri.clone())
             if !ok {
                 fail .InvalidRequest
             }
@@ -1391,28 +1413,116 @@ pub fn OidcProvider.introspect(p: OidcProvider, token: str, now: u64) -> Introsp
 /// RFC 7009 revocation: revokes a JWT by `jti` and/or an opaque
 /// refresh token. Unknown tokens succeed silently (RFC 7009 §2.2);
 /// when `client_id` is non-empty it must authenticate first.
+///
+/// Fail-closed against unauthenticated revocation abuse: a JWT's
+/// `jti` is recorded ONLY after its signature verifies against this
+/// provider's keys (never from an unverified payload), its issuer
+/// matches, and client ownership is established — an authenticated
+/// caller must be the token's audience client, and an
+/// unauthenticated caller may only revoke tokens of public clients
+/// (possession of the token is the credential); confidential-client
+/// tokens require client authentication. The stored `jti` expiry is
+/// capped at `now + access_token_ttl_secs`. Forged/unknown/expired
+/// tokens insert nothing and succeed silently.
 pub fn OidcProvider.revoke(p: OidcProvider, token: str, client_id: str, client_secret: Option<str>, now: u64) -> () needs { OidcStore } fails { OidcError } {
-    if !client_id.is_empty() {
-        let _ = authenticate_client(p.clone(), client_id.clone(), client_secret.clone())?
+    let auth_client: Option<OidcClientRecord> = if client_id.is_empty() {
+        Option.None
+    } else {
+        Option.Some(authenticate_client(p.clone(), client_id.clone(), client_secret.clone())?)
     }
     if token.is_empty() {
         return ()
     }
     // Opaque refresh token?
     let rdigest = prov_digest(p.clone(), "oidc_refresh", token.clone())
-    let is_refresh = try { OidcStore.refresh_by_digest(rdigest.clone())?; true } catch { OidcError.Store => false, _ => ? }
-    if is_refresh {
-        OidcStore.revoke_refresh(rdigest.clone(), now)?
-        return ()
-    }
-    // JWT access token: record its jti until its own expiry.
-    let payload = try { unverified_payload_json(token.clone())? } catch { OidcError.Token => return (), _ => ? }
-    match json_opt_str(payload.clone(), "jti") {
-        .Some(jti) => {
-            let exp = match json_opt_u64(payload.clone(), "exp") {
-                .Some(v) => v,
-                .None => now + p.policy.access_token_ttl_secs,
+    let refresh_opt: Option<RefreshTokenRecord> = try { Option.Some(OidcStore.refresh_by_digest(rdigest.clone())?) } catch { OidcError.Store => Option.None, _ => ? }
+    match refresh_opt.clone() {
+        .Some(rec) => {
+            match auth_client.clone() {
+                .Some(ac) => {
+                    if ac.client_id != rec.client_id {
+                        fail .InvalidClient
+                    }
+                }
+                .None => {
+                    // Unauthenticated possession revocation is only
+                    // allowed for public clients; confidential
+                    // clients must authenticate (RFC 7009 §2.1).
+                    let owner: Option<OidcClientRecord> = try { Option.Some(OidcStore.client(rec.client_id.clone())?) } catch { OidcError.Store => Option.None, _ => ? }
+                    match owner.clone() {
+                        .Some(o) => {
+                            if o.secret_digest.is_some() {
+                                fail .InvalidClient
+                            }
+                        }
+                        .None => (),
+                    }
+                }
             }
+            OidcStore.revoke_refresh(rdigest.clone(), now)?
+            return ()
+        }
+        .None => (),
+    }
+    // JWT access token: verify signature + issuer BEFORE trusting
+    // any claim (`jti`/`exp`/`aud`); unverifiable tokens are the
+    // RFC 7009 "unknown token" case and insert nothing.
+    let verifier = verifier_from_jwkset(p.keys.clone())
+    let tok_opt: Option<neotales.auth.VerifiedToken> = try { Option.Some(verifier.verify(token.clone(), now)?) } catch {
+        neotales.auth.AuthError.InvalidCredentials => Option.None,
+        neotales.auth.AuthError.Locked => Option.None,
+        neotales.auth.AuthError.Unverified => Option.None,
+        neotales.auth.AuthError.Expired => Option.None,
+        neotales.auth.AuthError.Revoked => Option.None,
+        neotales.auth.AuthError.MfaRequired => Option.None,
+        neotales.auth.AuthError.Forbidden => Option.None,
+        neotales.auth.AuthError.NotFound => Option.None,
+        neotales.auth.AuthError.Conflict => Option.None,
+        neotales.auth.AuthError.RateLimited => Option.None,
+        neotales.auth.AuthError.InvalidToken => Option.None,
+        neotales.auth.AuthError.UnsupportedAlg => Option.None,
+        neotales.auth.AuthError.Crypto => Option.None,
+        neotales.auth.AuthError.Db => Option.None,
+    }
+    let tok = match tok_opt.clone() {
+        .Some(v) => v,
+        .None => return (),
+    }
+    match tok.iss.clone() {
+        .Some(iss) => {
+            if iss != p.issuer {
+                return ()
+            }
+        }
+        .None => (),
+    }
+    let aud_client: str = if tok.aud.is_empty() { "" } else { tok.aud[0u64].clone() }
+    match auth_client.clone() {
+        .Some(ac) => {
+            if ac.client_id != aud_client {
+                fail .InvalidClient
+            }
+        }
+        .None => {
+            let owner: Option<OidcClientRecord> = if aud_client.is_empty() {
+                Option.None
+            } else {
+                try { Option.Some(OidcStore.client(aud_client.clone())?) } catch { OidcError.Store => Option.None, _ => ? }
+            }
+            match owner.clone() {
+                .Some(o) => {
+                    if o.secret_digest.is_some() {
+                        fail .InvalidClient
+                    }
+                }
+                .None => (),
+            }
+        }
+    }
+    match tok.jti.clone() {
+        .Some(jti) => {
+            let cap: u64 = now + p.policy.access_token_ttl_secs
+            let exp: u64 = if tok.exp > cap { cap } else { tok.exp }
             OidcStore.revoke_jti(jti.clone(), exp)?
         }
         .None => (),
