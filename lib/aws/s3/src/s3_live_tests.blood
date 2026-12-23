@@ -1,0 +1,268 @@
+namespace neotales.aws.s3
+
+// Live tests against a real Floci S3 emulator (`floci/floci:latest`)
+// in a throwaway container, gated on Docker availability
+// (`neotales.test_containers_lite.is_available()`): hosts without a
+// daemon skip cleanly. The client uses plain HTTP to loopback with
+// path-style addressing and the emulator's static test credentials.
+
+// ---------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------
+
+/// The S3 client for a Floci emulator listening on `port`.
+priv fn live_client(port: u16) -> S3Client {
+    let creds = neotales.aws.auth.AwsCredentials.new("test", "test")
+    S3Client.new(S3Config.new("us-east-1", creds.clone()).with_endpoint("http://127.0.0.1:${port}").with_force_path_style(true))
+}
+
+/// Whether `pairs` contains `(key, value)`.
+priv fn live_has_pair(pairs: Vec<(str, str)>, key: str, value: str) -> bool {
+    for pair in pairs.clone() {
+        if pair.0 == key && pair.1 == value {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `values` contains `needle`.
+priv fn live_has(values: Vec<str>, needle: str) -> bool {
+    for value in values.clone() {
+        if value == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Executes one unsigned (presigned) request against its absolute
+/// `url` over plain HTTP — the way a browser or another service
+/// would consume a presigned URL.
+priv fn live_presigned(method: str, url: str, body: Vec<u8>) -> HttpResponse needs { std.sys.Net } fails { S3Error } {
+    let parsed: Result<neotales.aws.auth.AwsEndpoint, neotales.aws.auth.AwsAuthError> = try { .Ok(neotales.aws.auth.AwsEndpoint.parse(url.clone())?) } catch { e => .Err(e.clone()) }
+    let endpoint = match parsed {
+        .Ok(done) => done.clone(),
+        .Err(err) => fail S3Error.from_auth(err.clone()),
+    }
+    let path = if endpoint.base_path.is_empty() { "/" } else { endpoint.base_path.clone() }
+    let req = HttpRequest.new(method.clone(), path).with_host(endpoint.host_header()).with_body(body.clone())
+    tcp_exchange(endpoint.clone(), req.clone())?
+}
+
+/// Starts a Floci container, or returns `.None` carrying the mapped
+/// error text when Docker cannot run it.
+priv fn live_start_floci() -> neotales.test_containers_lite.RunningContainer needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { S3Error } {
+    let started: Result<neotales.test_containers_lite.RunningContainer, neotales.test_containers_lite.ContainerError> = try {
+        .Ok(neotales.test_containers_lite.ContainerRequest.new("floci/floci:latest").publish(4566u16).wait_tcp(4566u16, 30000u64).start()?)
+    } catch {
+        e => .Err(e.clone()),
+    }
+    match started {
+        .Ok(container) => container,
+        .Err(err) => fail S3Error.Protocol { message: "could not start floci container: ${err.describe()}" },
+    }
+}
+
+/// The mapped host port of the Floci container's S3 endpoint.
+priv fn live_floci_port(c: neotales.test_containers_lite.RunningContainer) -> u16 needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { S3Error } {
+    let mapped: Result<u16, neotales.test_containers_lite.ContainerError> = try { .Ok(c.mapped_port(4566u16)?) } catch { e => .Err(e.clone()) }
+    match mapped {
+        .Ok(port) => port,
+        .Err(err) => fail S3Error.Protocol { message: "could not map floci port: ${err.describe()}" },
+    }
+}
+
+/// Waits until the Floci HTTP endpoint actually answers S3
+/// requests. `wait_tcp` alone is not sufficient: the Docker
+/// loopback proxy accepts the readiness connection before the
+/// application behind it is serving, and the first real request
+/// then dies with a reset. Polls an unsigned `GET /` until it
+/// returns 200 (bounded at roughly 30 seconds).
+priv fn live_wait_ready(port: u16) -> () needs { std.sys.Net, std.sys.Clock } fails { S3Error } {
+    let url = "http://127.0.0.1:${port}/"
+    let attempts: u64 = 0u64
+    while attempts < 120u64 {
+        attempts = attempts + 1u64
+        let outcome: Result<u64, S3Error> = try { .Ok(live_presigned("GET", url, [])?.status) } catch { e => .Err(e.clone()) }
+        match outcome {
+            .Ok(200u64) => return (),
+            _ => std.sys.Clock.sleep(std.time.millis(250)),
+        }
+    }
+    fail S3Error.Protocol { message: "floci endpoint did not become ready in time" }
+}
+
+// ---------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------
+
+test "live floci s3 bucket and object lifecycle" {
+    provide { std.sys.Host } {
+        if !neotales.test_containers_lite.is_available() { return }
+            let c = live_start_floci()?
+            defer c.stop()
+            let port = live_floci_port(c.clone())?
+            live_wait_ready(port)?
+            let client = live_client(port)
+            defer S3Client.close(move client)
+
+            client.create_bucket("live-bucket")?
+            assert client.bucket_exists("live-bucket")?
+            assert !client.bucket_exists("no-such-bucket-xyz")?
+            let buckets = client.list_buckets()?
+            let bucket_names: Vec<str> = []
+            for info in buckets.clone() {
+                bucket_names.push(info.name.clone())
+            }
+            assert live_has(bucket_names.clone(), "live-bucket")
+
+            let payload: Vec<u8> = [0u8, 255u8, 10u8, 65u8, 0u8, 255u8, 66u8, 67u8]
+            let put_opts = PutObjectOptions.new()
+                .with_content_type("application/octet-stream")
+                .with_cache_control("max-age=60")
+                .with_metadata("Author", "tester")
+                .with_metadata("X-Custom", "zzz")
+            let put = client.put_object("live-bucket", "dir/hello.bin", payload.clone(), put_opts.clone())?
+            assert !put.etag.is_empty()
+
+            let got = client.get_object("live-bucket", "dir/hello.bin", GetObjectOptions.new())?
+            assert got.body == payload
+            assert got.etag == put.etag.clone()
+            assert got.content_type.contains("application/octet-stream")
+            assert live_has_pair(got.metadata.clone(), "author", "tester")
+            assert live_has_pair(got.metadata.clone(), "x-custom", "zzz")
+
+            let head = client.head_object("live-bucket", "dir/hello.bin")?
+            assert head.content_length == payload.len()
+            assert head.etag == put.etag.clone()
+
+            let ranged = client.get_object("live-bucket", "dir/hello.bin", GetObjectOptions.new().with_range("bytes=0-3"))?
+            assert ranged.body == [0u8, 255u8, 10u8, 65u8]
+
+            let copied = client.copy_object("live-bucket", "dir/hello.bin", "live-bucket", "dir/copy.bin")?
+            assert !copied.etag.is_empty()
+            let copy_got = client.get_object("live-bucket", "dir/copy.bin", GetObjectOptions.new())?
+            assert copy_got.body == payload
+
+            // Seed keys for listing / pagination.
+            client.put_object("live-bucket", "dir/a.txt", std.bytes.of_str("a"), PutObjectOptions.new())?
+            client.put_object("live-bucket", "dir/b.txt", std.bytes.of_str("b"), PutObjectOptions.new())?
+            client.put_object("live-bucket", "dir/sub/c.txt", std.bytes.of_str("c"), PutObjectOptions.new())?
+            client.put_object("live-bucket", "top.txt", std.bytes.of_str("t"), PutObjectOptions.new())?
+
+            // Walk every page (bounded), collecting keys.
+            let seen: Vec<str> = []
+            let token: Option<str> = .None
+            let pages: u64 = 0u64
+            let saw_delimiter_group = false
+            loop {
+                pages = pages + 1u64
+                if pages > 10u64 {
+                    fail S3Error.Protocol { message: "list pagination did not terminate" }
+                }
+                let opts = ListObjectsV2Options.new().with_prefix("dir/").with_delimiter("/").with_max_keys(2u64)
+                let page_opts: ListObjectsV2Options = match token.clone() {
+                    .Some(t) => opts.with_continuation_token(t.clone()),
+                    .None => opts,
+                }
+                let page = client.list_objects_v2("live-bucket", page_opts.clone())?
+                for entry in page.contents.clone() {
+                    seen.push(entry.key.clone())
+                }
+                for prefix in page.common_prefixes.clone() {
+                    if prefix == "dir/sub/" {
+                        saw_delimiter_group = true
+                    }
+                }
+                if !page.is_truncated {
+                    break
+                }
+                match page.next_continuation_token.clone() {
+                    .Some(t) => {
+                        if t.is_empty() {
+                            fail S3Error.Protocol { message: "truncated page carried an empty continuation token" }
+                        }
+                        token = .Some(t.clone())
+                    }
+                    .None => fail S3Error.Protocol { message: "truncated page carried no continuation token" },
+                }
+            }
+            assert live_has(seen.clone(), "dir/a.txt")
+            assert live_has(seen.clone(), "dir/b.txt")
+            assert live_has(seen.clone(), "dir/sub/c.txt") || saw_delimiter_group
+            assert !live_has(seen.clone(), "top.txt")
+
+            // Batch delete the two seeded files.
+            let batch = client.delete_objects("live-bucket", ["dir/a.txt", "dir/b.txt"])?
+            assert batch.errors.is_empty()
+            assert batch.deleted.len() == 2u64
+
+            // Presigned round trip: PUT through one URL, read back
+            // through the client, then GET through another URL.
+            let put_url = client.presign_put_object("live-bucket", "presigned.txt", 3600u64)?
+            let put_resp = live_presigned("PUT", put_url.clone(), std.bytes.of_str("presigned-body"))?
+            assert put_resp.status >= 200u64 && put_resp.status < 300u64
+            let presigned_got = client.get_object("live-bucket", "presigned.txt", GetObjectOptions.new())?
+            assert presigned_got.body == std.bytes.of_str("presigned-body")
+            let get_url = client.presign_get_object("live-bucket", "presigned.txt", 3600u64)?
+            let get_resp = live_presigned("GET", get_url.clone(), [])?
+            assert get_resp.status >= 200u64 && get_resp.status < 300u64
+            assert get_resp.body == std.bytes.of_str("presigned-body")
+
+            // Cleanup.
+            client.delete_object("live-bucket", "dir/hello.bin")?
+            client.delete_object("live-bucket", "dir/copy.bin")?
+            client.delete_object("live-bucket", "dir/sub/c.txt")?
+            client.delete_object("live-bucket", "top.txt")?
+            client.delete_object("live-bucket", "presigned.txt")?
+            client.delete_bucket("live-bucket")?
+            assert !client.bucket_exists("live-bucket")?
+    }
+}
+
+test "live floci s3 multipart upload" {
+    provide { std.sys.Host } {
+        if !neotales.test_containers_lite.is_available() { return }
+            let c = live_start_floci()?
+            defer c.stop()
+            let port = live_floci_port(c.clone())?
+            live_wait_ready(port)?
+            let client = live_client(port)
+            defer S3Client.close(move client)
+
+            client.create_bucket("live-multi")?
+            let upload = client.create_multipart_upload("live-multi", "multi.bin", PutObjectOptions.new().with_content_type("application/octet-stream"))?
+            assert !upload.upload_id.is_empty()
+            // Floci enforces the real S3 minimum part size: every
+            // part except the last must be at least 5 MiB.
+            let big_chunk = std.bytes.Bytes.new()
+            while big_chunk.len() < 5242880u64 {
+                big_chunk.push_str("0123456789abcdef")
+            }
+            let part1_body = big_chunk.view_of().to_vec()
+            assert part1_body.len() >= 5242880u64
+            let part1 = client.upload_part("live-multi", "multi.bin", upload.upload_id.clone(), 1u64, part1_body.clone())?
+            let part2 = client.upload_part("live-multi", "multi.bin", upload.upload_id.clone(), 2u64, std.bytes.of_str("part-two"))?
+            assert !part1.etag.is_empty()
+            assert !part2.etag.is_empty()
+            // Parts supplied out of order: the client sorts them.
+            let done = client.complete_multipart_upload("live-multi", "multi.bin", upload.upload_id.clone(), [CompletedPart.new(2u64, part2.etag.clone()), CompletedPart.new(1u64, part1.etag.clone())])?
+            assert done.key == "multi.bin"
+            assert !done.etag.is_empty()
+            let got = client.get_object("live-multi", "multi.bin", GetObjectOptions.new())?
+            let expected = std.bytes.Bytes.new()
+            expected.push_bytes(part1_body.clone())
+            expected.push_str("part-two")
+            assert got.body == expected.view_of().to_vec()
+
+            // An aborted upload's parts never become an object.
+            let abandoned = client.create_multipart_upload("live-multi", "abandoned.bin", PutObjectOptions.new())?
+            let _ = client.upload_part("live-multi", "abandoned.bin", abandoned.upload_id.clone(), 1u64, std.bytes.of_str("x"))?
+            client.abort_multipart_upload("live-multi", "abandoned.bin", abandoned.upload_id.clone())?
+            let gone = try { client.head_object("live-multi", "abandoned.bin")?; "ran" } catch { S3Error.NoSuchKey { .. } => "no_such_key", _ => ? }
+            assert gone == "no_such_key"
+            client.delete_object("live-multi", "multi.bin")?
+            client.delete_bucket("live-multi")?
+    }
+}
