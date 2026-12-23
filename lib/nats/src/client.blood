@@ -1,0 +1,648 @@
+namespace neotales.nats
+
+/// One message received from a subscription (or a request reply).
+@derive(Eq)
+pub struct NatsMessage {
+    /// Subject the message was published to.
+    pub subject: str = "",
+    /// Optional reply-to subject (`MSG`/`HMSG` reply field).
+    pub reply_to: Option<str> = .None,
+    /// Raw payload bytes.
+    pub payload: Vec<u8> = [],
+    /// `NATS/1.0` headers (`HMSG` only; empty for `MSG`).
+    pub headers: Vec<(str, str)> = [],
+    /// Inline status from the header block (e.g. `503`).
+    pub status: Option<u16> = .None,
+}
+
+/// Creates a message with `subject` and `payload`.
+pub fn NatsMessage.new(subject: str, payload: Vec<u8>) -> NatsMessage {
+    NatsMessage { subject: subject.clone(), reply_to: .None, payload: payload.clone(), headers: [], status: .None }
+}
+
+/// Returns the first header value for `name` (case-insensitive), or "".
+pub fn NatsMessage.header(msg: NatsMessage, name: str) -> str {
+    let want = lower_ascii_nats(name)
+    for pair in msg.headers.clone() {
+        if lower_ascii_nats(pair.0.clone()) == want {
+            return pair.1.clone()
+        }
+    }
+    ""
+}
+
+/// The payload as lossy UTF-8 text.
+pub fn NatsMessage.payload_text(msg: NatsMessage) -> str {
+    std.text.from_utf8_lossy(msg.payload.clone())
+}
+
+/// A subscription on a `NatsClient`.
+///
+/// The subscription itself is just its identity; incoming
+/// `MSG`/`HMSG` frames are buffered per-`sid` inside the client,
+/// so several subscriptions on one client (plus request inboxes)
+/// receive exactly their own messages. Pair it with the client:
+/// `sub.next_message(mut client, timeout_ms)?`.
+@derive(Eq)
+pub struct Subscription {
+    /// Server subscription id.
+    pub sid: u64,
+    /// Subscribed subject pattern.
+    pub subject: str,
+    /// Queue group name, or "" for a plain subscription.
+    pub queue_group: str,
+}
+
+/// A live NATS connection over a `std.sys.Net` TCP socket.
+///
+/// The socket is used non-blocking with a monotonic deadline
+/// loop, so `next_message`/`request`/`flush` honor their
+/// timeouts instead of hanging. Incoming messages for every
+/// subscription are buffered in `pending` keyed by `sid`.
+pub struct NatsClient {
+    priv raw_fd_value: i32,
+    priv config_state: NatsConfig,
+    priv closed_flag: bool,
+    priv inbox: Vec<u8>,
+    priv info_state: ServerInfo,
+    priv next_sid_state: u64,
+    priv pending: Vec<(u64, NatsMessage)>,
+}
+
+/// Connects to `cfg`'s server, validates the config, and
+/// completes the `INFO`/`CONNECT`/`PING` handshake.
+///
+/// Fails closed with `Tls` when `cfg.tls` is true (this package
+/// has no TLS termination yet — it never silently downgrades to
+/// plaintext) or when the server requires TLS. For `NKey` auth
+/// the INFO nonce is signed and sent as `nkey`/`sig`. `-ERR` is
+/// mapped to `Auth`/`Server` with a sanitized message. Hosts
+/// must be IP literals or `localhost` (`std.sys.Net` connects
+/// by address).
+pub fn NatsClient.connect(cfg: NatsConfig) -> NatsClient needs { std.sys.Net, std.sys.Clock } fails { NatsError } {
+    cfg.validate()?
+    if cfg.tls {
+        fail NatsError.Tls { message: "TLS requires a TLS transport; refusing plaintext downgrade" }
+    }
+    let dial_host = if cfg.host.clone() == "localhost" { "127.0.0.1" } else { cfg.host.clone() }
+    let addr = try { std.sys.SocketAddr.parse_ip(dial_host, cfg.port)? } catch {
+        _ => fail NatsError.Connection { message: "could not resolve nats host" },
+    }
+    let fd = try { std.sys.Net.connect(addr, connect_timeout_nats(cfg.connect_timeout_ms))? } catch {
+        std.sys.IoError { .. } => fail NatsError.Connection { message: "could not connect to nats server" },
+    }
+    let client = NatsClient {
+        raw_fd_value: std.os.into_raw(fd),
+        config_state: cfg.clone(),
+        closed_flag: false,
+        inbox: [],
+        info_state: ServerInfo.new(),
+        next_sid_state: 1u64,
+        pending: [],
+    }
+    let ready = try handshake_nats(move client, cfg.clone())
+    match ready {
+        .Ok(c2) => c2,
+        .Err(err) => fail err.clone(),
+    }
+}
+
+/// The config this client was opened with.
+pub fn NatsClient.config(c: NatsClient) -> NatsConfig {
+    c.config_state.clone()
+}
+
+/// The `INFO` document received during the handshake.
+pub fn NatsClient.server_info(c: NatsClient) -> ServerInfo {
+    c.info_state.clone()
+}
+
+/// Whether `close` has been called on this connection.
+pub fn NatsClient.is_closed(c: NatsClient) -> bool {
+    c.closed_flag
+}
+
+/// Closes the socket. Idempotent.
+pub fn NatsClient.close(mut c: NatsClient) -> () needs { std.sys.Net } {
+    if c.closed_flag {
+        return ()
+    }
+    c.closed_flag = true
+    let fd = std.os.from_raw(c.raw_fd_value)
+    std.sys.Net.close_quiet(move fd)
+    ()
+}
+
+/// Publishes `payload` to `subject`.
+pub fn NatsClient.publish(mut c: NatsClient, subject: str, payload: [u8]) -> () needs { std.sys.Net, std.sys.Clock } fails { NatsError } {
+    check_open(c)?
+    check_payload_size(c, payload.len(), 0u64)?
+    send_frame(mut c, encode_pub(subject, .None, payload)?)?
+}
+
+/// Publishes `payload` to `subject` with `NATS/1.0` headers.
+pub fn NatsClient.publish_with_headers(mut c: NatsClient, subject: str, headers: Vec<(str, str)>, payload: [u8]) -> () needs { std.sys.Net, std.sys.Clock } fails { NatsError } {
+    check_open(c)?
+    let frame = encode_hpub(subject, .None, headers, payload)?
+    check_payload_size(c, payload.len(), frame.len())?
+    send_frame(mut c, frame)?
+}
+
+/// Publishes `payload` to `subject` with a `reply_to` subject.
+pub fn NatsClient.publish_with_reply(mut c: NatsClient, subject: str, reply_to: str, payload: [u8]) -> () needs { std.sys.Net, std.sys.Clock } fails { NatsError } {
+    check_open(c)?
+    check_payload_size(c, payload.len(), 0u64)?
+    send_frame(mut c, encode_pub(subject, .Some(reply_to.clone()), payload)?)?
+}
+
+/// Publishes with headers and a reply subject (JetStream helpers).
+pub fn NatsClient.publish_with_headers_and_reply(mut c: NatsClient, subject: str, reply_to: str, headers: Vec<(str, str)>, payload: [u8]) -> () needs { std.sys.Net, std.sys.Clock } fails { NatsError } {
+    check_open(c)?
+    let frame = encode_hpub(subject, .Some(reply_to.clone()), headers, payload)?
+    check_payload_size(c, payload.len(), frame.len())?
+    send_frame(mut c, frame)?
+}
+
+/// Subscribes to `subject` and returns the subscription.
+pub fn NatsClient.subscribe(mut c: NatsClient, subject: str) -> Subscription needs { std.sys.Net, std.sys.Clock } fails { NatsError } {
+    subscribe_queue(mut c, subject.clone(), "")?
+}
+
+/// Subscribes to `subject` in `queue_group` (empty for none).
+pub fn NatsClient.subscribe_queue(mut c: NatsClient, subject: str, queue_group: str) -> Subscription needs { std.sys.Net, std.sys.Clock } fails { NatsError } {
+    check_open(c)?
+    validate_subscribe_subject(subject.clone())?
+    let queue_opt: Option<str> = if queue_group.is_empty() { .None } else { .Some(queue_group.clone()) }
+    match queue_opt.clone() {
+        .Some(q) => validate_queue_group(q)?,
+        .None => (),
+    }
+    let sid = c.next_sid_state
+    c.next_sid_state = c.next_sid_state + 1u64
+    send_frame(mut c, encode_sub(subject.clone(), sid, queue_opt)?)?
+    Subscription { sid, subject: subject.clone(), queue_group: queue_group.clone() }
+}
+
+/// Sends `PING` and waits for `PONG`, buffering any messages
+/// that arrive first and answering server `PING`s.
+pub fn NatsClient.flush(mut c: NatsClient) -> () needs { std.sys.Net, std.sys.Clock } fails { NatsError } {
+    check_open(c)?
+    send_frame(mut c, encode_ping())?
+    wait_pong(mut c, deadline_ms(c.config_state.request_timeout_ms))?
+}
+
+/// Sends a request to `subject` and waits for the first inbox
+/// reply. A `503` (no responders) status fails `NotFound`; a
+/// deadline expiry fails `Timeout` after `UNSUB <sid> 1` cleanup.
+pub fn NatsClient.request(mut c: NatsClient, subject: str, payload: [u8], timeout_ms: u64) -> NatsMessage needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { NatsError } {
+    request_inner(mut c, subject, .None, payload, timeout_ms)?
+}
+
+/// Like `request`, with `NATS/1.0` headers on the request.
+pub fn NatsClient.request_with_headers(mut c: NatsClient, subject: str, headers: Vec<(str, str)>, payload: [u8], timeout_ms: u64) -> NatsMessage needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { NatsError } {
+    request_inner(mut c, subject, .Some(headers.clone()), payload, timeout_ms)?
+}
+
+/// Waits up to `timeout_ms` for the next message on this
+/// subscription, returning `.None` on timeout. Messages for
+/// other subscriptions stay buffered in the client.
+pub fn Subscription.next_message(mut sub: Subscription, mut client: NatsClient, timeout_ms: u64) -> Option<NatsMessage> needs { std.sys.Net, std.sys.Clock } fails { NatsError } {
+    let _ = sub
+    take_message(mut client, sub.sid, deadline_ms(timeout_ms))?
+}
+
+/// Unsubscribes this subscription; with `max_msgs` the server
+/// stops after that many more deliveries (`UNSUB <sid> <max>`).
+pub fn Subscription.unsubscribe(mut sub: Subscription, mut client: NatsClient, max_msgs: Option<u64>) -> () needs { std.sys.Net, std.sys.Clock } fails { NatsError } {
+    check_open(client)?
+    match max_msgs {
+        .Some(_) => (),
+        .None => drop_pending_for(mut client, sub.sid),
+    }
+    send_frame(mut client, encode_unsub(sub.sid, max_msgs)?)?
+}
+
+/// Fails `Closed` when the client is closed.
+priv fn check_open(c: NatsClient) -> () fails { NatsError } {
+    if c.closed_flag {
+        fail NatsError.Closed { message: "nats connection is closed" }
+    }
+}
+
+/// Fails `Limit` when `payload_len` (or `frame_len` for HPUB)
+/// exceeds the server's advertised `max_payload`.
+priv fn check_payload_size(c: NatsClient, payload_len: u64, frame_len: u64) -> () fails { NatsError } {
+    let limit = c.info_state.max_payload
+    if limit > 0u64 && payload_len > limit {
+        fail NatsError.Limit { message: "nats payload exceeds server max_payload" }
+    }
+    if limit > 0u64 && frame_len > 0u64 && frame_len > limit + 1048576u64 + payload_len {
+        fail NatsError.Limit { message: "nats frame exceeds server max_payload" }
+    }
+}
+
+/// The connect timeout as a `Timespec`, clamped like ClickHouse's.
+priv fn connect_timeout_nats(timeout_ms: u64) -> Option<std.os.Timespec> {
+    if timeout_ms == 0u64 {
+        return .None
+    }
+    let clamped = if timeout_ms > 2147483647u64 { 2147483647u64 } else { timeout_ms }
+    let duration = std.time.millis(clamped.to_i64())
+    std.sys.poll_timespec(.Some(duration.ns.to_u64()))
+}
+
+/// Monotonic milliseconds since an arbitrary epoch.
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000u64
+}
+
+/// The deadline `timeout_ms` milliseconds from now.
+priv fn deadline_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    now_ms() + timeout_ms
+}
+
+/// Whether `deadline` (ms) has been reached.
+priv fn past_deadline(deadline: u64) -> bool needs { std.sys.Clock } {
+    now_ms() >= deadline
+}
+
+/// Lower-cases ASCII letters.
+priv fn lower_ascii_nats(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push(b + 32u8)
+        } else {
+            out.push(b)
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Maps a server `-ERR` text to a sanitized `Auth`/`Server`
+/// error without echoing the raw text.
+pub fn sanitize_server_err(raw: str) -> NatsError {
+    let upper = upper_ascii_nats(raw)
+    if upper.contains("AUTHORIZATION") || upper.contains("AUTHENTICATION") || upper.contains("EXPIRED") {
+        NatsError.Auth { message: "nats authentication failed" }
+    } else if upper.contains("PERMISSIONS") {
+        NatsError.Server { message: "nats permissions violation" }
+    } else if upper.contains("MAXIMUM") {
+        NatsError.Limit { message: "nats server limit exceeded" }
+    } else if upper.contains("STALE") {
+        NatsError.Closed { message: "nats stale connection" }
+    } else {
+        NatsError.Server { message: "nats server rejected operation" }
+    }
+}
+
+/// Upper-cases ASCII letters.
+priv fn upper_ascii_nats(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b >= 97u8 && b <= 122u8 {
+            out.push(b - 32u8)
+        } else {
+            out.push(b)
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Sets non-blocking mode on the client's socket, ignoring failure.
+priv fn set_nonblocking_quiet(mut c: NatsClient, on: bool) -> () needs { std.sys.Net } {
+    let fd = std.os.from_raw(c.raw_fd_value)
+    let done: bool = try {
+        std.sys.Net.set_nonblocking(fd, on)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let raw = std.os.into_raw(fd)
+    c.raw_fd_value = raw
+    let _ = done
+    ()
+}
+
+/// Sends every byte of `bytes` (blocking send, then restores
+/// non-blocking mode for deadline-driven receives).
+priv fn send_frame(mut c: NatsClient, bytes: Vec<u8>) -> () needs { std.sys.Net } fails { NatsError } {
+    check_open(c)?
+    if bytes.is_empty() {
+        return ()
+    }
+    set_nonblocking_quiet(mut c, false)
+    let fd = std.os.from_raw(c.raw_fd_value)
+    let ok: bool = try {
+        std.sys.Net.send(fd, bytes.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let raw = std.os.into_raw(fd)
+    c.raw_fd_value = raw
+    set_nonblocking_quiet(mut c, true)
+    if !ok {
+        fail NatsError.Connection { message: "nats send failed" }
+    }
+}
+
+/// One non-blocking receive attempt: appends any arrived bytes
+/// to the inbox. Returns false when nothing was available
+/// (would-block). Fails `Closed` on a 0-byte peer close.
+priv fn recv_once(mut c: NatsClient) -> bool needs { std.sys.Net } fails { NatsError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+    let fd = std.os.from_raw(c.raw_fd_value)
+    let count_res: Option<i64> = try {
+        .Some(std.sys.Net.recv_upto(fd, mut buf, 65536u64)?.to_i64())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let raw = std.os.into_raw(fd)
+    c.raw_fd_value = raw
+    match count_res {
+        .None => false,
+        .Some(count) => {
+            if count == 0i64 {
+                fail NatsError.Closed { message: "nats connection closed by peer" }
+            }
+            if count < 0i64 {
+                return false
+            }
+            for b in buf.view_of() {
+                c.inbox.push(b)
+            }
+            true
+        },
+    }
+}
+
+/// What a pump step produced while waiting.
+priv enum PumpOutcome {
+    Frame(ServerFrame),
+    NeedMore,
+    TimeoutFrame,
+}
+
+/// Parses one frame from the inbox if present (buffering
+/// MSG/HMSG, answering PING); otherwise attempts one receive.
+priv fn pump_step(mut c: NatsClient) -> PumpOutcome needs { std.sys.Net, std.sys.Clock } fails { NatsError } {
+    match parse_server_frame(c.inbox.clone())? {
+        .Some(parsed) => {
+            let frame = parsed.0.clone()
+            let consumed = parsed.1
+            c.inbox = c.inbox[consumed..c.inbox.len()].to_vec()
+            match frame {
+                .Ping => {
+                    send_frame(mut c, encode_pong())?
+                    PumpOutcome.TimeoutFrame
+                },
+                .Msg { subject, sid, reply_to, payload } => {
+                    c.pending.push((sid, NatsMessage {
+                        subject: subject.clone(),
+                        reply_to: reply_to.clone(),
+                        payload: payload.clone(),
+                        headers: [],
+                        status: .None,
+                    }))
+                    PumpOutcome.TimeoutFrame
+                },
+                .HMsg { subject, sid, reply_to, status, description: _, headers, payload } => {
+                    c.pending.push((sid, NatsMessage {
+                        subject: subject.clone(),
+                        reply_to: reply_to.clone(),
+                        payload: payload.clone(),
+                        headers: headers.clone(),
+                        status,
+                    }))
+                    PumpOutcome.TimeoutFrame
+                },
+                other => PumpOutcome.Frame(other),
+            }
+        },
+        .None => {
+            let got = recv_once(mut c)?
+            if got {
+                PumpOutcome.TimeoutFrame
+            } else {
+                PumpOutcome.NeedMore
+            }
+        },
+    }
+}
+
+/// Waits for a `PONG` until `deadline` (ms), buffering messages.
+priv fn wait_pong(mut c: NatsClient, deadline: u64) -> () needs { std.sys.Net, std.sys.Clock } fails { NatsError } {
+    while !past_deadline(deadline) {
+        match pump_step(mut c)? {
+            .Frame(.Pong) => return (),
+            .Frame(.Ok) => (),
+            .Frame(.Info(_)) => (),
+            .Frame(.Err(text)) => fail sanitize_server_err(text),
+            .Frame(.Ping) | .Frame(.Msg { .. }) | .Frame(.HMsg { .. }) => (),
+            .TimeoutFrame => (),
+            .NeedMore => std.sys.Clock.sleep(std.time.millis(2)),
+        }
+    }
+    fail NatsError.Timeout { message: "nats pong timed out" }
+}
+
+/// Takes the oldest buffered message for `sid`, receiving until
+/// `deadline`; `.None` on timeout.
+priv fn take_message(mut c: NatsClient, sid: u64, deadline: u64) -> Option<NatsMessage> needs { std.sys.Net, std.sys.Clock } fails { NatsError } {
+    while !past_deadline(deadline) {
+        match take_pending_for(mut c, sid) {
+            .Some(msg) => return .Some(msg),
+            .None => (),
+        }
+        match pump_step(mut c)? {
+            .Frame(.Err(text)) => fail sanitize_server_err(text),
+            .Frame(_) => (),
+            .TimeoutFrame => (),
+            .NeedMore => std.sys.Clock.sleep(std.time.millis(2)),
+        }
+    }
+    match take_pending_for(mut c, sid) {
+        .Some(msg) => .Some(msg),
+        .None => .None,
+    }
+}
+
+/// Removes and returns the oldest pending message for `sid`.
+priv fn take_pending_for(mut c: NatsClient, sid: u64) -> Option<NatsMessage> {
+    let idx: Option<u64> = .None
+    let i = 0u64
+    while i < c.pending.len() {
+        if c.pending[i].0 == sid {
+            idx = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    match idx {
+        .Some(at) => {
+            let msg = c.pending[at].1.clone()
+            let rest: Vec<(u64, NatsMessage)> = []
+            let j = 0u64
+            while j < c.pending.len() {
+                if j != at {
+                    rest.push(c.pending[j].clone())
+                }
+                j = j + 1u64
+            }
+            c.pending = rest
+            .Some(msg)
+        },
+        .None => .None,
+    }
+}
+
+/// Drops every pending message for `sid`.
+priv fn drop_pending_for(mut c: NatsClient, sid: u64) -> () {
+    let rest: Vec<(u64, NatsMessage)> = []
+    for entry in c.pending.clone() {
+        if entry.0 != sid {
+            rest.push(entry.clone())
+        }
+    }
+    c.pending = rest
+}
+
+/// Runs the INFO/CONNECT/PING handshake on a dialed client.
+priv fn handshake_nats(move c: NatsClient, cfg: NatsConfig) -> NatsClient needs { std.sys.Net, std.sys.Clock } fails { NatsError } {
+    set_nonblocking_quiet(mut c, true)
+    let deadline = deadline_ms(cfg.connect_timeout_ms)
+    let info: Option<ServerInfo> = .None
+    while info.is_none() && !past_deadline(deadline) {
+        match pump_step(mut c)? {
+            .Frame(.Info(found)) => info = .Some(found.clone()),
+            .Frame(.Err(text)) => {
+                let err = sanitize_server_err(text)
+                c.close()
+                fail err
+            },
+            .Frame(_) => (),
+            .TimeoutFrame => (),
+            .NeedMore => std.sys.Clock.sleep(std.time.millis(2)),
+        }
+    }
+    match info {
+        .Some(found) => c.info_state = found.clone(),
+        .None => {
+            c.close()
+            fail NatsError.Timeout { message: "nats INFO handshake timed out" }
+        },
+    }
+    if c.info_state.tls_required && !cfg.tls {
+        c.close()
+        fail NatsError.Tls { message: "nats server requires TLS; refusing plaintext connection" }
+    }
+    let opts = ConnectOptions.new()
+    opts.tls_required = cfg.tls
+    opts.name = cfg.name.clone()
+    match cfg.auth.clone() {
+        .None => (),
+        .Token { token } => opts.auth_token = token.clone(),
+        .UserPass { user, pass } => {
+            opts.user = user.clone()
+            opts.pass = pass.clone()
+        },
+        .NKey { seed } => {
+            let signed = try { sign_nkey_nonce(seed.clone(), c.info_state.nonce.clone())? } catch {
+                _ => {
+                    c.close()
+                    fail NatsError.InvalidConfig { message: "invalid nkey seed" }
+                },
+            }
+            opts.nkey = signed.0.clone()
+            opts.sig = signed.1.clone()
+        },
+    }
+    let sent: Option<NatsError> = try {
+        send_frame(mut c, encode_connect(opts.clone()))?
+        send_frame(mut c, encode_ping())?
+        .None
+    } catch {
+        _ => .Some(NatsError.Connection { message: "nats CONNECT send failed" }),
+    }
+    match sent {
+        .Some(err) => {
+            c.close()
+            fail err
+        },
+        .None => (),
+    }
+    let ponged: Option<NatsError> = try {
+        wait_pong(mut c, deadline)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    match ponged {
+        .Some(err) => {
+            c.close()
+            fail err
+        },
+        .None => c,
+    }
+}
+
+/// Shared request implementation (headers optionally present).
+priv fn request_inner(mut c: NatsClient, subject: str, headers_opt: Option<Vec<(str, str)>>, payload: [u8], timeout_ms: u64) -> NatsMessage needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { NatsError } {
+    check_open(c)?
+    validate_publish_subject(subject)?
+    if timeout_ms == 0u64 || timeout_ms > 300000u64 {
+        fail NatsError.InvalidConfig { message: "request timeout must be between 1 and 300000 ms" }
+    }
+    let rand_bytes = try { std.sys.Random.bytes(8u64)? } catch {
+        std.os.Errno { .. } => fail NatsError.Connection { message: "random source unavailable" },
+    }
+    let inbox = "_INBOX.${std.enc.hex_str(rand_bytes.clone())}"
+    let sub = NatsClient.subscribe_queue(mut c, inbox.clone(), "")?
+    let published: Option<NatsError> = try {
+        match headers_opt.clone() {
+            .Some(hdrs) => c.publish_with_headers_and_reply(subject.clone(), inbox.clone(), hdrs, payload)?,
+            .None => c.publish_with_reply(subject.clone(), inbox.clone(), payload)?,
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    match published {
+        .Some(err) => {
+            let _clean: bool = try {
+                let _u = sub.unsubscribe(mut c, .Some(1u64))?
+                true
+            } catch {
+                NatsError.InvalidConfig { .. } | NatsError.Connection { .. } | NatsError.Tls { .. } | NatsError.Auth { .. } | NatsError.Timeout { .. } | NatsError.Protocol { .. } | NatsError.Server { .. } | NatsError.Limit { .. } | NatsError.Closed { .. } | NatsError.NotFound { .. } => false,
+            }
+            fail err
+        },
+        .None => (),
+    }
+    let deadline = deadline_ms(timeout_ms)
+    let reply = take_message(mut c, sub.sid, deadline)?
+    let _clean: bool = try {
+        let _u = sub.unsubscribe(mut c, .Some(1u64))?
+        true
+    } catch {
+        NatsError.InvalidConfig { .. } | NatsError.Connection { .. } | NatsError.Tls { .. } | NatsError.Auth { .. } | NatsError.Timeout { .. } | NatsError.Protocol { .. } | NatsError.Server { .. } | NatsError.Limit { .. } | NatsError.Closed { .. } | NatsError.NotFound { .. } => false,
+    }
+    match reply {
+        .Some(msg) => {
+            if msg.status == .Some(503u16) {
+                fail NatsError.NotFound { message: "nats request failed: no responders" }
+            }
+            msg
+        },
+        .None => fail NatsError.Timeout { message: "nats request timed out" },
+    }
+}

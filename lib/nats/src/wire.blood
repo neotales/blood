@@ -1,0 +1,727 @@
+namespace neotales.nats
+
+// Pure-Blood, sans-I/O codec for the NATS wire protocol.
+//
+// Covers subject/queue validation, the `NATS/1.0` header
+// block, `INFO`/`CONNECT` JSON, the incremental server-frame
+// parser, and the client frame encoders. Nothing here touches
+// a socket, so every function is unit-testable off the wire.
+
+/// Maximum subject length in bytes.
+pub const MAX_SUBJECT_BYTES: u64 = 4096u64
+
+/// Maximum inbound frame (payload) size accepted by the parser.
+pub const MAX_FRAME_BYTES: u64 = 67108864u64
+
+/// Maximum control-line length in bytes.
+pub const MAX_CONTROL_LINE_BYTES: u64 = 65536u64
+
+/// Validates a publish subject: non-empty, at most 4096 bytes,
+/// no whitespace/CR/LF/control/NUL byte, no empty `.`-separated
+/// token (`.a`, `a.`, `a..b`), and no wildcards (`*`/`>` anywhere).
+pub fn validate_publish_subject(subject: str) fails { NatsError } {
+    validate_subject_common(subject)?
+    let bytes = std.bytes.of_str(subject)
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 42u8 || b == 62u8 {
+            fail NatsError.InvalidConfig { message: "publish subject must not contain wildcards" }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Validates a subscribe subject: like a publish subject, but a
+/// `*` is allowed as a whole token anywhere and a `>` is allowed
+/// only as the final whole token.
+pub fn validate_subscribe_subject(subject: str) fails { NatsError } {
+    validate_subject_common(subject)?
+    let tokens = subject.split(".")
+    let i = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        if tok == ">" {
+            if i + 1u64 != tokens.len() {
+                fail NatsError.InvalidConfig { message: "subscribe subject '>' must be the final token" }
+            }
+        } else if tok == "*" {
+            ()
+        } else if tok.contains("*") || tok.contains(">") {
+            fail NatsError.InvalidConfig { message: "subscribe subject wildcards must be whole tokens" }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Validates a queue-group name: a non-empty single token with
+/// no whitespace/CR/LF/control byte and no subject separators
+/// or wildcards.
+pub fn validate_queue_group(queue: str) fails { NatsError } {
+    if queue.is_empty() || queue.len() > MAX_SUBJECT_BYTES {
+        fail NatsError.InvalidConfig { message: "queue group is empty or too long" }
+    }
+    let bytes = std.bytes.of_str(queue)
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b <= 32u8 || b == 127u8 || b == 46u8 || b == 42u8 || b == 62u8 {
+            fail NatsError.InvalidConfig { message: "queue group is invalid" }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Shared subject checks: size, control bytes, empty tokens.
+priv fn validate_subject_common(subject: str) -> () fails { NatsError } {
+    if subject.is_empty() || subject.len() > MAX_SUBJECT_BYTES {
+        fail NatsError.InvalidConfig { message: "subject is empty or too long" }
+    }
+    let bytes = std.bytes.of_str(subject)
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b <= 32u8 || b == 127u8 {
+            fail NatsError.InvalidConfig { message: "subject contains whitespace or control characters" }
+        }
+        i = i + 1u64
+    }
+    for tok in subject.split(".") {
+        if tok.is_empty() {
+            fail NatsError.InvalidConfig { message: "subject contains an empty token" }
+        }
+    }
+}
+
+/// Validates one NATS header key/value pair for encoding.
+priv fn validate_header_pair(key: str, value: str) -> () fails { NatsError } {
+    if key.is_empty() || key.len() > 1024u64 {
+        fail NatsError.InvalidConfig { message: "invalid NATS header key" }
+    }
+    let kb = std.bytes.of_str(key)
+    let i = 0u64
+    while i < kb.len() {
+        let b = kb[i]
+        if b <= 32u8 || b == 127u8 || b == 58u8 {
+            fail NatsError.InvalidConfig { message: "invalid NATS header key" }
+        }
+        i = i + 1u64
+    }
+    if value.len() > 16384u64 {
+        fail NatsError.InvalidConfig { message: "invalid NATS header value" }
+    }
+    let vb = std.bytes.of_str(value)
+    let j = 0u64
+    while j < vb.len() {
+        let b = vb[j]
+        if (b < 32u8 && b != 9u8) || b == 127u8 {
+            fail NatsError.InvalidConfig { message: "invalid NATS header value" }
+        }
+        j = j + 1u64
+    }
+}
+
+/// Encodes headers as a `NATS/1.0` block:
+/// `NATS/1.0\r\nKey: Value\r\n...\r\n`.
+pub fn encode_headers(headers: Vec<(str, str)>) -> Vec<u8> fails { NatsError } {
+    if headers.len() > 256u64 {
+        fail NatsError.Limit { message: "too many NATS headers (max 256)" }
+    }
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str("NATS/1.0\r\n") {
+        out.push(b)
+    }
+    for pair in headers.clone() {
+        validate_header_pair(pair.0.clone(), pair.1.clone())?
+        for b in std.bytes.of_str(pair.0.clone()) {
+            out.push(b)
+        }
+        for b in std.bytes.of_str(": ") {
+            out.push(b)
+        }
+        for b in std.bytes.of_str(pair.1.clone()) {
+            out.push(b)
+        }
+        for b in std.bytes.of_str("\r\n") {
+            out.push(b)
+        }
+    }
+    for b in std.bytes.of_str("\r\n") {
+        out.push(b)
+    }
+    out
+}
+
+/// Decodes a `NATS/1.0` header block, returning
+/// `(status, description, headers)`. The first line may carry an
+/// inline status (`NATS/1.0 503 No Responders`). Fails with
+/// `Protocol` on a bad prefix/status or a header without a colon.
+pub fn decode_headers(raw: [u8]) -> (Option<u16>, Option<str>, Vec<(str, str)>) fails { NatsError } {
+    if raw.len() > 65536u64 {
+        fail NatsError.Limit { message: "NATS header block exceeds maximum size" }
+    }
+    let text = std.text.from_utf8_lossy(raw)
+    let lines = text.split("\r\n")
+    if lines.is_empty() {
+        fail NatsError.Protocol { message: "missing NATS header version line" }
+    }
+    let first = lines[0u64].clone()
+    if !first.starts_with("NATS/1.0") {
+        fail NatsError.Protocol { message: "invalid NATS header prefix" }
+    }
+    let rest = first[8u64..].trim().clone()
+    let status: Option<u16> = .None
+    let description: Option<str> = .None
+    if !rest.is_empty() {
+        let parts = rest.split(" ")
+        let code_text = parts[0u64].clone()
+        let desc_parts: Vec<str> = []
+        let di = 1u64
+        while di < parts.len() {
+            if !desc_parts.is_empty() {
+                desc_parts.push(" ")
+            }
+            desc_parts.push(parts[di].clone())
+            di = di + 1u64
+        }
+        let code = match parse_u64_text(code_text) {
+            .Some(n) => n,
+            .None => fail NatsError.Protocol { message: "invalid NATS header status code" },
+        }
+        if code == 0u64 || code > 65535u64 {
+            fail NatsError.Protocol { message: "invalid NATS header status code" }
+        }
+        status = .Some(code.to_u16())
+        if !desc_parts.is_empty() {
+            description = .Some(std.text.join(desc_parts, ""))
+        }
+    }
+    let headers: Vec<(str, str)> = []
+    let i = 1u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if line.is_empty() {
+            break
+        }
+        match find_byte_in_str(line.clone(), 58u8) {
+            .Some(at) => {
+                if headers.len() >= 256u64 {
+                    fail NatsError.Limit { message: "NATS header count exceeds maximum" }
+                }
+                let key = line[0u64..at].trim().clone()
+                let value = line[at + 1u64..].trim().clone()
+                if key.is_empty() {
+                    fail NatsError.Protocol { message: "NATS header without a key" }
+                }
+                headers.push((key, value))
+            }
+            .None => fail NatsError.Protocol { message: "NATS header without a colon" },
+        }
+        i = i + 1u64
+    }
+    (status, description, headers)
+}
+
+/// Server details parsed from an `INFO {...}` greeting.
+@derive(Eq)
+pub struct ServerInfo {
+    /// Server identifier (`server_id`).
+    pub server_id: str = "",
+    /// Server version string.
+    pub version: str = "",
+    /// Protocol version (`proto`).
+    pub proto: u64 = 0u64,
+    /// Maximum payload the server accepts (`max_payload`).
+    pub max_payload: u64 = 0u64,
+    /// Whether the server supports `NATS/1.0` headers.
+    pub headers: bool = false,
+    /// Whether the server requires TLS (`tls_required`).
+    pub tls_required: bool = false,
+    /// Whether the server requires authentication (`auth_required`).
+    pub auth_required: bool = false,
+    /// The auth nonce for NKey signing (`nonce`).
+    pub nonce: str = "",
+    /// Whether JetStream is enabled (`jetstream`).
+    pub jetstream: bool = false,
+}
+
+/// Creates default (empty) server info.
+pub fn ServerInfo.new() -> ServerInfo {
+    ServerInfo {
+        server_id: "",
+        version: "",
+        proto: 0u64,
+        max_payload: 0u64,
+        headers: false,
+        tls_required: false,
+        auth_required: false,
+        nonce: "",
+        jetstream: false,
+    }
+}
+
+/// Parses the JSON document of an `INFO` frame.
+pub fn parse_server_info(json_text: str) -> ServerInfo fails { NatsError } {
+    let root = parse_json_wire(json_text)?
+    let jetstream = match json_wire_field(root.clone(), "jetstream") {
+        .Some(v) => match v.clone() {
+            .Bool { value } => value,
+            .Object { .. } => true,
+            _ => false,
+        },
+        .None => false,
+    }
+    ServerInfo {
+        server_id: json_wire_str(root.clone(), "server_id"),
+        version: json_wire_str(root.clone(), "version"),
+        proto: json_wire_u64(root.clone(), "proto"),
+        max_payload: json_wire_u64(root.clone(), "max_payload"),
+        headers: json_wire_bool(root.clone(), "headers"),
+        tls_required: json_wire_bool(root.clone(), "tls_required"),
+        auth_required: json_wire_bool(root.clone(), "auth_required"),
+        nonce: json_wire_str(root.clone(), "nonce"),
+        jetstream,
+    }
+}
+
+/// Options encoded into a `CONNECT {...}` packet.
+///
+/// Empty optional strings are omitted from the JSON. `sig` is
+/// the base64url Ed25519 signature over the server nonce.
+@derive(Eq)
+pub struct ConnectOptions {
+    /// TLS is in use (`tls_required`).
+    pub tls_required: bool = false,
+    /// Client name (`name`), empty to omit.
+    pub name: str = "",
+    /// Username (`user`), empty to omit.
+    pub user: str = "",
+    /// Password (`pass`), empty to omit (secret).
+    pub pass: str = "",
+    /// Auth token (`auth_token`), empty to omit (secret).
+    pub auth_token: str = "",
+    /// NKey public key (`nkey`), empty to omit.
+    pub nkey: str = "",
+    /// NKey nonce signature (`sig`), empty to omit.
+    pub sig: str = "",
+}
+
+/// Creates default connect options (verbose/pedantic off,
+/// `lang: "blood"`, version `0.1.0`, protocol 1, headers and
+/// no-responders on).
+pub fn ConnectOptions.new() -> ConnectOptions {
+    ConnectOptions {
+        tls_required: false,
+        name: "",
+        user: "",
+        pass: "",
+        auth_token: "",
+        nkey: "",
+        sig: "",
+    }
+}
+
+/// The `CONNECT` JSON document for `opts`, with secrets present
+/// only as JSON string values (never for display).
+pub fn ConnectOptions.to_json(opts: ConnectOptions) -> str {
+    let tls_text = if opts.tls_required { "true" } else { "false" }
+    let out = "{\"verbose\":false,\"pedantic\":false,\"tls_required\":${tls_text}"
+    if !opts.name.is_empty() {
+        out = "${out},\"name\":${json_str(opts.name.clone())}"
+    }
+    if !opts.user.is_empty() {
+        out = "${out},\"user\":${json_str(opts.user.clone())}"
+    }
+    if !opts.pass.is_empty() {
+        out = "${out},\"pass\":${json_str(opts.pass.clone())}"
+    }
+    if !opts.auth_token.is_empty() {
+        out = "${out},\"auth_token\":${json_str(opts.auth_token.clone())}"
+    }
+    if !opts.nkey.is_empty() {
+        out = "${out},\"nkey\":${json_str(opts.nkey.clone())}"
+    }
+    if !opts.sig.is_empty() {
+        out = "${out},\"sig\":${json_str(opts.sig.clone())}"
+    }
+    out = "${out},\"lang\":\"blood\",\"version\":\"0.1.0\",\"protocol\":1,\"headers\":true,\"no_responders\":true}"
+    out
+}
+
+/// One frame received from the server.
+pub enum ServerFrame {
+    /// `INFO {...}` greeting.
+    Info(ServerInfo),
+    /// `MSG <subject> <sid> [reply] <size>` plus payload.
+    Msg { subject: str, sid: u64, reply_to: Option<str>, payload: Vec<u8> },
+    /// `HMSG ... <hdr_len> <total>` plus header block and payload.
+    HMsg { subject: str, sid: u64, reply_to: Option<str>, status: Option<u16>, description: Option<str>, headers: Vec<(str, str)>, payload: Vec<u8> },
+    /// `PING` — the client must answer `PONG`.
+    Ping,
+    /// `PONG` — answer to a client `PING`.
+    Pong,
+    /// `+OK`.
+    Ok,
+    /// `-ERR <text>` (text is server-supplied; sanitize before use).
+    Err(str),
+}
+
+/// Incrementally parses one server frame from `buf`.
+///
+/// Returns `.None` when more bytes are needed, or
+/// `.Some((frame, consumed))` with the byte count to drop from
+/// the buffer. Fails with `Protocol`/`Limit` on malformed or
+/// oversized input; payload bytes are never echoed in errors.
+pub fn parse_server_frame(buf: [u8]) -> Option<(ServerFrame, u64)> fails { NatsError } {
+    match find_crlf(buf, 0u64) {
+        .None => {
+            if buf.len() > MAX_CONTROL_LINE_BYTES {
+                fail NatsError.Limit { message: "NATS control line exceeds maximum size" }
+            }
+            .None
+        }
+        .Some(line_end) => {
+            let line_len = line_end + 2u64
+            if line_len > MAX_CONTROL_LINE_BYTES {
+                fail NatsError.Limit { message: "NATS control line exceeds maximum size" }
+            }
+            let line = std.text.from_utf8_lossy(buf[0u64..line_end].to_vec())
+            if line == "PING" {
+                return .Some((ServerFrame.Ping, line_len))
+            }
+            if line == "PONG" {
+                return .Some((ServerFrame.Pong, line_len))
+            }
+            if line == "+OK" {
+                return .Some((ServerFrame.Ok, line_len))
+            }
+            if line.starts_with("-ERR") {
+                let rest = line[4u64..].trim().clone()
+                return .Some((ServerFrame.Err(rest), line_len))
+            }
+            if line.starts_with("INFO ") || line.starts_with("INFO\t") {
+                let info = parse_server_info(line[5u64..].clone())?
+                return .Some((ServerFrame.Info(info), line_len))
+            }
+            if line.starts_with("MSG ") {
+                return parse_msg_frame(buf, line.clone(), line_len, false)?
+            }
+            if line.starts_with("HMSG ") {
+                return parse_msg_frame(buf, line.clone(), line_len, true)?
+            }
+            fail NatsError.Protocol { message: "unknown NATS server frame" }
+        }
+    }
+}
+
+/// Parses the payload portion of a `MSG`/`HMSG` frame.
+priv fn parse_msg_frame(buf: [u8], line: str, head_len: u64, is_hmsg: bool) -> Option<(ServerFrame, u64)> fails { NatsError } {
+    let tokens = line.split(" ")
+    let idx = 1u64
+    if tokens.len() < 4u64 {
+        fail NatsError.Protocol { message: "malformed NATS message head" }
+    }
+    let subject = tokens[idx].clone()
+    idx = idx + 1u64
+    let sid = match parse_u64_text(tokens[idx].clone()) {
+        .Some(n) => n,
+        .None => fail NatsError.Protocol { message: "malformed NATS message sid" },
+    }
+    idx = idx + 1u64
+    let reply_to: Option<str> = .None
+    let hdr_len: u64 = 0u64
+    let size: u64 = 0u64
+    let remaining = tokens.len() - idx
+    if is_hmsg {
+        if remaining == 3u64 {
+            reply_to = .Some(tokens[idx].clone())
+            idx = idx + 1u64
+        }
+        if tokens.len() - idx != 2u64 {
+            fail NatsError.Protocol { message: "malformed NATS HMSG head" }
+        }
+        hdr_len = match parse_u64_text(tokens[idx].clone()) {
+            .Some(n) => n,
+            .None => fail NatsError.Protocol { message: "malformed NATS HMSG header length" },
+        }
+        idx = idx + 1u64
+        size = match parse_u64_text(tokens[idx].clone()) {
+            .Some(n) => n,
+            .None => fail NatsError.Protocol { message: "malformed NATS message size" },
+        }
+        if hdr_len > size {
+            fail NatsError.Protocol { message: "NATS HMSG header length exceeds total size" }
+        }
+    } else {
+        if remaining == 2u64 {
+            reply_to = .Some(tokens[idx].clone())
+            idx = idx + 1u64
+        }
+        if tokens.len() - idx != 1u64 {
+            fail NatsError.Protocol { message: "malformed NATS MSG head" }
+        }
+        size = match parse_u64_text(tokens[idx].clone()) {
+            .Some(n) => n,
+            .None => fail NatsError.Protocol { message: "malformed NATS message size" },
+        }
+    }
+    if size > MAX_FRAME_BYTES {
+        fail NatsError.Limit { message: "NATS message exceeds maximum size" }
+    }
+    let total_needed = head_len + size + 2u64
+    if buf.len() < total_needed {
+        return .None
+    }
+    if buf[head_len + size] != 13u8 || buf[head_len + size + 1u64] != 10u8 {
+        fail NatsError.Protocol { message: "NATS message missing trailing CRLF" }
+    }
+    if is_hmsg {
+        let decoded = decode_headers(buf[head_len..head_len + hdr_len].to_vec())?
+        let payload: Vec<u8> = buf[head_len + hdr_len..head_len + size].to_vec()
+        .Some((ServerFrame.HMsg {
+            subject,
+            sid,
+            reply_to,
+            status: decoded.0,
+            description: decoded.1,
+            headers: decoded.2,
+            payload,
+        }, total_needed))
+    } else {
+        let payload: Vec<u8> = buf[head_len..head_len + size].to_vec()
+        .Some((ServerFrame.Msg { subject, sid, reply_to, payload }, total_needed))
+    }
+}
+
+/// Encodes a `CONNECT {...}\r\n` frame.
+pub fn encode_connect(opts: ConnectOptions) -> Vec<u8> {
+    std.bytes.of_str("CONNECT ${opts.to_json()}\r\n")
+}
+
+/// Encodes a `PUB` frame, validating both subjects.
+pub fn encode_pub(subject: str, reply_to: Option<str>, payload: [u8]) -> Vec<u8> fails { NatsError } {
+    validate_publish_subject(subject)?
+    let out: Vec<u8> = []
+    match reply_to.clone() {
+        .Some(reply) => {
+            validate_publish_subject(reply.clone())?
+            for b in std.bytes.of_str("PUB ${subject} ${reply} ${payload.len()}\r\n") {
+                out.push(b)
+            }
+        },
+        .None => {
+            for b in std.bytes.of_str("PUB ${subject} ${payload.len()}\r\n") {
+                out.push(b)
+            }
+        },
+    }
+    let i = 0u64
+    while i < payload.len() {
+        out.push(payload[i])
+        i = i + 1u64
+    }
+    for b in std.bytes.of_str("\r\n") {
+        out.push(b)
+    }
+    out
+}
+
+/// Encodes an `HPUB` frame, validating subjects and headers.
+pub fn encode_hpub(subject: str, reply_to: Option<str>, headers: Vec<(str, str)>, payload: [u8]) -> Vec<u8> fails { NatsError } {
+    validate_publish_subject(subject)?
+    let hdr_bytes = encode_headers(headers)?
+    let total = hdr_bytes.len() + payload.len()
+    let out: Vec<u8> = []
+    match reply_to.clone() {
+        .Some(reply) => {
+            validate_publish_subject(reply.clone())?
+            for b in std.bytes.of_str("HPUB ${subject} ${reply} ${hdr_bytes.len()} ${total}\r\n") {
+                out.push(b)
+            }
+        },
+        .None => {
+            for b in std.bytes.of_str("HPUB ${subject} ${hdr_bytes.len()} ${total}\r\n") {
+                out.push(b)
+            }
+        },
+    }
+    for b in hdr_bytes.clone() {
+        out.push(b)
+    }
+    let i = 0u64
+    while i < payload.len() {
+        out.push(payload[i])
+        i = i + 1u64
+    }
+    for b in std.bytes.of_str("\r\n") {
+        out.push(b)
+    }
+    out
+}
+
+/// Encodes a `SUB` frame (with queue group when given).
+pub fn encode_sub(subject: str, sid: u64, queue_group: Option<str>) -> Vec<u8> fails { NatsError } {
+    validate_subscribe_subject(subject)?
+    match queue_group.clone() {
+        .Some(queue) => {
+            validate_queue_group(queue.clone())?
+            std.bytes.of_str("SUB ${subject} ${queue} ${sid}\r\n")
+        },
+        .None => std.bytes.of_str("SUB ${subject} ${sid}\r\n"),
+    }
+}
+
+/// Encodes an `UNSUB` frame, with an optional max-messages count.
+pub fn encode_unsub(sid: u64, max_msgs: Option<u64>) -> Vec<u8> fails { NatsError } {
+    match max_msgs {
+        .Some(n) => {
+            if n == 0u64 {
+                fail NatsError.InvalidConfig { message: "unsubscribe max must be positive" }
+            }
+            std.bytes.of_str("UNSUB ${sid} ${n}\r\n")
+        },
+        .None => std.bytes.of_str("UNSUB ${sid}\r\n"),
+    }
+}
+
+/// Encodes a `PING` frame.
+pub fn encode_ping() -> Vec<u8> {
+    std.bytes.of_str("PING\r\n")
+}
+
+/// Encodes a `PONG` frame.
+pub fn encode_pong() -> Vec<u8> {
+    std.bytes.of_str("PONG\r\n")
+}
+
+/// Appends `bytes` to `out` (small helper for frame builders).
+pub fn append_bytes(move out: Vec<u8>, bytes: [u8]) -> Vec<u8> {
+    let i = 0u64
+    while i < bytes.len() {
+        out.push(bytes[i])
+        i = i + 1u64
+    }
+    out
+}
+
+/// Finds a `\r\n` at or after `from`, if any.
+pub fn find_crlf(buf: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + 1u64 < buf.len() {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Parses unsigned decimal text, or `.None` on any non-digit.
+pub fn parse_u64_text(text: str) -> Option<u64> {
+    if text.is_empty() {
+        return .None
+    }
+    try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+/// The first index of byte `needle` in `s`, if any.
+pub fn find_byte_in_str(s: str, needle: u8) -> Option<u64> {
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// JSON-encodes a string value (with quotes and escapes).
+pub fn json_str(s: str) -> str {
+    std.json.Value.Str { value: s.clone() }.encode()
+}
+
+/// Parses a JSON document, mapping failure to `Protocol`
+/// without echoing the input.
+pub fn parse_json_wire(text: str) -> std.json.Value fails { NatsError } {
+    if text.trim().is_empty() {
+        fail NatsError.Protocol { message: "empty JSON document" }
+    }
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail NatsError.Protocol { message: "invalid JSON document" } }
+}
+
+/// Parses JSON bytes, mapping failure to `Protocol`.
+pub fn parse_json_wire_bytes(bytes: [u8]) -> std.json.Value fails { NatsError } {
+    parse_json_wire(std.text.from_utf8_lossy(bytes))?
+}
+
+/// The value stored under `key` in object `v`, if any.
+pub fn json_wire_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(child) => .Some(child.to_owned()),
+        .None => .None,
+    }
+}
+
+/// A string field of `v` (numbers/booleans stringify, absence is "").
+pub fn json_wire_str(v: std.json.Value, key: str) -> str {
+    match json_wire_field(v, key) {
+        .Some(child) => match child.clone() {
+            .Str { value } => value.clone(),
+            .Number { value } => value.text.clone(),
+            .Bool { value } => if value { "true" } else { "false" },
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+/// Whether `v` is a JSON array.
+pub fn json_wire_is_list(v: std.json.Value) -> bool {
+    match v {
+        .List { .. } => true,
+        _ => false,
+    }
+}
+
+/// The items of a JSON list, or empty for any other value.
+pub fn json_wire_list(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match v.clone() {
+        .List { items } => {
+            let i = 0u64
+            while i < items.len() {
+                out.push(items[i].clone())
+                i = i + 1u64
+            }
+        }
+        _ => (),
+    }
+    out
+}
+
+/// A `u64` field of `v` (number or numeric string; absence is 0).
+pub fn json_wire_u64(v: std.json.Value, key: str) -> u64 {
+    match json_wire_field(v, key) {
+        .Some(child) => match child.clone() {
+            .Number { value } => parse_u64_text(value.text) ?? 0u64,
+            .Str { value } => parse_u64_text(value) ?? 0u64,
+            _ => match child.as_u64() {
+                .Some(n) => n,
+                .None => 0u64,
+            },
+        },
+        .None => 0u64,
+    }
+}
+
+/// A boolean field of `v` (absence or other types are false).
+pub fn json_wire_bool(v: std.json.Value, key: str) -> bool {
+    match json_wire_field(v, key) {
+        .Some(child) => match child.clone() {
+            .Bool { value } => value,
+            _ => false,
+        },
+        .None => false,
+    }
+}
