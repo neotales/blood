@@ -56,9 +56,12 @@ so exact argv shapes, elevation rules (`sudo --` only on explicit
 opt-in where the backend supports it), timeout handling, parsers,
 and error sanitization stay defined — and tested — in the backend
 packages. Reach for a backend package directly when you need its
-extra surface (`search`, `update`, per-package `upgrade`, parsers);
-reach for the facade when the manager is a runtime choice (detected
-host managers, a config string mapped through `ManagerKind`).
+extra surface (per-package `upgrade`, parsers); reach for the
+facade when the manager is a runtime choice (detected host
+managers, a config string mapped through `ManagerKind`). The
+facade's `search`/`update` dispatch covers every system backend;
+what "update" means is each backend's own (an index refresh for
+most, a full upgrade for others — see `update_command` below).
 
 The `archives` backend is a dependency of the facade package (it is
 part of the `neotales.ospm.*` family this facade presents), but no
@@ -83,12 +86,43 @@ counterparts, in `ManagerKind.all()` order minus `Archive`:
 
 **Build the exact command, then run it.** Builders return a
 `neotales.exec.Command` and nothing executes until `install` /
-`remove` / `list` (or your own `.run()`) is called. The system
-builders cannot fail; the language-tool builders additionally
-enforce their CLI shape rules (Go needs a version and a dotted first
-module element, Mint needs an `owner/repo` name, Cabal versions must
-be dotted-numeric), so the unified builders declare
-`fails { neotales.ospm.core.OspmError }` and propagate those errors.
+`remove` / `list` / `search` / `update` (or your own `.run()`) is
+called. The system builders cannot fail; the language-tool builders
+additionally enforce their CLI shape rules (Go needs a version and
+a dotted first module element, Mint needs an `owner/repo` name,
+Cabal versions must be dotted-numeric), so the unified builders
+declare `fails { neotales.ospm.core.OspmError }` and propagate those
+errors.
+
+**Search and update.** Every system manager (Linux, Unix, Windows)
+also dispatches `search_command(query)` / `search(query)` and
+`update_command(opts)` / `update(opts)` to its backend. There is no
+`UpdateOptions` type in `neotales.ospm.core`: every backend's
+`update` takes `InstallOptions`, so the facade does too. The
+language-tool backends have no search or update command at all, so
+their arms fail with `OspmError.NotAvailable` before anything runs.
+What "update" means stays each backend's own: an index refresh for
+most (`apt-get update`, `dnf makecache`, `port sync`,
+`winget source update`, ...), a full upgrade for others
+(`pacman -Syu`, `choco upgrade all`, `pkgin -y upgrade`).
+
+```blood
+pub fn apt_search_cmd() -> neotales.exec.Command fails { neotales.ospm.core.OspmError } {
+    neotales.ospm.Manager.Apt.search_command("curl")?
+}
+// program() == "apt-cache"
+// get_args() == ["search", "--", "curl"]
+
+pub fn apt_update() -> () needs { std.sys.Process } fails { neotales.ospm.core.OspmError } {
+    neotales.ospm.Manager.Apt.update(neotales.ospm.core.InstallOptions.new())?
+}
+// runs: apt-get update
+
+pub fn cargo_search_cmd() -> neotales.exec.Command fails { neotales.ospm.core.OspmError } {
+    neotales.ospm.Manager.Cargo.search_command("curl")?
+}
+// fails with OspmError.NotAvailable (language tools cannot search)
+```
 
 ```blood
 pub fn curl_cmd() -> neotales.exec.Command fails { neotales.ospm.core.OspmError } {
@@ -129,14 +163,18 @@ assert neotales.ospm.Manager.from_kind(neotales.ospm.core.ManagerKind.Archive) =
 ```
 
 **Unavailable operations fail honestly.** Cabal and Go have no
-uninstall command, and Cabal/Deno/Go have no listing command, so
-those facade calls fail with `OspmError.NotAvailable` (propagated
-from `neotales.ospm.lang_tools`) instead of fabricating a command.
-The tests pin this by mapping each `OspmError` variant to a numeric
-code (`NotAvailable` = 5) and asserting
-`Manager.Cabal.list_command()`, `Manager.Deno.list_command()`,
-`Manager.Go.list_command()`, `Manager.Cabal.remove_command(...)`,
-and `Manager.Go.remove_command(...)` all produce it.
+uninstall command, Cabal/Deno/Go have no listing command, and every
+language tool (all 17) has no search or update command, so those
+facade calls fail with `OspmError.NotAvailable` (propagated from
+`neotales.ospm.lang_tools`, or raised directly for search/update)
+instead of fabricating a command. The tests pin this by mapping
+each `OspmError` variant to a numeric code (`NotAvailable` = 5) and
+asserting `Manager.Cabal.list_command()`,
+`Manager.Deno.list_command()`, `Manager.Go.list_command()`,
+`Manager.Cabal.remove_command(...)`,
+`Manager.Go.remove_command(...)`, and `search_command` /
+`update_command` / `search` / `update` for every language tool all
+produce it.
 
 **Detect what this host offers.** Detection probes `PATH` through
 each backend's `is_available` (`neotales.exec.which`), so under
@@ -198,10 +236,16 @@ any developer machine with a compiler toolchain.
   - `install_command(pkg: PackageRef, opts: InstallOptions)`
   - `remove_command(name: PackageName, opts: RemoveOptions)`
   - `list_command()`
+  - `search_command(query: str)` (system managers only; language
+    tools fail `NotAvailable`)
+  - `update_command(opts: InstallOptions)` (system managers only;
+    language tools fail `NotAvailable`)
 - Execution (all `needs { std.sys.Process } fails { OspmError }`,
   delegating to the backend's own helpers and their error mapping):
   `install(pkg, opts) -> ()`, `remove(name, opts) -> ()`,
-  `list() -> Vec<InstalledPackage>`
+  `list() -> Vec<InstalledPackage>`,
+  `search(query) -> Vec<SearchEntry>` (system managers only),
+  `update(opts: InstallOptions) -> ()` (system managers only)
 - Detection (all `needs { std.sys.Env, std.sys.Fs }`):
   - `detect_system_managers()` / `detect_system_managers_on(os: HostOs)`
   - `detect_primary_system_manager()` → `Option<Manager>`
@@ -220,8 +264,11 @@ blood lint lib/ospm/facade
 Tests cover `kind`/`from_kind` round-trips for all 32 managers (and
 that `Archive` alone has no manager), exact command dispatch across
 the Linux, Unix, Windows, and language-tool backends (including
-propagated validation failures for Go/Mint and `NotAvailable` for
-Cabal/Deno/Go listing and Cabal/Go removal), execution delegation
-under `std.sys.Process.Test`, and deterministic detection of every
-host family and the language tools under `std.sys.MemFs` +
+propagated validation failures for Go/Mint, `NotAvailable` for
+Cabal/Deno/Go listing and Cabal/Go removal, exact
+`search_command`/`update_command` argv for all 15 system managers,
+and `NotAvailable` for search/update on all 17 language tools),
+execution delegation under `std.sys.Process.Test` (including
+`search`/`update`), and deterministic detection of every host
+family and the language tools under `std.sys.MemFs` +
 `std.sys.Env.Test` with a seeded `/bin`.
