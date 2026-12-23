@@ -1,0 +1,227 @@
+namespace win_cred
+
+/// Native Credential Manager entry points (see `c/win_cred_win.c` and
+/// `c/win_cred_stub.c`), declared as a `shareable extern service` because
+/// the underlying `CredReadW` / `CredWriteW` / `CredDeleteW` /
+/// `CredEnumerateW` APIs are thread-safe. Every operation returns a
+/// numeric status: `0` ok, `1` unsupported, `2` not found, `3` access
+/// denied, `4` invalid target, `5` payload too large, `6` locked, `7`
+/// output buffer too small (first four bytes then hold the required
+/// size), negative = -(Win32 error code).
+///
+/// Wire it at an authorized root: `provide { win_cred.Sys, ... }`.
+/// External consumers need `Dep { name: "win_cred", allow_ffi: true }`.
+/// Prefer `WinCredStore` (or the free `get` / `set` helpers) unless you
+/// need the native surface directly.
+pub shareable extern service Sys {
+    priv fn blood_win_cred_available() -> i32 = "blood_win_cred_available";
+    priv fn blood_win_cred_read(target: [u8], cred_type: i32, mut out: [u8]) -> i32 = "blood_win_cred_read";
+    priv fn blood_win_cred_write(target: [u8], user_name: [u8], comment: [u8], secret: [u8], cred_type: i32, persist: i32) -> i32 = "blood_win_cred_write";
+    priv fn blood_win_cred_delete(target: [u8], cred_type: i32) -> i32 = "blood_win_cred_delete";
+    priv fn blood_win_cred_enumerate(filter: [u8], mut out: [u8]) -> i32 = "blood_win_cred_enumerate";
+}
+
+/// Largest output buffer a single read/enumerate retry may grow to.
+priv const MAX_PACKED_BYTES: u64 = 16777216u64
+
+/// Maps a native status code to a `CredError`. Status `7` is handled by
+/// the retry loops in `read` / `enumerate` and never reaches here; any
+/// other unlisted positive code surfaces as `SystemError(code)`.
+priv fn error_of(rc: i32) -> CredError {
+    match rc {
+        1i32 => .UnsupportedPlatform,
+        2i32 => .NotFound,
+        3i32 => .AccessDenied,
+        4i32 => .InvalidTarget,
+        5i32 => .PayloadTooLarge,
+        6i32 => .Locked,
+        _ => if rc < 0i32 { .SystemError(-rc) } else { .SystemError(rc) },
+    }
+}
+
+/// Reads a little-endian `u32` at `at`, or `0` when out of range (the
+/// packed-buffer parsers bounds-check against the declared total first).
+priv fn u32le(b: [u8], at: u64) -> u64 {
+    if at + 4u64 <= b.len() {
+        b[at].to_u64() | (b[at + 1u64].to_u64() << 8u64) | (b[at + 2u64].to_u64() << 16u64) | (b[at + 3u64].to_u64() << 24u64)
+    } else {
+        0u64
+    }
+}
+
+/// Takes one length-prefixed field from a packed buffer, advancing `at`.
+priv fn take_field(b: [u8], mut at: u64, total: u64) -> Vec<u8> fails { CredError } {
+    let len = u32le(b, at)
+    at += 4u64
+    if at + len > total {
+        fail .SystemError(-1i32)
+    }
+    let out = b[at..at + len].to_vec()
+    at += len
+    out
+}
+
+/// Decodes a field as UTF-8 text. Native fields are produced as UTF-8 by
+/// the shim, so the lossy path is only a defensive fallback.
+priv fn text_of(bytes: Vec<u8>) -> str {
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Parses a packed `read` result (see `c/win_cred_win.c` for the layout).
+priv fn cred_from_packed(b: [u8]) -> Credential fails { CredError } {
+    let total = u32le(b, 0u64)
+    if total < 12u64 || total > b.len() {
+        fail .SystemError(-1i32)
+    }
+    let cred_type = CredType.from_code(u32le(b, 4u64).to_i32())
+    let persist = Persist.from_code(u32le(b, 8u64).to_i32())
+    let at = 12u64
+    let target_name = text_of(take_field(b, mut at, total)?)
+    let user_name = text_of(take_field(b, mut at, total)?)
+    let comment = text_of(take_field(b, mut at, total)?)
+    let secret = take_field(b, mut at, total)?
+    Credential {
+        target_name,
+        user_name,
+        comment,
+        secret,
+        cred_type,
+        persist,
+    }
+}
+
+/// Parses a packed `enumerate` result into metadata rows.
+priv fn metas_from_packed(b: [u8]) -> Vec<CredentialMeta> fails { CredError } {
+    let total = u32le(b, 0u64)
+    if total < 8u64 || total > b.len() {
+        fail .SystemError(-1i32)
+    }
+    let count = u32le(b, 4u64)
+    let at = 8u64
+    let out: Vec<CredentialMeta> = []
+    let i = 0u64
+    while i < count {
+        let cred_type = CredType.from_code(u32le(b, at).to_i32())
+        let persist = Persist.from_code(u32le(b, at + 4u64).to_i32())
+        at += 8u64
+        let target_name = text_of(take_field(b, mut at, total)?)
+        let user_name = text_of(take_field(b, mut at, total)?)
+        let comment = text_of(take_field(b, mut at, total)?)
+        out.push(CredentialMeta { target_name, user_name, comment, cred_type, persist })
+        i += 1u64
+    }
+    out
+}
+
+/// Validates a target name for any operation: non-empty and NUL-free.
+priv fn validate_target(target_name: str) -> () fails { CredError } {
+    if target_name.is_empty() || target_name.contains("\0") {
+        fail .InvalidTarget
+    }
+}
+
+/// Validates a credential before it is written: target rules above, the
+/// `MAX_SECRET_BYTES` blob limit, and NUL-free user name / comment.
+priv fn validate_credential(cred: Credential) -> () fails { CredError } {
+    validate_target(cred.target_name)?
+    if cred.secret.len() > MAX_SECRET_BYTES {
+        fail .PayloadTooLarge
+    }
+    if cred.user_name.contains("\0") || cred.comment.contains("\0") {
+        fail .InvalidTarget
+    }
+}
+
+/// Whether the Windows Credential Manager is usable in this session.
+///
+/// `true` on Windows when a probe enumeration shows the API callable
+/// (even an empty vault counts); `false` on Linux/macOS, and on Windows
+/// sessions where the vault cannot be opened (locked / non-interactive),
+/// where the probe fails cleanly instead of crashing. Needs `Sys` wired:
+/// `provide { win_cred.Sys, ... }`.
+pub fn is_available() -> bool needs { Sys } {
+    Sys.blood_win_cred_available() != 0i32
+}
+
+/// Reads one credential natively (`CredReadW`, freed with `CredFree` in
+/// the shim). On Linux/macOS this fails with `UnsupportedPlatform`.
+/// Needs `Sys` wired; most callers want `get` / `WinCredStore`.
+pub fn read(target_name: str, cred_type: CredType) -> Credential needs { Sys } fails { CredError } {
+    validate_target(target_name)?
+    let cap: u64 = 65536u64
+    let attempts = 0u64
+    while attempts < 8u64 {
+        attempts += 1u64
+        let out: Vec<u8> = Vec.zeroed_u8(cap)
+        let rc = Sys.blood_win_cred_read(target_name, cred_type.code(), mut out)
+        if rc == 0i32 {
+            return cred_from_packed(out)?
+        }
+        if rc == 7i32 {
+            let need = u32le(out, 0u64)
+            if need == 0u64 || need > MAX_PACKED_BYTES {
+                fail .PayloadTooLarge
+            }
+            cap = need + 16u64
+            continue
+        }
+        fail error_of(rc)
+    }
+    fail .SystemError(-1i32)
+}
+
+/// Writes one credential natively (`CredWriteW`), creating or replacing
+/// any credential with the same target and type. Secrets over
+/// `MAX_SECRET_BYTES` fail with `PayloadTooLarge` before any native
+/// call. On Linux/macOS this fails with `UnsupportedPlatform`.
+pub fn write(cred: Credential) -> () needs { Sys } fails { CredError } {
+    validate_credential(cred)?
+    let rc = Sys.blood_win_cred_write(cred.target_name, cred.user_name, cred.comment, cred.secret, cred.cred_type.code(), cred.persist.code())
+    if rc != 0i32 {
+        fail error_of(rc)
+    }
+}
+
+/// Deletes one credential natively (`CredDeleteW`). Missing credentials
+/// fail with `NotFound`. On Linux/macOS: `UnsupportedPlatform`.
+pub fn delete(target_name: str, cred_type: CredType) -> () needs { Sys } fails { CredError } {
+    validate_target(target_name)?
+    let rc = Sys.blood_win_cred_delete(target_name, cred_type.code())
+    if rc != 0i32 {
+        fail error_of(rc)
+    }
+}
+
+/// Enumerates credential metadata natively (`CredEnumerateW` + `CredFree`
+/// in the shim), never secret bytes. `filter` is a Credential Manager
+/// wildcard filter such as `"myapp/*"`; `None` enumerates everything
+/// visible to this session. On Linux/macOS: `UnsupportedPlatform`.
+pub fn enumerate(filter: Option<str>) -> Vec<CredentialMeta> needs { Sys } fails { CredError } {
+    let pattern = match filter {
+        .Some(p) => p.clone(),
+        .None => "",
+    }
+    if pattern.contains("\0") {
+        fail .InvalidTarget
+    }
+    let cap: u64 = 65536u64
+    let attempts = 0u64
+    while attempts < 10u64 {
+        attempts += 1u64
+        let out: Vec<u8> = Vec.zeroed_u8(cap)
+        let rc = Sys.blood_win_cred_enumerate(pattern, mut out)
+        if rc == 0i32 {
+            return metas_from_packed(out)?
+        }
+        if rc == 7i32 {
+            let need = u32le(out, 0u64)
+            if need == 0u64 || need > MAX_PACKED_BYTES {
+                fail .PayloadTooLarge
+            }
+            cap = need + 16u64
+            continue
+        }
+        fail error_of(rc)
+    }
+    fail .SystemError(-1i32)
+}
