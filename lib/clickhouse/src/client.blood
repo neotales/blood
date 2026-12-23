@@ -1,0 +1,459 @@
+namespace neotales.clickhouse
+
+/// The wire between `ClickhouseClient` and a ClickHouse server.
+///
+/// Provide `ClickhouseTransport.Fixture(responses)` in tests for
+/// a deterministic, scripted transport, or
+/// `ClickhouseTransport.Tcp(address)` (`"127.0.0.1:8123"`) for a
+/// plain-TCP endpoint. Call `ClickhouseTransport.round_trip`;
+/// a failed call fails with `ClickhouseError` and is never
+/// silently retried over another transport.
+pub service ClickhouseTransport {
+    /// Sends one request and returns the parsed response.
+    fn round_trip(request: ClickhouseRequest) -> ClickhouseResponse fails { ClickhouseError }
+    /// Returns every request this transport has carried, in order
+    /// (empty for the TCP layer, so tests assert wire shape only
+    /// through the fixture).
+    fn recorded() -> Vec<ClickhouseRequest>
+}
+
+/// Queue plus recording held behind the fixture layer's mutex.
+pub struct FixtureState {
+    priv queue: Vec<ClickhouseResponse>,
+    priv requests: Vec<ClickhouseRequest>,
+}
+
+/// Creates fixture state from scripted `responses`, in order.
+pub fn FixtureState.new(move responses: Vec<ClickhouseResponse>) -> FixtureState {
+    FixtureState { queue: responses, requests: [] }
+}
+
+priv fn fixture_next(mut state: FixtureState, request: ClickhouseRequest) -> ClickhouseResponse fails { ClickhouseError } {
+    state.requests.push(request.clone())
+    if state.queue.is_empty() {
+        fail ClickhouseError.Connection { message: "no scripted fixture response" }
+    }
+    let first = state.queue[0u64].clone()
+    let rest: Vec<ClickhouseResponse> = []
+    let i = 1u64
+    while i < state.queue.len() {
+        rest.push(state.queue[i].clone())
+        i = i + 1u64
+    }
+    state.queue = rest
+    first
+}
+
+priv fn fixture_recorded(state: FixtureState) -> Vec<ClickhouseRequest> {
+    state.requests.clone()
+}
+
+priv fn fixture_shared(move responses: Vec<ClickhouseResponse>) -> std.sync.Shared<std.sync.Mutex<FixtureState>> {
+    std.sync.Shared.new_mutex(FixtureState { queue: responses, requests: [] })
+}
+
+/// The deterministic fixture layer: each `round_trip` records the
+/// request and answers with the next scripted response, in order. An
+/// exhausted script fails with `Connection`. Provide it in tests beside
+/// no other transport:
+///
+/// ```blood
+/// provide { ClickhouseTransport.Fixture([ClickhouseResponse.text(200, "Ok.\n")]) } {
+///     assert ClickhouseClient.new(cfg)?.ping_via()?
+/// }
+/// ```
+pub layer ClickhouseTransport.Fixture(move responses: Vec<ClickhouseResponse>): ClickhouseTransport {
+    let state: std.sync.Shared<std.sync.Mutex<FixtureState>> = fixture_shared(move responses)
+    fn round_trip(request: ClickhouseRequest) -> ClickhouseResponse fails { ClickhouseError } {
+        std.sync.Shared.with_mutex(state, { mut v => fixture_next(mut v, request.clone())? })
+    }
+    fn recorded() -> Vec<ClickhouseRequest> {
+        std.sync.Shared.with_mutex(state, { v => fixture_recorded(v) })
+    }
+}
+
+/// The connect timeout for `timeout_ms`, clamped to `i64`
+/// range for `std.time.millis` and converted to the
+/// `std.os.Timespec` `Net.connect` expects (via
+/// `std.sys.poll_timespec`); `0` means no timeout.
+priv fn connect_timeout(timeout_ms: u64) -> Option<std.os.Timespec> {
+    if timeout_ms == 0u64 {
+        return .None
+    }
+    let clamped = if timeout_ms > 2147483647u64 { 2147483647u64 } else { timeout_ms }
+    let duration = std.time.millis(clamped.to_i64())
+    std.sys.poll_timespec(.Some(duration.ns.to_u64()))
+}
+
+/// Maps a `"localhost"` authority onto `"127.0.0.1"` so the
+/// default config (`ClickhouseConfig.new()`) dials out of the box.
+priv fn loopback_address(address: str) -> str {
+    if address == "localhost" {
+        return "127.0.0.1"
+    }
+    if address.starts_with("localhost:") {
+        return "127.0.0.1${address[9u64..].clone()}"
+    }
+    address.clone()
+}
+
+/// Dials `address` (`"127.0.0.1:8123"`), writes the request,
+/// reads until the peer closes (bounded by
+/// `DEFAULT_MAX_RESPONSE_BYTES`), and parses one HTTP/1.1
+/// response. `timeout_ms` bounds the connect when positive.
+priv fn tcp_round_trip(address: str, request: ClickhouseRequest, timeout_ms: u64) -> ClickhouseResponse needs { std.sys.Net } fails { ClickhouseError } {
+    let dial = loopback_address(address)
+    let addr = try { std.sys.SocketAddr.parse(dial)? } catch { std.Malformed { .. } => fail ClickhouseError.Connection { message: "invalid clickhouse tcp address" } }
+    let fd = try { std.sys.Net.connect(addr, connect_timeout(timeout_ms))? } catch { std.sys.IoError { .. } => fail ClickhouseError.Connection { message: "could not connect to clickhouse" } }
+    defer std.sys.Net.close_quiet(move fd)
+    try { std.sys.Net.send(fd, request.to_bytes())? } catch { std.sys.IoError { .. } => fail ClickhouseError.Connection { message: "could not send clickhouse request" } }
+    let buf = std.bytes.Bytes.new()
+    loop (total: u64 = 0u64) {
+        let got = try { std.sys.Net.recv_upto(fd, mut buf, 65536u64)? } catch { std.sys.IoError { .. } => fail ClickhouseError.Connection { message: "could not read clickhouse response" } }
+        if got == 0u64 {
+            break total
+        }
+        if total + got > DEFAULT_MAX_RESPONSE_BYTES {
+            fail ClickhouseError.Protocol { message: "response exceeds maximum size" }
+        }
+        continue(total + got)
+    }
+    parse_response(buf.view_of())?
+}
+
+/// The plain-TCP layer: one short-lived connection per request,
+/// which matches the `Connection: close` framing the request
+/// encoder emits.
+pub layer ClickhouseTransport.Tcp(move address: str): ClickhouseTransport needs { std.sys.Net } {
+    fn round_trip(request: ClickhouseRequest) -> ClickhouseResponse fails { ClickhouseError } {
+        tcp_round_trip(address, request, 0u64)?
+    }
+    fn recorded() -> Vec<ClickhouseRequest> {
+        []
+    }
+}
+
+/// A ClickHouse HTTP client for `config`.
+///
+/// Two ways to run it, sharing one request-building/response
+/// core: the direct methods (`ping`, `execute`, `query`, ...)
+/// dial `config`'s host over `std.sys.Net` themselves, while
+/// the `*_via` methods ride the provided `ClickhouseTransport`
+/// layer (the fixture in unit tests, `Tcp` against a live
+/// server). Both fail closed on `tls == true` — see
+/// `ClickhouseClient.new`.
+///
+/// Positional parameters use `?` placeholders, rewritten to
+/// typed `{pN:Type}` parameters at bind time (see
+/// `rewrite_positional_params`); named methods take SQL that
+/// already carries `{name:Type}` placeholders.
+@derive(Eq)
+pub struct ClickhouseClient {
+    priv config_state: ClickhouseConfig,
+}
+
+/// Creates a client for `cfg`, validating it first. Fails closed
+/// on `cfg.tls == true` before dialing: this package has no TLS
+/// termination yet, so a TLS config never silently downgrades
+/// to plaintext.
+pub fn ClickhouseClient.new(cfg: ClickhouseConfig) -> ClickhouseClient fails { ClickhouseError } {
+    cfg.validate()?
+    if cfg.tls {
+        fail ClickhouseError.Connection { message: "TLS requires tls.io; use plaintext http for now" }
+    }
+    ClickhouseClient { config_state: cfg.clone() }
+}
+
+/// The configuration this client was built with.
+pub fn ClickhouseClient.config(client: ClickhouseClient) -> ClickhouseConfig {
+    client.config_state.clone()
+}
+
+/// Builds an authenticated request for `cfg` against `path`.
+priv fn build_request(cfg: ClickhouseConfig, method: str, path: str) -> ClickhouseRequest {
+    let req = ClickhouseRequest.new(method, path)
+        .with_host(cfg.authority())
+        .with_header("X-ClickHouse-User", cfg.user)
+        .with_header("X-ClickHouse-Database", cfg.database)
+    if !cfg.password.is_empty() {
+        req = req.with_header("X-ClickHouse-Key", cfg.password)
+    }
+    req
+}
+
+/// The settings query pairs for a request: configured settings
+/// first (in order), then `extra`.
+priv fn settings_pairs(cfg: ClickhouseConfig, extra: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = cfg.settings.clone()
+    for pair in extra {
+        out.push(pair.clone())
+    }
+    out
+}
+
+/// Truncates/sanitizes a server error body for an error
+/// message: first line only, control characters stripped, and
+/// capped at 256 bytes on a character boundary.
+priv fn sanitized_error_message(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let clean: Vec<u8> = []
+    let i = 0u64
+    while i < bytes.len() && clean.len() < 256u64 {
+        let b = bytes[i]
+        if b == 10u8 || b == 13u8 {
+            break
+        }
+        if b >= 32u8 && b != 127u8 {
+            clean.push(b)
+        }
+        i += 1u64
+    }
+    let decoded = std.text.from_utf8_lossy(clean)
+    let trimmed = decoded.trim().clone()
+    if trimmed.len() > 256u64 {
+        trimmed[0u64..trimmed.floor_char_boundary(256u64)].clone()
+    } else {
+        trimmed
+    }
+}
+
+/// Fails with `Server` on an HTTP error status, taking the code
+/// from `X-ClickHouse-Exception-Code` when present and the
+/// sanitized (first line, capped, control-stripped) body text
+/// as the message.
+priv fn check_ok(resp: ClickhouseResponse) -> () fails { ClickhouseError } {
+    if resp.status >= 400u64 {
+        let code = resp.exception_code()
+        let code = if code != 0i64 { code } else { resp.status.to_i64() }
+        fail ClickhouseError.Server { code, message: sanitized_error_message(resp.body_text()) }
+    }
+}
+
+/// The rows written/read reported in the `X-ClickHouse-Summary`
+/// header (JSON), or `0` when absent or unparseable.
+priv fn summary_rows(resp: ClickhouseResponse) -> u64 {
+    let text = resp.header("X-ClickHouse-Summary")
+    if text.is_empty() {
+        return 0u64
+    }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(v) => {
+            let written = json_summary_u64(v, "written_rows")
+            if written > 0u64 {
+                written
+            } else {
+                json_summary_u64(v, "read_rows")
+            }
+        }
+        .None => 0u64,
+    }
+}
+
+/// A `u64` field of a summary JSON object (stringified numbers).
+priv fn json_summary_u64(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(child) => match child.clone() {
+            .Str { value } => try { std.num.parse_u64(value)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 },
+            .Number { value } => try { std.num.parse_u64(value.text)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 },
+            _ => 0u64,
+        },
+        .None => 0u64,
+    }
+}
+
+/// Runs one direct-TCP exchange for `cfg`.
+priv fn exchange(cfg: ClickhouseConfig, req: ClickhouseRequest) -> ClickhouseResponse needs { std.sys.Net } fails { ClickhouseError } {
+    tcp_round_trip(cfg.authority(), req, cfg.timeout_ms)?
+}
+
+/// Handles a `/ping` response: `200` with body `Ok.` (the live
+/// server sends `"Ok.\n"`).
+priv fn handle_ping(resp: ClickhouseResponse) -> bool fails { ClickhouseError } {
+    check_ok(resp)?
+    let text = resp.body_text().trim().clone()
+    if resp.status == 200u64 && (text == "Ok." || text == "Ok") {
+        return true
+    }
+    fail ClickhouseError.Protocol { message: "unexpected ping response" }
+}
+
+/// Handles an `execute` response: success is an (usually empty)
+/// body; `rows_count` comes from the summary header when present.
+priv fn handle_execute(resp: ClickhouseResponse) -> ClickhouseResult fails { ClickhouseError } {
+    check_ok(resp)?
+    let written = summary_rows(resp)
+    ClickhouseResult { columns: [], rows: [], rows_count: written, statistics: ClickhouseStatistics.new() }
+}
+
+/// Handles a `query` response by decoding its `JSONCompact` body
+/// (an empty body is an empty result, for DDL run through `query`).
+priv fn handle_query(resp: ClickhouseResponse) -> ClickhouseResult fails { ClickhouseError } {
+    check_ok(resp)?
+    let text = resp.body_text()
+    if text.trim().is_empty() {
+        return ClickhouseResult.empty()
+    }
+    decode_json_compact(text)?
+}
+
+/// Pings the server (`GET /ping` over direct TCP). Returns
+/// `true` on the expected `200 "Ok.\n"` answer.
+pub fn ClickhouseClient.ping(client: ClickhouseClient) -> bool needs { std.sys.Net } fails { ClickhouseError } {
+    let req = build_request(client.config_state, "GET", "/ping")
+    handle_ping(exchange(client.config_state, req)?)?
+}
+
+/// Pings the server over the provided `ClickhouseTransport`.
+pub fn ClickhouseClient.ping_via(client: ClickhouseClient) -> bool needs { ClickhouseTransport } fails { ClickhouseError } {
+    let req = build_request(client.config_state, "GET", "/ping")
+    handle_ping(ClickhouseTransport.round_trip(req)?)?
+}
+
+/// Builds the `execute` request: `POST /` with rewritten typed
+/// parameters, `mutations_sync=1`, and
+/// `lightweight_deletes_sync=2`, and no forced output format, so
+/// DDL/INSERT/DELETE succeed cleanly.
+priv fn execute_request(cfg: ClickhouseConfig, sql: str, params: Vec<ClickhouseValue>) -> ClickhouseRequest fails { ClickhouseError } {
+    let rewritten = rewrite_positional_params(sql, params)?
+    let pairs: Vec<(str, str)> = settings_pairs(cfg, [("mutations_sync", "1"), ("lightweight_deletes_sync", "2")])
+    for pair in rewritten.1.clone() {
+        pairs.push(pair.clone())
+    }
+    build_request(cfg, "POST", path_with_query("/", pairs)).with_text(rewritten.0)
+}
+
+/// Runs a statement that needs no rows back (DDL, INSERT,
+/// DELETE, ...) with positional `?` parameters, over direct TCP.
+pub fn ClickhouseClient.execute(client: ClickhouseClient, sql: str, params: Vec<ClickhouseValue>) -> ClickhouseResult needs { std.sys.Net } fails { ClickhouseError } {
+    let req = execute_request(client.config_state, sql, params)?
+    handle_execute(exchange(client.config_state, req)?)?
+}
+
+/// Runs `execute` over the provided `ClickhouseTransport`.
+pub fn ClickhouseClient.execute_via(client: ClickhouseClient, sql: str, params: Vec<ClickhouseValue>) -> ClickhouseResult needs { ClickhouseTransport } fails { ClickhouseError } {
+    let req = execute_request(client.config_state, sql, params)?
+    handle_execute(ClickhouseTransport.round_trip(req)?)?
+}
+
+/// Builds the `query` request: `POST /` with
+/// `default_format=JSONCompact` and rewritten typed parameters.
+priv fn query_request(cfg: ClickhouseConfig, sql: str, params: Vec<ClickhouseValue>) -> ClickhouseRequest fails { ClickhouseError } {
+    let rewritten = rewrite_positional_params(sql, params)?
+    let pairs: Vec<(str, str)> = settings_pairs(cfg, [("default_format", "JSONCompact"), ("mutations_sync", "1"), ("lightweight_deletes_sync", "2")])
+    for pair in rewritten.1.clone() {
+        pairs.push(pair.clone())
+    }
+    build_request(cfg, "POST", path_with_query("/", pairs)).with_text(rewritten.0)
+}
+
+/// Runs a query with positional `?` parameters and decodes the
+/// `JSONCompact` result, over direct TCP.
+pub fn ClickhouseClient.query(client: ClickhouseClient, sql: str, params: Vec<ClickhouseValue>) -> ClickhouseResult needs { std.sys.Net } fails { ClickhouseError } {
+    let req = query_request(client.config_state, sql, params)?
+    handle_query(exchange(client.config_state, req)?)?
+}
+
+/// Runs `query` over the provided `ClickhouseTransport`.
+pub fn ClickhouseClient.query_via(client: ClickhouseClient, sql: str, params: Vec<ClickhouseValue>) -> ClickhouseResult needs { ClickhouseTransport } fails { ClickhouseError } {
+    let req = query_request(client.config_state, sql, params)?
+    handle_query(ClickhouseTransport.round_trip(req)?)?
+}
+
+/// Builds a named-parameter request; `sql` already carries
+/// `{name:Type}` placeholders.
+priv fn named_request(cfg: ClickhouseConfig, sql: str, params: Vec<(str, ClickhouseValue)>, json_format: bool) -> ClickhouseRequest fails { ClickhouseError } {
+    let extra: Vec<(str, str)> = if json_format {
+        [("default_format", "JSONCompact"), ("mutations_sync", "1"), ("lightweight_deletes_sync", "2")]
+    } else {
+        [("mutations_sync", "1"), ("lightweight_deletes_sync", "2")]
+    }
+    let pairs: Vec<(str, str)> = settings_pairs(cfg, extra)
+    for pair in encode_named_params(params)? {
+        pairs.push(pair.clone())
+    }
+    build_request(cfg, "POST", path_with_query("/", pairs)).with_text(sql)
+}
+
+/// Runs a query with named `{name:Type}` parameters (for
+/// example `query_named("SELECT ... WHERE id = {p1:Int64}",
+/// [("p1", ClickhouseValue.Int(1i64))])` on the SQL side), over
+/// direct TCP.
+pub fn ClickhouseClient.query_named(client: ClickhouseClient, sql: str, params: Vec<(str, ClickhouseValue)>) -> ClickhouseResult needs { std.sys.Net } fails { ClickhouseError } {
+    let req = named_request(client.config_state, sql, params, true)?
+    handle_query(exchange(client.config_state, req)?)?
+}
+
+/// Runs `query_named` over the provided `ClickhouseTransport`.
+pub fn ClickhouseClient.query_named_via(client: ClickhouseClient, sql: str, params: Vec<(str, ClickhouseValue)>) -> ClickhouseResult needs { ClickhouseTransport } fails { ClickhouseError } {
+    let req = named_request(client.config_state, sql, params, true)?
+    handle_query(ClickhouseTransport.round_trip(req)?)?
+}
+
+/// Runs a statement with named `{name:Type}` parameters and no
+/// rows expected, over direct TCP.
+pub fn ClickhouseClient.execute_named(client: ClickhouseClient, sql: str, params: Vec<(str, ClickhouseValue)>) -> ClickhouseResult needs { std.sys.Net } fails { ClickhouseError } {
+    let req = named_request(client.config_state, sql, params, false)?
+    handle_execute(exchange(client.config_state, req)?)?
+}
+
+/// Runs `execute_named` over the provided `ClickhouseTransport`.
+pub fn ClickhouseClient.execute_named_via(client: ClickhouseClient, sql: str, params: Vec<(str, ClickhouseValue)>) -> ClickhouseResult needs { ClickhouseTransport } fails { ClickhouseError } {
+    let req = named_request(client.config_state, sql, params, false)?
+    handle_execute(ClickhouseTransport.round_trip(req)?)?
+}
+
+/// Builds the JSONEachRow insert request:
+/// `POST /?query=INSERT INTO <table> FORMAT JSONEachRow` with a
+/// JSONEachRow body.
+priv fn insert_request(cfg: ClickhouseConfig, table: str, rows: Vec<Vec<(str, ClickhouseValue)>>) -> ClickhouseRequest fails { ClickhouseError } {
+    let quoted = quote_table_name(table)
+    let pairs: Vec<(str, str)> = settings_pairs(cfg, [("query", "INSERT INTO ${quoted} FORMAT JSONEachRow"), ("mutations_sync", "1")])
+    build_request(cfg, "POST", path_with_query("/", pairs)).with_text(encode_json_each_row(rows)?)
+}
+
+/// Backtick-quotes a (possibly dotted) table name, doubling any
+/// embedded backticks in each part.
+priv fn quote_table_name(table: str) -> str {
+    let parts: Vec<str> = []
+    for part in table.split(".") {
+        parts.push("`${part.replace("`", "``")}`")
+    }
+    let out: str = ""
+    let first = true
+    for part in parts {
+        if !first {
+            out = "${out}."
+        }
+        first = false
+        out = "${out}${part}"
+    }
+    out
+}
+
+/// Inserts `rows` into `table` as `FORMAT JSONEachRow`, over
+/// direct TCP, returning how many rows were sent (or the
+/// server-reported written count when it answers with one).
+pub fn ClickhouseClient.insert_json_rows(client: ClickhouseClient, table: str, rows: Vec<Vec<(str, ClickhouseValue)>>) -> u64 needs { std.sys.Net } fails { ClickhouseError } {
+    let count = rows.len()
+    let req = insert_request(client.config_state, table, rows)?
+    let done = handle_execute(exchange(client.config_state, req)?)?
+    if done.rows_count > 0u64 {
+        done.rows_count
+    } else {
+        count
+    }
+}
+
+/// Runs `insert_json_rows` over the provided
+/// `ClickhouseTransport`.
+pub fn ClickhouseClient.insert_json_rows_via(client: ClickhouseClient, table: str, rows: Vec<Vec<(str, ClickhouseValue)>>) -> u64 needs { ClickhouseTransport } fails { ClickhouseError } {
+    let count = rows.len()
+    let req = insert_request(client.config_state, table, rows)?
+    let done = handle_execute(ClickhouseTransport.round_trip(req)?)?
+    if done.rows_count > 0u64 {
+        done.rows_count
+    } else {
+        count
+    }
+}
