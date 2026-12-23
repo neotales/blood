@@ -1,0 +1,451 @@
+namespace neotales.db.postgres
+
+/// A live PostgreSQL connection over a `std.sys.Net` TCP socket.
+///
+/// `PgConnection` owns the sans-I/O `PgClient` framing state plus
+/// the socket descriptor (held as a raw descriptor integer so the
+/// connection value stays an ordinary affine struct; `close`
+/// hands it back to `std.os.from_raw` for the actual close-and-
+/// release). Create one with `PgConnection.connect`, run simple
+/// and extended queries, drive transactions with
+/// `begin`/`commit`/`rollback`, and finish with `close`. A failed
+/// statement (an `ErrorResponse`) is drained to `ReadyForQuery`
+/// before the error surfaces, so the connection stays usable for
+/// the next statement — including after a plain SQL mistake.
+pub struct PgConnection {
+    priv raw_fd_value: i32,
+    priv client: PgClient,
+    priv config_state: PgConfig,
+    priv closed_flag: bool,
+}
+
+/// The outcome of one query pipeline: the rows produced, the
+/// final `CommandComplete` tag, and the first server error seen
+/// (if any). Errors are collected, not raised, so the pipeline
+/// always drains to `ReadyForQuery` first.
+priv struct QueryOutcome {
+    priv rows: Vec<neotales.db.Row>,
+    priv tag: str,
+    priv error: Option<neotales.db.DbError>,
+}
+
+/// Dials `config`'s host and port, sends the startup message, and
+/// runs the authentication handshake to `ReadyForQuery`:
+/// `AuthenticationOk`, cleartext and MD5 password challenges,
+/// and the full SASL/SCRAM-SHA-256 exchange PostgreSQL 17 uses
+/// by default (including verifying the server-final proof
+/// before the connection is trusted). Hosts must be IP literals
+/// (`std.sys.Net` connects by address). Any handshake failure
+/// closes the socket before the error surfaces.
+pub fn PgConnection.connect(config: PgConfig) -> PgConnection needs { std.sys.Net, std.sys.Random } fails { neotales.db.DbError } {
+    config.validate()?
+    let fd = dial(config)?
+    let conn: PgConnection = PgConnection {
+        raw_fd_value: std.os.into_raw(fd),
+        client: PgClient.new(config),
+        config_state: config.clone(),
+        closed_flag: false,
+    }
+    let outcome: Result<PgConnection, neotales.db.DbError> = try {
+        .Ok(authenticate(move conn)?)
+    } catch {
+        neotales.db.DbError.Connection { message } => .Err(neotales.db.DbError.Connection { message: message.clone() }),
+        neotales.db.DbError.Query { message } => .Err(neotales.db.DbError.Query { message: message.clone() }),
+        neotales.db.DbError.Schema { message } => .Err(neotales.db.DbError.Schema { message: message.clone() }),
+        neotales.db.DbError.Migration { message } => .Err(neotales.db.DbError.Migration { message: message.clone() }),
+        neotales.db.DbError.TypeMismatch { message } => .Err(neotales.db.DbError.TypeMismatch { message: message.clone() }),
+        neotales.db.DbError.NotFound { message } => .Err(neotales.db.DbError.NotFound { message: message.clone() }),
+        neotales.db.DbError.ConstraintViolation { message } => .Err(neotales.db.DbError.ConstraintViolation { message: message.clone() }),
+        neotales.db.DbError.UnsupportedDialect { message } => .Err(neotales.db.DbError.UnsupportedDialect { message: message.clone() }),
+        neotales.db.DbError.InvalidConfig { message } => .Err(neotales.db.DbError.InvalidConfig { message: message.clone() }),
+    }
+    match outcome {
+        .Ok(ready) => ready,
+        // `conn` was moved into `authenticate`; on failure the
+        // socket is already closed there, so just re-raise.
+        .Err(err) => fail err,
+    }
+}
+
+/// The configuration this connection was opened with.
+pub fn PgConnection.config(c: PgConnection) -> PgConfig {
+    c.config_state.clone()
+}
+
+/// The backend pid from `BackendKeyData` (0 before the handshake
+/// completes).
+pub fn PgConnection.backend_pid(c: PgConnection) -> i32 {
+    c.client.backend_pid()
+}
+
+/// Whether the last pipeline finished at a `ReadyForQuery`.
+pub fn PgConnection.is_ready(c: PgConnection) -> bool {
+    c.client.is_ready()
+}
+
+/// Whether `close` has been called on this connection.
+pub fn PgConnection.is_closed(c: PgConnection) -> bool {
+    c.closed_flag
+}
+
+/// Sends a best-effort `Terminate` and closes the socket.
+/// Idempotent: closing an already-closed connection does nothing.
+pub fn PgConnection.close(mut c: PgConnection) -> () needs { std.sys.Net } {
+    if c.closed_flag {
+        return ()
+    }
+    c.closed_flag = true
+    let fd = std.os.from_raw(c.raw_fd_value)
+    let ok: bool = try {
+        std.sys.Net.send(fd, encode_terminate())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = ok
+    let raw = std.os.into_raw(fd)
+    c.raw_fd_value = raw
+    let close_fd = std.os.from_raw(c.raw_fd_value)
+    std.sys.Net.close_quiet(move close_fd)
+    ()
+}
+
+/// Runs the startup + authentication handshake on a dialed
+/// connection, returning it ready for queries. On any failure
+/// the socket is closed before the error is raised.
+priv fn authenticate(move c: PgConnection) -> PgConnection needs { std.sys.Net, std.sys.Random } fails { neotales.db.DbError } {
+    let startup = c.client.startup_bytes()
+    let sent: Result<(), neotales.db.DbError> = try {
+        send_bytes(mut c, startup)?
+        .Ok(())
+    } catch {
+        neotales.db.DbError.Connection { message } => .Err(neotales.db.DbError.Connection { message: message.clone() }),
+        _ => ?,
+    }
+    match sent {
+        .Ok(()) => (),
+        .Err(err) => {
+            c.close()
+            fail err
+        }
+    }
+    let scram_first: Option<ScramClientFirst> = .None
+    let scram_final: Option<ScramClientFinal> = .None
+    let done: bool = false
+    let attempts: u64 = 0u64
+    while !done && attempts < 1000u64 {
+        attempts += 1u64
+        let msg = match next_or_close(mut c) {
+            .Some(message) => message,
+            .None => {
+                c.close()
+                fail neotales.db.DbError.Connection { message: "postgres closed the connection during startup" }
+            }
+        }
+        match msg.clone() {
+            .Authentication { kind, data } => {
+                answer_auth(mut c, kind, data, mut scram_first, mut scram_final)?
+            }
+            .ReadyForQuery { .. } => done = true,
+            .ParameterStatus { .. } => (),
+            .BackendKeyData { .. } => (),
+            .NoticeResponse { .. } => (),
+            .ErrorResponse { .. } => {
+                let text = msg.message()
+                c.close()
+                fail neotales.db.DbError.Connection { message: "postgres authentication failed: ${text}" }
+            }
+            _ => (),
+        }
+    }
+    if !done {
+        c.close()
+        fail neotales.db.DbError.Connection { message: "postgres startup did not reach ReadyForQuery" }
+    }
+    c
+}
+
+/// Receives the next backend message for the handshake, mapping
+/// transport failure to `None` (the caller then fails after
+/// closing, keeping one cleanup path).
+priv fn next_or_close(mut c: PgConnection) -> Option<PgMessage> needs { std.sys.Net } {
+    let result: Option<PgMessage> = try {
+        .Some(next_blocking(mut c)?)
+    } catch {
+        neotales.db.DbError.Connection { .. } | neotales.db.DbError.Query { .. } | neotales.db.DbError.Schema { .. } | neotales.db.DbError.Migration { .. } | neotales.db.DbError.TypeMismatch { .. } | neotales.db.DbError.NotFound { .. } | neotales.db.DbError.ConstraintViolation { .. } | neotales.db.DbError.UnsupportedDialect { .. } | neotales.db.DbError.InvalidConfig { .. } => .None,
+    }
+    result
+}
+
+/// Answers one `Authentication` challenge: clears, MD5, and the
+/// SASL/SCRAM-SHA-256 steps. `scram_first`/`scram_final` carry
+/// the exchange state between steps.
+priv fn answer_auth(mut c: PgConnection, kind: i32, data: Vec<u8>, mut scram_first: Option<ScramClientFirst>, mut scram_final: Option<ScramClientFinal>) -> () needs { std.sys.Net, std.sys.Random } fails { neotales.db.DbError } {
+    if kind == 0i32 {
+        return ()
+    }
+    if kind == 3i32 {
+        let bytes = encode_password(c.config_state.password)
+        send_bytes(mut c, bytes)?
+        return ()
+    }
+    if kind == 5i32 {
+        if data.len() != 4u64 {
+            c.close()
+            fail neotales.db.DbError.Connection { message: "malformed MD5 password challenge" }
+        }
+        let response = md5_password_response(c.config_state.password, c.config_state.user, data)
+        let bytes = encode_password(response)
+        send_bytes(mut c, bytes)?
+        return ()
+    }
+    if kind == 10i32 {
+        let mechanisms = std.text.from_utf8_lossy(data.clone())
+        if !mechanisms.contains("SCRAM-SHA-256") {
+            c.close()
+            fail neotales.db.DbError.Connection { message: "postgres offered no SCRAM-SHA-256 mechanism" }
+        }
+        let (first_message, state) = scram_client_first_random(c.config_state.user)?
+        scram_first = .Some(state.clone())
+        let bytes = frame_message(112u8, scram_initial_response(first_message))
+        send_bytes(mut c, bytes)?
+        return ()
+    }
+    if kind == 11i32 {
+        let state = match scram_first.clone() {
+            .Some(state) => state,
+            .None => {
+                c.close()
+                fail neotales.db.DbError.Connection { message: "unexpected SASLContinue without SCRAM start" }
+            }
+        }
+        let server_first = std.text.from_utf8_lossy(data.clone())
+        let fin = scram_client_final(state, c.config_state.password, server_first)?
+        scram_final = .Some(fin.clone())
+        let bytes = frame_message(112u8, std.bytes.of_str(fin.message))
+        send_bytes(mut c, bytes)?
+        return ()
+    }
+    if kind == 12i32 {
+        let fin = match scram_final.clone() {
+            .Some(state) => state,
+            .None => {
+                c.close()
+                fail neotales.db.DbError.Connection { message: "unexpected SASLFinal without SCRAM exchange" }
+            }
+        }
+        let server_final = std.text.from_utf8_lossy(data.clone())
+        if !scram_verify_server_final(fin, server_final) {
+            c.close()
+            fail neotales.db.DbError.Connection { message: "SCRAM server proof verification failed" }
+        }
+        return ()
+    }
+    c.close()
+    fail neotales.db.DbError.Connection { message: "unsupported postgres authentication method" }
+}
+
+/// Sends every byte of `bytes` on the connection socket.
+priv fn send_bytes(mut c: PgConnection, bytes: [u8]) -> () needs { std.sys.Net } fails { neotales.db.DbError } {
+    if c.closed_flag {
+        fail neotales.db.DbError.Connection { message: "postgres connection is closed" }
+    }
+    let fd = std.os.from_raw(c.raw_fd_value)
+    let ok: bool = try {
+        std.sys.Net.send(fd, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let raw = std.os.into_raw(fd)
+    c.raw_fd_value = raw
+    if !ok {
+        fail neotales.db.DbError.Connection { message: "postgres send failed" }
+    }
+}
+
+/// Receives one chunk from the socket: `Some(bytes)` for data,
+/// `None` when the peer closed the connection (a 0-byte read).
+priv fn recv_chunk(mut c: PgConnection) -> Option<Vec<u8>> needs { std.sys.Net } fails { neotales.db.DbError } {
+    if c.closed_flag {
+        fail neotales.db.DbError.Connection { message: "postgres connection is closed" }
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
+    let fd = std.os.from_raw(c.raw_fd_value)
+    let count: i64 = try {
+        std.sys.Net.recv_upto(fd, mut buf, 16384u64)?.to_i64()
+    } catch {
+        std.sys.IoError { .. } => -1i64,
+    }
+    let raw = std.os.into_raw(fd)
+    c.raw_fd_value = raw
+    if count < 0i64 {
+        fail neotales.db.DbError.Connection { message: "postgres receive failed" }
+    }
+    if count == 0i64 {
+        return .None
+    }
+    .Some(buf.view_of().to_vec())
+}
+
+/// Decodes the next backend message, receiving from the socket
+/// until a whole frame is buffered. Fails `Connection` when the
+/// peer closes mid-message.
+priv fn next_blocking(mut c: PgConnection) -> PgMessage needs { std.sys.Net } fails { neotales.db.DbError } {
+    let attempts: u64 = 0u64
+    while attempts < 100000u64 {
+        attempts += 1u64
+        match c.client.next_message()? {
+            .Some(msg) => return msg,
+            .None => (),
+        }
+        match recv_chunk(mut c)? {
+            .Some(bytes) => c.client.feed(bytes.clone()),
+            .None => fail neotales.db.DbError.Connection { message: "postgres closed the connection" },
+        }
+    }
+    fail neotales.db.DbError.Connection { message: "postgres message exceeded the receive budget" }
+}
+
+/// Runs one pipeline to `ReadyForQuery`, collecting rows, the
+/// completion tag, and the first `ErrorResponse` seen. The
+/// error is returned in the outcome (not raised) so the caller
+/// only fails after the connection is back in sync.
+priv fn run_pipeline(mut c: PgConnection, bytes: Vec<u8>) -> QueryOutcome needs { std.sys.Net } fails { neotales.db.DbError } {
+    send_bytes(mut c, bytes)?
+    let fields: Vec<PgField> = []
+    let rows: Vec<neotales.db.Row> = []
+    let tag: str = ""
+    let error: Option<neotales.db.DbError> = .None
+    let done: bool = false
+    let attempts: u64 = 0u64
+    while !done && attempts < 1000000u64 {
+        attempts += 1u64
+        let msg = next_blocking(mut c)?
+        match msg.clone() {
+            .RowDescription { fields: described } => fields = described.clone(),
+            .DataRow { .. } => {
+                let converted: Option<neotales.db.Row> = try {
+                    .Some(msg.to_row(fields)?)
+                } catch {
+                    neotales.db.DbError.Query { message } => {
+                        if error.is_none() {
+                            error = .Some(neotales.db.DbError.Query { message: message.clone() })
+                        }
+                        .None
+                    }
+                    _ => ?,
+                }
+                match converted {
+                    .Some(row) => rows.push(row),
+                    .None => (),
+                }
+            }
+            .CommandComplete { tag: completed } => tag = completed.clone(),
+            .ErrorResponse { .. } => {
+                if error.is_none() {
+                    error = .Some(neotales.db.DbError.Query { message: msg.message() })
+                }
+            }
+            .ReadyForQuery { .. } => done = true,
+            .NoticeResponse { .. } => (),
+            .ParameterStatus { .. } => (),
+            .BackendKeyData { .. } => (),
+            .Authentication { .. } => (),
+            .EmptyQueryResponse => (),
+            .ParseComplete => (),
+            .BindComplete => (),
+            .CloseComplete => (),
+            .PortalSuspended => (),
+            .Unknown { .. } => (),
+        }
+    }
+    if !done {
+        fail neotales.db.DbError.Connection { message: "postgres query did not reach ReadyForQuery" }
+    }
+    QueryOutcome { rows: rows.clone(), tag: tag.clone(), error: error.clone() }
+}
+
+/// Raises the outcome's recorded error, if any, so callers fail
+/// only after the pipeline drained to `ReadyForQuery`.
+priv fn outcome_or_fail(move outcome: QueryOutcome) -> QueryOutcome fails { neotales.db.DbError } {
+    match outcome.error.clone() {
+        .Some(err) => fail err,
+        .None => outcome,
+    }
+}
+
+/// Runs a simple-query `sql` and returns its rows. A server
+/// `ErrorResponse` fails with `DbError.Query` after draining,
+/// leaving the connection usable.
+pub fn PgConnection.query(mut c: PgConnection, sql: str) -> Vec<neotales.db.Row> needs { std.sys.Net } fails { neotales.db.DbError } {
+    let outcome = run_pipeline(mut c, encode_query(sql))?
+    outcome_or_fail(move outcome)?.rows.clone()
+}
+
+/// Runs a simple-query `sql` and returns how many rows it
+/// affected (parsed from the `CommandComplete` tag; statements
+/// without a count report 0).
+pub fn PgConnection.execute(mut c: PgConnection, sql: str) -> u64 needs { std.sys.Net } fails { neotales.db.DbError } {
+    let outcome = run_pipeline(mut c, encode_query(sql))?
+    tag_affected(outcome_or_fail(move outcome)?.tag.clone())
+}
+
+/// Runs an extended-protocol statement (`Parse` + `Bind` +
+/// `Describe` + `Execute` + `Sync`) with `params` bound to
+/// `$1..$N` in text format, returning its rows with values
+/// decoded from the `RowDescription` type OIDs.
+pub fn PgConnection.query_params(mut c: PgConnection, sql: str, params: Vec<neotales.db.Value>) -> Vec<neotales.db.Row> needs { std.sys.Net } fails { neotales.db.DbError } {
+    let outcome = run_pipeline(mut c, encode_extended_query(sql, params))?
+    outcome_or_fail(move outcome)?.rows.clone()
+}
+
+/// Runs an extended-protocol statement with `params` and returns
+/// how many rows it affected.
+pub fn PgConnection.execute_params(mut c: PgConnection, sql: str, params: Vec<neotales.db.Value>) -> u64 needs { std.sys.Net } fails { neotales.db.DbError } {
+    let outcome = run_pipeline(mut c, encode_extended_query(sql, params))?
+    tag_affected(outcome_or_fail(move outcome)?.tag.clone())
+}
+
+/// Opens a transaction (`BEGIN`).
+pub fn PgConnection.begin(mut c: PgConnection) -> () needs { std.sys.Net } fails { neotales.db.DbError } {
+    let _ = c.execute("BEGIN")?
+    ()
+}
+
+/// Commits the current transaction (`COMMIT`).
+pub fn PgConnection.commit(mut c: PgConnection) -> () needs { std.sys.Net } fails { neotales.db.DbError } {
+    let _ = c.execute("COMMIT")?
+    ()
+}
+
+/// Rolls back the current transaction (`ROLLBACK`), including a
+/// failed-transaction block.
+pub fn PgConnection.rollback(mut c: PgConnection) -> () needs { std.sys.Net } fails { neotales.db.DbError } {
+    let _ = c.execute("ROLLBACK")?
+    ()
+}
+
+/// The rows-affected count in a `CommandComplete` tag: the last
+/// whitespace-separated number (`"INSERT 0 1"` → 1,
+/// `"SELECT 3"` → 3), or 0 when the tag carries no count
+/// (`"CREATE TABLE"`, `"BEGIN"`).
+priv fn tag_affected(tag: str) -> u64 {
+    if tag.is_empty() {
+        return 0u64
+    }
+    let parts = tag.split(" ")
+    if parts.is_empty() {
+        return 0u64
+    }
+    let last = parts[parts.len() - 1u64].clone()
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(last)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    match parsed {
+        .Some(n) => n,
+        .None => 0u64,
+    }
+}

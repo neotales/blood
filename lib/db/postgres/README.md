@@ -3,18 +3,22 @@
 PostgreSQL support for `neotales.db`: configuration and URL
 parsing with password redaction, a pure-Blood PostgreSQL 3.0
 wire-protocol codec, SCRAM-SHA-256 client authentication helpers,
-and a sans-I/O client drivable over `std.sys.Net`. Depends on
-`neotales.db` and `neotales.crypto` (PBKDF2-HMAC-SHA256).
+a sans-I/O client drivable over `std.sys.Net`, and a complete
+live TCP client (`PgConnection`) verified against a real
+`postgres:17-alpine` container. Depends on `neotales.db` and
+`neotales.crypto` (PBKDF2-HMAC-SHA256).
 
 > **Scope:** the codec is sans-I/O and fully tested, including a
 > fixed SCRAM vector computed independently (Python
-> hashlib/hmac). There is no connection pool and no TLS
-> termination yet: `SslMode` is carried in configuration so
-> deployments pin their requirement (`Require`/`VerifyFull`)
-> explicitly, but the socket helpers speak plaintext. Blood's
-> crypto is pre-alpha and unaudited — do not use this package
-> with production secrets. Live-server integration tests are
-> future work.
+> hashlib/hmac), and `PgConnection` is exercised end-to-end
+> against PostgreSQL 17 over TCP (SCRAM-SHA-256 handshake,
+> simple and extended queries, transactions, error recovery).
+> There is no connection pool and no TLS termination yet:
+> `SslMode` is carried in configuration so deployments pin their
+> requirement (`Require`/`VerifyFull`) explicitly, but the
+> socket helpers speak plaintext. Blood's crypto is pre-alpha
+> and unaudited — do not use this package with production
+> secrets.
 
 ## Install
 
@@ -79,6 +83,65 @@ Socket driving over `std.sys.Net` (IP-literal hosts):
 `dial(cfg)`, `write_all(fd, bytes)`, `read_available(fd, mut
 client)`, `close_quiet(fd)`.
 
+## Live connection
+
+`PgConnection.connect(cfg)` dials, sends the startup message,
+and runs the full authentication handshake — `AuthenticationOk`,
+cleartext and MD5 password challenges, and the SASL/SCRAM-SHA-256
+exchange PostgreSQL 17 uses by default, including verifying the
+server-final proof — then drains `ParameterStatus`/
+`BackendKeyData` to `ReadyForQuery`. Queries run simple
+(`query`/`execute`) or extended with `neotales.db.Value`
+parameters (`query_params`/`execute_params`, `Parse`+`Bind`+
+`Describe`+`Execute`+`Sync`); result rows are decoded from the
+`RowDescription` type OIDs into typed `neotales.db.Row`s
+(`Null`/`Bool`/`Int`/`Float`/`Text`/`Blob`, including `BYTEA`).
+A server `ErrorResponse` surfaces as `DbError.Query` only after
+the pipeline drains to `ReadyForQuery`, so the same connection
+stays usable after a SQL error. `close()` sends `Terminate`,
+closes the socket, and is idempotent.
+
+```blood
+provide { std.sys.Host } {
+    let cfg = neotales.db.postgres.PgConfig
+        .for_database("blood", "127.0.0.1", 5432u64, "blooddb")
+        .with_password("bloodpass")
+        .with_ssl_mode(neotales.db.postgres.SslMode.Disable)
+    let conn = neotales.db.postgres.PgConnection.connect(cfg)?
+
+    let rows = conn.query("SELECT 1 AS one, 'hello' AS greeting, true AS flag, NULL AS missing")?
+    assert rows[0].clone().get_i64("one")? == 1i64
+
+    conn.execute_params("INSERT INTO items (id, name) VALUES ($1, $2)",
+        [neotales.db.Value.int(1i64), neotales.db.Value.text("widget")])?
+    let found = conn.query_params("SELECT name FROM items WHERE id = $1",
+        [neotales.db.Value.int(1i64)])?
+    assert found[0].clone().get_str("name")? == "widget"
+
+    conn.begin()?
+    conn.execute("INSERT INTO items (id, name) VALUES (2, 'ghost')")?
+    conn.rollback()?
+
+    let tag = try {
+        conn.query("SELECT * FROM nonexistent_table")?
+        "ran"
+    } catch {
+        neotales.db.DbError.Query { .. } => "query",
+        _ => ?,
+    }
+    assert tag == "query"
+    assert conn.query("SELECT 42 AS answer")?[0].clone().get_i64("answer")? == 42i64
+    conn.close()
+}
+```
+
+Connecting to a just-started container may need a short retry:
+the `postgres:17-alpine` entrypoint's temporary init server
+listens on TCP, prints the same ready log line as the real
+server, then shuts down, so the first attempt can race it (the
+socket closes mid-handshake). The live test's
+`connect_when_ready` helper shows the pattern.
+
 ## SCRAM-SHA-256
 
 ```blood
@@ -110,3 +173,16 @@ in the tests.
 ```sh
 blood test lib/db/postgres
 ```
+
+The suite includes a live PostgreSQL 17 integration test
+(`src/postgres_live_tests.blood`) gated on
+`neotales.test_containers_lite.is_available()`: when Docker is
+present it starts `postgres:17-alpine` on an ephemeral loopback
+port and, over one SCRAM-SHA-256 connection, runs a simple
+`SELECT`, creates a table, round-trips every column type through
+parameterized INSERT/SELECT (including `BYTEA` bytes and
+`NULL`), verifies `BEGIN`/`ROLLBACK` and `BEGIN`/`COMMIT`
+visibility, and proves SQL-error recovery on the same
+connection. Off Docker it skips cleanly. The package declares
+`test_deps: [Dep { name: "neotales.test_containers_lite" }]` for
+exactly this.
