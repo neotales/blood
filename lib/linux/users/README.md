@@ -114,13 +114,9 @@ test "parse" {
 test "lifecycle" {
     provide { neotales.linux.users.LinuxUsers.Memory } {
         neotales.linux.users.LinuxUsers.create_group(
-            neotales.linux.users.CreateGroupOptions { name: "devs", gid: .Some(2000u32), system: false })?
+            neotales.linux.users.CreateGroupOptions.new("devs").with_gid(2000u32))?
         let ada = neotales.linux.users.LinuxUsers.create_user(
-            neotales.linux.users.CreateUserOptions {
-                name: "ada", uid: .None, gid: .None,
-                home_dir: .None, shell: .None, comment: .Some("Ada Example"),
-                create_home: true, system: false, groups: ["devs"],
-            })?
+            neotales.linux.users.CreateUserOptions.new("ada").with_create_home(true).with_group("devs"))?
         assert ada.uid == 1000u32
         assert neotales.linux.users.LinuxUsers.user_groups("ada")? == [1000u32, 2000u32]
         neotales.linux.users.LinuxUsers.remove_user_from_group("ada", "devs")?
@@ -210,12 +206,12 @@ Linux the suite asserts `Unsupported` instead.
 | --- | --- | --- |
 | `PasswdEntry` | struct | `name`, `uid: u32`, `gid: u32`, `gecos`, `home_dir`, `shell` |
 | `GroupEntry` | struct | `name`, `gid: u32`, `members: Vec<str>` |
-| `CreateUserOptions` | struct | `name`, `uid`, `gid`, `home_dir`, `shell`, `comment`, `create_home`, `system`, `groups` |
-| `CreateGroupOptions` | struct | `name`, `gid`, `system` |
+| `CreateUserOptions` | struct | `new(name)` plus chainable `move` builders `with_uid`, `with_gid`, `with_home_dir`, `with_shell`, `with_comment`, `with_create_home`, `with_system`, `with_groups`, `with_group`; fields `name`, `uid`, `gid`, `home_dir`, `shell`, `comment`, `create_home`, `system`, `groups` |
+| `CreateGroupOptions` | struct | `new(name)` plus `with_gid`, `with_system`; fields `name`, `gid`, `system` |
 | `LinuxUserError` | enum | `Unsupported`, `NotFound`, `AlreadyExists`, `PermissionDenied`, `InvalidName`, `CommandFailed(i32)`, `Io`, `Syscall(i32)`; `describe()` never echoes names |
 | `is_valid_name` / `validate_name` | fns | Strict POSIX-style account-name rules (aliases `is_valid_username`, `is_valid_groupname`) |
 | `parse_passwd` / `parse_group` | fns | Pure `/etc/passwd` / `/etc/group` parsers; malformed lines skipped |
-| `LinuxUsers` | service | `is_supported`, `current_uid/euid/gid/egid`, `lookup_user`, `lookup_user_by_uid`, `list_users`, `lookup_group`, `lookup_group_by_gid`, `list_groups`, `user_groups`, `create_user`, `delete_user`, `add_user_to_group`, `remove_user_from_group`, `create_group`, `delete_group` |
+| `LinuxUsers` | service | `is_available`, `current_uid/euid/gid/egid`, `lookup_user`, `lookup_user_by_uid`, `list_users`, `lookup_group`, `lookup_group_by_gid`, `list_groups`, `user_groups`, `create_user`, `delete_user`, `add_user_to_group`, `remove_user_from_group`, `create_group`, `delete_group` |
 | `LinuxUsers.Live` | layer | libc + `/etc` files + `neotales.exec` commands; needs `Sys` and `std.sys.Host`; `Unsupported` off Linux |
 | `LinuxUsers.Memory` | layer | Deterministic in-memory mock (tests; never touches the host) |
 | `Sys` | extern service | The `blood_linux_users_*` C entry points; provide at an authorized root |

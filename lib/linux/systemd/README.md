@@ -53,9 +53,12 @@ resets the list), and repeated scalars keep the last value.
 `/etc/systemd/system/<name>` (system scope) or
 `$XDG_CONFIG_HOME/systemd/user/<name>` /
 `~/.config/systemd/user/<name>` (user scope) and runs
-`daemon-reload`. System-scope installs usually need privileges —
-that surfaces as `AccessDenied` from `systemctl` or a
-`CommandFailed` from the file write.
+`daemon-reload`; `install_service` / `install_timer` do the same
+from a typed config (validated by its `render()` first), and free
+`needs { Systemd }` helpers mirror every service operation.
+System-scope installs usually need privileges — that surfaces as
+`AccessDenied` from `systemctl` or an `Io` error from the file
+write.
 
 ## Wiring a manager
 
@@ -88,21 +91,25 @@ in the target state, `restart` starts an inactive unit, and
 ```blood
 pub fn deploy() -> () needs { neotales.linux.systemd.Systemd } fails { neotales.linux.systemd.SystemdError } {
     let cfg = neotales.linux.systemd.ServiceUnitConfig.new("/usr/bin/myapp --serve")
-    cfg.description = "My Application"
-    cfg.after = ["network.target"]
-    cfg.wanted_by = ["multi-user.target"]
-    cfg.restart = "on-failure"
-    cfg.restart_sec = "5s"
-    let content = cfg.render()?
-    neotales.linux.systemd.Systemd.install_unit(.System, "myapp", content)?
+        .with_description("My Application")
+        .with_after(["network.target"])
+        .with_requires(["basic.target"])
+        .with_restart("on-failure")
+        .with_restart_sec("5s")
+        .with_wanted_by(["multi-user.target"])
+    neotales.linux.systemd.Systemd.install_service(.System, "myapp", cfg)?
     neotales.linux.systemd.Systemd.enable(.System, "myapp")?
     neotales.linux.systemd.Systemd.start(.System, "myapp")?
 }
 ```
 
-The identical body runs against `Live` on a systemd host. Note that
-`requires` is a Blood keyword, so the field is spelled
-`cfg.r#requires` when you set it.
+The identical body runs against `Live` on a systemd host. Typed
+`install_service` / `install_timer` validate via `render()` before
+anything is written; chain the `with_*` builders (`with_after`,
+`with_requires`, `with_wants`, `with_exec_start`, `with_user`,
+`with_env(key, value)`, `with_service_type`, …) instead of setting
+fields one by one. `install_unit(scope, name, content)` remains
+for raw or unmodeled unit text.
 
 ### 2. Render and parse unit files yourself
 
@@ -111,7 +118,7 @@ a host through your own deployment path:
 
 ```blood
 let cfg = neotales.linux.systemd.ServiceUnitConfig.new("/usr/bin/myapp --serve")
-cfg.environment = ["APP_MODE=prod"]
+    .with_env("APP_MODE", "prod")
 let text = cfg.render()?
 assert text.contains("ExecStart=/usr/bin/myapp --serve")
 let parsed = neotales.linux.systemd.ServiceUnitConfig.parse(text)?
@@ -126,11 +133,11 @@ assert parsed == cfg
 
 ```blood
 let timer = neotales.linux.systemd.TimerUnitConfig.new()
-timer.description = "Nightly job"
-timer.on_calendar = ["daily"]
-timer.persistent = true
-timer.unit = "nightly.service"
-timer.wanted_by = ["timers.target"]
+    .with_description("Nightly job")
+    .with_on_calendar(["daily"])
+    .with_persistent(true)
+    .with_unit("nightly.service")
+    .with_wanted_by(["timers.target"])
 let text = timer.render()?
 ```
 
@@ -160,14 +167,17 @@ journal entries (`0` = all retained).
 ### 5. List units with a glob pattern
 
 ```blood
-pub fn timers() -> Vec<neotales.linux.systemd.UnitStatus> needs { neotales.linux.systemd.Systemd } fails { neotales.linux.systemd.SystemdError } {
+pub fn timers() -> Vec<neotales.linux.systemd.UnitSummary> needs { neotales.linux.systemd.Systemd } fails { neotales.linux.systemd.SystemdError } {
     neotales.linux.systemd.Systemd.list_units(.System, "*.timer")?
 }
 ```
 
 `list_units` runs `systemctl list-units --all --plain --no-legend`
-natively and parses it into `UnitStatus` rows. The pattern is a
-glob (`*`/`?`); `""` lists everything in the scope.
+natively and parses it into `UnitSummary` rows
+(`unit`/`load`/`active`/`sub`/`description` — the columns the
+listing actually carries). Use `status` for the full per-unit
+`UnitStatus` (pid, memory, enablement). The pattern is a glob
+(`*`/`?`); `""` lists everything in the scope.
 
 ### 6. Build commands and parse output without the service
 
@@ -180,7 +190,7 @@ The parsers work on captured text from any source:
 let show_text = "Id=sshd.service\\nLoadState=loaded\\nActiveState=active\\nSubState=running\\nMainPID=1234\\n"
 let st = neotales.linux.systemd.parse_systemctl_show(show_text)
 assert st.main_pid == 1234u64
-let rows = neotales.linux.systemd.parse_list_units("sshd.service loaded active running OpenSSH server\\n")
+let rows = neotales.linux.systemd.parse_systemctl_list("sshd.service loaded active running OpenSSH server\\n")
 let timers = neotales.linux.systemd.parse_list_timers("<list-timers row>")
 ```
 
@@ -221,9 +231,10 @@ interpolated text cannot forge extra assignments such as
 Every failure is a `SystemdError` (`Unsupported`, `NotFound`,
 `AccessDenied`, `Unavailable`, `InvalidUnitName`,
 `InvalidUnitFile`, `InvalidState`, `InvalidNotifyState`,
-`CommandFailed(str)`). `CommandFailed` carries only a short
-generic reason (an exit code or a fixed phrase) — captured output
-and unit arguments are never echoed into error values.
+`CommandFailed(str)`, `Io(str)`). `CommandFailed` carries only a
+short generic reason (an exit code or a fixed phrase) and `Io`
+only a fixed phrase — captured output and unit arguments are
+never echoed into error values.
 `SystemdError.describe()` renders a one-line summary.
 
 Validation runs before any command is built, on every layer and
@@ -267,9 +278,9 @@ unit or a bus failure is an error, never `false`), and
   (`/etc/systemd/system`, `~/.config/systemd/user`); units shipped
   by the OS (`/usr/lib/systemd/system`) are managed with the plain
   lifecycle/enablement verbs, as with `systemctl` itself.
-- `list_units` on `Live` parses plain `--no-legend` output, so
-  rows carry no pid/memory/enablement — use `status`/`show` for
-  those. `Memory` synthesizes them deterministically.
+- `list_units` returns `UnitSummary` rows on both layers (the
+  columns a listing actually carries); use `status`/`show` for
+  pid/memory/enablement details.
 - The `Memory` layer's synthetic journal lines and pids exist for
   deterministic tests; they are not a recording of real events.
 
@@ -298,20 +309,20 @@ touches a real systemd manager, so it is safe in CI on every OS.
 
 | Symbol | Kind | Notes |
 | --- | --- | --- |
-| `SystemdError` | enum | `Unsupported`, `NotFound`, `AccessDenied`, `Unavailable`, `InvalidUnitName`, `InvalidUnitFile`, `InvalidState`, `InvalidNotifyState`, `CommandFailed(str)`; `describe()` is secret-free |
+| `SystemdError` | enum | `Unsupported`, `NotFound`, `AccessDenied`, `Unavailable`, `InvalidUnitName`, `InvalidUnitFile`, `InvalidState`, `InvalidNotifyState`, `CommandFailed(str)`, `Io(str)`; `describe()` is secret-free |
 | `SystemdScope` | enum | `System`, `User`; `flag()`, `as_str()` |
 | `UnitState` | enum | `Active`, `Reloading`, `Inactive`, `Failed`, `Activating`, `Deactivating`, `Unknown`; `as_str()`, `from_str()`, `is_active()` |
 | `UnitFileState` | enum | `Enabled`, `Disabled`, `Static`, `Masked`, `Indirect`, `Generated`, `Unknown`; `as_str()`, `from_str()`, `is_enabled()` |
 | `UnitStatus` | struct | `name`, `load_state`, `active_state`, `sub_state`, `description`, `main_pid`, `memory_bytes`, `exec_main_status`, `unit_file_state` |
 | `UnitSummary` / `TimerInfo` | structs | Parsed `list-units` / `list-timers` rows |
-| `ServiceUnitConfig` | struct | `new(exec_start)`, `render()`, `ServiceUnitConfig.parse(text)`; `r#requires` field |
-| `TimerUnitConfig` | struct | `new()`, `render()`, `TimerUnitConfig.parse(text)` |
+| `ServiceUnitConfig` | struct | `new(exec_start)`, chainable `with_*` builders (incl. `with_requires`, `with_env`), `render()`, `parse(text)` |
+| `TimerUnitConfig` | struct | `new()`, chainable `with_*` builders, `render()`, `parse(text)` |
 | `UnitFile` | enum | `.Service(cfg)` / `.Timer(cfg)`; `render()`, `parse(text)` |
-| `Systemd` | service | `is_available`, `status`, `is_active`, `is_enabled`, `start`, `stop`, `restart`, `reload`, `enable`, `disable`, `daemon_reload`, `list_units`, `show`, `cat`, `install_unit`, `remove_unit`, `journal_logs` |
+| `Systemd` | service | `is_available`, `status`, `is_active`, `is_enabled`, lifecycle verbs, `daemon_reload`, `list_units` (`Vec<UnitSummary>`), `show`, `cat`, `install_unit`, `install_service`, `install_timer`, `remove_unit`, `journal_logs`; free `needs { Systemd }` helpers mirror these |
 | `Systemd.Live` | layer | Native `systemctl`/`journalctl`; needs `std.sys.Process` + `std.sys.Env` + `std.sys.Fs` |
 | `Systemd.Memory` | layer | Deterministic in-memory manager (tests) |
 | `validate_unit_name` / `is_valid_unit_name` / `canonical_unit_name` | fns | Strict name checks and `.service` suffixing |
-| `parse_systemctl_show` / `parse_show_properties` / `parse_systemctl_list` / `parse_list_units` / `parse_list_timers` | fns | Output parsers |
+| `parse_systemctl_show` / `parse_show_properties` / `parse_systemctl_list` / `parse_list_timers` | fns | Output parsers |
 | `status_command` … `journal_logs_command`, `list_timers_command` | builders | Pure `neotales.exec.Command` constructors |
 | `unit_file_path` / `unit_file_dir` | fns | Installed-unit locations per scope |
 | `NotifyKind`, `sd_notify_payload`, `sd_notify_payloads`, `validate_notify_state` | items | Pure `sd_notify` construction/validation |

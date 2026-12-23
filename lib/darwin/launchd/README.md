@@ -46,17 +46,25 @@ provide { neotales.darwin.launchd.Launchd.Memory } { ... }
 
 `program_arguments` holds the arguments after `program`; when
 `program` is `""`, `program_arguments` is the whole argv (its first
-element is the executable). Optional fields are omitted from the
-plist when `None`.
+element is the executable) — or build the config from a full argv
+with `LaunchdJobConfig.from_argv(label, argv)`. Optional fields are
+omitted from the plist when `None`. Chain the `move` `with_*`
+builders (`with_program`, `with_arguments`, `with_working_directory`,
+`with_env(key, value)`, `with_run_at_load`, `with_keep_alive`,
+`with_start_interval`, `with_calendar_interval`, `with_stdout_path`,
+`with_stderr_path`, `with_user`, `with_group`, `with_disabled`,
+`with_throttle_interval`, `with_process_type`) instead of setting
+fields one by one; `LaunchdCalendarInterval.new().with_minute(0).with_hour(2)`
+builds calendar entries (borrowed steps, since it is `Copy`). Free
+`needs { Launchd }` helpers mirror every service operation.
 
 ```blood
 pub fn worker_config() -> neotales.darwin.launchd.LaunchdJobConfig {
-    let cfg = neotales.darwin.launchd.LaunchdJobConfig.new("com.example.worker", "/usr/local/bin/worker")
-    cfg.program_arguments = ["--serve"]
-    cfg.run_at_load = .Some(true)
-    cfg.keep_alive = .Some(true)
-    cfg.standard_out_path = .Some("/var/log/worker.out")
-    cfg
+    neotales.darwin.launchd.LaunchdJobConfig.new("com.example.worker", "/usr/local/bin/worker")
+        .with_arguments(["--serve"])
+        .with_run_at_load(true)
+        .with_keep_alive(true)
+        .with_stdout_path("/var/log/worker.out")
 }
 // cfg.to_plist()?  -- a neotales.darwin.plist.PlistValue dictionary
 // cfg.to_xml()?    -- the XML plist document, ready to write out
@@ -179,11 +187,11 @@ that the `Live` layer reports `Unsupported` off macOS.
 | --- | --- | --- |
 | `LaunchdError` | enum | `Unsupported`, `NotFound`, `PermissionDenied`, `InvalidLabel`, `InvalidInput`, `CommandFailed`, `Io`, `Plist`; `describe()` |
 | `LaunchdDomain` | enum | `System`, `UserAgent`, `Gui(u32)`; `as_target()`, `service_target()` |
-| `LaunchdJobConfig` | struct | `label`, `program`, `program_arguments`, optional paths/env/flags/intervals/calendar/process type; `new`, `effective_argv()`, `program_name()`, `environment()`, `to_plist()`, `to_xml()`, `from_plist()` |
+| `LaunchdJobConfig` | struct | `new(label, program)`, `from_argv(label, argv)`, chainable `with_*` builders, `effective_argv()`, `program_name()`, `environment()`, `to_plist()`, `to_xml()`, `from_plist()`; `LaunchdCalendarInterval.new()` + `with_minute/hour/day/weekday/month` |
 | `LaunchdCalendarInterval` / `ProcessType` | struct / enum | `StartCalendarInterval` entry; `ProcessType` plist names |
 | `LaunchdJob` / `LaunchdJobStatus` | struct | `list` rows; `label`, `pid`, `last_exit_status`, `running` (+ raw `state`) |
 | `validate_label` / `plist_path_for` | fn | Label rules; install path per domain |
 | `parse_launchctl_list` / `parse_launchctl_domain_services` / `parse_launchctl_print` | fn | `launchctl` output parsers |
-| `Launchd` | service | `is_available`, `bootstrap`, `bootout`, `kickstart`, `enable`, `disable`, `list`, `status`, `install_plist`, `remove_plist` |
+| `Launchd` | service | `is_available`, `bootstrap`, `bootout`, `kickstart`, `enable`, `disable`, `list`, `status`, `install_plist`, `remove_plist`; free `needs { Launchd }` helpers mirror these |
 | `Launchd.Live` / `Launchd.Memory` | layers | Native `launchctl` (macOS) / deterministic in-memory |
 | `is_macos` | fn | Compile-time target check behind `Live` |
