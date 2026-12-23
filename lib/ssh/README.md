@@ -12,8 +12,11 @@ request, strict-kex sequence resetting, `SSH_MSG_EXT_INFO`, global
 requests (`keepalive@openssh.com`, `hostkeys-00@openssh.com`),
 `direct-tcpip` channel opens, a basic `ssh_config` parser, session
 channels with `neotales.exec`, a high-level TCP client
-(`TcpSshClient`), an SFTP v3 codec plus in-memory server, and an SCP
-single-file codec. No FFI; dependencies are the workspace
+(`TcpSshClient`) that reuses one authenticated connection for many
+sequential channels (exec and SFTP, in any order) and can rekey the
+transport in place, an SFTP v3 codec plus in-memory server, an SCP
+single-file codec, and a pure-Blood SSH agent wire codec
+(`PROTOCOL.agent`) with an in-memory `MockAgent` responder. No FFI; dependencies are the workspace
 `neotales.crypto` and `neotales.asn1` packages and Blood `std`
 (`std.crypto` X25519/Ed25519/SHA-2/HMAC/AES-GCM, `std.sys.Random`,
 `std.sys.Net` for TCP). Tests additionally use
@@ -248,13 +251,66 @@ let back = tc.sftp_read_file("/tmp/note.txt")?
 
 `connect_pubkey` takes a `HostKeySigner` instead of a password;
 `connect_with_config` drives a prepared `SshClientConfig` (for
-example with `known_hosts`). One `TcpSshClient` drives one session
-channel: one `exec`, or an SFTP write/read sequence, per connection.
+example with `known_hosts`). One `TcpSshClient` drives many
+sequential session channels over the same authenticated TCP
+connection: each `exec` or SFTP operation runs on the next channel
+id with per-channel buffers reset, and any channel still open (for
+example an SFTP channel before an `exec`) is closed first.
+
+```blood
+let mut tc = neotales.ssh.TcpSshClient.connect_password(
+    "127.0.0.1", 22u64, "root", "testpass", "")?
+defer neotales.ssh.TcpSshClient.close(move tc)
+let r1 = tc.exec("echo first")?
+assert tc.send_keepalive()?
+tc.rekey()?
+let r2 = tc.exec("echo after-rekey")?
+tc.sftp_write_file("/tmp/mux.txt", b"payload")?
+let back = tc.sftp_read_file("/tmp/mux.txt")?
+```
+
+`rekey()` sends a fresh `SSH_MSG_KEXINIT`, runs the exchange, and
+activates the new traffic keys on `SSH_MSG_NEWKEYS` without dropping
+the connection or re-authenticating. Per RFC 4253 §7.2 the
+`session_id` stays fixed to the first exchange hash across rekeys;
+strict-kex sequence resetting, negotiated on the first exchange,
+applies at every `NEWKEYS`. `send_keepalive()` sends
+`keepalive@openssh.com` with `want_reply` and returns once any reply
+arrives — real OpenSSH answers that request with
+`SSH_MSG_REQUEST_FAILURE`, which still proves liveness; the raw
+reply stays available via `SshClient.global_request_result()`.
 
 `parse_ssh_config(text)?` parses `Host` blocks with `HostName`,
 `User`, `Port`, `IdentityFile`, and `StrictHostKeyChecking`;
 `SshConfigFile.resolve(file, alias)` returns the effective entry
 (first matching value wins, as in OpenSSH).
+
+### 8. SSH agent protocol and `MockAgent`
+
+The agent wire format (`PROTOCOL.agent`: u32 length-prefixed frames)
+is a pure codec — `encode_agent_request_identities()` (type 11),
+`decode_agent_identities_answer(frame)?` (type 12, into
+`AgentIdentity { key_blob, comment }`), `encode_agent_sign_request(key_blob, data, flags)`
+(type 13; `SSH_AGENT_RSA_SHA2_256 = 2`, `SSH_AGENT_RSA_SHA2_512 = 4`),
+and `decode_agent_sign_response(frame)?` (type 14, rejecting
+`SSH_AGENT_FAILURE = 5`). `MockAgent` is an in-memory responder
+holding `HostKeySigner`s: it answers identity listing and sign
+requests (Ed25519, ECDSA, RSA — honouring the SHA-2 flags — and
+ML-DSA) with real signatures, and everything else with a framed
+failure, so agent-backed auth can be tested without a daemon:
+
+```blood
+let signer = neotales.ssh.HostKeySigner.from_ed25519_seed([7u8; 32])
+let pubkey = signer.public_key()?
+let mut agent = neotales.ssh.MockAgent.new()
+agent.add_key(signer.clone(), "alice@example.com")
+let answer = agent.handle_frame(neotales.ssh.encode_agent_request_identities())
+let identities = neotales.ssh.decode_agent_identities_answer(answer)?
+assert identities[0].comment == "alice@example.com"
+let req = neotales.ssh.encode_agent_sign_request(pubkey.blob(), b"data", 0u32)
+let sig_blob = neotales.ssh.decode_agent_sign_response(agent.handle_frame(req))?
+assert pubkey.verify(b"data", sig_blob)
+```
 
 ## Errors
 
@@ -277,7 +333,11 @@ stdout/stderr/exit-status, SFTP write/read, and SCP round-trips.
 `src/parity_tests.blood` covers the OpenSSH parity surface:
 ChaCha20 keystream/Poly1305 vectors, strict-kex and ext-info
 negotiation, global requests, `direct-tcpip` opens, the service
-request, and `ssh_config` parsing.
+request, `ssh_config` parsing, the agent codec and `MockAgent`
+(identity listing, Ed25519/P-256 sign-and-verify, failure handling),
+and in-memory multi-channel sequential reuse — repeated `exec`,
+SFTP write/read, `send_keepalive`, and `rekey` round-trips on one
+`MemoryDuplex` connection (ChaCha20-Poly1305 and AES-CTR).
 
 `src/openssh_live_tests.blood` proves wire compatibility against a
 real OpenSSH `sshd`: gated on
@@ -286,5 +346,8 @@ Docker is absent), it starts an `alpine:3.21` container that
 installs OpenSSH, sets a root password and an authorized Ed25519
 key, and then runs all three ciphers live — ChaCha20-Poly1305 with
 password `exec`, AES-GCM with public-key `exec`, and AES-CTR with
-an SFTP write/read round-trip. The container is always removed
+an SFTP write/read round-trip. It also drives one persistent
+`TcpSshClient` through `exec`, `send_keepalive()`, `rekey()`, a
+second `exec`, an SFTP write/read, and a third `exec` — all on the
+same single TCP connection. The container is always removed
 (`defer c.stop()`). Run everything with `blood test lib/ssh`.
