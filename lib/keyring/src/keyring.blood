@@ -1,0 +1,661 @@
+namespace keyring
+
+/// A unified keyring: `(service, account)` secrets over whichever
+/// native store the provided layer selects.
+///
+/// Provide a layer at the root:
+///
+/// - `Keyring.Auto` — dispatches on `std.os.target()`: Windows uses
+///   `win_cred.WinCredStore`, Linux uses `libsecret.SecretStore`, and
+///   macOS uses `osx_keychain.KeychainStore`. It needs all three store
+///   services wired alongside it, so native use is
+///   `provide { win_cred.Sys, win_cred.WinCredStore.Live, libsecret.Sys, libsecret.SecretStore.Live, osx_keychain.Sys, osx_keychain.KeychainStore.Live, Keyring.Auto }`
+///   (the off-platform `Live` layers are never called, because `Auto`
+///   only dispatches to the host store), and cross-platform tests use
+///   the three `.Memory` stores instead.
+/// - `Keyring.Memory` — a deterministic in-memory keyring with the
+///   same validation, limits, and error shapes. Use it in tests and
+///   on any platform; secrets live in plain memory, so it is for
+///   tests and development only — never production secrets.
+/// - `Keyring.WinCred`, `Keyring.LibSecret`, `Keyring.OsxKeychain` —
+///   explicit layers pinning one backend on any platform (useful to
+///   force a backend, or to test one mapping deterministically).
+///
+/// The free helpers `set` / `set_text` / `get` / `get_text` /
+/// `delete` / `list` / `is_available` / `backend` delegate to the
+/// provided layer, so application code keeps one call shape
+/// regardless of which layer backs it. Identity is the exact
+/// (`service`, `account`) pair (plus, on Windows, the Credential
+/// Manager's ASCII-case-insensitive target matching described in
+/// `win_cred`), `set` upserts, and `list` never returns secret bytes.
+pub service Keyring {
+    /// Whether a keyring is usable in this session. Always `true`
+    /// for the `Memory` layer; native semantics on the others.
+    fn is_available() -> bool
+    /// Which backend this layer is backed by. `Auto` reports the
+    /// host platform's backend even when a test double backs the
+    /// dispatch.
+    fn backend() -> Backend
+    /// Stores (or replaces) the secret bytes for (`service_name`,
+    /// `account`), enforcing the identity rules and the
+    /// `MAX_SECRET_BYTES` limit.
+    fn set(service_name: str, account: str, secret: [u8]) fails { KeyringError }
+    /// Reads the secret bytes for (`service_name`, `account`),
+    /// failing with `NotFound` when none exists.
+    fn get(service_name: str, account: str) -> Vec<u8> fails { KeyringError }
+    /// Deletes the secret for (`service_name`, `account`), failing
+    /// with `NotFound` when none exists.
+    fn delete(service_name: str, account: str) fails { KeyringError }
+    /// Lists secret-free metadata, optionally restricted to one exact
+    /// `service_name` (`None`, or `Some("")`, lists everything).
+    /// Never returns secret payloads.
+    fn list(service_filter: Option<str>) -> Vec<Entry> fails { KeyringError }
+}
+
+/// Validates a (`service`, `account`) identity: both non-empty and
+/// NUL-free. Checked by every layer before any backend call, so the
+/// error shape is identical everywhere.
+priv fn validate_identity(service_name: str, account: str) -> () fails { KeyringError } {
+    if service_name.is_empty() || service_name.contains("\0") || account.is_empty() || account.contains("\0") {
+        fail .InvalidInput
+    }
+}
+
+/// Validates a list filter: `None` and `Some("")` both mean "list
+/// everything"; a NUL byte is invalid input.
+priv fn validate_filter(service_filter: Option<str>) -> () fails { KeyringError } {
+    if service_filter is .Some(filter) && filter.contains("\0") {
+        fail .InvalidInput
+    }
+}
+
+/// Enforces the unified `MAX_SECRET_BYTES` limit before any backend
+/// call.
+priv fn validate_secret(secret: [u8]) -> () fails { KeyringError } {
+    if secret.len() > MAX_SECRET_BYTES {
+        fail .PayloadTooLarge
+    }
+}
+
+/// Normalizes a list filter: `Some("")` lists everything, like `None`
+/// (the `osx_keychain` convention), identically on every backend.
+priv fn normalized_filter(service_filter: Option<str>) -> Option<str> {
+    match service_filter {
+        .Some(filter) => if filter.is_empty() { .None } else { .Some(filter.clone()) },
+        .None => .None,
+    }
+}
+
+/// The backend `Keyring.Auto` dispatches to on this build target.
+/// Targets with no native store (Wasm) report `.Memory`; `Auto`
+/// operations there fail with `Unavailable`.
+priv fn host_backend() -> Backend {
+    match std.os.target() {
+        std.os.Os.Windows => .WindowsCredentialManager,
+        std.os.Os.Linux => .LinuxSecretService,
+        std.os.Os.MacOs => .MacOsKeychain,
+        std.os.Os.Wasm => .Memory,
+    }
+}
+
+/// Maps a `win_cred` error onto the unified error. `SystemError`
+/// keeps only its numeric code, via the backend's secret-free
+/// `describe()` text.
+priv fn from_cred_error(err: win_cred.CredError) -> KeyringError {
+    match err {
+        win_cred.CredError.UnsupportedPlatform => .Unavailable,
+        win_cred.CredError.NotFound => .NotFound,
+        win_cred.CredError.AccessDenied => .AccessDenied,
+        win_cred.CredError.InvalidTarget => .InvalidInput,
+        win_cred.CredError.PayloadTooLarge => .PayloadTooLarge,
+        win_cred.CredError.Locked => .Locked,
+        win_cred.CredError.SystemError(code) => .BackendError("windows credential manager system error ${code}"),
+    }
+}
+
+/// Maps a `libsecret` error onto the unified error. The two
+/// availability errors collapse into `Unavailable`; `SystemError`
+/// keeps only its numeric code.
+priv fn from_secret_error(err: libsecret.SecretError) -> KeyringError {
+    match err {
+        libsecret.SecretError.UnsupportedPlatform => .Unavailable,
+        libsecret.SecretError.LibraryUnavailable => .Unavailable,
+        libsecret.SecretError.DaemonUnavailable => .Unavailable,
+        libsecret.SecretError.NotFound => .NotFound,
+        libsecret.SecretError.AccessDenied => .AccessDenied,
+        libsecret.SecretError.InvalidAttribute => .InvalidInput,
+        libsecret.SecretError.Locked => .Locked,
+        libsecret.SecretError.SystemError(code) => .BackendError("secret service system error ${code}"),
+    }
+}
+
+/// Maps an `osx_keychain` error onto the unified error. A duplicate
+/// item (an upsert race — `set` absorbs the ordinary case) has no
+/// unified variant and surfaces as `BackendError`; `AuthFailed` is
+/// `AccessDenied`, and an interaction-blocked keychain is `Locked`.
+priv fn from_keychain_error(err: osx_keychain.KeychainError) -> KeyringError {
+    match err {
+        osx_keychain.KeychainError.UnsupportedPlatform => .Unavailable,
+        osx_keychain.KeychainError.NotFound => .NotFound,
+        osx_keychain.KeychainError.DuplicateItem => .BackendError("macos keychain item already exists"),
+        osx_keychain.KeychainError.AuthFailed => .AccessDenied,
+        osx_keychain.KeychainError.InteractionNotAllowed => .Locked,
+        osx_keychain.KeychainError.InvalidInput => .InvalidInput,
+        osx_keychain.KeychainError.SystemError(code) => .BackendError("macos keychain system error ${code}"),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Windows Credential Manager backend (`win_cred.WinCredStore`).
+// Encoding: target `"${service}/${account}"`, user name = account,
+// comment unset. Listing splits the target back apart, preferring
+// the user name (which `set` always writes) so services or accounts
+// containing `/` still round-trip.
+// ---------------------------------------------------------------------
+
+/// Whether the provided `WinCredStore` reports a usable vault.
+priv fn win_is_available() -> bool needs { win_cred.WinCredStore } {
+    win_cred.WinCredStore.is_available()
+}
+
+/// Stores `secret` as the generic credential targeted
+/// `"${service}/${account}"` under the provided `WinCredStore`.
+priv fn win_set(service_name: str, account: str, secret: [u8]) -> () needs { win_cred.WinCredStore } fails { KeyringError } {
+    validate_identity(service_name, account)?
+    validate_secret(secret)?
+    try { win_cred.set("${service_name}/${account}", account, secret.to_vec())? } catch { e => fail from_cred_error(e) }
+}
+
+/// Reads the generic credential targeted `"${service}/${account}"`
+/// from the provided `WinCredStore`.
+priv fn win_get(service_name: str, account: str) -> Vec<u8> needs { win_cred.WinCredStore } fails { KeyringError } {
+    validate_identity(service_name, account)?
+    let cred = try { win_cred.get("${service_name}/${account}")? } catch { e => fail from_cred_error(e) }
+    cred.secret.clone()
+}
+
+/// Deletes the generic credential targeted `"${service}/${account}"`
+/// from the provided `WinCredStore`.
+priv fn win_delete(service_name: str, account: str) -> () needs { win_cred.WinCredStore } fails { KeyringError } {
+    validate_identity(service_name, account)?
+    try { win_cred.remove("${service_name}/${account}")? } catch { e => fail from_cred_error(e) }
+}
+
+/// Splits a Credential Manager target back into (`service`,
+/// `account`). When `username` is non-empty and the target ends with
+/// `"/${username}"` (the shape `win_set` writes), the username is the
+/// account and everything before it is the service — so `/` inside
+/// either part survives. Otherwise the target splits at its first
+/// `/`, and a slash-free target keeps the username as the account.
+priv fn win_split_target(target_name: str, username: str) -> (str, str) {
+    let t = std.bytes.of_str(target_name)
+    let u = std.bytes.of_str(username)
+    if !u.is_empty() && t.len() > u.len() + 1u64 && t[t.len() - u.len() - 1u64] == 47u8 {
+        let tail = t[t.len() - u.len()..t.len()].to_vec()
+        if tail == u {
+            let head = t[0u64..t.len() - u.len() - 1u64].to_vec()
+            return (std.text.from_utf8_lossy(head), username.clone())
+        }
+    }
+    let i = 0u64
+    while i < t.len() {
+        if t[i] == 47u8 {
+            let head = t[0u64..i].to_vec()
+            let tail = t[i + 1u64..t.len()].to_vec()
+            return (std.text.from_utf8_lossy(head), std.text.from_utf8_lossy(tail))
+        }
+        i += 1u64
+    }
+    (target_name.clone(), username.clone())
+}
+
+/// Converts Credential Manager metadata rows to unified `Entry`
+/// rows. The label is the credential comment when set, otherwise the
+/// target name (the `"${service}/${account}"` shape `win_set`
+/// writes).
+priv fn win_entries(metas: Vec<win_cred.CredentialMeta>) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for meta in metas {
+        let parts = win_split_target(meta.target_name, meta.user_name)
+        let label = if meta.comment.is_empty() { meta.target_name.clone() } else { meta.comment.clone() }
+        out.push(Entry { service: parts.0.clone(), account: parts.1.clone(), label })
+    }
+    out
+}
+
+/// Lists entries from the provided `WinCredStore`, filtering by the
+/// Credential Manager wildcard `"${service}/*"` when a service filter
+/// is given.
+priv fn win_list(service_filter: Option<str>) -> Vec<Entry> needs { win_cred.WinCredStore } fails { KeyringError } {
+    validate_filter(service_filter)?
+    let filter: Option<str> = match normalized_filter(service_filter) {
+        .Some(service) => .Some("${service}/*"),
+        .None => .None,
+    }
+    let metas = try { win_cred.list(filter)? } catch { e => fail from_cred_error(e) }
+    win_entries(metas)
+}
+
+// ---------------------------------------------------------------------
+// Linux Secret Service backend (`libsecret.SecretStore`).
+// Encoding: the generic freedesktop schema
+// (`Schema.generic("org.freedesktop.Secret.Generic")`, via the
+// `libsecret` helpers) with `service` + `username` attributes and
+// label `"${service}/${account}"` in the default collection.
+// ---------------------------------------------------------------------
+
+/// Whether the provided `SecretStore` reports a usable daemon.
+priv fn linux_is_available() -> bool needs { libsecret.SecretStore } {
+    libsecret.SecretStore.is_available()
+}
+
+/// Stores `secret` under the generic schema for (`service_name`,
+/// `account`) via the provided `SecretStore`.
+priv fn linux_set(service_name: str, account: str, secret: [u8]) -> () needs { libsecret.SecretStore } fails { KeyringError } {
+    validate_identity(service_name, account)?
+    validate_secret(secret)?
+    try { libsecret.set(service_name, account, secret.to_vec())? } catch { e => fail from_secret_error(e) }
+}
+
+/// Reads the generic-schema secret for (`service_name`, `account`)
+/// from the provided `SecretStore`.
+priv fn linux_get(service_name: str, account: str) -> Vec<u8> needs { libsecret.SecretStore } fails { KeyringError } {
+    validate_identity(service_name, account)?
+    try { libsecret.get(service_name, account)? } catch { e => fail from_secret_error(e) }
+}
+
+/// Deletes the generic-schema secret for (`service_name`, `account`)
+/// from the provided `SecretStore`.
+priv fn linux_delete(service_name: str, account: str) -> () needs { libsecret.SecretStore } fails { KeyringError } {
+    validate_identity(service_name, account)?
+    try { libsecret.delete(service_name, account)? } catch { e => fail from_secret_error(e) }
+}
+
+/// Converts Secret Service metadata rows to unified `Entry` rows,
+/// reading `service` / `username` out of the attribute list. The
+/// label is preserved, falling back to `"${service}/${account}"`
+/// when the item carries none.
+priv fn linux_entries(metas: Vec<libsecret.SecretItemMeta>) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for meta in metas {
+        let service = ""
+        let account = ""
+        for attr in meta.attributes.clone() {
+            if attr.key == "service" {
+                service = attr.value.clone()
+            }
+            if attr.key == "username" {
+                account = attr.value.clone()
+            }
+        }
+        let label = if meta.label.is_empty() { "${service}/${account}" } else { meta.label.clone() }
+        out.push(Entry { service: service.clone(), account: account.clone(), label })
+    }
+    out
+}
+
+/// Lists entries from the provided `SecretStore`, optionally
+/// restricted to one exact `service` attribute via the generic
+/// schema.
+priv fn linux_list(service_filter: Option<str>) -> Vec<Entry> needs { libsecret.SecretStore } fails { KeyringError } {
+    validate_filter(service_filter)?
+    let metas = try { libsecret.list(normalized_filter(service_filter))? } catch { e => fail from_secret_error(e) }
+    linux_entries(metas)
+}
+
+// ---------------------------------------------------------------------
+// macOS Keychain backend (`osx_keychain.KeychainStore`).
+// Encoding: generic-password items keyed by `service` + `account`,
+// label `"${service}/${account}"`, no access group (via the
+// `osx_keychain` helpers).
+// ---------------------------------------------------------------------
+
+/// Whether the provided `KeychainStore` reports a usable keychain.
+priv fn macos_is_available() -> bool needs { osx_keychain.KeychainStore } {
+    osx_keychain.KeychainStore.is_available()
+}
+
+/// Stores `secret` as a generic-password item for (`service_name`,
+/// `account`) via the provided `KeychainStore`.
+priv fn macos_set(service_name: str, account: str, secret: [u8]) -> () needs { osx_keychain.KeychainStore } fails { KeyringError } {
+    validate_identity(service_name, account)?
+    validate_secret(secret)?
+    try { osx_keychain.set(service_name, account, "${service_name}/${account}", secret.to_vec())? } catch { e => fail from_keychain_error(e) }
+}
+
+/// Reads the generic-password secret for (`service_name`, `account`)
+/// from the provided `KeychainStore`.
+priv fn macos_get(service_name: str, account: str) -> Vec<u8> needs { osx_keychain.KeychainStore } fails { KeyringError } {
+    validate_identity(service_name, account)?
+    let item = try { osx_keychain.get(service_name, account)? } catch { e => fail from_keychain_error(e) }
+    item.secret.clone()
+}
+
+/// Deletes the generic-password item for (`service_name`, `account`)
+/// from the provided `KeychainStore`.
+priv fn macos_delete(service_name: str, account: str) -> () needs { osx_keychain.KeychainStore } fails { KeyringError } {
+    validate_identity(service_name, account)?
+    try { osx_keychain.delete(service_name, account)? } catch { e => fail from_keychain_error(e) }
+}
+
+/// Converts Keychain metadata rows to unified `Entry` rows. The
+/// label is preserved, falling back to `"${service}/${account}"`
+/// when the item carries none.
+priv fn macos_entries(metas: Vec<osx_keychain.KeychainItemMeta>) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for meta in metas {
+        let label = if meta.label.is_empty() { "${meta.service}/${meta.account}" } else { meta.label.clone() }
+        out.push(Entry { service: meta.service.clone(), account: meta.account.clone(), label })
+    }
+    out
+}
+
+/// Lists entries from the provided `KeychainStore`, optionally
+/// restricted to one exact service.
+priv fn macos_list(service_filter: Option<str>) -> Vec<Entry> needs { osx_keychain.KeychainStore } fails { KeyringError } {
+    validate_filter(service_filter)?
+    let metas = try { osx_keychain.list(normalized_filter(service_filter))? } catch { e => fail from_keychain_error(e) }
+    macos_entries(metas)
+}
+
+/// The host-dispatch layer: every operation forwards to the native
+/// store for `std.os.target()` (Windows → `WinCredStore`, Linux →
+/// `SecretStore`, macOS → `KeychainStore`). Needs all three store
+/// services provided alongside it; only the host store is ever
+/// called, so the off-platform layers may be `Live` or `Memory`
+/// test doubles. On targets with no native store, `is_available()`
+/// is `false` and operations fail with `Unavailable`.
+pub layer Keyring.Auto: Keyring needs { win_cred.WinCredStore, libsecret.SecretStore, osx_keychain.KeychainStore } {
+    fn is_available() -> bool {
+        match std.os.target() {
+            std.os.Os.Windows => win_is_available(),
+            std.os.Os.Linux => linux_is_available(),
+            std.os.Os.MacOs => macos_is_available(),
+            std.os.Os.Wasm => false,
+        }
+    }
+    fn backend() -> Backend {
+        host_backend()
+    }
+    fn set(service_name: str, account: str, secret: [u8]) fails { KeyringError } {
+        match std.os.target() {
+            std.os.Os.Windows => win_set(service_name, account, secret)?,
+            std.os.Os.Linux => linux_set(service_name, account, secret)?,
+            std.os.Os.MacOs => macos_set(service_name, account, secret)?,
+            std.os.Os.Wasm => fail .Unavailable,
+        }
+    }
+    fn get(service_name: str, account: str) -> Vec<u8> fails { KeyringError } {
+        match std.os.target() {
+            std.os.Os.Windows => win_get(service_name, account)?,
+            std.os.Os.Linux => linux_get(service_name, account)?,
+            std.os.Os.MacOs => macos_get(service_name, account)?,
+            std.os.Os.Wasm => fail .Unavailable,
+        }
+    }
+    fn delete(service_name: str, account: str) fails { KeyringError } {
+        match std.os.target() {
+            std.os.Os.Windows => win_delete(service_name, account)?,
+            std.os.Os.Linux => linux_delete(service_name, account)?,
+            std.os.Os.MacOs => macos_delete(service_name, account)?,
+            std.os.Os.Wasm => fail .Unavailable,
+        }
+    }
+    fn list(service_filter: Option<str>) -> Vec<Entry> fails { KeyringError } {
+        match std.os.target() {
+            std.os.Os.Windows => win_list(service_filter)?,
+            std.os.Os.Linux => linux_list(service_filter)?,
+            std.os.Os.MacOs => macos_list(service_filter)?,
+            std.os.Os.Wasm => fail .Unavailable,
+        }
+    }
+}
+
+/// Explicit layer pinning the Windows Credential Manager backend on
+/// any platform. Needs `win_cred.WinCredStore` provided alongside
+/// it (`WinCredStore.Live` natively, or `.Memory` in tests).
+pub layer Keyring.WinCred: Keyring needs { win_cred.WinCredStore } {
+    fn is_available() -> bool {
+        win_is_available()
+    }
+    fn backend() -> Backend {
+        .WindowsCredentialManager
+    }
+    fn set(service_name: str, account: str, secret: [u8]) fails { KeyringError } {
+        win_set(service_name, account, secret)?
+    }
+    fn get(service_name: str, account: str) -> Vec<u8> fails { KeyringError } {
+        win_get(service_name, account)?
+    }
+    fn delete(service_name: str, account: str) fails { KeyringError } {
+        win_delete(service_name, account)?
+    }
+    fn list(service_filter: Option<str>) -> Vec<Entry> fails { KeyringError } {
+        win_list(service_filter)?
+    }
+}
+
+/// Explicit layer pinning the Linux Secret Service backend on any
+/// platform. Needs `libsecret.SecretStore` provided alongside it
+/// (`SecretStore.Live` natively, or `.Memory` in tests).
+pub layer Keyring.LibSecret: Keyring needs { libsecret.SecretStore } {
+    fn is_available() -> bool {
+        linux_is_available()
+    }
+    fn backend() -> Backend {
+        .LinuxSecretService
+    }
+    fn set(service_name: str, account: str, secret: [u8]) fails { KeyringError } {
+        linux_set(service_name, account, secret)?
+    }
+    fn get(service_name: str, account: str) -> Vec<u8> fails { KeyringError } {
+        linux_get(service_name, account)?
+    }
+    fn delete(service_name: str, account: str) fails { KeyringError } {
+        linux_delete(service_name, account)?
+    }
+    fn list(service_filter: Option<str>) -> Vec<Entry> fails { KeyringError } {
+        linux_list(service_filter)?
+    }
+}
+
+/// Explicit layer pinning the macOS Keychain backend on any
+/// platform. Needs `osx_keychain.KeychainStore` provided alongside
+/// it (`KeychainStore.Live` natively, or `.Memory` in tests).
+pub layer Keyring.OsxKeychain: Keyring needs { osx_keychain.KeychainStore } {
+    fn is_available() -> bool {
+        macos_is_available()
+    }
+    fn backend() -> Backend {
+        .MacOsKeychain
+    }
+    fn set(service_name: str, account: str, secret: [u8]) fails { KeyringError } {
+        macos_set(service_name, account, secret)?
+    }
+    fn get(service_name: str, account: str) -> Vec<u8> fails { KeyringError } {
+        macos_get(service_name, account)?
+    }
+    fn delete(service_name: str, account: str) fails { KeyringError } {
+        macos_delete(service_name, account)?
+    }
+    fn list(service_filter: Option<str>) -> Vec<Entry> fails { KeyringError } {
+        macos_list(service_filter)?
+    }
+}
+
+/// One entry of the in-memory layer, with its synthesized label.
+@derive(Eq)
+priv struct StoredEntry {
+    /// Service name the secret is stored under.
+    pub service: str = "",
+    /// Account name the secret is stored under.
+    pub account: str = "",
+    /// Human-readable label (`"${service}/${account}"`).
+    pub label: str = "",
+    /// The secret blob.
+    pub secret: Vec<u8> = [],
+}
+
+/// Whether `stored` is addressed by (`service_name`, `account`)
+/// (exact, case-sensitive matching, like the Linux/macOS backends).
+priv fn mem_same(stored: StoredEntry, service_name: str, account: str) -> bool {
+    stored.service == service_name && stored.account == account
+}
+
+/// Clones every stored entry out of the mutex (the memory layer is a
+/// test double; production secrets belong behind a native layer).
+priv fn mem_snapshot(state: view std.sync.Shared<std.sync.Mutex<Vec<StoredEntry>>>) -> Vec<StoredEntry> {
+    std.sync.Shared.with_mutex(state, { mut v => v.clone() })
+}
+
+priv fn mem_set(state: view std.sync.Shared<std.sync.Mutex<Vec<StoredEntry>>>, service_name: str, account: str, secret: [u8]) -> () fails { KeyringError } {
+    validate_identity(service_name, account)?
+    validate_secret(secret)?
+    let stored = StoredEntry {
+        service: service_name.clone(),
+        account: account.clone(),
+        label: "${service_name}/${account}",
+        secret: secret.to_vec(),
+    }
+    std.sync.Shared.with_mutex(state, { mut v => {
+        let i = 0u64
+        let replaced = false
+        while i < v.len() {
+            if mem_same(v[i].clone(), stored.service.clone(), stored.account.clone()) {
+                v[i] = stored.clone()
+                replaced = true
+                break
+            }
+            i += 1u64
+        }
+        if !replaced {
+            v.push(stored.clone())
+        }
+        ()
+    }})
+}
+
+priv fn mem_get(state: view std.sync.Shared<std.sync.Mutex<Vec<StoredEntry>>>, service_name: str, account: str) -> Vec<u8> fails { KeyringError } {
+    validate_identity(service_name, account)?
+    let all = mem_snapshot(state)
+    for stored in all {
+        if mem_same(stored, service_name, account) {
+            return stored.secret.clone()
+        }
+    }
+    fail .NotFound
+}
+
+priv fn mem_delete(state: view std.sync.Shared<std.sync.Mutex<Vec<StoredEntry>>>, service_name: str, account: str) -> () fails { KeyringError } {
+    validate_identity(service_name, account)?
+    let existed: bool = std.sync.Shared.with_mutex(state, { mut v => {
+        let found = false
+        let i = 0u64
+        while i < v.len() {
+            if mem_same(v[i].clone(), service_name, account) {
+                let last = v.len() - 1u64
+                v.swap(i, last)
+                v.truncate(last)
+                found = true
+                break
+            }
+            i += 1u64
+        }
+        found
+    }})
+    if !existed {
+        fail .NotFound
+    }
+}
+
+priv fn mem_list(state: view std.sync.Shared<std.sync.Mutex<Vec<StoredEntry>>>, service_filter: Option<str>) -> Vec<Entry> fails { KeyringError } {
+    validate_filter(service_filter)?
+    let all = mem_snapshot(state)
+    let out: Vec<Entry> = []
+    for stored in all {
+        let keep = match normalized_filter(service_filter) {
+            .Some(filter) => filter == stored.service,
+            .None => true,
+        }
+        if keep {
+            out.push(Entry { service: stored.service.clone(), account: stored.account.clone(), label: stored.label.clone() })
+        }
+    }
+    out
+}
+
+/// The deterministic in-memory layer: same validation, unified
+/// limit, and error shapes as the native layers, stored in a
+/// mutex-guarded list keyed by (`service`, `account`). `set`
+/// upserts. Secrets are kept in plain memory — tests and
+/// development only.
+pub layer Keyring.Memory: Keyring {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<StoredEntry>>> = std.sync.Shared.new_mutex(Vec.new<StoredEntry>())
+    fn is_available() -> bool {
+        true
+    }
+    fn backend() -> Backend {
+        .Memory
+    }
+    fn set(service_name: str, account: str, secret: [u8]) fails { KeyringError } {
+        mem_set(state, service_name, account, secret)?
+    }
+    fn get(service_name: str, account: str) -> Vec<u8> fails { KeyringError } {
+        mem_get(state, service_name, account)?
+    }
+    fn delete(service_name: str, account: str) fails { KeyringError } {
+        mem_delete(state, service_name, account)?
+    }
+    fn list(service_filter: Option<str>) -> Vec<Entry> fails { KeyringError } {
+        mem_list(state, service_filter)?
+    }
+}
+
+/// Whether the provided `Keyring` layer reports a usable keyring.
+pub fn is_available() -> bool needs { Keyring } {
+    Keyring.is_available()
+}
+
+/// Which backend the provided `Keyring` layer is backed by.
+pub fn backend() -> Backend needs { Keyring } {
+    Keyring.backend()
+}
+
+/// Stores (or replaces) the secret bytes for (`service_name`,
+/// `account`) under the provided `Keyring`.
+pub fn set(service_name: str, account: str, secret: [u8]) -> () needs { Keyring } fails { KeyringError } {
+    Keyring.set(service_name, account, secret)?
+}
+
+/// Stores (or replaces) the UTF-8 text secret for (`service_name`,
+/// `account`) under the provided `Keyring`.
+pub fn set_text(service_name: str, account: str, secret: str) -> () needs { Keyring } fails { KeyringError } {
+    Keyring.set(service_name, account, std.bytes.of_str(secret))?
+}
+
+/// Reads the secret bytes for (`service_name`, `account`) from the
+/// provided `Keyring`, failing with `NotFound` when none exists.
+pub fn get(service_name: str, account: str) -> Vec<u8> needs { Keyring } fails { KeyringError } {
+    Keyring.get(service_name, account)?
+}
+
+/// Reads the secret for (`service_name`, `account`) decoded as UTF-8
+/// text, or `None` when it is not valid UTF-8. Fails with
+/// `NotFound` when no secret exists.
+pub fn get_text(service_name: str, account: str) -> Option<str> needs { Keyring } fails { KeyringError } {
+    let secret = Keyring.get(service_name, account)?
+    try { .Some(std.text.from_utf8_slice(secret)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Deletes the secret for (`service_name`, `account`) from the
+/// provided `Keyring`, failing with `NotFound` when none exists.
+pub fn delete(service_name: str, account: str) -> () needs { Keyring } fails { KeyringError } {
+    Keyring.delete(service_name, account)?
+}
+
+/// Lists secret-free metadata from the provided `Keyring`, optionally
+/// restricted to one exact `service_name` (`None`, or `Some("")`,
+/// lists everything). Never returns secret payloads.
+pub fn list(service_filter: Option<str>) -> Vec<Entry> needs { Keyring } fails { KeyringError } {
+    Keyring.list(service_filter)?
+}
