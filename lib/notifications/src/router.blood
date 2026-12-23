@@ -1,0 +1,554 @@
+namespace neotales.notifications;
+
+/// One routing rule: deliver matching events to `sink`.
+///
+/// An event matches when its severity is at least `min_severity` and
+/// its category equals a configured prefix or starts with
+/// `prefix + "."` (dot-delimited prefix match, so `"security"`
+/// matches `"security.anomaly"` but not `"securityx"`). An empty
+/// prefix list matches every category.
+pub struct SinkRule {
+    /// Destination sink.
+    pub sink: Sink,
+    /// Minimum severity (default `Info`).
+    pub min_severity: Severity,
+    /// Category prefixes (default: all categories).
+    pub category_prefixes: Vec<str>,
+}
+
+/// Creates a rule delivering to `sink` at severity `Info` and above.
+pub fn SinkRule.new(move sink: Sink) -> SinkRule {
+    SinkRule { sink: move sink, min_severity: .Info, category_prefixes: [] }
+}
+
+/// Returns a copy requiring at least `min_severity`.
+pub fn SinkRule.with_min_severity(move r: SinkRule, min_severity: Severity) -> SinkRule {
+    r.min_severity = min_severity
+    r
+}
+
+/// Returns a copy with one more accepted category prefix appended.
+pub fn SinkRule.with_category_prefix(move r: SinkRule, prefix: str) -> SinkRule {
+    r.category_prefixes.push(prefix.clone())
+    r
+}
+
+/// Whether `ev` should be delivered to this rule's sink.
+pub fn SinkRule.matches(r: SinkRule, ev: AlertEvent) -> bool {
+    if ev.severity < r.min_severity {
+        return false
+    }
+    if r.category_prefixes.is_empty() {
+        return true
+    }
+    for prefix in r.category_prefixes.view_of() {
+        if category_matches(prefix, ev.category) {
+            return true
+        }
+    }
+    false
+}
+
+/// Dot-delimited prefix match: exact, or `prefix` followed by `"."`.
+/// A trailing dot on the prefix is treated as already-delimited.
+priv fn category_matches(prefix: str, category: str) -> bool {
+    if prefix.is_empty() {
+        return true
+    }
+    if category == prefix {
+        return true
+    }
+    if prefix.ends_with(".") {
+        return category.starts_with(prefix)
+    }
+    category.starts_with("${prefix}.")
+}
+
+/// Bounded burst-suppression configuration for the router.
+///
+/// Deduplication applies per rule and only to events carrying an
+/// explicit `dedupe_key`. Keys longer than `max_key_bytes` are stored
+/// as a bounded prefix plus a SHA-256 fingerprint, so the map never
+/// holds unbounded key material (and distinct long keys stay
+/// collision-resistant).
+@derive(Copy, Eq)
+pub struct DedupeConfig {
+    /// Suppression window in seconds (`0` disables deduplication).
+    pub window_secs: u64,
+    /// Maximum live entries retained across all rules.
+    pub max_entries: u64,
+    /// Maximum stored bytes per deduplication key (>= 16).
+    pub max_key_bytes: u64,
+}
+
+/// Default dedupe: 60 s window, 4096 entries, 256-byte keys.
+pub fn DedupeConfig.new() -> DedupeConfig {
+    DedupeConfig { window_secs: 60u64, max_entries: 4096u64, max_key_bytes: 256u64 }
+}
+
+/// Dedupe disabled (`window_secs == 0`).
+pub fn DedupeConfig.disabled() -> DedupeConfig {
+    DedupeConfig { window_secs: 0u64, max_entries: 4096u64, max_key_bytes: 256u64 }
+}
+
+/// Custom dedupe window in seconds (other bounds at their defaults).
+pub fn DedupeConfig.with_window_secs(move c: DedupeConfig, window_secs: u64) -> DedupeConfig {
+    c.window_secs = window_secs
+    c
+}
+
+/// Custom maximum entry count.
+pub fn DedupeConfig.with_max_entries(move c: DedupeConfig, max_entries: u64) -> DedupeConfig {
+    c.max_entries = max_entries
+    c
+}
+
+/// Custom maximum stored key bytes.
+pub fn DedupeConfig.with_max_key_bytes(move c: DedupeConfig, max_key_bytes: u64) -> DedupeConfig {
+    c.max_key_bytes = max_key_bytes
+    c
+}
+
+/// Whether deduplication is active (non-zero window).
+pub fn DedupeConfig.is_enabled(c: DedupeConfig) -> bool {
+    c.window_secs > 0u64
+}
+
+/// Validates the bounds: `window_secs <= 31_536_000` (365 days),
+/// `max_entries >= 1` and `max_key_bytes >= 16` when enabled.
+pub fn DedupeConfig.validate(c: DedupeConfig) -> () fails { NotificationError } {
+    if c.window_secs > 31536000u64 {
+        fail .InvalidConfig { message: "dedupe window_secs must not exceed 365 days" }
+    }
+    if c.is_enabled() {
+        if c.max_entries == 0u64 {
+            fail .InvalidConfig { message: "dedupe max_entries must be at least 1" }
+        }
+        if c.max_key_bytes < 16u64 {
+            fail .InvalidConfig { message: "dedupe max_key_bytes must be at least 16" }
+        }
+    }
+    ()
+}
+
+/// Deterministic SipHash key for the dedupe map (process-latched seed
+/// mixed with a monotonic id; same pattern as `neotales.dotenv`).
+@overflow(wrap)
+priv fn dedupe_sip_key() -> std.crypto.SipKey {
+    let seed = std.sync.latch_process_seed(12401236934845016255u64)
+    let unique = std.sync.next_unique_id()
+    let k0 = seed ^ (unique * 11400714819323198485u64)
+    let k1 = (seed ^ (unique + 7046029288634856823u64)) * 2685821657736338717u64
+    let bytes: [u8; 16] = [0u8; 16]
+    let i = 0u64
+    while i < 8u64 {
+        bytes[i] = ((k0 >> (i * 8u64)) & 255u64).to_u8()
+        bytes[i + 8u64] = ((k1 >> (i * 8u64)) & 255u64).to_u8()
+        i = i + 1u64
+    }
+    std.crypto.SipKey.from_bytes(bytes)
+}
+
+/// Bounds a dedupe key to `max_bytes`: short keys pass through; long
+/// keys keep a char-boundary prefix plus 16 hex chars of their
+/// SHA-256 fingerprint.
+priv fn bound_dedupe_key(key: str, max_bytes: u64) -> str {
+    if key.len() <= max_bytes {
+        return key.clone()
+    }
+    let digest = std.crypto.sha256(std.bytes.of_str(key))
+    let fingerprint = hex_encode(digest[0u64..8u64])
+    let keep = if max_bytes > 16u64 { max_bytes - 16u64 } else { 0u64 }
+    let cut = key.floor_char_boundary(keep)
+    "${key[0u64..cut]}${fingerprint}"
+}
+
+/// Outcome of one `dispatch_now`/`flush`/`shutdown` run.
+pub struct DispatchReport {
+    /// Successful (rule, event) deliveries.
+    pub delivered: u64,
+    /// Deliveries suppressed by an active dedupe window.
+    pub suppressed: u64,
+    /// (Rule, event) deliveries that ultimately failed.
+    pub failed: u64,
+    /// Total sink attempts including retries.
+    pub attempts: u64,
+    /// Every computed retry wait in milliseconds, in order. Waits are
+    /// recorded, not slept: the synchronous router never blocks, so a
+    /// worker embedding it can schedule redispatch accordingly.
+    pub waits_ms: Vec<u64>,
+    /// Final error of each failed delivery, in order.
+    pub errors: Vec<NotificationError>,
+}
+
+/// Empty report (zero deliveries).
+pub fn DispatchReport.new() -> DispatchReport {
+    DispatchReport { delivered: 0u64, suppressed: 0u64, failed: 0u64, attempts: 0u64, waits_ms: [], errors: [] }
+}
+
+/// Whether nothing failed.
+pub fn DispatchReport.is_clean(r: DispatchReport) -> bool {
+    r.failed == 0u64
+}
+
+/// Multi-sink alert router: severity/category rules, bounded dedupe,
+/// a bounded FIFO dispatch queue, decorrelated-jitter retries with a
+/// `Retry-After` cap, and `flush`/`shutdown` lifecycle.
+///
+/// Dispatch is synchronous: `dispatch_now` delivers immediately;
+/// `try_enqueue` + `flush` batch through the bounded queue. All
+/// deliveries go through the sink values held by the rules; HTTP
+/// sinks use the `http.Client` provided by the caller.
+pub struct AlertRouter {
+    priv rules: Vec<SinkRule>,
+    priv dedupe: DedupeConfig,
+    priv dedupe_expiry: std.SecureMap<str, u64>,
+    priv dedupe_order: Vec<str>,
+    priv suppressed_total: u64,
+    priv evicted_total: u64,
+    priv queue: Vec<AlertEvent>,
+    priv queue_capacity: u64,
+    priv closed: bool,
+    priv max_retries: u64,
+    priv base_delay_ms: u64,
+    priv max_delay_ms: u64,
+    priv max_retry_after_secs: u64,
+    priv attempt_budget_ms: u64,
+    priv rng: neotales.retry.Prng,
+}
+
+/// Router with no rules, default dedupe (60 s), queue capacity 256,
+/// and retries: 2 after the first attempt, decorrelated jitter
+/// 250 ms..30 s, `Retry-After` capped at 120 s.
+pub fn AlertRouter.new() -> AlertRouter {
+    AlertRouter {
+        rules: [],
+        dedupe: DedupeConfig.new(),
+        dedupe_expiry: std.SecureMap.with_key(dedupe_sip_key()),
+        dedupe_order: [],
+        suppressed_total: 0u64,
+        evicted_total: 0u64,
+        queue: [],
+        queue_capacity: 256u64,
+        closed: false,
+        max_retries: 2u64,
+        base_delay_ms: 250u64,
+        max_delay_ms: 30000u64,
+        max_retry_after_secs: 120u64,
+        attempt_budget_ms: 0u64,
+        rng: neotales.retry.Prng.new(88172645463325252u64),
+    }
+}
+
+/// Returns a copy with `rule` appended.
+pub fn AlertRouter.with_rule(move r: AlertRouter, move rule: SinkRule) -> AlertRouter {
+    r.rules.push(move rule)
+    r
+}
+
+/// Appends `rule` in place (for builder loops over a linear router).
+pub fn AlertRouter.add_rule(mut r: AlertRouter, move rule: SinkRule) {
+    r.rules.push(move rule)
+}
+
+/// Returns a copy using `config` for deduplication.
+pub fn AlertRouter.with_dedupe(move r: AlertRouter, config: DedupeConfig) -> AlertRouter {
+    r.dedupe = config
+    r
+}
+
+/// Returns a copy with a different bounded queue capacity.
+pub fn AlertRouter.with_queue_capacity(move r: AlertRouter, capacity: u64) -> AlertRouter {
+    r.queue_capacity = capacity
+    r
+}
+
+/// Returns a copy retrying transient failures up to `max_retries`
+/// times after the first attempt, with decorrelated jitter between
+/// `base_delay_ms` and `max_delay_ms`.
+pub fn AlertRouter.with_retry(move r: AlertRouter, max_retries: u64, base_delay_ms: u64, max_delay_ms: u64) -> AlertRouter {
+    r.max_retries = max_retries
+    r.base_delay_ms = base_delay_ms
+    r.max_delay_ms = if max_delay_ms < base_delay_ms { base_delay_ms } else { max_delay_ms }
+    r
+}
+
+/// Returns a copy capping any `Retry-After` hint at `secs` seconds.
+pub fn AlertRouter.with_retry_after_cap(move r: AlertRouter, secs: u64) -> AlertRouter {
+    r.max_retry_after_secs = secs
+    r
+}
+
+/// Returns a copy bounding the summed retry waits per delivery to
+/// `budget_ms` milliseconds (`0` = unbounded; enforced with
+/// `neotales.resilience.TimeoutPolicy` over recorded waits).
+pub fn AlertRouter.with_attempt_budget_ms(move r: AlertRouter, budget_ms: u64) -> AlertRouter {
+    r.attempt_budget_ms = budget_ms
+    r
+}
+
+/// Consumes the router, closing every rule sink (releasing shared
+/// stores). Register with `defer AlertRouter.close(move router)` in
+/// tests and other linear scopes.
+pub fn AlertRouter.close(move r: AlertRouter) {
+    let AlertRouter { rules, .. } = move r
+    for rule in move rules {
+        rule.sink.close()
+    }
+}
+
+/// Number of configured rules.
+pub fn AlertRouter.rule_count(r: AlertRouter) -> u64 {
+    r.rules.len()
+}
+
+/// Number of events currently queued for `flush`.
+pub fn AlertRouter.queue_len(r: AlertRouter) -> u64 {
+    r.queue.len()
+}
+
+/// Whether `shutdown` has been called.
+pub fn AlertRouter.is_closed(r: AlertRouter) -> bool {
+    r.closed
+}
+
+/// `(suppressed, evicted, active)` dedupe counters as of `now_unix`
+/// (expired entries are purged first).
+pub fn AlertRouter.dedupe_stats(mut r: AlertRouter, now_unix: u64) -> (u64, u64, u64) {
+    r.purge_expired(now_unix)
+    (r.suppressed_total, r.evicted_total, r.dedupe_expiry.len())
+}
+
+/// Appends `ev` to the bounded dispatch queue for the next `flush`.
+/// Fails `Closed` after shutdown and `QueueFull` when the queue is
+/// at capacity.
+pub fn AlertRouter.try_enqueue(mut r: AlertRouter, ev: AlertEvent) -> () fails { NotificationError } {
+    if r.closed {
+        fail .Closed { message: "alert router is shut down" }
+    }
+    if r.queue.len() >= r.queue_capacity {
+        fail .QueueFull { message: "alert dispatch queue is full (capacity ${r.queue_capacity})" }
+    }
+    r.queue.push(ev.clone())
+    ()
+}
+
+/// Validates the router configuration (dedupe bounds, retry shape).
+pub fn AlertRouter.validate(r: AlertRouter) -> () fails { NotificationError } {
+    r.dedupe.validate()?
+    if r.max_delay_ms < r.base_delay_ms {
+        fail .InvalidConfig { message: "retry max_delay_ms must not be below base_delay_ms" }
+    }
+    ()
+}
+
+/// Drops expired dedupe entries (by `now_unix`) from map and order.
+priv fn AlertRouter.purge_expired(mut r: AlertRouter, now_unix: u64) {
+    if !r.dedupe.is_enabled() {
+        return
+    }
+    let order = r.dedupe_order.clone()
+    for key in move order {
+        let expiry = r.dedupe_expiry.get_cloned_str(key.clone())
+        match expiry {
+            .Some(exp) => {
+                if exp <= now_unix {
+                    r.dedupe_expiry.remove(key) ?? 0u64
+                    remove_from_order(mut r.dedupe_order, key.clone())
+                }
+            }
+            .None => {
+                remove_from_order(mut r.dedupe_order, key.clone())
+            }
+        }
+    }
+}
+
+/// Removes the first occurrence of `key` from `order`, if present.
+priv fn remove_from_order(mut order: Vec<str>, key: str) {
+    let kept: Vec<str> = std.mem.take(mut order)
+    let out: Vec<str> = []
+    let dropped = false
+    for k in move kept {
+        if !dropped && k == key {
+            dropped = true
+        } else {
+            out.push(k)
+        }
+    }
+    order = move out
+}
+
+/// Reservations/eviction bookkeeping for one (rule, event) delivery.
+/// Returns `true` when the delivery is suppressed by dedupe.
+priv fn AlertRouter.dedupe_suppresses(mut r: AlertRouter, rule_idx: u64, ev: AlertEvent, now_unix: u64) -> bool {
+    if !r.dedupe.is_enabled() {
+        return false
+    }
+    let raw_key = match ev.dedupe_key {
+        .Some(k) => k.clone(),
+        .None => return false,
+    }
+    if raw_key.is_empty() {
+        return false
+    }
+    r.purge_expired(now_unix)
+    let composite = "${rule_idx}:${bound_dedupe_key(raw_key, r.dedupe.max_key_bytes)}"
+    let existing = r.dedupe_expiry.get_cloned_str(composite.clone())
+    match existing {
+        .Some(exp) => {
+            if exp > now_unix {
+                r.suppressed_total = r.suppressed_total + 1u64
+                return true
+            }
+        }
+        .None => {}
+    }
+    if r.dedupe_expiry.len() >= r.dedupe.max_entries {
+        let oldest = r.dedupe_order[0u64].clone()
+        r.dedupe_expiry.remove(oldest.clone()) ?? 0u64
+        remove_from_order(mut r.dedupe_order, oldest.clone())
+        r.evicted_total = r.evicted_total + 1u64
+    }
+    let expiry = now_unix + r.dedupe.window_secs
+    r.dedupe_expiry.insert(composite.clone(), expiry)
+    r.dedupe_order.push(composite)
+    false
+}
+
+/// Delivers one event to one rule with retries; updates `report`.
+/// Retries only `Retryable` errors, never after a `Timeout` when the
+/// sink forbids it (converted to `Uncertain`), with decorrelated
+/// jitter waits (recorded in the report, `Retry-After` honored as a
+/// floor and capped) and the optional summed-wait budget enforced
+/// via `neotales.resilience.TimeoutPolicy`.
+priv fn AlertRouter.deliver_to_rule(
+    mut r: AlertRouter,
+    rule_idx: u64,
+    ev: AlertEvent,
+    mut report: DispatchReport,
+) -> () needs { http.Client, std.Log, EmailTransport } {
+    let caps = r.rules[rule_idx].sink.capabilities()
+    let sink_name = r.rules[rule_idx].sink.name()
+    let attempts_cap = r.max_retries + 1u64
+    let backoff = neotales.retry.Backoff.decorrelated_jitter(r.base_delay_ms, r.max_delay_ms)
+    let seq = neotales.retry.DelaySequence.new(backoff)
+    let budget = neotales.resilience.TimeoutPolicy.new(r.attempt_budget_ms)
+    let elapsed_ms = 0u64
+    let attempt = 0u64
+    loop {
+        attempt = attempt + 1u64
+        report.attempts = report.attempts + 1u64
+        let result: Result<(), NotificationError> = try {
+            r.rules[rule_idx].sink.send_to(ev)?;
+            .Ok(())
+        } catch { err => .Err(err) }
+        match result {
+            .Ok(()) => {
+                report.delivered = report.delivered + 1u64
+                return
+            }
+            .Err(e) => {
+                let is_timeout = e is .Timeout { .. }
+                if is_timeout && !caps.retry_on_timeout {
+                    report.failed = report.failed + 1u64
+                    report.errors.push(.Uncertain { message: "sink '${sink_name}' timed out; outcome uncertain and not retried (${e.describe()})" })
+                    return
+                }
+                if !e.is_retryable() || attempt >= attempts_cap {
+                    report.failed = report.failed + 1u64
+                    report.errors.push(e)
+                    return
+                }
+                let delay = seq.next_delay(mut r.rng)
+                let floor = match e.retry_after_secs() {
+                    .Some(secs) => {
+                        let capped = if secs > r.max_retry_after_secs { r.max_retry_after_secs } else { secs }
+                        capped * 1000u64
+                    }
+                    .None => 0u64,
+                }
+                if floor > delay {
+                    delay = floor
+                }
+                if r.attempt_budget_ms > 0u64 && budget.is_expired(0u64, elapsed_ms + delay) {
+                    report.failed = report.failed + 1u64
+                    report.errors.push(e)
+                    return
+                }
+                elapsed_ms = elapsed_ms + delay
+                report.waits_ms.push(delay)
+            }
+        }
+        if attempt >= attempts_cap {
+            return
+        }
+    }
+}
+
+/// Routes `ev` to every matching rule now (subject to dedupe and
+/// retries) and returns the combined report. `now_unix` drives the
+/// dedupe window. Fails `Closed` after `shutdown`.
+pub fn AlertRouter.dispatch_now(
+    mut r: AlertRouter,
+    ev: AlertEvent,
+    now_unix: u64,
+) -> DispatchReport needs { http.Client, std.Log, EmailTransport } fails { NotificationError } {
+    if r.closed {
+        fail .Closed { message: "alert router is shut down" }
+    }
+    let report = DispatchReport.new()
+    r.dispatch_event(ev, now_unix, mut report)
+    report
+}
+
+/// Shared fan-out for `dispatch_now`/`flush`/`shutdown`.
+priv fn AlertRouter.dispatch_event(
+    mut r: AlertRouter,
+    ev: AlertEvent,
+    now_unix: u64,
+    mut report: DispatchReport,
+) -> () needs { http.Client, std.Log, EmailTransport } {
+    r.purge_expired(now_unix)
+    let idx = 0u64
+    while idx < r.rules.len() {
+        if r.rules[idx].matches(ev) {
+            if r.dedupe_suppresses(idx, ev, now_unix) {
+                report.suppressed = report.suppressed + 1u64
+            } else {
+                r.deliver_to_rule(idx, ev, mut report)
+            }
+        }
+        idx = idx + 1u64
+    }
+}
+
+/// Drains the dispatch queue in FIFO order and returns the combined
+/// report. The queue is emptied even when deliveries fail.
+pub fn AlertRouter.flush(
+    mut r: AlertRouter,
+    now_unix: u64,
+) -> DispatchReport needs { http.Client, std.Log, EmailTransport } {
+    let report = DispatchReport.new()
+    let pending = std.mem.take(mut r.queue)
+    for ev in move pending {
+        r.dispatch_event(ev, now_unix, mut report)
+    }
+    report
+}
+
+/// Marks the router closed, drains any queued events like `flush`,
+/// and returns the combined report. Later `try_enqueue` and
+/// `dispatch_now` calls fail `Closed`.
+pub fn AlertRouter.shutdown(
+    mut r: AlertRouter,
+    now_unix: u64,
+) -> DispatchReport needs { http.Client, std.Log, EmailTransport } {
+    r.closed = true
+    let report = DispatchReport.new()
+    let pending = std.mem.take(mut r.queue)
+    for ev in move pending {
+        r.dispatch_event(ev, now_unix, mut report)
+    }
+    report
+}
