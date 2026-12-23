@@ -1,0 +1,562 @@
+namespace neotales.linux.systemd
+
+/// Mockable systemd manager: query, lifecycle, enablement, unit
+/// files, and journal access for system and user units, abstracted
+/// over `systemctl`/`journalctl`.
+///
+/// Provide a layer at the root:
+///
+/// - `Systemd.Live` — the native manager. Needs `std.sys.Process`,
+///   `std.sys.Env`, and `std.sys.Fs` wired alongside it (all three
+///   come with `std.sys.Host`):
+///   `provide { std.sys.Host, neotales.linux.systemd.Systemd.Live }`.
+///   Off Linux `is_available` is `false` and every other operation
+///   fails with `SystemdError.Unsupported` before any command runs.
+/// - `Systemd.Memory` — a deterministic in-memory manager with the
+///   same validation and error shapes. Use it in tests and on any
+///   platform; it never runs `systemctl`. Units exist only after
+///   `install_unit`; lifecycle verbs then move them through
+///   `active`/`inactive` states, `install_unit` upserts content,
+///   and `remove_unit` refuses a running unit with `InvalidState`
+///   (stop it first). `main_pid` is a deterministic counter
+///   starting at 4100, `memory_bytes` reads 16 MiB while active,
+///   and journal lines are the synthetic lifecycle log
+///   (`"installed"`, `"started"`, …).
+///
+/// Unit names are validated strictly (see `validate_unit_name`) and
+/// canonicalized by adding `.service` when they carry no suffix, so
+/// `"sshd"` and `"sshd.service"` address the same unit. Names are
+/// case-sensitive, like systemd itself. `start`/`stop` of a unit
+/// already in the target state succeed (matching `systemctl`),
+/// while `reload` of an inactive unit fails with `InvalidState`.
+pub service Systemd {
+    /// Whether a systemd manager is usable for `scope` in this
+    /// session. Always `true` for the `Memory` layer; probe-based
+    /// on `Live` (Linux + `systemctl` present, plus
+    /// `/run/systemd/system` for the system scope).
+    fn is_available(scope: SystemdScope) -> bool
+    /// Reads full status of `unit`, failing with `NotFound` when
+    /// the unit does not exist in `scope`.
+    fn status(scope: SystemdScope, unit: str) -> UnitStatus fails { SystemdError }
+    /// Whether `unit` is currently `active`. Fails with `NotFound`
+    /// when the unit does not exist (never a benign `false` for a
+    /// missing unit or an unreachable manager).
+    fn is_active(scope: SystemdScope, unit: str) -> bool fails { SystemdError }
+    /// Whether `unit` is enabled (`UnitFileState` enabled).
+    fn is_enabled(scope: SystemdScope, unit: str) -> bool fails { SystemdError }
+    /// Starts `unit` (`systemctl start`); a no-op success when
+    /// already active.
+    fn start(scope: SystemdScope, unit: str) -> () fails { SystemdError }
+    /// Stops `unit` (`systemctl stop`); a no-op success when not
+    /// active.
+    fn stop(scope: SystemdScope, unit: str) -> () fails { SystemdError }
+    /// Restarts `unit` (`systemctl restart`), starting it when it
+    /// was inactive.
+    fn restart(scope: SystemdScope, unit: str) -> () fails { SystemdError }
+    /// Reloads `unit` (`systemctl reload`); fails with
+    /// `InvalidState` when the unit is not active.
+    fn reload(scope: SystemdScope, unit: str) -> () fails { SystemdError }
+    /// Enables `unit` (`systemctl enable`).
+    fn enable(scope: SystemdScope, unit: str) -> () fails { SystemdError }
+    /// Disables `unit` (`systemctl disable`).
+    fn disable(scope: SystemdScope, unit: str) -> () fails { SystemdError }
+    /// Reloads the manager configuration (`systemctl
+    /// daemon-reload`) so installed/removed unit files take
+    /// effect.
+    fn daemon_reload(scope: SystemdScope) -> () fails { SystemdError }
+    /// Lists units in `scope` matching the glob `pattern` (`""`
+    /// for every unit; `*`/`?` are wildcards), in `systemctl`
+    /// order natively and installation order on `Memory`.
+    fn list_units(scope: SystemdScope, pattern: str) -> Vec<UnitStatus> fails { SystemdError }
+    /// Returns every `systemctl show` property of `unit` as a map.
+    fn show(scope: SystemdScope, unit: str) -> Map<str, str> fails { SystemdError }
+    /// Returns the unit file's content (`systemctl cat`).
+    fn cat(scope: SystemdScope, unit: str) -> str fails { SystemdError }
+    /// Installs (or replaces) the unit file `name` with `content`
+    /// in `scope`, then reloads the manager. The name is
+    /// canonicalized; system-scope installs write
+    /// `/etc/systemd/system` and usually need privileges.
+    fn install_unit(scope: SystemdScope, name: str, content: str) -> () fails { SystemdError }
+    /// Removes the installed unit file `name` from `scope`, then
+    /// reloads the manager. Fails with `NotFound` when no such
+    /// file was installed through this package's directory on
+    /// `Live`.
+    fn remove_unit(scope: SystemdScope, name: str) -> () fails { SystemdError }
+    /// Returns the last `lines` journal entries for `unit`
+    /// (`lines == 0` means every entry the source retains).
+    fn journal_logs(scope: SystemdScope, unit: str, lines: u64) -> Vec<str> fails { SystemdError }
+}
+
+/// Whether `path` exists, answering `false` on any filesystem error.
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// The native layer: `systemctl` verbs via `neotales.exec` (see
+/// `systemctl.blood` builders), unit files through `std.sys.Fs`,
+/// journals through `journalctl`. Off Linux every operation except
+/// `is_available` fails with `Unsupported` before any command runs.
+pub layer Systemd.Live: Systemd needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    fn is_available(scope: SystemdScope) -> bool {
+        if !std.os.linux() {
+            return false
+        }
+        let systemctl_paths = ["/usr/bin/systemctl", "/bin/systemctl", "/usr/sbin/systemctl", "/sbin/systemctl"]
+        let found = false
+        for p in systemctl_paths {
+            if path_exists(p) {
+                found = true
+            }
+        }
+        if !found {
+            return false
+        }
+        match scope {
+            .System => path_exists("/run/systemd/system"),
+            .User => true,
+        }
+    }
+    fn status(scope: SystemdScope, unit: str) -> UnitStatus fails { SystemdError } {
+        check_supported()?
+        let name = canonical_unit_name(unit)?
+        let out = run_tool(status_command(scope, unit)?)?
+        check_output(out)?
+        let status = parse_systemctl_show(out.text())
+        if status.load_state == "not-found" {
+            fail .NotFound
+        }
+        if status.name.is_empty() {
+            status.name = name.clone()
+        }
+        status
+    }
+    fn is_active(scope: SystemdScope, unit: str) -> bool fails { SystemdError } {
+        check_supported()?
+        let out = run_tool(is_active_command(scope, unit)?)?
+        classify_is_active(out)?
+    }
+    fn is_enabled(scope: SystemdScope, unit: str) -> bool fails { SystemdError } {
+        check_supported()?
+        let out = run_tool(is_enabled_command(scope, unit)?)?
+        classify_is_enabled(out)?
+    }
+    fn start(scope: SystemdScope, unit: str) -> () fails { SystemdError } {
+        check_supported()?
+        let out = run_tool(start_command(scope, unit)?)?
+        check_output(out)?
+    }
+    fn stop(scope: SystemdScope, unit: str) -> () fails { SystemdError } {
+        check_supported()?
+        let out = run_tool(stop_command(scope, unit)?)?
+        check_output(out)?
+    }
+    fn restart(scope: SystemdScope, unit: str) -> () fails { SystemdError } {
+        check_supported()?
+        let out = run_tool(restart_command(scope, unit)?)?
+        check_output(out)?
+    }
+    fn reload(scope: SystemdScope, unit: str) -> () fails { SystemdError } {
+        check_supported()?
+        let out = run_tool(reload_command(scope, unit)?)?
+        check_output(out)?
+    }
+    fn enable(scope: SystemdScope, unit: str) -> () fails { SystemdError } {
+        check_supported()?
+        let out = run_tool(enable_command(scope, unit)?)?
+        check_output(out)?
+    }
+    fn disable(scope: SystemdScope, unit: str) -> () fails { SystemdError } {
+        check_supported()?
+        let out = run_tool(disable_command(scope, unit)?)?
+        check_output(out)?
+    }
+    fn daemon_reload(scope: SystemdScope) -> () fails { SystemdError } {
+        check_supported()?
+        let out = run_tool(daemon_reload_command(scope))?
+        check_output(out)?
+    }
+    fn list_units(scope: SystemdScope, pattern: str) -> Vec<UnitStatus> fails { SystemdError } {
+        check_supported()?
+        let out = run_tool(list_units_command(scope, pattern)?)?
+        check_output(out)?
+        let rows: Vec<UnitStatus> = []
+        for row in parse_systemctl_list(out.text()) {
+            rows.push(UnitStatus {
+                name: row.unit.clone(),
+                load_state: row.load.clone(),
+                active_state: row.active,
+                sub_state: row.sub.clone(),
+                description: row.description.clone(),
+                main_pid: 0u64,
+                memory_bytes: 0u64,
+                exec_main_status: 0i32,
+                unit_file_state: .Unknown,
+            })
+        }
+        rows
+    }
+    fn show(scope: SystemdScope, unit: str) -> Map<str, str> fails { SystemdError } {
+        check_supported()?
+        let out = run_tool(show_command(scope, unit)?)?
+        check_output(out)?
+        let props = parse_show_properties(out.text())
+        match props.lookup("LoadState") {
+            .Some(v) => {
+                if v == "not-found" {
+                    fail .NotFound
+                }
+            },
+            .None => {},
+        }
+        props
+    }
+    fn cat(scope: SystemdScope, unit: str) -> str fails { SystemdError } {
+        check_supported()?
+        let out = run_tool(cat_command(scope, unit)?)?
+        check_output(out)?
+        out.text()
+    }
+    fn install_unit(scope: SystemdScope, name: str, content: str) -> () fails { SystemdError } {
+        check_supported()?
+        validate_unit_content(content)?
+        let path = unit_file_path(scope, name)?
+        let dir = unit_file_dir(scope)?
+        let made: Result<(), SystemdError> = try {
+            std.sys.Fs.make_dir_all(dir)?
+            .Ok(())
+        } catch {
+            std.sys.IoError { .. } => .Err(.CommandFailed("could not create the unit directory")),
+        }
+        match made {
+            .Ok(()) => {},
+            .Err(e) => fail e,
+        }
+        let written: Result<(), SystemdError> = try {
+            std.sys.write_text(path, content)?
+            .Ok(())
+        } catch {
+            std.sys.IoError { .. } => .Err(.CommandFailed("could not write the unit file")),
+        }
+        match written {
+            .Ok(()) => {},
+            .Err(e) => fail e,
+        }
+        let out = run_tool(daemon_reload_command(scope))?
+        check_output(out)?
+    }
+    fn remove_unit(scope: SystemdScope, name: str) -> () fails { SystemdError } {
+        check_supported()?
+        let path = unit_file_path(scope, name)?
+        if !path_exists(path) {
+            fail .NotFound
+        }
+        let removed: Result<(), SystemdError> = try {
+            std.sys.Fs.remove(path)?
+            .Ok(())
+        } catch {
+            std.sys.IoError { .. } => .Err(.CommandFailed("could not remove the unit file")),
+        }
+        match removed {
+            .Ok(()) => {},
+            .Err(e) => fail e,
+        }
+        let out = run_tool(daemon_reload_command(scope))?
+        check_output(out)?
+    }
+    fn journal_logs(scope: SystemdScope, unit: str, lines: u64) -> Vec<str> fails { SystemdError } {
+        check_supported()?
+        let out = run_tool(journal_logs_command(scope, unit, lines)?)?
+        check_output(out)?
+        let all = out.lines()
+        if lines > 0u64 && all.len() > lines {
+            all.slice(all.len() - lines, all.len())
+        } else {
+            all
+        }
+    }
+}
+
+/// Whether unit-file `content` is installable: non-empty and free
+/// of NUL/controls other than tab/newline/carriage-return.
+priv fn validate_unit_content(content: str) -> () fails { SystemdError } {
+    if content.is_empty() {
+        fail .InvalidUnitFile
+    }
+    for b in std.bytes.of_str(content) {
+        if (b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8) || b == 127u8 {
+            fail .InvalidUnitFile
+        }
+    }
+}
+
+/// One memory-layer unit: installed content plus simulated runtime
+/// state for one scope.
+@derive(Eq)
+priv struct MemUnit {
+    priv scope: SystemdScope = .System,
+    priv name: str = "",
+    priv content: str = "",
+    priv description: str = "",
+    priv active_state: UnitState = .Inactive,
+    priv sub_state: str = "dead",
+    priv enabled: bool = false,
+    priv main_pid: u64 = 0u64,
+    priv memory_bytes: u64 = 0u64,
+    priv logs: Vec<str> = [],
+}
+
+/// The memory layer's whole state: installed units, a
+/// daemon-reload counter, and the deterministic pid allocator.
+@derive(Eq)
+priv struct MemState {
+    priv units: Vec<MemUnit> = [],
+    priv daemon_reloads: u64 = 0u64,
+    priv next_pid: u64 = 4100u64,
+}
+
+/// Clones every stored unit out of the mutex.
+priv fn mem_snapshot(state: view std.sync.Shared<std.sync.Mutex<MemState>>) -> Vec<MemUnit> {
+    std.sync.Shared.with_mutex(state, { mut v => v.units.clone() })
+}
+
+/// Finds the index of the canonical unit `name` in `scope`, or
+/// `None`. Names match exactly (case-sensitive), like systemd.
+priv fn mem_find(units: Vec<MemUnit>, scope: SystemdScope, name: str) -> Option<u64> {
+    let i = 0u64
+    while i < units.len() {
+        if units[i].scope == scope && units[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds a unit or fails `NotFound` (validating and canonicalizing
+/// `unit` along the way).
+priv fn mem_require(state: view std.sync.Shared<std.sync.Mutex<MemState>>, scope: SystemdScope, unit: str) -> (Vec<MemUnit>, u64, str) fails { SystemdError } {
+    let name = canonical_unit_name(unit)?
+    let all = mem_snapshot(state)
+    match mem_find(all, scope, name) {
+        .Some(idx) => (all, idx, name),
+        .None => fail .NotFound,
+    }
+}
+
+/// The memory layer's status view of one stored unit.
+priv fn mem_status(entry: MemUnit) -> UnitStatus {
+    UnitStatus {
+        name: entry.name.clone(),
+        load_state: "loaded",
+        active_state: entry.active_state,
+        sub_state: entry.sub_state.clone(),
+        description: entry.description.clone(),
+        main_pid: entry.main_pid,
+        memory_bytes: entry.memory_bytes,
+        exec_main_status: 0i32,
+        unit_file_state: if entry.enabled { .Enabled } else { .Disabled },
+    }
+}
+
+/// Extracts the first `Description=` value from unit-file content,
+/// or `""` when there is none.
+priv fn content_description(content: str) -> str {
+    for raw in content.lines() {
+        let line = raw.trim()
+        if line.starts_with("Description=") {
+            return line["Description=".len()..].clone()
+        }
+    }
+    ""
+}
+
+priv fn mem_install(state: view std.sync.Shared<std.sync.Mutex<MemState>>, scope: SystemdScope, name: str, content: str) -> () fails { SystemdError } {
+    let canonical = canonical_unit_name(name)?
+    validate_unit_content(content)?
+    let description = content_description(content)
+    std.sync.Shared.with_mutex(state, { mut v => {
+        match mem_find(v.units, scope, canonical.clone()) {
+            .Some(idx) => {
+                v.units[idx].content = content.clone()
+                v.units[idx].description = description.clone()
+                v.units[idx].logs.push("installed ${canonical}")
+            },
+            .None => {
+                v.units.push(MemUnit {
+                    scope,
+                    name: canonical.clone(),
+                    content: content.clone(),
+                    description: description.clone(),
+                    active_state: .Inactive,
+                    sub_state: "dead",
+                    enabled: false,
+                    main_pid: 0u64,
+                    memory_bytes: 0u64,
+                    logs: ["installed ${canonical}"],
+                })
+            },
+        }
+        ()
+    }})
+}
+
+priv fn mem_remove(state: view std.sync.Shared<std.sync.Mutex<MemState>>, scope: SystemdScope, name: str) -> () fails { SystemdError } {
+    let found = mem_require(state, scope, name)?
+    let all = found.0
+    let idx = found.1
+    if all[idx].active_state == .Active {
+        fail .InvalidState
+    }
+    std.sync.Shared.with_mutex(state, { mut v => {
+        let last = v.units.len() - 1u64
+        v.units.swap(idx, last)
+        v.units.truncate(last)
+        ()
+    }})
+}
+
+/// Applies a lifecycle transition to a memory unit: `verb` is one
+/// of `start`/`stop`/`restart`/`reload`/`enable`/`disable` and is
+/// matched exactly (internal use only).
+priv fn mem_apply(state: view std.sync.Shared<std.sync.Mutex<MemState>>, scope: SystemdScope, unit: str, verb: str) -> () fails { SystemdError } {
+    let found = mem_require(state, scope, unit)?
+    let all = found.0
+    let idx = found.1
+    let canonical = found.2.clone()
+    let active = all[idx].active_state == .Active
+    if verb == "reload" && !active {
+        fail .InvalidState
+    }
+    // No-op verbs (start when active, stop when inactive) succeed
+    // silently, mirroring `systemctl`.
+    if verb == "start" && active {
+        return ()
+    }
+    if verb == "stop" && !active {
+        return ()
+    }
+    std.sync.Shared.with_mutex(state, { mut v => {
+        if verb == "start" || verb == "restart" {
+            let pid = v.next_pid
+            v.next_pid += 1u64
+            v.units[idx].active_state = .Active
+            v.units[idx].sub_state = "running"
+            v.units[idx].main_pid = pid
+            v.units[idx].memory_bytes = 16777216u64
+            v.units[idx].logs.push("${verb} ${canonical}")
+        } else if verb == "stop" {
+            v.units[idx].active_state = .Inactive
+            v.units[idx].sub_state = "dead"
+            v.units[idx].main_pid = 0u64
+            v.units[idx].memory_bytes = 0u64
+            v.units[idx].logs.push("stop ${canonical}")
+        } else if verb == "reload" {
+            v.units[idx].logs.push("reload ${canonical}")
+        } else if verb == "enable" {
+            v.units[idx].enabled = true
+            v.units[idx].logs.push("enable ${canonical}")
+        } else if verb == "disable" {
+            v.units[idx].enabled = false
+            v.units[idx].logs.push("disable ${canonical}")
+        }
+        ()
+    }})
+}
+
+priv fn mem_show(state: view std.sync.Shared<std.sync.Mutex<MemState>>, scope: SystemdScope, unit: str) -> Map<str, str> fails { SystemdError } {
+    let found = mem_require(state, scope, unit)?
+    let st = mem_status(found.0[found.1].clone())
+    let unit_file_word = if st.unit_file_state == .Enabled { "enabled" } else { "disabled" }
+    let out = Map.new<str, str>()
+    out.insert("Id", st.name.clone())
+    out.insert("LoadState", st.load_state.clone())
+    out.insert("ActiveState", st.active_state.as_str())
+    out.insert("SubState", st.sub_state.clone())
+    out.insert("UnitFileState", unit_file_word)
+    out.insert("Description", st.description.clone())
+    out.insert("MainPID", "${st.main_pid}")
+    out.insert("MemoryCurrent", if st.memory_bytes == 0u64 { "[not set]" } else { "${st.memory_bytes}" })
+    out.insert("ExecMainStatus", "${st.exec_main_status}")
+    out
+}
+
+/// The deterministic in-memory layer: units live in a
+/// mutex-guarded store keyed by (scope, canonical name). Never
+/// spawns a process, so it behaves identically on every OS.
+pub layer Systemd.Memory: Systemd {
+    let state: std.sync.Shared<std.sync.Mutex<MemState>> = std.sync.Shared.new_mutex(MemState { units: [], daemon_reloads: 0u64, next_pid: 4100u64 })
+    fn is_available(scope: SystemdScope) -> bool {
+        let _ = scope
+        true
+    }
+    fn status(scope: SystemdScope, unit: str) -> UnitStatus fails { SystemdError } {
+        let found = mem_require(state, scope, unit)?
+        mem_status(found.0[found.1].clone())
+    }
+    fn is_active(scope: SystemdScope, unit: str) -> bool fails { SystemdError } {
+        let found = mem_require(state, scope, unit)?
+        found.0[found.1].active_state == .Active
+    }
+    fn is_enabled(scope: SystemdScope, unit: str) -> bool fails { SystemdError } {
+        let found = mem_require(state, scope, unit)?
+        found.0[found.1].enabled
+    }
+    fn start(scope: SystemdScope, unit: str) -> () fails { SystemdError } {
+        mem_apply(state, scope, unit, "start")?
+    }
+    fn stop(scope: SystemdScope, unit: str) -> () fails { SystemdError } {
+        mem_apply(state, scope, unit, "stop")?
+    }
+    fn restart(scope: SystemdScope, unit: str) -> () fails { SystemdError } {
+        mem_apply(state, scope, unit, "restart")?
+    }
+    fn reload(scope: SystemdScope, unit: str) -> () fails { SystemdError } {
+        mem_apply(state, scope, unit, "reload")?
+    }
+    fn enable(scope: SystemdScope, unit: str) -> () fails { SystemdError } {
+        mem_apply(state, scope, unit, "enable")?
+    }
+    fn disable(scope: SystemdScope, unit: str) -> () fails { SystemdError } {
+        mem_apply(state, scope, unit, "disable")?
+    }
+    fn daemon_reload(scope: SystemdScope) -> () fails { SystemdError } {
+        let _ = scope
+        std.sync.Shared.with_mutex(state, { mut v => {
+            v.daemon_reloads += 1u64
+            ()
+        }})
+    }
+    fn list_units(scope: SystemdScope, pattern: str) -> Vec<UnitStatus> fails { SystemdError } {
+        validate_pattern(pattern)?
+        let all = mem_snapshot(state)
+        let out: Vec<UnitStatus> = []
+        for entry in all {
+            if entry.scope == scope && (pattern.is_empty() || glob_match(pattern, entry.name)) {
+                out.push(mem_status(entry))
+            }
+        }
+        out
+    }
+    fn show(scope: SystemdScope, unit: str) -> Map<str, str> fails { SystemdError } {
+        mem_show(state, scope, unit)?
+    }
+    fn cat(scope: SystemdScope, unit: str) -> str fails { SystemdError } {
+        let found = mem_require(state, scope, unit)?
+        found.0[found.1].content.clone()
+    }
+    fn install_unit(scope: SystemdScope, name: str, content: str) -> () fails { SystemdError } {
+        mem_install(state, scope, name, content)?
+    }
+    fn remove_unit(scope: SystemdScope, name: str) -> () fails { SystemdError } {
+        mem_remove(state, scope, name)?
+    }
+    fn journal_logs(scope: SystemdScope, unit: str, lines: u64) -> Vec<str> fails { SystemdError } {
+        let found = mem_require(state, scope, unit)?
+        let logs = found.0[found.1].logs.clone()
+        if lines > 0u64 && logs.len() > lines {
+            logs.slice(logs.len() - lines, logs.len())
+        } else {
+            logs
+        }
+    }
+}

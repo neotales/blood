@@ -1,0 +1,241 @@
+namespace neotales.linux.systemd
+
+// `sd_notify` state payloads and delivery. Payload construction and
+// validation are pure Blood (every OS); delivery needs Linux and a
+// helper program, because Blood's standard library exposes no Unix
+// datagram send. The live helper prefers `systemd-notify` (shipped
+// with systemd ≥ 256) and falls back to a short `python3` socket
+// program on older hosts.
+
+// Maximum accepted `sd_notify` datagram payload size (64 KiB).
+priv const MAX_NOTIFY_BYTES: u64 = 65536u64
+
+/// One `sd_notify` state assignment to build a payload from.
+@derive(Eq)
+pub enum NotifyKind {
+    /// `READY=1`: startup/reload completed.
+    Ready,
+    /// `WATCHDOG=1`: the service is alive (watchdog ping).
+    Watchdog,
+    /// `RELOADING=1`: configuration reload in progress.
+    Reloading,
+    /// `STOPPING=1`: shutdown in progress.
+    Stopping,
+    /// `STATUS=<text>`: free-form status text (single line; control
+    /// characters and newlines are rejected so interpolated text
+    /// cannot forge extra assignments).
+    Status(str),
+}
+
+/// Builds the one-line `sd_notify` payload for `kind` (`Ready` →
+/// `"READY=1"`, `Status(msg)` → `"STATUS=<msg>"`, …). Fails with
+/// `InvalidNotifyState` when a status text contains a newline or a
+/// control character.
+pub fn sd_notify_payload(kind: NotifyKind) -> str fails { SystemdError } {
+    match kind {
+        .Ready => "READY=1",
+        .Watchdog => "WATCHDOG=1",
+        .Reloading => "RELOADING=1",
+        .Stopping => "STOPPING=1",
+        .Status(msg) => {
+            if has_control(msg) || msg.contains("\n") {
+                fail .InvalidNotifyState
+            }
+            "STATUS=${msg}"
+        },
+    }
+}
+
+/// Builds a multi-line `sd_notify` payload from `kinds`, joined
+/// with `\n` (no trailing newline). Fails like `sd_notify_payload`
+/// on an invalid status text, and on an empty list.
+pub fn sd_notify_payloads(kinds: Vec<NotifyKind>) -> str fails { SystemdError } {
+    if kinds.is_empty() {
+        fail .InvalidNotifyState
+    }
+    let out = ""
+    let first = true
+    for kind in kinds {
+        let line = sd_notify_payload(kind)?
+        if first {
+            first = false
+        } else {
+            out.push("\n")
+        }
+        out.push(line)
+    }
+    out
+}
+
+/// Validates a raw `sd_notify` payload: one or more `KEY=VALUE`
+/// lines (`KEY` matches `[A-Z][A-Z0-9_]*`) separated by `\n`, no
+/// empty lines, no control characters other than tab, at most
+/// 64 KiB. This is the check `sd_notify_payloads` output always
+/// passes, exposed for callers building payloads by hand.
+pub fn validate_notify_state(state: str) -> () fails { SystemdError } {
+    if state.is_empty() || state.len() > MAX_NOTIFY_BYTES {
+        fail .InvalidNotifyState
+    }
+    for line in state.split("\n") {
+        if line.is_empty() {
+            fail .InvalidNotifyState
+        }
+        if has_control(line) {
+            fail .InvalidNotifyState
+        }
+        match split_once_eq(line) {
+            .Some(pair) => {
+                let key = pair.0
+                if key.is_empty() {
+                    fail .InvalidNotifyState
+                }
+                let bs = std.bytes.of_str(key)
+                let first = bs[0]
+                if first < 65u8 || first > 90u8 {
+                    fail .InvalidNotifyState
+                }
+                for b in bs {
+                    if !((b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8) {
+                        fail .InvalidNotifyState
+                    }
+                }
+            },
+            .None => fail .InvalidNotifyState,
+        }
+    }
+}
+
+/// Validates a `NOTIFY_SOCKET` address: a non-empty filesystem path
+/// (`/…`, at most 107 bytes — the `sockaddr_un.sun_path` limit
+/// including its NUL) or a non-empty abstract name (`@…`).
+priv fn validate_notify_socket(addr: str) -> () fails { SystemdError } {
+    if addr.is_empty() || addr.contains("\0") || has_control(addr) {
+        fail .InvalidNotifyState
+    }
+    if addr.starts_with("@") {
+        if addr.len() < 2u64 {
+            fail .InvalidNotifyState
+        }
+        return ()
+    }
+    if addr.starts_with("/") {
+        if addr.len() >= 108u64 {
+            fail .InvalidNotifyState
+        }
+        return ()
+    }
+    fail .InvalidNotifyState
+}
+
+/// The fallback delivery program (see the file header): reads the
+/// socket address and payload lines from argv and sends one
+/// datagram. Kept deliberately tiny and argv-only (no shell).
+priv const NOTIFY_FALLBACK_PROGRAM: str = "import socket,sys\naddr=sys.argv[1]\npayload='\\n'.join(sys.argv[2:]).encode()\ntarget=('\\0'+addr[1:]) if addr.startswith('@') else addr\nsocket.socket(socket.AF_UNIX,socket.SOCK_DGRAM).sendto(payload,target)\n"
+
+/// Delivers `payload` (already validated, one assignment per argv
+/// element) to the sockets at `addr` via `systemd-notify`, falling
+/// back to `python3` when that program is absent. A missing
+/// fallback is `CommandFailed`; a failed helper is classified like
+/// any other tool run.
+priv fn deliver_notify(addr: str, payload: str) -> () needs { std.sys.Process } fails { SystemdError } {
+    let lines = payload.split("\n")
+    let cmd = neotales.exec.Command.new("systemd-notify").args(lines)
+    let attempt: Result<neotales.exec.Output, SystemdError> = try {
+        .Ok(cmd.output()?)
+    } catch {
+        neotales.exec.ExecError.NotFound { .. } => .Err(.CommandFailed("no sd_notify delivery helper available")),
+        _ => .Err(.CommandFailed("sd_notify delivery failed")),
+    }
+    let missing_helper = match attempt {
+        .Ok(out) => {
+            if out.is_ok() {
+                return ()
+            }
+            // A missing `systemd-notify` can also surface as exit
+            // 127 from some Process layers; every other failure is
+            // a delivery failure.
+            out.code == 127i32
+        },
+        .Err(e) => {
+            let msg = e.describe()
+            if !msg.contains("no sd_notify delivery helper") {
+                fail e
+            }
+            true
+        },
+    }
+    if missing_helper {
+        let py = neotales.exec.Command.new("python3").args(["-c", NOTIFY_FALLBACK_PROGRAM, addr.clone()])
+        let out = run_tool(py.args(lines))?
+        check_output(out)?
+    }
+}
+
+/// Sends the raw `sd_notify` `payload` to `$NOTIFY_SOCKET`.
+///
+/// Returns `false` — sending nothing — when this build does not
+/// target Linux, or when `NOTIFY_SOCKET` is unset or empty (the
+/// process is not running under systemd). Returns `true` after the
+/// datagram is handed to the delivery helper. The payload is
+/// validated with `validate_notify_state` before anything else;
+/// an invalid payload or socket address fails with
+/// `InvalidNotifyState`.
+pub fn sd_notify_raw(payload: str) -> bool needs { std.sys.Env, std.sys.Process } fails { SystemdError } {
+    validate_notify_state(payload)?
+    if !std.os.linux() {
+        return false
+    }
+    let addr = std.sys.Env.var("NOTIFY_SOCKET") ?? ""
+    if addr.is_empty() {
+        return false
+    }
+    validate_notify_socket(addr)?
+    deliver_notify(addr, payload)?
+    true
+}
+
+/// Sends the one-line payload for `kind` (see `sd_notify_payload`)
+/// to `$NOTIFY_SOCKET`. Same return contract as `sd_notify_raw`.
+pub fn sd_notify(kind: NotifyKind) -> bool needs { std.sys.Env, std.sys.Process } fails { SystemdError } {
+    let payload = sd_notify_payload(kind)?
+    sd_notify_raw(payload)?
+}
+
+/// Sends `"READY=1"`. See `sd_notify` for the return contract.
+pub fn sd_notify_ready() -> bool needs { std.sys.Env, std.sys.Process } fails { SystemdError } {
+    sd_notify(.Ready)?
+}
+
+/// Sends `"WATCHDOG=1"`. See `sd_notify` for the return contract.
+pub fn sd_notify_watchdog() -> bool needs { std.sys.Env, std.sys.Process } fails { SystemdError } {
+    sd_notify(.Watchdog)?
+}
+
+/// Sends `"RELOADING=1"`. See `sd_notify` for the return contract.
+pub fn sd_notify_reloading() -> bool needs { std.sys.Env, std.sys.Process } fails { SystemdError } {
+    sd_notify(.Reloading)?
+}
+
+/// Sends `"STOPPING=1"`. See `sd_notify` for the return contract.
+pub fn sd_notify_stopping() -> bool needs { std.sys.Env, std.sys.Process } fails { SystemdError } {
+    sd_notify(.Stopping)?
+}
+
+/// Sends `"STATUS=<text>"`. See `sd_notify` for the return
+/// contract; a `text` with a newline or control character fails
+/// with `InvalidNotifyState`.
+pub fn sd_notify_status(text: str) -> bool needs { std.sys.Env, std.sys.Process } fails { SystemdError } {
+    sd_notify(.Status(text.clone()))?
+}
+
+/// Reads the systemd watchdog interval from `$WATCHDOG_USEC`.
+/// `WATCHDOG_PID` is not verified here (Blood exposes no portable
+/// own-pid read to this package); callers that need the binding
+/// parse the environment themselves with `parse_watchdog_usec`.
+/// Answers `None` off Linux, when unset, or when unparseable.
+pub fn watchdog_usec() -> Option<u64> needs { std.sys.Env } {
+    if !std.os.linux() {
+        return .None
+    }
+    parse_watchdog_usec(std.sys.Env.var("WATCHDOG_USEC") ?? "", "", 0u64)
+}
