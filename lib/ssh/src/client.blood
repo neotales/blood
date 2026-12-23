@@ -215,6 +215,9 @@ pub struct SshClient {
     priv sftp_stream: Vec<u8>,
     priv sftp_next_id: u32,
     priv sftp_initialized: bool,
+    priv strict_kex: bool,
+    priv server_sig_algs: Vec<str>,
+    priv global_result: Option<bool>,
 }
 
 /// Create a client; queues the version banner and a fresh KEXINIT cookie.
@@ -256,6 +259,9 @@ pub fn SshClient.new(move cfg: SshClientConfig) -> SshClient needs { std.sys.Ran
         sftp_stream: [],
         sftp_next_id: 1u32,
         sftp_initialized: false,
+        strict_kex: false,
+        server_sig_algs: [],
+        global_result: .None,
     }
 }
 
@@ -281,6 +287,55 @@ pub fn SshClient.server_host_key(c: SshClient) -> Option<HostKey> { c.server_hos
 
 /// Session identifier (the exchange hash) once key exchange completes.
 pub fn SshClient.session_id(c: SshClient) -> Vec<u8> { c.session_id.clone() }
+
+/// Signature algorithms the server advertised in `SSH_MSG_EXT_INFO`.
+pub fn SshClient.server_sig_algs(c: SshClient) -> Vec<str> { c.server_sig_algs.clone() }
+
+/// Whether the peer channel has closed.
+pub fn SshClient.is_channel_closed(c: SshClient) -> bool { c.channel_closed }
+
+/// Whether the session channel is open.
+pub fn SshClient.is_channel_open(c: SshClient) -> bool { c.channel_open }
+
+/// Stdout collected from the session channel so far.
+pub fn SshClient.collected_stdout(c: SshClient) -> Vec<u8> { c.stdout_buf.clone() }
+
+/// Stderr collected from the session channel so far.
+pub fn SshClient.collected_stderr(c: SshClient) -> Vec<u8> { c.stderr_buf.clone() }
+
+/// Exit status reported by the peer, if any.
+pub fn SshClient.collected_exit_status(c: SshClient) -> Option<u32> { c.exit_status }
+
+/// Result of the last channel request reply, if any.
+pub fn SshClient.channel_request_result(c: SshClient) -> Option<bool> { c.request_result }
+
+/// Result of the last global-request reply, if any.
+pub fn SshClient.global_request_result(c: SshClient) -> Option<bool> { c.global_result }
+
+/// Send a `keepalive@openssh.com` global request (want-reply).
+pub fn SshClient.send_keepalive(mut c: SshClient) -> () fails { SshError } {
+    let payload: Vec<u8> = build_keepalive_request()?
+    c.transport.send_packet(payload)?
+    ()
+}
+
+/// Send a global request of the given type.
+pub fn SshClient.send_global_request(mut c: SshClient, request_type: str, want_reply: bool) -> () fails { SshError } {
+    let payload: Vec<u8> = build_global_request(request_type, want_reply)?
+    c.transport.send_packet(payload)?
+    ()
+}
+
+/// Queue one framed SFTP packet on the session channel.
+pub fn SshClient.queue_sftp_bytes(mut c: SshClient, framed: [u8]) -> () fails { SshError } {
+    client_send_sftp(mut c, framed)?
+}
+
+/// Whether a complete framed SFTP response is buffered.
+pub fn SshClient.sftp_response_ready(c: SshClient) -> bool { client_sftp_ready(c) }
+
+/// Take one framed SFTP response payload, if complete.
+pub fn SshClient.take_sftp_response(mut c: SshClient) -> Option<Vec<u8>> fails { SshError } { client_try_sftp_response(mut c)? }
 
 priv fn client_start_auth(mut c: SshClient) -> () fails { SshError } {
     match c.cfg.password.clone() {
@@ -410,6 +465,7 @@ pub fn SshClient.poll(mut c: SshClient) -> bool needs { std.sys.Random } fails {
         c.enc_s2c = choose_name(c.cfg.encryption_algorithms.clone(), peer.encryption_server_to_client.clone())?
         c.mac_c2s = choose_name(c.cfg.mac_algorithms.clone(), peer.mac_client_to_server.clone())?
         c.mac_s2c = choose_name(c.cfg.mac_algorithms.clone(), peer.mac_server_to_client.clone())?
+        c.strict_kex = strict_kex_negotiated(c.cfg.kex_algorithms.clone(), peer.kex_algorithms.clone(), true)
         c.peer_kexinit = payload.clone()
         if c.kex_algo == "curve25519-sha256" {
             let priv_key: [u8; 32] = gen_x25519_priv(c.cfg.x25519_private)?
@@ -479,6 +535,9 @@ pub fn SshClient.poll(mut c: SshClient) -> bool needs { std.sys.Random } fails {
         let newkeys: [u8; 1] = [MSG_NEWKEYS]
         c.transport.send_packet(newkeys)?
         c.transport.set_cipher_out(c.enc_c2s.clone(), keys.out_key.clone(), keys.out_iv.clone(), keys.out_mac.clone())
+        if c.strict_kex {
+            c.transport.reset_seq_out()
+        }
         c.stage = 3u64
         return true
     }
@@ -490,14 +549,57 @@ pub fn SshClient.poll(mut c: SshClient) -> bool needs { std.sys.Random } fails {
         }
         let keys: DirectionKeys = match c.dir_keys.clone() { .Some(v) => v, .None => fail .ProtocolError }
         c.transport.set_cipher_in(c.enc_s2c.clone(), keys.in_key.clone(), keys.in_iv.clone(), keys.in_mac.clone())
+        if c.strict_kex {
+            c.transport.reset_seq_in()
+        }
         c.stage = 4u64
-        client_start_auth(mut c)?
+        c.auth_stage = 10u64
+        let svc: Vec<u8> = build_service_request("ssh-userauth")?
+        c.transport.send_packet(svc)?
         return true
     }
     // Stage 4 (authenticating) and 5 (established) share packet dispatch.
     let packet = c.transport.recv_packet()?
     let payload: Vec<u8> = match packet { .Some(v) => v, .None => return false }
     let ty: u8 = message_type(payload.clone())?
+    if ty == MSG_EXT_INFO {
+        let info: ExtInfo = parse_ext_info(payload.clone())?
+        c.server_sig_algs = info.server_sig_algs.clone()
+        return true
+    }
+    if ty == MSG_SERVICE_ACCEPT {
+        let svc: str = parse_service_name(payload.clone())?
+        if svc != "ssh-userauth" {
+            fail .ProtocolError
+        }
+        if c.auth_stage != 10u64 {
+            fail .ProtocolError
+        }
+        client_start_auth(mut c)?
+        return true
+    }
+    if ty == MSG_IGNORE || ty == MSG_UNIMPLEMENTED || ty == MSG_DEBUG {
+        return true
+    }
+    if ty == MSG_GLOBAL_REQUEST {
+        let req: GlobalRequest = parse_global_request(payload.clone())?
+        if req.want_reply {
+            let failure: Vec<u8> = build_request_failure()
+            c.transport.send_packet(failure)?
+        }
+        return true
+    }
+    if ty == MSG_REQUEST_SUCCESS {
+        c.global_result = .Some(true)
+        return true
+    }
+    if ty == MSG_REQUEST_FAILURE {
+        c.global_result = .Some(false)
+        return true
+    }
+    if ty == MSG_DISCONNECT {
+        fail .ProtocolError
+    }
     if ty == MSG_USERAUTH_SUCCESS {
         c.authenticated = true
         c.auth_stage = 4u64
@@ -620,6 +722,9 @@ pub struct SshServer {
     priv sftp_active: bool,
     priv sftp_stream: Vec<u8>,
     priv sftp: SftpServer,
+    priv strict_kex: bool,
+    priv peer_ext_info: bool,
+    priv last_direct_tcpip: Option<DirectTcpipOpen>,
 }
 
 /// Create a server; queues the version banner and a fresh cookie.
@@ -649,6 +754,9 @@ pub fn SshServer.new(move cfg: ServerConfig) -> SshServer needs { std.sys.Random
         sftp_active: false,
         sftp_stream: [],
         sftp: sftp,
+        strict_kex: false,
+        peer_ext_info: false,
+        last_direct_tcpip: .None,
     }
 }
 
@@ -660,6 +768,11 @@ pub fn SshServer.feed(mut s: SshServer, data: [u8]) -> () fails { SshError } { s
 
 /// Whether a client authenticated to this server.
 pub fn SshServer.authenticated(s: SshServer) -> bool { s.authenticated }
+
+/// The most recent `direct-tcpip` open this server was asked for,
+/// if any. The embedded server parses and refuses forwarding opens;
+/// an embedder handling channels itself can act on the record.
+pub fn SshServer.last_direct_tcpip(s: SshServer) -> Option<DirectTcpipOpen> { s.last_direct_tcpip.clone() }
 
 /// Seed the server's in-memory SFTP filesystem.
 pub fn SshServer.seed_sftp_file(mut s: SshServer, path: str, data: [u8]) {
@@ -726,6 +839,8 @@ pub fn SshServer.poll(mut s: SshServer) -> bool needs { std.sys.Random } fails {
         s.enc_s2c = choose_name(peer.encryption_server_to_client.clone(), s.cfg.encryption_algorithms.clone())?
         s.mac_c2s = choose_name(peer.mac_client_to_server.clone(), s.cfg.mac_algorithms.clone())?
         s.mac_s2c = choose_name(peer.mac_server_to_client.clone(), s.cfg.mac_algorithms.clone())?
+        s.strict_kex = strict_kex_negotiated(s.cfg.kex_algorithms.clone(), peer.kex_algorithms.clone(), false)
+        s.peer_ext_info = name_list_contains(peer.kex_algorithms.clone(), EXT_INFO_C)
         s.peer_kexinit = payload.clone()
         s.stage = 2u64
         return true
@@ -780,6 +895,13 @@ pub fn SshServer.poll(mut s: SshServer) -> bool needs { std.sys.Random } fails {
         let newkeys: [u8; 1] = [MSG_NEWKEYS]
         s.transport.send_packet(newkeys)?
         s.transport.set_cipher_out(s.enc_s2c.clone(), keys.out_key.clone(), keys.out_iv.clone(), keys.out_mac.clone())
+        if s.strict_kex {
+            s.transport.reset_seq_out()
+        }
+        if s.peer_ext_info {
+            let ext: Vec<u8> = build_ext_info(default_server_sig_algs())?
+            s.transport.send_packet(ext)?
+        }
         s.stage = 3u64
         return true
     }
@@ -791,12 +913,37 @@ pub fn SshServer.poll(mut s: SshServer) -> bool needs { std.sys.Random } fails {
         }
         let keys: DirectionKeys = match s.dir_keys.clone() { .Some(v) => v, .None => fail .ProtocolError }
         s.transport.set_cipher_in(s.enc_c2s.clone(), keys.in_key.clone(), keys.in_iv.clone(), keys.in_mac.clone())
+        if s.strict_kex {
+            s.transport.reset_seq_in()
+        }
         s.stage = 4u64
         return true
     }
     let packet = s.transport.recv_packet()?
     let payload: Vec<u8> = match packet { .Some(v) => v, .None => return false }
     let ty: u8 = message_type(payload.clone())?
+    if ty == MSG_SERVICE_REQUEST {
+        let svc: str = parse_service_name(payload.clone())?
+        if svc == "ssh-userauth" {
+            let accept: Vec<u8> = build_service_accept("ssh-userauth")?
+            s.transport.send_packet(accept)?
+        }
+        return true
+    }
+    if ty == MSG_EXT_INFO || ty == MSG_IGNORE || ty == MSG_DEBUG || ty == MSG_UNIMPLEMENTED || ty == MSG_REQUEST_SUCCESS || ty == MSG_REQUEST_FAILURE {
+        return true
+    }
+    if ty == MSG_GLOBAL_REQUEST {
+        let req: GlobalRequest = parse_global_request(payload.clone())?
+        if req.want_reply {
+            let failure: Vec<u8> = build_request_failure()
+            s.transport.send_packet(failure)?
+        }
+        return true
+    }
+    if ty == MSG_DISCONNECT {
+        fail .ProtocolError
+    }
     if ty == MSG_USERAUTH_REQUEST {
         let req: AuthRequest = parse_auth_request(payload.clone())?
         if req.method == "password" {
@@ -842,6 +989,13 @@ pub fn SshServer.poll(mut s: SshServer) -> bool needs { std.sys.Random } fails {
     }
     if ty == MSG_CHANNEL_OPEN {
         let open: ChannelOpen = parse_channel_open(payload.clone())?
+        if open.channel_type == "direct-tcpip" {
+            let dto: DirectTcpipOpen = parse_direct_tcpip_open(payload.clone())?
+            s.last_direct_tcpip = .Some(dto.clone())
+            let failure: Vec<u8> = build_open_failure(open.sender, 2u32)?
+            s.transport.send_packet(failure)?
+            return true
+        }
         if open.channel_type != "session" {
             let failure: Vec<u8> = build_open_failure(open.sender, 1u32)?
             s.transport.send_packet(failure)?

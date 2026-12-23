@@ -1,14 +1,24 @@
 # neotales.ssh
 
 Pure-Blood SSH-2 for `neotales/blood`: RFC 4251 wire codec, binary packet
-transport with `curve25519-sha256` and `ecdh-sha2-nistp256` key exchange,
-host keys (`ssh-ed25519`, `ecdsa-sha2-nistp256/384/521`, `rsa-sha2-256`,
-`ssh-mldsa-44/65/87`), OpenSSH `known_hosts` (including `|1|` HMAC-SHA1
-hashed hostnames), password and public-key authentication, session
-channels with `neotales.exec`, an SFTP v3 codec plus in-memory server, and an SCP
-single-file codec. No FFI; dependencies are the workspace `neotales.crypto` and
-`neotales.asn1` packages and Blood `std` (`std.crypto` X25519/Ed25519/SHA-2/HMAC/
-ChaCha20-Poly1305/AES-GCM, `std.sys.Random`, `std.sys.Net` for TCP).
+transport that is wire-compatible with real OpenSSH `sshd` for the
+`chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`, and
+`aes256-ctr` + `hmac-sha2-256` ciphers, `curve25519-sha256` and
+`ecdh-sha2-nistp256` key exchange, host keys (`ssh-ed25519`,
+`ecdsa-sha2-nistp256/384/521`, `rsa-sha2-256`, `ssh-mldsa-44/65/87`),
+OpenSSH `known_hosts` (including `|1|` HMAC-SHA1 hashed hostnames),
+password and public-key authentication, the `ssh-userauth` service
+request, strict-kex sequence resetting, `SSH_MSG_EXT_INFO`, global
+requests (`keepalive@openssh.com`, `hostkeys-00@openssh.com`),
+`direct-tcpip` channel opens, a basic `ssh_config` parser, session
+channels with `neotales.exec`, a high-level TCP client
+(`TcpSshClient`), an SFTP v3 codec plus in-memory server, and an SCP
+single-file codec. No FFI; dependencies are the workspace
+`neotales.crypto` and `neotales.asn1` packages and Blood `std`
+(`std.crypto` X25519/Ed25519/SHA-2/HMAC/AES-GCM, `std.sys.Random`,
+`std.sys.Net` for TCP). Tests additionally use
+`neotales.test_containers_lite` (`test_deps`) to run live
+interoperability tests against a real OpenSSH `sshd` container.
 
 > **Pre-alpha, unaudited.** Blood is pre-alpha with no compatibility
 > guarantees before 1.0, and Blood's crypto is unaudited. Do not use this
@@ -24,6 +34,9 @@ Package {
     deps: [
         Dep { name: "neotales.crypto" }
         Dep { name: "neotales.asn1" }
+    ]
+    test_deps: [
+        Dep { name: "neotales.test_containers_lite" }
     ]
 }
 ```
@@ -41,17 +54,34 @@ transports pump over real TCP: `dial_tcp(host, port)` returns an
 `std.os.Fd`; move bytes between the socket (`tcp_send_all` / `tcp_recv`)
 and the transport (`take_output` / `feed`) and call `poll()`.
 
-Packet framing: the u32 body length travels in clear, followed by the
-(padded) body. For `chacha20-poly1305@openssh.com` and
-`aes256-gcm@openssh.com` the body is AEAD-sealed with a nonce derived
-from the packet sequence number (and the negotiated IV for GCM); for
-`aes256-ctr` the body is AES-256-CTR encrypted (counter = IV + sequence)
-and authenticated with `hmac-sha2-256` over `seq || plaintext`. Note
-the clear length differs from OpenSSH's length-encryption variant for
-ChaCha20-Poly1305: framing here is self-consistent between this
-package's client and server, but is not byte-compatible with OpenSSH
-on the Authenticated Encryption framing. Key derivation itself
-(RFC 4253 section 7.2) and the exchange hash follow the RFCs.
+Packet framing follows the OpenSSH wire formats exactly (verified
+live against OpenSSH 9.9 `sshd`, see Tests):
+
+- `aes256-gcm@openssh.com` (RFC 5647): the 4-byte plaintext body
+  length travels in clear and is passed as additional authenticated
+  data; the 12-byte IV is the derived IV with its last eight bytes
+  an invocation counter incremented by one per packet; the body is
+  padded to a multiple of 16 bytes. Wire: `length || ciphertext ||
+  tag`.
+- `aes256-ctr` + `hmac-sha2-256` (RFC 4253/4344): the length and
+  body are encrypted together with a continuous AES-256-CTR counter
+  seeded from the derived IV and advanced by the packet size in
+  blocks; the MAC covers `u32_be(seq) || length || body`.
+- `chacha20-poly1305@openssh.com` (OpenSSH `PROTOCOL.chacha20poly1305`):
+  the derived key is 64 bytes (body key, then length key); the
+  length is ChaCha20-encrypted under the length key at counter 0,
+  the body (padded to a multiple of 8) under the body key at
+  counter 1, and a pure-Blood RFC 8439 Poly1305 tag covers
+  `encrypted_length || encrypted_body`, all under the nonce
+  `[0,0,0,0] || u64_be(seq)`.
+
+Key derivation itself (RFC 4253 section 7.2) and the exchange hash
+follow the RFCs. When both peers advertise the strict-kex
+pseudo-algorithms, packet sequence numbers reset to zero on
+`NEWKEYS`; clients advertise `ext-info-c` and parse
+`SSH_MSG_EXT_INFO` (including `server-sig-algs`); `SSH_MSG_IGNORE`,
+`SSH_MSG_DEBUG`, and `SSH_MSG_GLOBAL_REQUEST` (for example
+OpenSSH's `hostkeys-00@openssh.com`) are handled gracefully.
 
 `ecdh-sha2-nistp256` performs a real Jacobian-coordinate scalar
 multiplication over P-256 (affine peer points are validated against
@@ -201,6 +231,31 @@ assert neotales.ssh.scp_upload_command("/tmp/a.txt")? == "scp -t /tmp/a.txt"
 assert neotales.ssh.scp_download_command("/tmp/a.txt")? == "scp -f /tmp/a.txt"
 ```
 
+### 7. Real TCP sessions and `ssh_config`
+
+`TcpSshClient` wraps `dial_tcp` plus the `SshClient` poll loop:
+
+```blood
+let mut tc = neotales.ssh.TcpSshClient.connect_password(
+    "127.0.0.1", 22u64, "root", "testpass", "aes256-ctr")?
+defer neotales.ssh.TcpSshClient.close(move tc)
+let r = tc.exec("echo hello")?
+assert r.0 == 0i32
+assert r.1 == b"hello\\n".to_vec()
+tc.sftp_write_file("/tmp/note.txt", b"payload")?
+let back = tc.sftp_read_file("/tmp/note.txt")?
+```
+
+`connect_pubkey` takes a `HostKeySigner` instead of a password;
+`connect_with_config` drives a prepared `SshClientConfig` (for
+example with `known_hosts`). One `TcpSshClient` drives one session
+channel: one `exec`, or an SFTP write/read sequence, per connection.
+
+`parse_ssh_config(text)?` parses `Host` blocks with `HostName`,
+`User`, `Port`, `IdentityFile`, and `StrictHostKeyChecking`;
+`SshConfigFile.resolve(file, alias)` returns the effective entry
+(first matching value wins, as in OpenSSH).
+
 ## Errors
 
 `SshError` covers packet and protocol failures without carrying
@@ -219,4 +274,17 @@ tamper rejection, full client/server handshakes for all three
 ciphers, ECDH-P256 exchange, password and public-key auth (including
 wrong-password and untrusted-host rejection), `neotales.exec` with
 stdout/stderr/exit-status, SFTP write/read, and SCP round-trips.
-Run them with `blood test lib/ssh`.
+`src/parity_tests.blood` covers the OpenSSH parity surface:
+ChaCha20 keystream/Poly1305 vectors, strict-kex and ext-info
+negotiation, global requests, `direct-tcpip` opens, the service
+request, and `ssh_config` parsing.
+
+`src/openssh_live_tests.blood` proves wire compatibility against a
+real OpenSSH `sshd`: gated on
+`neotales.test_containers_lite.is_available()` (skips cleanly where
+Docker is absent), it starts an `alpine:3.21` container that
+installs OpenSSH, sets a root password and an authorized Ed25519
+key, and then runs all three ciphers live — ChaCha20-Poly1305 with
+password `exec`, AES-GCM with public-key `exec`, and AES-CTR with
+an SFTP write/read round-trip. The container is always removed
+(`defer c.stop()`). Run everything with `blood test lib/ssh`.
