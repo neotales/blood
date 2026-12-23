@@ -66,7 +66,7 @@ and command-argument examples.
 
 Test counts below are the tests `blood test --list` reports for each
 package; `blood test` remains the authoritative workspace test command
-(646 tests).
+(648 tests).
 
 | Package | Tests | Focus |
 | --- | ---: | --- |
@@ -103,7 +103,7 @@ package; `blood test` remains the authoritative workspace test command
 | [`neotales.darwin.keychain`](darwin/keychain/README.md) | 14 | macOS Keychain access |
 | [`neotales.linux.libsecret`](linux/libsecret/README.md) | 12 | Linux Secret Service access |
 | [`neotales.win.accounts`](win/accounts/README.md) | 10 | Windows local users and groups |
-| [`neotales.win.acl`](win/acl/README.md) | 10 | Windows filesystem ACL management |
+| [`neotales.win.acl`](win/acl/README.md) | 12 | Windows filesystem ACL management |
 | [`neotales.win.cred`](win/cred/README.md) | 13 | Windows Credential Manager |
 | [`neotales.win.reg`](win/reg/README.md) | 10 | Windows Registry |
 | [`neotales.win.scheduler`](win/scheduler/README.md) | 14 | Windows Task Scheduler |

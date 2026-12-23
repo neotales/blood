@@ -43,7 +43,7 @@ dotted `namespace` in its sources.
 | [`neotales.darwin.keychain`](lib/darwin/keychain/README.md) | `lib/darwin/keychain` | 14 | macOS Keychain access |
 | [`neotales.linux.libsecret`](lib/linux/libsecret/README.md) | `lib/linux/libsecret` | 12 | Linux Secret Service access |
 | [`neotales.win.accounts`](lib/win/accounts/README.md) | `lib/win/accounts` | 10 | Windows local users and groups |
-| [`neotales.win.acl`](lib/win/acl/README.md) | `lib/win/acl` | 10 | Windows filesystem ACL management |
+| [`neotales.win.acl`](lib/win/acl/README.md) | `lib/win/acl` | 12 | Windows filesystem ACL management |
 | [`neotales.win.cred`](lib/win/cred/README.md) | `lib/win/cred` | 13 | Windows Credential Manager |
 | [`neotales.win.reg`](lib/win/reg/README.md) | `lib/win/reg` | 10 | Windows Registry |
 | [`neotales.win.scheduler`](lib/win/scheduler/README.md) | `lib/win/scheduler` | 14 | Windows Task Scheduler |
