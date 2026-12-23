@@ -478,9 +478,31 @@ pub fn DbAuditSink.get_by_id(sink: DbAuditSink, id: str) -> Option<AuditRecord> 
     .Some(decode_row(result.rows[0].clone())?)
 }
 
-/// Runs `query` against the table: SQL filters (tenant/user/name/
-/// outcome/time range) narrow the fetch, then the shared in-memory
-/// filter/cursor/page step produces the page newest-first.
+/// Renders the SQL row cap for `fetch_n`: `LIMIT n` on every runtime
+/// dialect except MSSQL, which uses `OFFSET 0 ROWS FETCH NEXT n ROWS
+/// ONLY`. `fetch_n` is a clamped validated `u64` (see
+/// `AuditQuery.effective_limit`), never user text, so inlining it is
+/// safe — the same convention as `neotales.db`'s select builder.
+priv fn query_limit_clause(dialect: neotales.db.Dialect, fetch_n: u64) -> str {
+    match dialect {
+        .Mssql => " OFFSET 0 ROWS FETCH NEXT ${fetch_n} ROWS ONLY",
+        _ => " LIMIT ${fetch_n}",
+    }
+}
+
+/// Runs `query` against the table entirely in SQL: the filters
+/// (tenant/user/name/outcome/time range), the cursor keyset
+/// predicate, the newest-first ordering, and a `LIMIT` of
+/// `limit + 1` rows (the extra row decides `next_cursor`) all go to
+/// the database, so an append-only audit table is never loaded
+/// whole. A separate `COUNT(*)` over the same filters yields
+/// `AuditPage.total`. The cursor is the previous page's last record
+/// ID: its `(timestamp, id)` are fetched by ID, checked against the
+/// query's filters (an unknown or non-matching cursor is
+/// `Validation`, as in `query_records`), and applied as
+/// `(timestamp < ts OR (timestamp = ts AND id < cursor_id))` — the
+/// keyset form of "strictly after the cursor in `timestamp DESC,
+/// id DESC` order", which also breaks same-timestamp ties by ID.
 pub fn DbAuditSink.query_sink(sink: DbAuditSink, query: AuditQuery) -> AuditPage needs { neotales.db.Db } fails { AuditError } {
     query.validate()?
     let dialect = neotales.db.Db.dialect()
@@ -529,18 +551,67 @@ pub fn DbAuditSink.query_sink(sink: DbAuditSink, query: AuditQuery) -> AuditPage
         },
         .None => (),
     }
+    // Page predicates start as the filter predicates; the cursor
+    // keyset adds its own on top (base params stay untouched for
+    // the COUNT below).
+    let page_conditions: Vec<str> = conditions.clone()
+    let page_params: Vec<neotales.db.Value> = params.clone()
+    match query.cursor.clone() {
+        .Some(cursor_id) => {
+            let cursor_rec = match sink.get_by_id(cursor_id)? {
+                .Some(r) => r,
+                .None => fail .Validation { message: "query cursor does not match any record" },
+            }
+            if !record_matches_query(cursor_rec, query) {
+                fail .Validation { message: "query cursor does not match any record" }
+            }
+            page_params.push(neotales.db.Value.Int(cursor_rec.timestamp_unix_ns))
+            let ts_mark_before: str = dialect.placeholder(page_params.len())
+            page_params.push(neotales.db.Value.Int(cursor_rec.timestamp_unix_ns))
+            let ts_mark_equal: str = dialect.placeholder(page_params.len())
+            page_params.push(neotales.db.Value.Text(cursor_id.clone()))
+            let id_mark: str = dialect.placeholder(page_params.len())
+            page_conditions.push("(${quote_ident(dialect, "timestamp")} < ${ts_mark_before} OR (${quote_ident(dialect, "timestamp")} = ${ts_mark_equal} AND ${quote_ident(dialect, "id")} < ${id_mark}))")
+        },
+        .None => (),
+    }
     let where_sql: str = if conditions.is_empty() {
         ""
     } else {
         " WHERE ${std.text.join(conditions, " AND ")}"
     }
-    let sql: str = "SELECT ${select_columns(dialect)} FROM ${qualified_table(dialect, sink.schema_name, sink.table_name)}${where_sql} ORDER BY ${quote_ident(dialect, "timestamp")} DESC, ${quote_ident(dialect, "id")} DESC"
-    let result = db_query(sql, params)?
-    let rows: Vec<AuditRecord> = []
-    for row in result.rows {
-        rows.push(decode_row(row)?)
+    let count_sql: str = "SELECT COUNT(*) AS ${quote_ident(dialect, "total_count")} FROM ${qualified_table(dialect, sink.schema_name, sink.table_name)}${where_sql}"
+    let count_result = db_query(count_sql, params)?
+    let total: u64 = if count_result.rows.is_empty() {
+        0u64
+    } else {
+        let raw: i64 = try { count_result.rows[0].clone().get_i64("total_count")? } catch { e => fail AuditError.from_db(e) }
+        if raw < 0i64 { 0u64 } else { raw.to_u64() }
     }
-    query_records(rows, query)?
+    let page_where_sql: str = if page_conditions.is_empty() {
+        ""
+    } else {
+        " WHERE ${std.text.join(page_conditions, " AND ")}"
+    }
+    let limit = query.effective_limit()
+    let sql: str = "SELECT ${select_columns(dialect)} FROM ${qualified_table(dialect, sink.schema_name, sink.table_name)}${page_where_sql} ORDER BY ${quote_ident(dialect, "timestamp")} DESC, ${quote_ident(dialect, "id")} DESC${query_limit_clause(dialect, limit + 1u64)}"
+    let result = db_query(sql, page_params)?
+    // The (limit + 1)-th row only proves another page exists; decode
+    // at most `limit` rows so a malformed overflow row cannot fail a
+    // page it is not part of.
+    let has_more = result.rows.len() > limit
+    let items: Vec<AuditRecord> = []
+    let i = 0u64
+    while i < result.rows.len() && i < limit {
+        items.push(decode_row(result.rows[i].clone())?)
+        i += 1u64
+    }
+    let next_cursor: Option<str> = if has_more && !items.is_empty() {
+        .Some(items[items.len() - 1u64].id_text())
+    } else {
+        .None
+    }
+    AuditPage { items, total, limit, next_cursor }
 }
 
 /// Every record in the table, newest-first.

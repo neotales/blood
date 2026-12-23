@@ -79,7 +79,13 @@ test "error classification helpers" {
     assert AuditError.uncertain("db:t", "lost").kind() == "uncertain"
     assert AuditError.validation("bound").kind() == "validation"
     assert AuditError.unsupported("nope").kind() == "unsupported"
-    assert AuditError.from_db(neotales.db.DbError.Connection { message: "down" }).kind() == "transient"
+    // A connection drop after INSERT/COMMIT is sent is indeterminate,
+    // not a known-unapplied Transient: it must never be auto-retried
+    // and must report outcome-unknown so a hash chain halts.
+    let conn_err = AuditError.from_db(neotales.db.DbError.Connection { message: "down" })
+    assert conn_err.kind() == "uncertain"
+    assert conn_err.is_outcome_unknown()
+    assert !conn_err.is_retryable()
     assert AuditError.from_db(neotales.db.DbError.ConstraintViolation { message: "dup" }).kind() == "permanent"
     assert AuditError.from_db(neotales.db.DbError.UnsupportedDialect { message: "no" }).kind() == "unsupported"
     assert AuditError.from_db(neotales.db.DbError.Query { message: "bad" }).kind() == "permanent"
@@ -940,6 +946,75 @@ test "chained pipeline over the db sink verifies end to end" {
             .None => golden_rec1()?,
         }
         assert stored1.user_name == .Some("wf******@acme.com")
+    }
+}
+
+test "db sink query paginates in sql with same-timestamp cursor" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()) } {
+        let spec = AuditMigrationSpec.new(DEFAULT_AUDIT_TABLE)?
+        let runner = neotales.db.MigrationRunner.with_config(.Sqlite, spec.config())?
+        runner.apply_modules([spec.module()?])?
+        let sink = DbAuditSink.new(DEFAULT_AUDIT_TABLE)?
+        let tie1 = rec_at("auth.tie1", "01890f3a-3c61-7b1d-8e5f-000000000001", 200i64)?.with_tenant_id("acme")
+        let tie2 = rec_at("auth.tie2", "01890f3a-3c61-7b1d-8e5f-000000000002", 200i64)?.with_tenant_id("acme")
+        let tie3 = rec_at("auth.tie3", "01890f3a-3c61-7b1d-8e5f-000000000003", 200i64)?.with_tenant_id("acme").with_outcome(.Denied)
+        let old = rec_at("auth.old", "01890f3a-3c61-7b1d-8e5f-000000000004", 100i64)?.with_tenant_id("acme")
+        let newest = rec_at("auth.new", "01890f3a-3c61-7b1d-8e5f-000000000005", 300i64)?.with_tenant_id("acme")
+        let other = rec_at("auth.other", "01890f3a-3c61-7b1d-8e5f-000000000006", 999i64)?.with_tenant_id("other")
+        sink.write_batch([tie1.clone(), old.clone(), tie3.clone(), other.clone(), newest.clone(), tie2.clone()])?
+        // SQL page walk (limit 2): total counts every matching row
+        // (COUNT over the filters), and the same-timestamp tie group
+        // must be neither repeated nor skipped across the cursor.
+        let page1 = sink.query_sink(AuditQuery.new().with_tenant_id("acme").with_limit(2u64))?
+        assert page1.total == 5u64
+        assert page1.limit == 2u64
+        assert page1.items.len() == 2u64
+        assert page1.items[0].name == "auth.new"
+        assert page1.items[1].id_text() == tie3.id_text()
+        let cursor1 = match page1.next_cursor.clone() {
+            .Some(c) => c,
+            .None => "",
+        }
+        assert cursor1 == tie3.id_text()
+        let page2 = sink.query_sink(AuditQuery.new().with_tenant_id("acme").with_limit(2u64).with_cursor(cursor1))?
+        assert page2.total == 5u64
+        assert page2.items.len() == 2u64
+        assert page2.items[0].id_text() == tie2.id_text()
+        assert page2.items[1].id_text() == tie1.id_text()
+        let cursor2 = match page2.next_cursor.clone() {
+            .Some(c) => c,
+            .None => "",
+        }
+        assert cursor2 == tie1.id_text()
+        let page3 = sink.query_sink(AuditQuery.new().with_tenant_id("acme").with_limit(2u64).with_cursor(cursor2))?
+        assert page3.total == 5u64
+        assert page3.items.len() == 1u64
+        assert page3.items[0].name == "auth.old"
+        assert page3.next_cursor.is_none()
+        // Filter predicates go to SQL too (outcome + time window).
+        let denied = sink.query_sink(AuditQuery.new().with_tenant_id("acme").with_outcome(.Denied))?
+        assert denied.total == 1u64
+        assert denied.items[0].name == "auth.tie3"
+        let window = sink.query_sink(AuditQuery.new().with_tenant_id("acme").with_since_unix(200i64).with_until_unix(300i64))?
+        assert window.total == 3u64
+        assert window.items[0].id_text() == tie3.id_text()
+        assert window.items[2].id_text() == tie1.id_text()
+        // Limit clamping applies on the SQL path.
+        let clamped_low = sink.query_sink(AuditQuery.new().with_tenant_id("acme").with_limit(0u64))?
+        assert clamped_low.limit == 1u64
+        assert clamped_low.items.len() == 1u64
+        assert clamped_low.total == 5u64
+        assert clamped_low.next_cursor.is_some()
+        let clamped_high = sink.query_sink(AuditQuery.new().with_tenant_id("acme").with_limit(5000u64))?
+        assert clamped_high.limit == 1000u64
+        assert clamped_high.items.len() == 5u64
+        assert clamped_high.next_cursor.is_none()
+        // Unknown and filter-mismatched cursors fail Validation, as
+        // the in-memory query does, instead of restarting the walk.
+        let ghost_tag = try { sink.query_sink(AuditQuery.new().with_tenant_id("acme").with_cursor("01890f3a-3c99-7b1d-8e5f-000000000099"))?; "ran" } catch { e => e.clone().kind() }
+        assert ghost_tag == "validation"
+        let foreign_tag = try { sink.query_sink(AuditQuery.new().with_tenant_id("acme").with_cursor(other.id_text()))?; "ran" } catch { e => e.clone().kind() }
+        assert foreign_tag == "validation"
     }
 }
 

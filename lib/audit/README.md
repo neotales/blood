@@ -228,8 +228,10 @@ names stay within 63 bytes everywhere.
 Stored rows are decoded strictly: bad IDs/outcomes, out-of-range
 trace flags, malformed or non-object JSON fail `Validation` instead
 of returning partial records. DB failures narrow by delivery safety
-(constraint -> `Permanent`, connection -> `Transient`,
-unsupported dialect -> `Unsupported`; see `AuditError.from_db`).
+(constraint -> `Permanent`, connection -> `Uncertain` — a drop after
+`INSERT`/`COMMIT` is sent leaves persistence indeterminate, so it is
+never blind-retried and a hash chain halts on it — unsupported
+dialect -> `Unsupported`; see `AuditError.from_db`).
 
 ## Queries
 
@@ -238,8 +240,10 @@ unsupported dialect -> `Unsupported`; see `AuditError.from_db`).
 `limit` clamped to 1..=1000 (default 50) and a `cursor` (previous
 page's last record ID; unknown cursors fail `Validation`). Results
 are newest-first (`timestamp DESC, id DESC`); `AuditPage` carries
-`total` and `next_cursor`. Memory and DB sinks share the exact
-filter/cursor/page step (`query_records`).
+`total` and `next_cursor`. The memory sink runs the shared in-memory
+step (`query_records`); the DB sink pushes the same filters,
+cursor keyset, ordering, and `LIMIT` into SQL (with a `COUNT(*)` for
+`total`), so querying a large append-only table never loads it whole.
 
 ## Errors
 
