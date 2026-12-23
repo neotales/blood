@@ -241,6 +241,23 @@ pub fn Command.run(move cmd: Command) -> Output needs { std.sys.Process } fails 
     execute(cmd)?.require_ok(prog)?
 }
 
+/// Runs the command like `output`, first reporting it to the scoped
+/// `ExecLogger` service (see `log.blood`): provide `ExecLogger.Null`,
+/// `ExecLogger.Collect`, or `ExecLogger.Stderr` at the root. The command
+/// is logged before it runs, so a command that fails to start is still
+/// recorded. The plain `output`/`run` never touch `ExecLogger`.
+pub fn Command.output_logged(move cmd: Command) -> Output needs { std.sys.Process, ExecLogger } fails { ExecError } {
+    ExecLogger.log_command(cmd.log_entry())
+    execute(cmd)?
+}
+
+/// Runs the command like `run`, first reporting it to `ExecLogger`
+/// exactly as `output_logged` does.
+pub fn Command.run_logged(move cmd: Command) -> Output needs { std.sys.Process, ExecLogger } fails { ExecError } {
+    let prog = cmd.prog.clone()
+    cmd.output_logged()?.require_ok(prog)?
+}
+
 /// Runs the command like `run`, then returns its stdout decoded as
 /// strict UTF-8 (`Utf8Error` on invalid bytes) and trimmed.
 pub fn Command.text(move cmd: Command) -> str needs { std.sys.Process } fails { ExecError } {
@@ -295,20 +312,52 @@ priv fn stream_for(mode: StdioMode) -> std.sys.Stream {
     }
 }
 
-/// Converts a finished `std.sys` run into this package's `Output`.
-/// The runner's stdout/stderr arrive as lossy text, so converting back
-/// to bytes is exact for valid UTF-8 output.
-priv fn convert_output(move sys: std.sys.Output) -> Output {
-    let std.sys.Output { status, stdout, stderr, .. } = move sys
-    let code = match status {
+/// Maps a finished child's exit status to this package's code: signals
+/// report `128 + signal`, an unreportable status `-1`.
+priv fn exit_code_of(status: std.sys.Exit) -> i32 {
+    match status {
         std.sys.Exit.Code { code } => code.to_i32(),
         std.sys.Exit.Signal { number } => 128i32 + number.to_i32(),
         std.sys.Exit.Unknown => -1i32,
     }
+}
+
+/// Converts a finished `std.sys` run into this package's `Output`.
+/// The runner's stdout/stderr arrive as lossy text, so converting back
+/// to bytes is exact for valid UTF-8 output. Only the fallback path
+/// (layers that cannot spawn natively, such as `std.sys.Process.Test`,
+/// whose output is empty) converts through text; real runs capture raw
+/// bytes (see `convert_bytes_output` and `run_with_stdin`).
+priv fn convert_output(move sys: std.sys.Output) -> Output {
+    let std.sys.Output { status, stdout, stderr, .. } = move sys
     Output {
-        code,
+        code: exit_code_of(status),
         stdout: std.bytes.of_str(stdout),
         stderr: std.bytes.of_str(stderr),
+    }
+}
+
+/// Converts a raw-byte `std.sys.BytesOutput` into this package's
+/// `Output`: the captured bytes are the child's exact bytes, with no
+/// UTF-8 decoding anywhere in between. A spawn slot, a timeout, or a
+/// capture truncated at the std limit (128 MiB per stream at limit `0`)
+/// becomes the matching `ExecError`.
+priv fn convert_bytes_output(move bo: std.sys.BytesOutput, program: str) -> Result<Output, ExecError> {
+    let std.sys.BytesOutput { status, stdout, stderr, truncated, timed_out, spawn, .. } = move bo
+    match spawn {
+        .Some(e) => .Err(map_spawn_error(program, e.kind)),
+        .None => {
+            if timed_out {
+                .Err(ExecError.Timeout { program: program.clone() })
+            } else if truncated {
+                .Err(ExecError.IoError {
+                    program: program.clone(),
+                    message: "captured output exceeded the capture limit",
+                })
+            } else {
+                .Ok(Output { code: exit_code_of(status), stdout, stderr })
+            }
+        }
     }
 }
 
@@ -333,7 +382,10 @@ priv fn build_sys_command(cmd: Command) -> std.sys.Command {
 
 /// Runs a command whose stdin is empty (the common path) through
 /// `std.sys.Process.run_status`, which captures both streams and
-/// honours the run budget.
+/// honours the run budget. This is the fallback for layers that cannot
+/// spawn natively (their native-spawn token is absent, so the raw-byte
+/// runners fail `Denied`): `std.sys.Process.Test` answers here with
+/// empty output, exactly as its deterministic layer promises.
 priv fn run_status_path(cmd: Command) -> Output needs { std.sys.Process } fails { ExecError } {
     let sc = build_sys_command(cmd)
     let result: Result<Output, ExecError> = try {
@@ -347,12 +399,43 @@ priv fn run_status_path(cmd: Command) -> Output needs { std.sys.Process } fails 
     }
 }
 
+/// Runs a no-stdin command capturing exact raw bytes via
+/// `std.sys.run_bytes` (limit `0`, the std capture cap): invalid UTF-8
+/// in the child's output is preserved byte for byte. When the active
+/// layer cannot spawn natively (`Denied`, as under
+/// `std.sys.Process.Test`) this falls back to `run_status_path`.
+priv fn run_bytes_path(cmd: Command) -> Output needs { std.sys.Process } fails { ExecError } {
+    let sc = build_sys_command(cmd)
+    let attempt: Result<std.sys.BytesOutput, std.sys.IoKind> = try {
+        .Ok(std.sys.run_bytes(sc, 0u64)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind)
+    }
+    match attempt {
+        .Err(std.sys.IoKind.Denied) => run_status_path(cmd)?,
+        .Err(kind) => fail map_spawn_error(cmd.prog, kind),
+        .Ok(bo) => match convert_bytes_output(bo.clone(), cmd.prog) {
+            .Ok(o) => o,
+            .Err(e) => fail e,
+        },
+    }
+}
+
 /// Runs a command with stdin bytes through `std.sys.spawn_io`: the
-/// bytes are written, stdin is closed, and `close` drains both output
-/// pipes before reaping — so a child that fills an output pipe while
-/// ignoring stdin cannot deadlock the (small) writes this performs,
-/// and a `BrokenPipe` write (the child exited without reading) is
-/// ignored in favour of the child's own output.
+/// bytes are written (`write_all` interleaves non-blocking drains of
+/// both output pipes, so a child filling an output pipe while ignoring
+/// stdin cannot deadlock the write), stdin is closed, and both pipes
+/// are then drained as exact raw bytes (`read_stdout_some` in turn
+/// drains the stderr pipe into the child's internal buffer while it
+/// waits, and vice versa, so the sequential drains cannot deadlock
+/// either) before the child is reaped with `wait`. A `BrokenPipe`
+/// write (the child exited without reading) is ignored in favour of
+/// the child's own output. Every exit path consumes the child exactly
+/// once: drained paths reap with `wait`, failed drains abort.
+/// When the active layer cannot spawn natively (`Denied`, as under
+/// `std.sys.Process.Test`) this falls back to `run_status_path`, which
+/// ignores the stdin bytes — the deterministic empty success every
+/// other command gets under `Process.Test`.
 priv fn run_with_stdin(cmd: Command) -> Output needs { std.sys.Process } fails { ExecError } {
     let sc = build_sys_command(cmd)
     let opts = std.sys.SpawnOptions {
@@ -363,14 +446,15 @@ priv fn run_with_stdin(cmd: Command) -> Output needs { std.sys.Process } fails {
         reset_sigpipe: false,
         detached: false,
     }
-    let spawned: Result<std.sys.IoChild, ExecError> = try {
+    let spawned: Result<std.sys.IoChild, std.sys.IoKind> = try {
         .Ok(std.sys.spawn_io(sc, opts)?)
     } catch {
-        std.sys.IoError { kind, .. } => .Err(map_spawn_error(cmd.prog, kind))
+        std.sys.IoError { kind, .. } => .Err(kind)
     }
     let child = match spawned {
         .Ok(c) => c,
-        .Err(e) => fail e,
+        .Err(std.sys.IoKind.Denied) => return run_status_path(cmd)?,
+        .Err(kind) => fail map_spawn_error(cmd.prog, kind),
     }
     let write_result: Result<(), ExecError> = try {
         child.write_all(cmd.stdin_data)?
@@ -382,20 +466,55 @@ priv fn run_with_stdin(cmd: Command) -> Output needs { std.sys.Process } fails {
         }
     }
     child.close_stdin()
-    let close_result: Result<std.sys.Output, ExecError> = try {
-        .Ok(child.close()?)
+    let out_buf = std.bytes.Bytes.new()
+    let stdout_result: Result<(), ExecError> = try {
+        let n_read = child.read_stdout_some(mut out_buf)?
+        while n_read > 0u64 {
+            n_read = child.read_stdout_some(mut out_buf)?
+        }
+        .Ok(())
     } catch {
         std.sys.IoError { kind, .. } => .Err(map_pipe_error(cmd.prog, kind))
     }
-    let sys_out = match close_result {
-        .Ok(o) => o,
+    let err_buf = std.bytes.Bytes.new()
+    let stderr_result: Result<(), ExecError> = try {
+        let n_read = child.read_stderr_some(mut err_buf)?
+        while n_read > 0u64 {
+            n_read = child.read_stderr_some(mut err_buf)?
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(map_pipe_error(cmd.prog, kind))
+    }
+    match stdout_result {
+        .Ok(()) => {},
+        .Err(e) => {
+            child.abort()
+            fail e
+        }
+    }
+    match stderr_result {
+        .Ok(()) => {},
+        .Err(e) => {
+            child.abort()
+            fail e
+        }
+    }
+    let wait_result: Result<std.sys.Exit, ExecError> = try {
+        .Ok(child.wait()?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(map_pipe_error(cmd.prog, kind))
+    }
+    let exit = match wait_result {
+        .Ok(e) => e,
         .Err(e) => fail e,
     }
-    if sys_out.timed_out {
-        fail ExecError.Timeout { program: cmd.prog.clone() }
-    }
     match write_result {
-        .Ok(()) => convert_output(sys_out),
+        .Ok(()) => Output {
+            code: exit_code_of(exit),
+            stdout: out_buf.into_vec(),
+            stderr: err_buf.into_vec(),
+        },
         .Err(e) => fail e,
     }
 }
@@ -408,6 +527,6 @@ priv fn execute(move cmd: Command) -> Output needs { std.sys.Process } fails { E
     if cmd.stdin_set && !cmd.stdin_data.is_empty() {
         run_with_stdin(cmd)?
     } else {
-        run_status_path(cmd)?
+        run_bytes_path(cmd)?
     }
 }
