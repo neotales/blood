@@ -400,7 +400,7 @@ The public `ScriptError` variants are:
 | `Timeout` | An external command exceeded the configured timeout. |
 | `RuntimeError { message }` | Expansion error, invalid/read-only assignment, invalid range, or `run()` receiving a non-zero script status. |
 | `IoError { message }` | A script redirection could not read/write its file. |
-| `Exec(exec.ExecError)` | Other external process launch/exec failures. |
+| `Exec(neotales.exec.ExecError)` | Other external process launch/exec failures. |
 
 The lexer limits source to 1 MiB and 65,536 tokens. Expansion nesting is
 bounded (including command substitution); an excessive nesting depth is a

@@ -1,4 +1,4 @@
-# args (Blood)
+# neotales.args (Blood)
 
 Split, display, parse, and build command-line arguments with zero
 dependencies. A Blood port of
@@ -14,7 +14,7 @@ blood pkg add github:neotales/blood@v0.1.0 --path lib/args
 ```
 
 Examples below are from a consuming package, so names carry the
-`args.` prefix (as in `lib/exec`, which depends on this package).
+`neotales.args.` prefix (as in `lib/exec`, which depends on this package).
 
 ## Examples
 
@@ -22,14 +22,14 @@ Examples below are from a consuming package, so names carry the
 quote; `try_split` fails with the opening quote's byte `offset`.
 
 ```blood
-pub fn tokenize(line: str) -> Vec<str> fails { args.SplitError } {
-    args.try_split(line)?
+pub fn tokenize(line: str) -> Vec<str> fails { neotales.args.SplitError } {
+    neotales.args.try_split(line)?
 }
 // tokenize("git commit -m \"Initial commit\" \"\"")?
 //   == ["git", "commit", "-m", "Initial commit", ""]
 
 pub fn unterminated_offset(line: str) -> u64 {
-    try { args.try_split(line)?; 999u64 } catch { args.SplitError { offset } => offset }
+    try { neotales.args.try_split(line)?; 999u64 } catch { neotales.args.SplitError { offset } => offset }
 }
 // unterminated_offset("é 'open") == 3u64
 ```
@@ -38,10 +38,10 @@ pub fn unterminated_offset(line: str) -> u64 {
 shell command line, and it is not the inverse of `split`.
 
 ```blood
-let unix = args.unix_join(["echo", "", "$$HOME", "two words"])
+let unix = neotales.args.unix_join(["echo", "", "$$HOME", "two words"])
 // unix == "echo \"\" \"\\$$HOME\" \"two words\""
 
-let windows = args.windows_join(["C:\\Program Files\\app", "plain"])
+let windows = neotales.args.windows_join(["C:\\Program Files\\app", "plain"])
 // windows == "\"C:\\Program Files\\app\" plain"
 ```
 
@@ -50,8 +50,8 @@ let windows = args.windows_join(["C:\\Program Files\\app", "plain"])
 `without` consume and return a new `Args`.
 
 ```blood
-pub fn editable() -> args.Args {
-    let argv = args.Args.new()
+pub fn editable() -> neotales.args.Args {
+    let argv = neotales.args.Args.new()
     argv.push("tool")
     argv.append("--flag")
     argv.prepend("env")
@@ -61,8 +61,8 @@ pub fn editable() -> args.Args {
 }
 // editable().as_slice() == ["env", "run", "tool"]
 
-pub fn rebased() -> args.Args {
-    let argv = args.Args.from_items(["status", "--short", ""])
+pub fn rebased() -> neotales.args.Args {
+    let argv = neotales.args.Args.from_items(["status", "--short", ""])
     assert argv.remove(2u64) == .Some("")
     argv.prepended("--no-pager")
 }
@@ -81,13 +81,13 @@ escaped, or rewritten.
 
 ```blood
 pub fn raw_git_argv() -> Vec<std.bytes.Bytes> {
-    args.Args.from_items(["git", "status", ""]).to_bytes_vec()
+    neotales.args.Args.from_items(["git", "status", ""]).to_bytes_vec()
 }
 // raw_git_argv().len() == 3u64
 // raw_git_argv()[2].is_empty()   (the empty argument stays empty)
 // std.sys.RawCommand.new(raw_git_argv())  // raw OS argv handoff
 
-let owned = args.Args.from_items(["café"]).into_bytes_vec()
+let owned = neotales.args.Args.from_items(["café"]).into_bytes_vec()
 // owned[0].view_of() == std.bytes.of_str("café")
 ```
 
@@ -96,14 +96,14 @@ token, string/number options do (even a dash-leading one), aliases store
 one canonical entry, and defaults fill in absent options.
 
 ```blood
-pub fn parse_deploy(argv: [str]) -> args.ParsedArgs {
-    let opts = args.ParseOptions.new()
+pub fn parse_deploy(argv: [str]) -> neotales.args.ParsedArgs {
+    let opts = neotales.args.ParseOptions.new()
         .boolean(["verbose"])
         .alias("verbose", ["v"])
         .string(["id"])
         .number(["count"])
-        .default_value("color", args.ArgValue.Str("auto"))
-    args.parse_with(argv, opts)
+        .default_value("color", neotales.args.ArgValue.Str("auto"))
+    neotales.args.parse_with(argv, opts)
 }
 
 let parsed = parse_deploy(["-v", "--id", "001", "--count", "-7", "input.txt", "--", "--later"])
@@ -120,17 +120,17 @@ repeats collect into `ArgValue.Array`, `-abc` groups short flags, and
 `stop_early(true)` turns the rest of the line into positionals.
 
 ```blood
-let parsed = args.parse(["--watch", "--no-color", "--tag", "a", "--tag", "b", "-abc"])
+let parsed = neotales.args.parse(["--watch", "--no-color", "--tag", "a", "--tag", "b", "-abc"])
 assert parsed.get_bool("watch") == .Some(true)
 assert parsed.get_bool("color") == .Some(false)
 assert parsed.get_bool("a") == .Some(true)
 match parsed.get_array("tag") {
-    .Some(values) => assert values == [args.ArgValue.Str("a"), args.ArgValue.Str("b")],
+    .Some(values) => assert values == [neotales.args.ArgValue.Str("a"), neotales.args.ArgValue.Str("b")],
     .None => assert false,
 }
 
-let stopped = args.parse_with(["--verbose", "file.txt", "--trace"],
-    args.ParseOptions.new().boolean(["verbose"]).stop_early(true))
+let stopped = neotales.args.parse_with(["--verbose", "file.txt", "--trace"],
+    neotales.args.ParseOptions.new().boolean(["verbose"]).stop_early(true))
 // stopped.positional() == ["file.txt", "--trace"]
 ```
 
@@ -141,20 +141,20 @@ re-read as a flag downstream.
 
 ```blood
 pub fn build_clone() -> Vec<str> {
-    let object = args.SplatObject.new()
+    let object = neotales.args.SplatObject.new()
         .command(["git", "clone"])
         .positional(["src", "dest"])
         .option_i64("depth", 1i64)
         .flag("verbose", false)
         .option_str("internalNote", "omitted")
-    let opts = args.SplatOptions.new().assign("=").excludes([args.KeyPattern.prefix("internal")])
-    args.splat_with(object, opts)
+    let opts = neotales.args.SplatOptions.new().assign("=").excludes([neotales.args.KeyPattern.prefix("internal")])
+    neotales.args.splat_with(object, opts)
 }
 // build_clone() == ["git", "clone", "src", "dest", "--depth=1", "--no-verbose"]
 
-let tokens = args.splat(args.SplatObject.new().option_str("user", "--admin").option_i64("count", -7i64))
+let tokens = neotales.args.splat(neotales.args.SplatObject.new().option_str("user", "--admin").option_i64("count", -7i64))
 // tokens == ["--user=--admin", "--count=-7"]
-let round_trip = args.parse_with(tokens, args.ParseOptions.new().string(["user"]).number(["count"]))
+let round_trip = neotales.args.parse_with(tokens, neotales.args.ParseOptions.new().string(["user"]).number(["count"]))
 // round_trip.get_str("user") == .Some("--admin")
 // round_trip.get_bool("admin") == .None
 // round_trip.get_i64("count") == .Some(-7i64)

@@ -1,4 +1,4 @@
-# dotenv (Blood)
+# neotales.dotenv (Blood)
 
 Parse and edit dotenv documents in memory while preserving comments, blank
 lines, quoting, and key order. A Blood port of
@@ -11,7 +11,7 @@ interpolation, no key-naming policy), and written for Blood 0.0.19.
 This package lives at `lib/dotenv` in the `neotales/blood` workspace:
 
 ```blood
-Package { name: "dotenv" }
+Package { name: "neotales.dotenv" }
 ```
 
 Consume it from another Blood project with

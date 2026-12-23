@@ -1,4 +1,4 @@
-# x509
+# neotales.x509
 
 X.509 PKI for Blood: issue and inspect Ed25519, ECDSA P-256/P-384/P-521,
 RSA, and post-quantum ML-DSA-44/65/87 (RFC 9881) certificates, PKCS#10
@@ -8,7 +8,7 @@ bcrypt + AES-256-CTR encrypted), and OpenSSH certificates
 (`ssh-ed25519-cert-v01@openssh.com`, `ecdsa-sha2-nistp*-cert-v01@openssh.com`,
 `rsa-sha2-256-cert-v01@openssh.com`, `ssh-mldsa44-cert-v01@openssh.com`, …).
 
-Built on the workspace `asn1` (strict DER/PEM) and `crypto` (AES-CBC/CTR,
+Built on the workspace `neotales.asn1` (strict DER/PEM) and `neotales.crypto` (AES-CBC/CTR,
 PBKDF2, bcrypt_pbkdf, P-256/P-384/P-521, RSA, ML-DSA) packages and the
 `std.crypto` Ed25519/SHA-2 primitives. It is a port of `neotales-x509`
 (the Rust crate in `~/work/rs/x509`). Issuer and subject keys of any
@@ -29,12 +29,12 @@ with an empty context.
 This package lives at `lib/x509` in the `neotales/blood` workspace:
 
 ```blood
-Package { name: "x509" }
+Package { name: "neotales.x509" }
 ```
 
 Consume it from another Blood project with
 `blood pkg add github:neotales/blood@v0.1.0 --path lib/x509`.
-It depends on `asn1` and `crypto`.
+It depends on `neotales.asn1` and `neotales.crypto`.
 
 Key generation and signing operations need `{ std.sys.Random }`;
 most operations fail with `X509Error`. In tests, provide
@@ -398,7 +398,7 @@ test "openssh certificates" {
 - **PKCS#12** (`pkcs12.blood`): `Pkcs12Builder.new(cert, key)`
   with `chain(certs)`, `friendly_name(name)`, `build(passphrase)`
   → PFX DER; `PKCS12_ITERATIONS`.
-- **OpenSSH public keys** (`ssh.blood`): `PublicKey.to_openssh(comment)`
+- **OpenSSH public keys** (`neotales.ssh.blood`): `PublicKey.to_openssh(comment)`
   → `ssh-ed25519` / `ecdsa-sha2-nistp256` / `ecdsa-sha2-nistp384` /
   `ecdsa-sha2-nistp521` / `ssh-rsa` / `ssh-mldsa-44` / `ssh-mldsa-65` /
   `ssh-mldsa-87` authorized-keys lines; `PublicKey.from_openssh(line)`
@@ -430,7 +430,7 @@ test "openssh certificates" {
 RFC 5280 path validation, trust-anchor checking, hostname
 matching, or revocation checking.
 
-`X509Error`: `Asn1(asn1.Asn1Error)`, `Crypto`, `InvalidKey`,
+`X509Error`: `Asn1(neotales.asn1.Asn1Error)`, `Crypto`, `InvalidKey`,
 `InvalidCertificate`, `InvalidSignature`, `InvalidRequest`,
 `InvalidCrl`, `InvalidValidity`, `InvalidSan`, `InvalidPkcs12`,
 `UnsupportedAlgorithm`, `RandomError`.

@@ -1,13 +1,13 @@
-# ssh
+# neotales.ssh
 
 Pure-Blood SSH-2 for `neotales/blood`: RFC 4251 wire codec, binary packet
 transport with `curve25519-sha256` and `ecdh-sha2-nistp256` key exchange,
 host keys (`ssh-ed25519`, `ecdsa-sha2-nistp256/384/521`, `rsa-sha2-256`,
 `ssh-mldsa-44/65/87`), OpenSSH `known_hosts` (including `|1|` HMAC-SHA1
 hashed hostnames), password and public-key authentication, session
-channels with `exec`, an SFTP v3 codec plus in-memory server, and an SCP
-single-file codec. No FFI; dependencies are the workspace `crypto` and
-`asn1` packages and Blood `std` (`std.crypto` X25519/Ed25519/SHA-2/HMAC/
+channels with `neotales.exec`, an SFTP v3 codec plus in-memory server, and an SCP
+single-file codec. No FFI; dependencies are the workspace `neotales.crypto` and
+`neotales.asn1` packages and Blood `std` (`std.crypto` X25519/Ed25519/SHA-2/HMAC/
 ChaCha20-Poly1305/AES-GCM, `std.sys.Random`, `std.sys.Net` for TCP).
 
 > **Pre-alpha, unaudited.** Blood is pre-alpha with no compatibility
@@ -20,15 +20,15 @@ This package lives at `lib/ssh` in the `neotales/blood` workspace:
 
 ```blood
 Package {
-    name: "ssh"
+    name: "neotales.ssh"
     deps: [
-        Dep { name: "crypto" }
-        Dep { name: "asn1" }
+        Dep { name: "neotales.crypto" }
+        Dep { name: "neotales.asn1" }
     ]
 }
 ```
 
-Call its items with the `ssh.` prefix, as in the examples below.
+Call its items with the `neotales.ssh.` prefix, as in the examples below.
 
 ## Design
 
@@ -66,14 +66,14 @@ or a function that propagates failures with `?`.
 ### 1. Wire codec round-trip
 
 ```blood
-let mut w = ssh.WireWriter.new()
+let mut w = neotales.ssh.WireWriter.new()
 w.write_u8(0x2Au8)
 w.write_u32(0xDEADBEEFu32)
 w.write_string(b"hello")?
 w.write_mpint_u64(255u64)?
 w.write_name_list(["curve25519-sha256", "ecdh-sha2-nistp256"])?
 let bytes = w.into_vec()
-let mut r = ssh.WireReader.new(bytes)
+let mut r = neotales.ssh.WireReader.new(bytes)
 assert r.read_u8()? == 0x2Au8
 assert r.read_u32()? == 0xDEADBEEFu32
 assert r.read_string()? == b"hello".to_vec()
@@ -90,14 +90,14 @@ and rejects negatives.
 ### 2. Host keys: sign, verify, fingerprint
 
 ```blood
-let signer = ssh.HostKeySigner.from_ed25519_seed([7u8; 32])
+let signer = neotales.ssh.HostKeySigner.from_ed25519_seed([7u8; 32])
 let public = signer.public_key()?
 assert public.algo == "ssh-ed25519"
 assert public.fingerprint_sha256().starts_with("SHA256:")
 let sig = signer.sign(b"exchange hash")?
 assert public.verify(b"exchange hash", sig.clone())
 assert !public.verify(b"tampered", sig)
-let parsed = ssh.HostKey.from_openssh_line(public.to_openssh("host"))?
+let parsed = neotales.ssh.HostKey.from_openssh_line(public.to_openssh("host"))?
 assert parsed.blob() == public.blob()
 ```
 
@@ -111,17 +111,17 @@ exposes `verify(msg, signature_blob)`.
 ### 3. known_hosts with hashed entries
 
 ```blood
-let mut kh = ssh.KnownHosts.new()
+let mut kh = neotales.ssh.KnownHosts.new()
 kh.add_host_key("example.com", 22u64, host_key.clone(), "")
-assert kh.verify("example.com", 22u64, host_key.clone()) == ssh.TrustStatus.Trusted
-assert kh.verify("example.com", 22u64, other_key.clone()) == ssh.TrustStatus.Mismatch
-assert kh.verify("missing.example", 22u64, host_key.clone()) == ssh.TrustStatus.Unknown
+assert kh.verify("example.com", 22u64, host_key.clone()) == neotales.ssh.TrustStatus.Trusted
+assert kh.verify("example.com", 22u64, other_key.clone()) == neotales.ssh.TrustStatus.Mismatch
+assert kh.verify("missing.example", 22u64, host_key.clone()) == neotales.ssh.TrustStatus.Unknown
 
 let salt: Vec<u8> = []   // exactly 20 bytes
-let hashed = ssh.hashed_host_token("secret.example", salt)?
+let hashed = neotales.ssh.hashed_host_token("secret.example", salt)?
 let line = "${hashed} ${host_key.to_openssh("")}"
-let parsed = ssh.KnownHosts.parse(line)?
-assert parsed.verify("secret.example", 22u64, host_key.clone()) == ssh.TrustStatus.Trusted
+let parsed = neotales.ssh.KnownHosts.parse(line)?
+assert parsed.verify("secret.example", 22u64, host_key.clone()) == neotales.ssh.TrustStatus.Trusted
 ```
 
 Parsing handles plain hosts, `[host]:port`, comma lists, `*`/`?`
@@ -135,28 +135,28 @@ with a different blob, else `Unknown`.
 
 `MemoryDuplex` pumps client and server transports against each other.
 The server's `exec_stdout` / `exec_stderr` / `exec_status` fields are
-the embedded handler result returned for an `exec` request; an
+the embedded handler result returned for an `neotales.exec` request; an
 embedder handling channel requests itself would replace that preset.
 
 ```blood
 provide { std.sys.Random.Fixed } {
-    let host_signer = ssh.HostKeySigner.from_ed25519_seed([7u8; 32])
+    let host_signer = neotales.ssh.HostKeySigner.from_ed25519_seed([7u8; 32])
     let host_pub = host_signer.public_key()?
-    let mut kh = ssh.KnownHosts.new()
+    let mut kh = neotales.ssh.KnownHosts.new()
     kh.add_host_key("example.com", 22u64, host_pub, "")
 
-    let mut scfg = ssh.ServerConfig.new(move host_signer)
-    let mut policy = ssh.ServerAuthPolicy.new()
+    let mut scfg = neotales.ssh.ServerConfig.new(move host_signer)
+    let mut policy = neotales.ssh.ServerAuthPolicy.new()
     policy.with_password("alice", "wonderland")
     scfg.auth = policy
     scfg.exec_stdout = b"hello stdout\n".to_vec()
     scfg.exec_status = 42u32
 
-    let mut ccfg = ssh.SshClientConfig.new("alice", "example.com")
+    let mut ccfg = neotales.ssh.SshClientConfig.new("alice", "example.com")
     ccfg.password = .Some("wonderland".clone())
     ccfg.known_hosts = .Some(kh)
 
-    let mut d = ssh.MemoryDuplex.new(move ccfg, move scfg)?
+    let mut d = neotales.ssh.MemoryDuplex.new(move ccfg, move scfg)?
     let result = d.exec("echo hello")?
     assert result.stdout == b"hello stdout\n".to_vec()
     assert result.exit_status == 42u32
@@ -193,12 +193,12 @@ data. `SftpServer` is an in-memory filesystem (`add_file`, `get_file`,
 ### 6. SCP single-file codec
 
 ```blood
-let header = ssh.scp_encode_file_header(0o644u32, 5u64, "a.txt")?
-let transfer = ssh.scp_encode_file(0o644u32, "a.txt", b"hello")?
-let decoded = ssh.scp_decode_file(transfer)?
+let header = neotales.ssh.scp_encode_file_header(0o644u32, 5u64, "a.txt")?
+let transfer = neotales.ssh.scp_encode_file(0o644u32, "a.txt", b"hello")?
+let decoded = neotales.ssh.scp_decode_file(transfer)?
 assert decoded.data == b"hello".to_vec()
-assert ssh.scp_upload_command("/tmp/a.txt")? == "scp -t /tmp/a.txt"
-assert ssh.scp_download_command("/tmp/a.txt")? == "scp -f /tmp/a.txt"
+assert neotales.ssh.scp_upload_command("/tmp/a.txt")? == "scp -t /tmp/a.txt"
+assert neotales.ssh.scp_download_command("/tmp/a.txt")? == "scp -f /tmp/a.txt"
 ```
 
 ## Errors
@@ -217,6 +217,6 @@ fingerprints, `known_hosts` parsing and decisions (plain, ports,
 wildcards, revoked, hashed, mismatch/unknown), encrypted-packet
 tamper rejection, full client/server handshakes for all three
 ciphers, ECDH-P256 exchange, password and public-key auth (including
-wrong-password and untrusted-host rejection), `exec` with
+wrong-password and untrusted-host rejection), `neotales.exec` with
 stdout/stderr/exit-status, SFTP write/read, and SCP round-trips.
 Run them with `blood test lib/ssh`.
