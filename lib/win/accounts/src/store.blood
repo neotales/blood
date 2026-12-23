@@ -1,0 +1,366 @@
+namespace neotales.win.accounts
+
+/// Mockable local-account store: the operations callers need,
+/// abstracted over the native Windows NetApi32 account APIs.
+///
+/// Provide a layer at the root:
+///
+/// - `AccountStore.Live` — the native store. Needs
+///   `neotales.win.accounts.Sys` wired alongside it:
+///   `provide { neotales.win.accounts.Sys, neotales.win.accounts.AccountStore.Live }`.
+///   On Linux/macOS every operation except `is_supported` fails with
+///   `AccountError.UnsupportedPlatform`.
+/// - `AccountStore.Memory` — a deterministic in-memory store with the
+///   same validation and error shapes. Use it in tests and on any
+///   platform; it never touches host Windows accounts. Passwords are
+///   kept only inside the layer state and are never returned by any
+///   operation.
+///
+/// The native free functions in this package (`list_users`,
+/// `create_user`, and friends) talk to `Sys` directly; the service
+/// methods below are the shape application code should use, so one
+/// call site works over either layer.
+pub service AccountStore {
+    /// Whether local accounts are usable in this build. Always `true`
+    /// for the `Memory` layer; native semantics on `Live`.
+    fn is_supported() -> bool
+    /// Lists every local user (never passwords).
+    fn list_users() -> Vec<LocalUser> fails { AccountError }
+    /// Creates the user `spec` names, failing with `AlreadyExists` for
+    /// a duplicate name and `PasswordPolicy` for an empty password.
+    fn create_user(spec: CreateUserSpec) fails { AccountError }
+    /// Deletes the user `name`, failing with `NotFound` when missing.
+    fn delete_user(name: str) fails { AccountError }
+    /// Lists every local group.
+    fn list_groups() -> Vec<LocalGroup> fails { AccountError }
+    /// Creates the group `name`, failing with `AlreadyExists` for a
+    /// duplicate name.
+    fn create_group(name: str, comment: str) fails { AccountError }
+    /// Deletes the group `name`, failing with `NotFound` when missing.
+    fn delete_group(name: str) fails { AccountError }
+    /// Adds `member` to `group`, failing with `NotFound` when either is
+    /// missing and `AlreadyExists` when already a member.
+    fn add_group_member(group: str, member: str) fails { AccountError }
+    /// Removes `member` from `group`, failing with `NotFound` when the
+    /// group or membership is missing.
+    fn remove_group_member(group: str, member: str) fails { AccountError }
+    /// Lists the member names of `group`, failing with `NotFound` when
+    /// the group is missing.
+    fn list_group_members(group: str) -> Vec<str> fails { AccountError }
+}
+
+/// The native layer: every operation forwards to the `Sys` FFI surface
+/// (`NetUserAdd` / `NetUserDel` / `NetUserEnum` / `NetLocalGroup*` via
+/// `c/win_acct_win.c`, or the unsupported stub elsewhere).
+pub layer AccountStore.Live: AccountStore needs { Sys } {
+    fn is_supported() -> bool {
+        neotales.win.accounts.is_supported()
+    }
+    fn list_users() -> Vec<LocalUser> fails { AccountError } {
+        neotales.win.accounts.list_users()?
+    }
+    fn create_user(spec: CreateUserSpec) fails { AccountError } {
+        neotales.win.accounts.create_user(spec)?
+    }
+    fn delete_user(name: str) fails { AccountError } {
+        neotales.win.accounts.delete_user(name)?
+    }
+    fn list_groups() -> Vec<LocalGroup> fails { AccountError } {
+        neotales.win.accounts.list_groups()?
+    }
+    fn create_group(name: str, comment: str) fails { AccountError } {
+        neotales.win.accounts.create_group(name, comment)?
+    }
+    fn delete_group(name: str) fails { AccountError } {
+        neotales.win.accounts.delete_group(name)?
+    }
+    fn add_group_member(group: str, member: str) fails { AccountError } {
+        neotales.win.accounts.add_group_member(group, member)?
+    }
+    fn remove_group_member(group: str, member: str) fails { AccountError } {
+        neotales.win.accounts.remove_group_member(group, member)?
+    }
+    fn list_group_members(group: str) -> Vec<str> fails { AccountError } {
+        neotales.win.accounts.list_group_members(group)?
+    }
+}
+
+/// One remembered user. The password stays inside this private record:
+/// no accessor returns it, and `LocalUser` rows never carry it.
+priv struct MemUser {
+    user: LocalUser,
+    password: str,
+}
+
+/// One remembered group with its member names.
+priv struct MemGroup {
+    name: str,
+    comment: str,
+    members: Vec<str>,
+}
+
+/// The whole memory-layer state, behind one mutex.
+priv struct MemState {
+    users: Vec<MemUser>,
+    groups: Vec<MemGroup>,
+}
+
+/// ASCII case-folds text the way SAM account-name matching does:
+/// `A-Z` become `a-z`, every other byte is kept.
+priv fn fold_ascii(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    for b in bs {
+        out.push(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Whether two account names match ignoring ASCII case.
+priv fn same_name(a: str, b: str) -> bool {
+    fold_ascii(a) == fold_ascii(b)
+}
+
+/// Index of the user `name` in `state.users`, or `None`.
+priv fn user_index(state: MemState, name: str) -> Option<u64> {
+    let i = 0u64
+    while i < state.users.len() {
+        if same_name(state.users[i].user.name, name) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Index of the group `name` in `state.groups`, or `None`.
+priv fn group_index(state: MemState, name: str) -> Option<u64> {
+    let i = 0u64
+    while i < state.groups.len() {
+        if same_name(state.groups[i].name, name) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Whether `members` already contains `name` (case-insensitive).
+priv fn has_member(members: Vec<str>, name: str) -> bool {
+    for member in members {
+        if same_name(member, name) {
+            return true
+        }
+    }
+    false
+}
+
+/// Clones the whole memory state out of the mutex.
+priv fn mem_snapshot(state: view std.sync.Shared<std.sync.Mutex<MemState>>) -> MemState {
+    std.sync.Shared.with_mutex(state, { mut v => v.clone() })
+}
+
+priv fn mem_list_users(state: view std.sync.Shared<std.sync.Mutex<MemState>>) -> Vec<LocalUser> {
+    let snap = mem_snapshot(state)
+    let out: Vec<LocalUser> = []
+    for entry in snap.users {
+        out.push(entry.user.clone())
+    }
+    out
+}
+
+priv fn mem_create_user(state: view std.sync.Shared<std.sync.Mutex<MemState>>, spec: CreateUserSpec) -> () fails { AccountError } {
+    validate_spec(spec)?
+    let entry = MemUser {
+        user: LocalUser { name: spec.name.clone(), full_name: spec.full_name.clone(), comment: spec.comment.clone(), disabled: spec.disabled },
+        password: spec.password.clone(),
+    }
+    let existed: bool = std.sync.Shared.with_mutex(state, { mut v => {
+        if user_index(v, entry.user.name.clone()).is_some() {
+            true
+        } else {
+            v.users.push(entry.clone())
+            false
+        }
+    }})
+    if existed {
+        fail .AlreadyExists
+    }
+}
+
+priv fn mem_delete_user(state: view std.sync.Shared<std.sync.Mutex<MemState>>, name: str) -> () fails { AccountError } {
+    validate_name(name)?
+    let existed: bool = std.sync.Shared.with_mutex(state, { mut v => {
+        let found = match user_index(v, name.clone()) {
+            .Some(i) => {
+                let last = v.users.len() - 1u64
+                v.users.swap(i, last)
+                v.users.truncate(last)
+                true
+            }
+            .None => false,
+        }
+        if found {
+            let gi = 0u64
+            while gi < v.groups.len() {
+                let kept: Vec<str> = []
+                for member in v.groups[gi].members.clone() {
+                    if !same_name(member, name) {
+                        kept.push(member.clone())
+                    }
+                }
+                v.groups[gi].members = kept
+                gi += 1u64
+            }
+        }
+        found
+    }})
+    if !existed {
+        fail .NotFound
+    }
+}
+
+priv fn mem_list_groups(state: view std.sync.Shared<std.sync.Mutex<MemState>>) -> Vec<LocalGroup> {
+    let snap = mem_snapshot(state)
+    let out: Vec<LocalGroup> = []
+    for group in snap.groups {
+        out.push(LocalGroup { name: group.name.clone(), comment: group.comment.clone() })
+    }
+    out
+}
+
+priv fn mem_create_group(state: view std.sync.Shared<std.sync.Mutex<MemState>>, name: str, comment: str) -> () fails { AccountError } {
+    validate_name(name)?
+    validate_text(comment)?
+    let existed: bool = std.sync.Shared.with_mutex(state, { mut v => {
+        if group_index(v, name.clone()).is_some() {
+            true
+        } else {
+            v.groups.push(MemGroup { name: name.clone(), comment: comment.clone(), members: [] })
+            false
+        }
+    }})
+    if existed {
+        fail .AlreadyExists
+    }
+}
+
+priv fn mem_delete_group(state: view std.sync.Shared<std.sync.Mutex<MemState>>, name: str) -> () fails { AccountError } {
+    validate_name(name)?
+    let existed: bool = std.sync.Shared.with_mutex(state, { mut v => {
+        match group_index(v, name.clone()) {
+            .Some(i) => {
+                let last = v.groups.len() - 1u64
+                v.groups.swap(i, last)
+                v.groups.truncate(last)
+                true
+            }
+            .None => false,
+        }
+    }})
+    if !existed {
+        fail .NotFound
+    }
+}
+
+/// Membership mutation status: `0` ok, `2` already a member, `3` not found.
+priv fn mem_add_member(state: view std.sync.Shared<std.sync.Mutex<MemState>>, group: str, member: str) -> () fails { AccountError } {
+    validate_name(group)?
+    validate_name(member)?
+    let rc: i32 = std.sync.Shared.with_mutex(state, { mut v => {
+        let gi = group_index(v, group.clone())
+        let ui = user_index(v, member.clone())
+        let g = match gi {
+            .Some(i) => i,
+            .None => 18446744073709551615u64,
+        }
+        if gi.is_none() || ui.is_none() {
+            3i32
+        } else if has_member(v.groups[g].members.clone(), member) {
+            2i32
+        } else {
+            v.groups[g].members.push(member.clone())
+            0i32
+        }
+    }})
+    if rc == 2i32 {
+        fail .AlreadyExists
+    }
+    if rc != 0i32 {
+        fail .NotFound
+    }
+}
+
+priv fn mem_remove_member(state: view std.sync.Shared<std.sync.Mutex<MemState>>, group: str, member: str) -> () fails { AccountError } {
+    validate_name(group)?
+    validate_name(member)?
+    let removed: bool = std.sync.Shared.with_mutex(state, { mut v => {
+        let done = false
+        match group_index(v, group.clone()) {
+            .Some(gi) => {
+                let kept: Vec<str> = []
+                for existing in v.groups[gi].members.clone() {
+                    if same_name(existing, member.clone()) {
+                        done = true
+                    } else {
+                        kept.push(existing.clone())
+                    }
+                }
+                v.groups[gi].members = kept
+                done
+            }
+            .None => false,
+        }
+    }})
+    if !removed {
+        fail .NotFound
+    }
+}
+
+priv fn mem_list_members(state: view std.sync.Shared<std.sync.Mutex<MemState>>, group: str) -> Vec<str> fails { AccountError } {
+    validate_name(group)?
+    let snap = mem_snapshot(state)
+    match group_index(snap, group) {
+        .Some(gi) => snap.groups[gi].members.clone(),
+        .None => fail .NotFound,
+    }
+}
+
+/// The deterministic in-memory layer: same validation and error shapes
+/// as `Live`, stored in a mutex-guarded state. Names match ASCII
+/// case-insensitively with first-stored casing preserved, deleting a
+/// user also drops its group memberships, and passwords never leave
+/// the layer. Tests and development only — it does not touch the host.
+pub layer AccountStore.Memory: AccountStore {
+    let state: std.sync.Shared<std.sync.Mutex<MemState>> = std.sync.Shared.new_mutex(MemState { users: [], groups: [] })
+    fn is_supported() -> bool {
+        true
+    }
+    fn list_users() -> Vec<LocalUser> fails { AccountError } {
+        mem_list_users(state)
+    }
+    fn create_user(spec: CreateUserSpec) fails { AccountError } {
+        mem_create_user(state, spec)?
+    }
+    fn delete_user(name: str) fails { AccountError } {
+        mem_delete_user(state, name)?
+    }
+    fn list_groups() -> Vec<LocalGroup> fails { AccountError } {
+        mem_list_groups(state)
+    }
+    fn create_group(name: str, comment: str) fails { AccountError } {
+        mem_create_group(state, name, comment)?
+    }
+    fn delete_group(name: str) fails { AccountError } {
+        mem_delete_group(state, name)?
+    }
+    fn add_group_member(group: str, member: str) fails { AccountError } {
+        mem_add_member(state, group, member)?
+    }
+    fn remove_group_member(group: str, member: str) fails { AccountError } {
+        mem_remove_member(state, group, member)?
+    }
+    fn list_group_members(group: str) -> Vec<str> fails { AccountError } {
+        mem_list_members(state, group)?
+    }
+}
