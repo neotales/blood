@@ -18,31 +18,29 @@ pub service DockerTransport {
     fn recorded() -> Vec<DockerRequest>
 }
 
-/// Queue plus recording held behind the fixture layer's mutex.
+/// Queue plus recording held behind the fixture layer's mutex. The
+/// queue is consumed through a cursor (`next`) instead of rebuilding
+/// (and cloning) the remaining response list on every round trip,
+/// which made each trip O(n) in the remaining script.
 @derive(Eq)
 pub struct FixtureState {
     priv queue: Vec<DockerResponse>,
+    priv next: u64,
     priv requests: Vec<DockerRequest>,
 }
 
 /// Creates fixture state from scripted `responses`, in order.
 pub fn FixtureState.new(move responses: Vec<DockerResponse>) -> FixtureState {
-    FixtureState { queue: responses, requests: [] }
+    FixtureState { queue: responses, next: 0u64, requests: [] }
 }
 
 priv fn fixture_next(mut state: FixtureState, request: DockerRequest) -> DockerResponse fails { DockerError } {
     state.requests.push(request.clone())
-    if state.queue.is_empty() {
+    if state.next >= state.queue.len() {
         fail DockerError.Transport { message: "no scripted fixture response" }
     }
-    let first = state.queue[0u64].clone()
-    let rest: Vec<DockerResponse> = []
-    let i = 1u64
-    while i < state.queue.len() {
-        rest.push(state.queue[i].clone())
-        i = i + 1u64
-    }
-    state.queue = rest
+    let first = state.queue[state.next].clone()
+    state.next = state.next + 1u64
     first
 }
 
@@ -61,7 +59,7 @@ priv fn fixture_recorded(state: FixtureState) -> Vec<DockerRequest> {
 /// }
 /// ```
 priv fn fixture_shared(move responses: Vec<DockerResponse>) -> std.sync.Shared<std.sync.Mutex<FixtureState>> {
-    std.sync.Shared.new_mutex(FixtureState { queue: responses, requests: [] })
+    std.sync.Shared.new_mutex(FixtureState.new(move responses))
 }
 
 pub layer DockerTransport.Fixture(move responses: Vec<DockerResponse>): DockerTransport {
@@ -74,16 +72,34 @@ pub layer DockerTransport.Fixture(move responses: Vec<DockerResponse>): DockerTr
     }
 }
 
-/// Dials `address` (`"127.0.0.1:2375"`), writes the request, reads until
-/// the peer closes, and parses one HTTP/1.1 response.
+/// Largest response a single TCP round trip may grow to. The read
+/// loop probes one byte past the cap so an over-cap (or endless)
+/// response fails `Transport` instead of growing without bound.
+pub const MAX_RESPONSE_BYTES: u64 = 16777216u64
+
+/// Connect timeout for the TCP layer.
+priv const TCP_CONNECT_TIMEOUT_MS: i64 = 10000i64
+
+/// Dials `address` (`"127.0.0.1:2375"`) with a connect timeout,
+/// writes the request, reads until the peer closes (bounded by
+/// `MAX_RESPONSE_BYTES`), and parses one HTTP/1.1 response.
 priv fn tcp_round_trip(address: str, request: DockerRequest) -> DockerResponse needs { std.sys.Net } fails { DockerError } {
     let addr = try { std.sys.SocketAddr.parse(address)? } catch { std.Malformed { .. } => fail DockerError.Transport { message: "invalid docker tcp address" } }
-    let fd = try { std.sys.Net.connect(addr, .None)? } catch { std.sys.IoError { .. } => fail DockerError.Transport { message: "could not connect to docker daemon" } }
+    let timeout = std.sys.poll_timespec(.Some(std.time.millis(TCP_CONNECT_TIMEOUT_MS).ns.to_u64()))
+    let fd = try { std.sys.Net.connect(addr, timeout)? } catch { std.sys.IoError { .. } => fail DockerError.Transport { message: "could not connect to docker daemon" } }
     defer std.sys.Net.close_quiet(move fd)
-    try { std.sys.Net.send(fd, request.to_bytes())? } catch { std.sys.IoError { .. } => fail DockerError.Transport { message: "could not send docker request" } }
+    let wire = request.to_bytes()?
+    try { std.sys.Net.send(fd, wire)? } catch { std.sys.IoError { .. } => fail DockerError.Transport { message: "could not send docker request" } }
     let buf = std.bytes.Bytes.new()
     loop (total: u64 = 0u64) {
-        let got = try { std.sys.Net.recv_upto(fd, mut buf, 65536u64)? } catch { std.sys.IoError { .. } => fail DockerError.Transport { message: "could not read docker response" } }
+        if total > MAX_RESPONSE_BYTES {
+            fail DockerError.Transport { message: "docker tcp response is too large" }
+        }
+        // Read at most one byte past the cap so overflow is detected
+        // (and fails above) without unbounded growth.
+        let room = MAX_RESPONSE_BYTES + 1u64 - total
+        let want = if room > 65536u64 { 65536u64 } else { room }
+        let got = try { std.sys.Net.recv_upto(fd, mut buf, want)? } catch { std.sys.IoError { .. } => fail DockerError.Transport { message: "could not read docker response" } }
         if got == 0u64 {
             break total
         }
@@ -92,7 +108,8 @@ priv fn tcp_round_trip(address: str, request: DockerRequest) -> DockerResponse n
     parse_response(buf.view_of())?
 }
 
-/// The plain-TCP layer: one short-lived connection per request, which
+/// The plain-TCP layer: one short-lived connection per request (10 s
+/// connect timeout, responses bounded by `MAX_RESPONSE_BYTES`), which
 /// matches the `Connection: close` framing the request encoder emits.
 pub layer DockerTransport.Tcp(move address: str): DockerTransport needs { std.sys.Net } {
     fn round_trip(request: DockerRequest) -> DockerResponse fails { DockerError } {
