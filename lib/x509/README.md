@@ -6,7 +6,7 @@ certificate signing requests, X.509 v2 CRLs, encrypted PKCS#8 private
 keys, PKCS#12 (PFX) bundles, `openssh-key-v1` private keys (plain and
 bcrypt + AES-256-CTR encrypted), and OpenSSH certificates
 (`ssh-ed25519-cert-v01@openssh.com`, `ecdsa-sha2-nistp*-cert-v01@openssh.com`,
-`rsa-sha2-256-cert-v01@openssh.com`, `ssh-mldsa44-cert-v01@openssh.com`, …).
+`ssh-rsa-cert-v01@openssh.com` (with `rsa-sha2-256` as the signature algorithm), `ssh-mldsa44-cert-v01@openssh.com`, …).
 
 Built on the workspace `neotales.asn1` (strict DER/PEM) and `neotales.crypto` (AES-CBC/CTR,
 PBKDF2, bcrypt_pbkdf, P-256/P-384/P-521, RSA, ML-DSA) packages and the
@@ -39,7 +39,13 @@ It depends on `neotales.asn1` and `neotales.crypto`.
 Key generation and signing operations need `{ std.sys.Random }`;
 most operations fail with `X509Error`. In tests, provide
 `std.sys.Random.Fixed` for deterministic keys; on a host, provide
-`std.sys.Host`.
+`std.sys.Host`. One exception: RSA key generation
+(`PrivateKey.generate_rsa`) draws fresh prime candidates repeatedly,
+so it needs a counter-advancing source — `std.sys.Host` in production,
+or a counter-based test layer such as `SeqRandom` in
+`lib/crypto/src/rsa_mldsa_tests.blood`. Under the repeating
+`std.sys.Random.Fixed` it fails with `X509Error.RandomError` (bad RSA
+sizes still fail with `X509Error.InvalidKey`).
 
 ## Examples
 
@@ -187,7 +193,10 @@ assert crl.revoked_certificates()[0].serial == leaf.serial()
 = 100,000 iterations by default; the `*_with_iterations` forms
 take an explicit count). Import also accepts PBKDF2-HMAC-SHA-512
 and AES-128-CBC, so OpenSSL output (`openssl pkcs8 -topk8`) loads.
-A wrong passphrase fails with `X509Error`:
+A wrong passphrase fails with `X509Error`. Both directions bound the
+PBKDF2 count to `ENCRYPTED_PKCS8_MIN_ITERATIONS`..=`ENCRYPTED_PKCS8_MAX_ITERATIONS`
+(2,048..=1,000,000) and passphrases to `MAX_PASSWORD_BYTES` (4,096),
+so an untrusted file cannot demand unbounded derivation work:
 
 ```blood
 test "encrypted pkcs8" {
@@ -217,13 +226,16 @@ let cert_line = cert_der_to_authorized_key(leaf.to_der(), "comment")?
 
 `Pkcs12Builder.new` fails if the key does not match the leaf
 certificate. The PFX uses PBES2 (PBKDF2-HMAC-SHA256 +
-AES-256-CBC, `PKCS12_ITERATIONS` iterations) safes and an
-HMAC-SHA256 MacData under the passphrase.
+AES-256-CBC) safes and an HMAC-SHA256 MacData under the passphrase,
+with `PKCS12_ITERATIONS` = 100,000 iterations by default; choose
+another count with `.iterations(n)` (`PKCS12_MIN_ITERATIONS` =
+2,048 through `PKCS12_MAX_ITERATIONS` = 1,000,000).
 
 **P-521, RSA, and ML-DSA keys** (all usable as CA keys, leaf keys, CSR
 keys, CRL issuers, or PKCS#12 keys; RSA generation accepts 2048, 3072,
 or 4096 bits and stores the canonical PKCS#1 encoding, ML-DSA keys are
-stored as their RFC 9881 32-byte seed):
+stored as their RFC 9881 32-byte seed — or, for seedless expanded-key
+imports, in expanded form with marker `1`):
 
 ```blood
 test "p521 rsa and mldsa" {
@@ -236,6 +248,11 @@ test "p521 rsa and mldsa" {
         assert p521_back.public_key().same_key(p521.public_key())
         assert p521.public_key().to_openssh("login").starts_with("ecdsa-sha2-nistp521 ")
 
+    }
+    // RSA generation needs non-repeating entropy (see the note above):
+    // a counter-advancing test layer or std.sys.Host, not Random.Fixed.
+    // (`SeqRandom` here is the layer from lib/crypto's tests.)
+    provide { SeqRandom(move std.sync.Atomic.new(7u64)) } {
         // RSA PKCS#1 v1.5 (SHA-256): PKCS#1 and PKCS#8 both round-trip.
         let rsa = PrivateKey.generate_rsa(2048u64)?
         assert rsa.algorithm() == KeyAlgorithm.Rsa
@@ -344,7 +361,11 @@ test "openssh certificates" {
   `generate_mldsa44()` / `generate_mldsa65()` / `generate_mldsa87()` /
   `generate(alg)` (each `needs { std.sys.Random }`,
   `fails { X509Error }`; `generate(KeyAlgorithm.Rsa)` uses 2048 bits);
-  `algorithm()`, `public_key()`, `sign(msg)`, `wipe()`;
+  `algorithm()`, `public_key()`, `sign(msg)`, `wipe()` (volatile-zeroes
+  and truncates the secret so the key is unusable afterwards, and
+  implements `std.crypto.Wipe`; copyable keys: wiping one copy does not
+  wipe earlier clones — `PublicKey.same_key` is `false` for
+  empty-bits fallback keys);
   PKCS#8 DER/PEM (`from_pkcs8_der`, `to_pkcs8_pem`, …; RFC 9881 seed
   form for ML-DSA, PKCS#1-in-OCTET-STRING for RSA) and
   encrypted PKCS#8 (`to_encrypted_pkcs8_der` / `_pem`,
@@ -358,7 +379,7 @@ test "openssh certificates" {
   `PublicKey`: `verify(msg, sig) -> bool` (the key's default scheme),
   SPKI DER/PEM round-trips, `same_key(other)`, `key_id_sha256()`.
   `KeyAlgorithm`: `Ed25519`, `EcdsaP256`, `EcdsaP384`, `EcdsaP521`,
-  `Rsa`, `MlDsa44`, `MlDsa65`, `MlDsa87`..
+  `Rsa`, `MlDsa44`, `MlDsa65`, `MlDsa87`.
 - **Names and time** (`name.blood`): `DistinguishedName.new()`
   with `common_name`, `organization`, `organizational_unit`,
   `country`, `state`/`state_or_province`, `locality`, generic
@@ -379,10 +400,14 @@ test "openssh certificates" {
   code-signing EKU `1.3.6.1.5.5.7.3.3` and the `digitalSignature` key
   usage), `.authority_info_access(ocsp_urls, ca_issuers_urls)` (AIA
   `1.3.6.1.5.5.7.1.1`), `.crl_distribution_points(urls)` (CDP
-  `2.5.29.31`), `.extra_extension(oid, critical, value_der)` (adds or
-  replaces a custom v3 extension; the OID arcs are `u64`s and
-  `value_der` must be one DER value — validated at build time, as are
-  retrieval URIs and clashes with standard extensions), and
+  `2.5.29.31`), .extra_extension(oid, critical, value_der)` (adds or
+  replaces a custom v3 extension; the OID arcs are `u64`s — arcs above
+  `u32.MAX` are rejected at build time — and `value_der` must be one
+  DER value — validated at build time, as are retrieval URIs and
+  clashes with standard extensions. All builder-managed OIDs
+  (BasicConstraints, KeyUsage, EKU, SAN, SKI, AKI, AIA, CDP,
+  NameConstraints, CertificatePolicies) are reserved unconditionally),
+  and
   `.self_sign(key)` on a builder. `Issuer.new(cert, key)`, `Issuer.public_key()`,
   `Issuer.certificate()`, `Issuer.issue(profile, subject_key)`,
   `Issuer.issue_request(csr, approved)`. `Certificate` inspection:
@@ -412,9 +437,12 @@ test "openssh certificates" {
   `revoked_certificates()` (`RevokedCertificate { serial,
   revocation_date }`), DER/PEM round-trips.
 - **PKCS#12** (`pkcs12.blood`): `Pkcs12Builder.new(cert, key)`
-  with `chain(certs)`, `friendly_name(name)`, `build(passphrase)`
-  → PFX DER; `PKCS12_ITERATIONS`.
-- **OpenSSH public keys** (`neotales.ssh.blood`): `PublicKey.to_openssh(comment)`
+  with `chain(certs)`, `friendly_name(name)`, `iterations(n)` /
+  `with_iterations(n)`, `build(passphrase)` → PFX DER (size-capped at
+  `MAX_PFX_BYTES`, at most `MAX_BAGS` bags); `PKCS12_ITERATIONS`
+  (100,000), `PKCS12_MIN_ITERATIONS` (2,048), `PKCS12_MAX_ITERATIONS`
+  (1,000,000).
+- **OpenSSH public keys** (`ssh.blood`): `PublicKey.to_openssh(comment)`
   → `ssh-ed25519` / `ecdsa-sha2-nistp256` / `ecdsa-sha2-nistp384` /
   `ecdsa-sha2-nistp521` / `ssh-rsa` / `ssh-mldsa-44` / `ssh-mldsa-65` /
   `ssh-mldsa-87` authorized-keys lines; `PublicKey.from_openssh(line)`
@@ -423,7 +451,9 @@ test "openssh certificates" {
 - **OpenSSH private keys** (`ssh_keypair.blood`):
   `PrivateKey.to_openssh_pem(comment, passphrase)` →
   `OPENSSH PRIVATE KEY` (`.None` = unencrypted `openssh-key-v1`,
-  `.Some(pw)` = `aes256-ctr` + `bcrypt` KDF, 16 rounds);
+  `.Some(pw)` = `aes256-ctr` + `bcrypt` KDF, 16 rounds; note
+  `aes256-ctr` is unauthenticated legacy OpenSSH encryption — a wrong
+  passphrase is detected via the check integers, not a MAC);
   `PrivateKey.from_openssh_pem(pem, passphrase)` imports Ed25519,
   P-256, P-384, P-521, RSA, and ML-DSA-44/65/87 keys and rejects a
   wrong or missing passphrase.
