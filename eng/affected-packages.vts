@@ -1,0 +1,876 @@
+#!/usr/bin/env -S vjs --allow-all
+// Dependency-aware affected-package selection for CI and local runs.
+//
+// Discovers every `lib/**/package.blood`, builds the workspace
+// dependency graph (deps + test_deps, internal `neotales.*` and
+// external `.Blood` deps), diffs `package.lock` between two git refs
+// to find exactly which external deps changed (transitively through
+// the lockfile's own dep edges), and computes the transitive
+// reverse-dependency closure of everything directly affected.
+//
+// Modes:
+//   all      -> run `blood test` / `blood lint` on the whole workspace
+//   packages -> run them only on the listed `lib/...` targets
+//   none     -> nothing affected (e.g. docs-only); skip test/lint
+
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import process from "node:process";
+
+export interface WorkspacePackage {
+  name: string;
+  dir: string;
+  deps: string[];
+  test_deps: string[];
+  version?: string;
+  reverse_deps: string[];
+}
+
+export interface LockedDep {
+  name: string;
+  version?: string;
+  ref?: string;
+  commit?: string;
+  hash?: string;
+  path?: string;
+  url?: string;
+  deps: string[];
+}
+
+export type AffectedMode = "all" | "packages" | "none";
+
+export interface AffectedResult {
+  mode: AffectedMode;
+  targets: string[];
+  direct: string[];
+  reason: string;
+  changedFiles: string[];
+  changedExternalDeps: string[];
+}
+
+export interface ComputeOptions {
+  packages: WorkspacePackage[];
+  changedFiles: string[];
+  baseLockText?: string | null;
+  headLockText?: string | null;
+  // False when the base ref is empty, all-zeros, or unreachable in git.
+  baseValid?: boolean;
+  baseRef?: string;
+}
+
+const GLOBAL_FILES = [
+  "workspace.blood",
+  ".github/workflows/ci.yml",
+  "eng/affected-packages.vts",
+];
+
+const LOCK_FIELDS = ["version", "ref", "commit", "hash", "path", "url"] as const;
+
+// ---------------------------------------------------------------------------
+// Small parsing helpers (string-aware, comment-aware, bracket-balanced)
+// ---------------------------------------------------------------------------
+
+function stripComments(text: string): string {
+  let out = "";
+  let inString = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i] ?? "";
+    if (inString) {
+      out += ch;
+      if (ch === "\\" && i + 1 < text.length) {
+        out += text[i + 1] ?? "";
+        i++;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+      if (i < text.length) out += "\n";
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+interface Balanced {
+  inner: string;
+  end: number; // index of the matching close char
+}
+
+function extractBalanced(text: string, openIdx: number, open: string, close: string): Balanced {
+  let depth = 0;
+  let inString = false;
+  for (let i = openIdx; i < text.length; i++) {
+    const ch = text[i] ?? "";
+    if (inString) {
+      if (ch === "\\") i++;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === open) depth++;
+    else if (ch === close) {
+      depth--;
+      if (depth === 0) return { inner: text.slice(openIdx + 1, i), end: i };
+    }
+  }
+  throw new Error(`unbalanced '${open}' at offset ${openIdx}`);
+}
+
+function quotedStrings(text: string): string[] {
+  const out: string[] = [];
+  const re = /"((?:[^"\\]|\\.)*)"/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) out.push(m[1] ?? "");
+  return out;
+}
+
+function stringField(text: string, field: string, from = 0): string | undefined {
+  const m = new RegExp(`\\b${field}\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`).exec(text.slice(from));
+  return m ? m[1] : undefined;
+}
+
+// Contents of `field: [ ... ]` (balanced, so nested caps lists are safe),
+// searched from `from`. Returns Dep `name:` values when parsing
+// package.blood lists, or plain strings for lockfile `deps:` lists.
+function listField(text: string, field: string, from = 0): string {
+  const re = new RegExp(`\\b${field}\\s*:`);
+  const m = re.exec(text.slice(from));
+  if (!m) return "";
+  const openIdx = text.indexOf("[", from + m.index);
+  if (openIdx < 0) return "";
+  return extractBalanced(text, openIdx, "[", "]").inner;
+}
+
+function depNames(listInner: string): string[] {
+  const out: string[] = [];
+  const re = /\bname\s*:\s*"((?:[^"\\]|\\.)*)"/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(listInner)) !== null) out.push(m[1] ?? "");
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Parsers
+// ---------------------------------------------------------------------------
+
+export function parsePackageBlood(text: string, dir: string): WorkspacePackage {
+  const clean = stripComments(text);
+  const pkgMatch = /\bPackage\s*\{/.exec(clean);
+  const start = pkgMatch ? pkgMatch.index : 0;
+  const name = stringField(clean, "name", start);
+  if (!name) throw new Error(`no package name found in ${dir}/package.blood`);
+
+  // Package-level fields (name/version) precede the deps lists; bound the
+  // header scan there so a Dep's fields are never mistaken for the package's.
+  const depsAt = clean.slice(start).search(/\b(?:test_)?deps\s*:/);
+  const headerEnd = depsAt >= 0 ? start + depsAt : clean.length;
+  const version = stringField(clean.slice(start, headerEnd), "version");
+
+  const deps = depNames(listField(clean, "deps", start));
+  const testDeps = depNames(listField(clean, "test_deps", start));
+
+  const pkg: WorkspacePackage = { name, dir, deps, test_deps: testDeps, reverse_deps: [] };
+  if (version !== undefined) pkg.version = version;
+  return pkg;
+}
+
+export function parseLock(text: string | null | undefined): Map<string, LockedDep> {
+  const out = new Map<string, LockedDep>();
+  if (!text) return out;
+  const clean = stripComments(text);
+  const re = /\bLockedDep\s*\{/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(clean)) !== null) {
+    const openIdx = clean.indexOf("{", m.index);
+    const block = extractBalanced(clean, openIdx, "{", "}").inner;
+    const name = stringField(block, "name");
+    if (!name) continue;
+    const dep: LockedDep = { name, deps: quotedStrings(listField(block, "deps")) };
+    for (const field of LOCK_FIELDS) {
+      const value = stringField(block, field);
+      if (value !== undefined) dep[field] = value;
+    }
+    out.set(name, dep);
+  }
+  return out;
+}
+
+// External deps whose identity changed between base and head lockfiles,
+// closed transitively over the lockfile graph itself: if `tls` changed
+// and `http` lists `deps: ["tls", ...]`, `http` counts as changed too.
+export function diffLocks(
+  base: Map<string, LockedDep>,
+  head: Map<string, LockedDep>,
+): string[] {
+  const changed = new Set<string>();
+  const names = new Set([...base.keys(), ...head.keys()]);
+  for (const name of names) {
+    const a = base.get(name);
+    const b = head.get(name);
+    if (!a || !b) {
+      changed.add(name);
+      continue;
+    }
+    for (const field of LOCK_FIELDS) {
+      if (a[field] !== b[field]) {
+        changed.add(name);
+        break;
+      }
+    }
+  }
+
+  // Reverse edges over the union graph (head wins, base covers removals).
+  const reverse = new Map<string, string[]>();
+  for (const name of names) {
+    const entry = head.get(name) ?? base.get(name);
+    if (!entry) continue;
+    for (const dep of entry.deps) {
+      const list = reverse.get(dep) ?? [];
+      list.push(name);
+      reverse.set(dep, list);
+    }
+  }
+  const queue = [...changed];
+  while (queue.length) {
+    const cur = queue.pop() ?? "";
+    for (const dependent of reverse.get(cur) ?? []) {
+      if (!changed.has(dependent)) {
+        changed.add(dependent);
+        queue.push(dependent);
+      }
+    }
+  }
+  return [...changed].sort();
+}
+
+// ---------------------------------------------------------------------------
+// Discovery + graph
+// ---------------------------------------------------------------------------
+
+function discoverPackages(root: string): WorkspacePackage[] {
+  const libDir = path.join(root, "lib");
+  const files: string[] = [];
+  const walk = (dir: string): void => {
+    const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile() && entry.name === "package.blood") files.push(full);
+    }
+  };
+  walk(libDir);
+
+  const packages = files.map((file) => {
+    const relDir = path.relative(root, path.dirname(file)).split(path.sep).join("/");
+    return parsePackageBlood(fs.readFileSync(file, "utf8"), relDir);
+  });
+  packages.sort((a, b) => a.dir.localeCompare(b.dir));
+  buildGraph(packages);
+  return packages;
+}
+
+export function buildGraph(packages: WorkspacePackage[]): WorkspacePackage[] {
+  const byName = new Map(packages.map((p) => [p.name, p]));
+  for (const pkg of packages) pkg.reverse_deps = [];
+  for (const pkg of packages) {
+    for (const dep of [...pkg.deps, ...pkg.test_deps]) {
+      const target = byName.get(dep);
+      if (target && !target.reverse_deps.includes(pkg.name)) target.reverse_deps.push(pkg.name);
+    }
+  }
+  for (const pkg of packages) pkg.reverse_deps.sort();
+  return packages;
+}
+
+export interface GraphEntry {
+  name: string;
+  dir: string;
+  deps: string[];
+  test_deps: string[];
+  reverse_deps: string[];
+}
+
+export function graphEntries(packages: WorkspacePackage[]): GraphEntry[] {
+  return [...packages]
+    .sort((a, b) => a.dir.localeCompare(b.dir))
+    .map((p) => ({
+      name: p.name,
+      dir: p.dir,
+      deps: [...p.deps],
+      test_deps: [...p.test_deps],
+      reverse_deps: [...p.reverse_deps],
+    }));
+}
+
+// ---------------------------------------------------------------------------
+// Core affected computation (pure; exercised directly by --self-test)
+// ---------------------------------------------------------------------------
+
+function normalizeFile(file: string): string {
+  return file.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+}
+
+function deepestPackage(packages: WorkspacePackage[], file: string): WorkspacePackage | undefined {
+  let best: WorkspacePackage | undefined;
+  for (const pkg of packages) {
+    if (file === pkg.dir || file.startsWith(`${pkg.dir}/`)) {
+      if (!best || pkg.dir.length > best.dir.length) best = pkg;
+    }
+  }
+  return best;
+}
+
+export function computeAffected(opts: ComputeOptions): AffectedResult {
+  const { packages } = opts;
+  const changedFiles = opts.changedFiles.map(normalizeFile).filter((f) => f.length > 0);
+
+  if (opts.baseValid === false) {
+    return {
+      mode: "all",
+      targets: [],
+      direct: [],
+      reason: `base ref '${opts.baseRef ?? ""}' is empty, all-zeros, or unreachable; running the full workspace`,
+      changedFiles,
+      changedExternalDeps: [],
+    };
+  }
+
+  for (const global of GLOBAL_FILES) {
+    if (changedFiles.includes(global)) {
+      return {
+        mode: "all",
+        targets: [],
+        direct: [],
+        reason: `global build/CI file changed: ${global}`,
+        changedFiles,
+        changedExternalDeps: [],
+      };
+    }
+  }
+
+  const byName = new Map(packages.map((p) => [p.name, p]));
+  const directNames = new Set<string>();
+
+  for (const file of changedFiles) {
+    const pkg = deepestPackage(packages, file);
+    if (pkg) directNames.add(pkg.name);
+  }
+
+  let changedExternalDeps: string[] = [];
+  if (changedFiles.includes("package.lock")) {
+    const baseLock = parseLock(opts.baseLockText ?? null);
+    const headLock = parseLock(opts.headLockText ?? null);
+    if (baseLock.size === 0 && headLock.size > 0 && !opts.baseLockText) {
+      // No base lockfile text available (pure --changed-files use without
+      // git refs): conservatively treat every current external dep as
+      // changed rather than silently under-selecting tests.
+      changedExternalDeps = [...headLock.keys()].sort();
+    } else {
+      changedExternalDeps = diffLocks(baseLock, headLock);
+    }
+    const changedSet = new Set(changedExternalDeps);
+    for (const pkg of packages) {
+      if ([...pkg.deps, ...pkg.test_deps].some((d) => changedSet.has(d))) directNames.add(pkg.name);
+    }
+  }
+
+  const direct = [...directNames]
+    .map((n) => byName.get(n)?.dir ?? n)
+    .filter((d) => d)
+    .sort();
+
+  // Transitive reverse-dependency closure to a fixed point.
+  const affected = new Set(directNames);
+  const queue = [...directNames];
+  while (queue.length) {
+    const cur = queue.pop() ?? "";
+    for (const dependent of byName.get(cur)?.reverse_deps ?? []) {
+      if (!affected.has(dependent)) {
+        affected.add(dependent);
+        queue.push(dependent);
+      }
+    }
+  }
+
+  const targets = [...affected]
+    .map((n) => byName.get(n)?.dir ?? n)
+    .filter((d) => d)
+    .sort();
+
+  if (targets.length === 0) {
+    return {
+      mode: "none",
+      targets: [],
+      direct,
+      reason: `no Blood packages affected by changed files: ${changedFiles.join(", ") || "(none)"}`,
+      changedFiles,
+      changedExternalDeps,
+    };
+  }
+
+  const parts = [`direct: ${direct.join(", ")}`];
+  if (changedExternalDeps.length) parts.push(`external deps changed: ${changedExternalDeps.join(", ")}`);
+  parts.push(`closure adds dependents transitively (${targets.length} package(s))`);
+  return {
+    mode: "packages",
+    targets,
+    direct,
+    reason: parts.join("; "),
+    changedFiles,
+    changedExternalDeps,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Git helpers
+// ---------------------------------------------------------------------------
+
+interface GitResult {
+  status: number;
+  stdout: string;
+}
+
+function git(root: string, args: string[]): GitResult {
+  const result = spawnSync("git", args, { encoding: "utf8", cwd: root });
+  if (result.error) fail(`failed to run git: ${result.error.message}`);
+  return { status: result.status ?? 1, stdout: result.stdout ?? "" };
+}
+
+export function isValidRef(root: string, ref: string | undefined): boolean {
+  if (!ref || !ref.trim() || /^0+$/.test(ref.trim())) return false;
+  return git(root, ["rev-parse", "--verify", `${ref.trim()}^{commit}`]).status === 0;
+}
+
+export function gitChangedFiles(root: string, base: string, head: string): string[] | null {
+  const result = git(root, ["diff", "--name-only", base, head]);
+  if (result.status !== 0) return null;
+  return result.stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+}
+
+function gitShow(root: string, ref: string, file: string): string | null {
+  const result = git(root, ["show", `${ref}:${file}`]);
+  return result.status === 0 ? result.stdout : null;
+}
+
+function readWorkingTree(root: string, rel: string): string | null {
+  const full = path.join(root, rel);
+  return fs.existsSync(full) ? fs.readFileSync(full, "utf8") : null;
+}
+
+// ---------------------------------------------------------------------------
+// Self-test (deterministic; pure compute + one real git diff)
+// ---------------------------------------------------------------------------
+
+function sortedDirs(packages: WorkspacePackage[], names: Iterable<string>): string[] {
+  const byName = new Map(packages.map((p) => [p.name, p]));
+  return [...names]
+    .map((n) => byName.get(n)?.dir ?? n)
+    .sort();
+}
+
+function expectedClosureDirs(packages: WorkspacePackage[], directNames: string[]): string[] {
+  const byName = new Map(packages.map((p) => [p.name, p]));
+  const seen = new Set(directNames);
+  const queue = [...directNames];
+  while (queue.length) {
+    const cur = queue.pop() ?? "";
+    for (const dep of byName.get(cur)?.reverse_deps ?? []) {
+      if (!seen.has(dep)) {
+        seen.add(dep);
+        queue.push(dep);
+      }
+    }
+  }
+  return sortedDirs(packages, seen);
+}
+
+function runSelfTest(root: string, packages: WorkspacePackage[]): void {
+  let failures = 0;
+  let checks = 0;
+  const check = (label: string, ok: boolean, detail = ""): void => {
+    checks++;
+    if (ok) console.log(`PASS ${label}`);
+    else {
+      failures++;
+      console.log(`FAIL ${label}${detail ? ` -- ${detail}` : ""}`);
+    }
+  };
+  const eq = (a: string[], b: string[]): boolean =>
+    a.length === b.length && a.every((v, i) => v === b[i]);
+
+  const headLockText = readWorkingTree(root, "package.lock") ?? "";
+  check("package.lock readable", headLockText.length > 0);
+
+  // 1. True leaf package change -> only that package. (lib/uuid is NOT a
+  // leaf in the current graph: audit/auth/web/notifications depend on it,
+  // so its exact closure is asserted separately in 1b.)
+  const leaf = packages.find((p) => p.reverse_deps.length === 0);
+  check("a leaf package exists", !!leaf);
+  if (leaf) {
+    const r = computeAffected({ packages, changedFiles: [`${leaf.dir}/src/leaf.blood`] });
+    check(
+      `1. leaf change (${leaf.dir}) affects only itself`,
+      r.mode === "packages" && eq(r.targets, [leaf.dir]),
+      `mode=${r.mode} targets=${r.targets.join(",")}`,
+    );
+  }
+  const uuid = packages.find((p) => p.dir === "lib/uuid");
+  check("lib/uuid discovered", !!uuid);
+  if (uuid) {
+    const r = computeAffected({ packages, changedFiles: ["lib/uuid/src/uuid.blood"] });
+    const expected = expectedClosureDirs(packages, ["neotales.uuid"]);
+    check(
+      "1b. lib/uuid change -> exact transitive closure (incl. lib/audit/web, excl. lib/args)",
+      r.mode === "packages" &&
+        eq(r.targets, expected) &&
+        r.targets.includes("lib/uuid") &&
+        r.targets.includes("lib/audit/web") &&
+        !r.targets.includes("lib/args"),
+      `targets=${r.targets.join(",")} expected=${expected.join(",")}`,
+    );
+  }
+
+  // 2. Core package change -> all lib/db/* plus transitive dependents.
+  const r2 = computeAffected({ packages, changedFiles: ["lib/db/api/src/types.blood"] });
+  const dbDirs = packages.filter((p) => p.dir.startsWith("lib/db/")).map((p) => p.dir);
+  check(
+    "2. lib/db/api change -> all lib/db/* + transitive dependents (lib/d1), excl. lib/uuid+lib/args",
+    r2.mode === "packages" &&
+      dbDirs.every((d) => r2.targets.includes(d)) &&
+      r2.targets.includes("lib/d1") &&
+      !r2.targets.includes("lib/uuid") &&
+      !r2.targets.includes("lib/args"),
+    `targets=${r2.targets.join(",")}`,
+  );
+
+  // 3. Single external dep change in package.lock (bsqlite hash).
+  const lockMap = parseLock(headLockText);
+  const bsqliteHash = lockMap.get("bsqlite")?.hash;
+  check("bsqlite present in package.lock", !!bsqliteHash);
+  if (bsqliteHash) {
+    const mutated = headLockText.replace(bsqliteHash, `blake3:${"0".repeat(64)}`);
+    const r3 = computeAffected({
+      packages,
+      changedFiles: ["package.lock"],
+      baseLockText: headLockText,
+      headLockText: mutated,
+    });
+    check(
+      "3. package.lock bsqlite-only change -> lib/db/sqlite + dependents, excl. lib/uuid+lib/args",
+      r3.mode === "packages" &&
+        r3.changedExternalDeps.includes("bsqlite") &&
+        r3.targets.includes("lib/db/sqlite") &&
+        !r3.targets.includes("lib/uuid") &&
+        !r3.targets.includes("lib/args"),
+      `external=${r3.changedExternalDeps.join(",")} targets=${r3.targets.join(",")}`,
+    );
+  }
+
+  // 3b. Transitive external propagation: tls changed -> http (deps tls) too.
+  const tlsHash = lockMap.get("tls")?.hash;
+  if (tlsHash) {
+    const mutated = headLockText.replace(tlsHash, `blake3:${"1".repeat(64)}`);
+    const r3b = computeAffected({
+      packages,
+      changedFiles: ["package.lock"],
+      baseLockText: headLockText,
+      headLockText: mutated,
+    });
+    check(
+      "3b. tls change propagates through lockfile to http and its workspace users (lib/web)",
+      r3b.changedExternalDeps.includes("tls") &&
+        r3b.changedExternalDeps.includes("http") &&
+        r3b.targets.includes("lib/web") &&
+        !r3b.targets.includes("lib/db/sqlite") &&
+        !r3b.targets.includes("lib/args"),
+      `external=${r3b.changedExternalDeps.join(",")} targets=${r3b.targets.join(",")}`,
+    );
+  } else {
+    check("tls present in package.lock", false);
+  }
+
+  // 4. Global files -> mode all.
+  for (const global of GLOBAL_FILES) {
+    const r4 = computeAffected({ packages, changedFiles: [global] });
+    check(`4. ${global} -> mode all`, r4.mode === "all", `mode=${r4.mode}`);
+  }
+
+  // 5. Docs-only -> mode none.
+  const r5 = computeAffected({ packages, changedFiles: ["README.md", "AGENTS.md"] });
+  check(
+    "5. docs-only change -> mode none, targets []",
+    r5.mode === "none" && r5.targets.length === 0,
+    `mode=${r5.mode} targets=${r5.targets.join(",")}`,
+  );
+
+  // 6. Real git diff HEAD~1..HEAD succeeds and computes without error.
+  if (isValidRef(root, "HEAD~1") && isValidRef(root, "HEAD")) {
+    const files = gitChangedFiles(root, "HEAD~1", "HEAD");
+    check("6. git diff HEAD~1..HEAD succeeds", files !== null, "git diff returned null");
+    if (files !== null) {
+      const r6 = computeAffected({
+        packages,
+        changedFiles: files,
+        baseLockText: gitShow(root, "HEAD~1", "package.lock"),
+        headLockText: gitShow(root, "HEAD", "package.lock") ?? headLockText,
+      });
+      check(
+        `6b. HEAD~1..HEAD computes (mode=${r6.mode}, ${files.length} file(s))`,
+        ["all", "packages", "none"].includes(r6.mode),
+      );
+    }
+  } else {
+    console.log("SKIP 6. HEAD~1 not reachable in this clone (shallow?); git-diff check skipped");
+  }
+
+  // Extra: unreachable base -> mode all.
+  const rBad = computeAffected({
+    packages,
+    changedFiles: ["lib/uuid/src/uuid.blood"],
+    baseValid: false,
+    baseRef: "0000000000000000000000000000000000000000",
+  });
+  check("extra. unreachable/all-zeros base -> mode all", rBad.mode === "all");
+
+  if (failures > 0) fail(`self-test failed (${failures}/${checks} check(s))`);
+  console.log(`self-test OK (${checks} checks, ${packages.length} packages discovered)`);
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+interface CliOptions {
+  base?: string;
+  head: string;
+  changedFiles?: string[];
+  json: boolean;
+  graph: boolean;
+  run: boolean;
+  selfTest: boolean;
+  githubOutput?: string;
+}
+
+function usage(): void {
+  console.log(`usage: affected-packages.vts [options]
+
+Compute which Blood workspace packages are affected by a change: packages
+whose own files changed, packages depending on a changed external dep
+(package.lock diff, transitively), and all transitive reverse dependents
+(via deps and test_deps).
+
+options:
+  --base <ref>            Base git ref (default: HEAD~1 for diff mode;
+                          the influence of the ref is exact via git show)
+  --head <ref>            Head git ref (default: HEAD)
+  --changed-files <list>  Comma/newline-separated changed files instead of
+                          running git diff (pure mode, for unit testing;
+                          repeatable). For a package.lock entry, pair with
+                          --base/--head so both lockfiles can be read.
+  --json                  Emit {"mode","targets","direct","reason"} JSON
+  --github-output <path>  Append mode=/targets= lines to a GitHub output file
+  --graph                 Emit the workspace dependency graph as JSON
+  --run                   Run \`blood test\` on the affected targets
+                          (full workspace for mode=all, skip for mode=none)
+  --self-test             Run built-in deterministic unit tests
+  -h, --help              Show this help`);
+}
+
+function fail(message: string, code = 1): never {
+  console.error(`affected-packages: ${message}`);
+  process.exit(code);
+}
+
+function valueArg(argv: string[], i: number, flag: string): string {
+  const value = argv[i];
+  if (!value) fail(`${flag} requires a value`);
+  return value;
+}
+
+function parseArgs(argv: string[]): CliOptions {
+  const opts: CliOptions = { head: "HEAD", json: false, graph: false, run: false, selfTest: false };
+  const changed: string[] = [];
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i] ?? "";
+    const eqAt = arg.indexOf("=");
+    const flag = eqAt > 0 && arg.startsWith("--") ? arg.slice(0, eqAt) : arg;
+    const inlineValue = eqAt > 0 && arg.startsWith("--") ? arg.slice(eqAt + 1) : undefined;
+    const takeValue = (): string => {
+      if (inlineValue !== undefined && inlineValue !== "") return inlineValue;
+      return valueArg(argv, ++i, flag);
+    };
+
+    switch (flag) {
+      case "-h":
+      case "--help":
+        usage();
+        process.exit(0);
+        break;
+      case "--base":
+        opts.base = takeValue();
+        break;
+      case "--head":
+        opts.head = takeValue();
+        break;
+      case "--changed-files": {
+        const raw = takeValue();
+        for (const part of raw.split(/[,\n]/)) {
+          const trimmed = part.trim();
+          if (trimmed) changed.push(trimmed);
+        }
+        break;
+      }
+      case "--github-output":
+        opts.githubOutput = takeValue();
+        break;
+      case "--json":
+        opts.json = true;
+        break;
+      case "--graph":
+        opts.graph = true;
+        break;
+      case "--run":
+        opts.run = true;
+        break;
+      case "--self-test":
+        opts.selfTest = true;
+        break;
+      default:
+        fail(`unknown argument: ${arg} (run with --help)`);
+    }
+  }
+
+  if (changed.length) opts.changedFiles = changed;
+  return opts;
+}
+
+function repoRoot(): string {
+  const scriptDir = (import.meta as { dirname?: string }).dirname;
+  const fromScript = scriptDir ? path.resolve(scriptDir, "..") : "";
+  if (fromScript && fs.existsSync(path.join(fromScript, "lib"))) return fromScript;
+  return path.resolve(".");
+}
+
+function main(): void {
+  const opts = parseArgs(process.argv.slice(2));
+  const root = repoRoot();
+  const packages = discoverPackages(root);
+
+  if (opts.graph) {
+    console.log(JSON.stringify(graphEntries(packages), null, 2));
+    return;
+  }
+
+  if (opts.selfTest) {
+    runSelfTest(root, packages);
+    return;
+  }
+
+  const head = opts.head;
+
+  let result: AffectedResult;
+  if (opts.changedFiles) {
+    // Pure mode: take changed files from the caller. Lockfile texts are
+    // still read from git when the refs resolve, so pass --base/--head
+    // alongside --changed-files when package.lock is among the files.
+    const baseForLock = opts.base ?? "HEAD~1";
+    const baseLockText = isValidRef(root, baseForLock)
+      ? gitShow(root, baseForLock, "package.lock")
+      : null;
+    const headLockText =
+      (isValidRef(root, head) ? gitShow(root, head, "package.lock") : null) ??
+      readWorkingTree(root, "package.lock");
+    result = computeAffected({
+      packages,
+      changedFiles: opts.changedFiles,
+      baseLockText,
+      headLockText,
+    });
+  } else {
+    const base = opts.base ?? "HEAD~1";
+    if (!isValidRef(root, base)) {
+      result = computeAffected({
+        packages,
+        changedFiles: [],
+        baseValid: false,
+        baseRef: base,
+      });
+    } else {
+      const files = gitChangedFiles(root, base, head);
+      if (files === null) {
+        result = computeAffected({
+          packages,
+          changedFiles: [],
+          baseValid: false,
+          baseRef: base,
+        });
+      } else {
+        result = computeAffected({
+          packages,
+          changedFiles: files,
+          baseLockText: gitShow(root, base, "package.lock"),
+          headLockText: gitShow(root, head, "package.lock") ?? readWorkingTree(root, "package.lock"),
+        });
+      }
+    }
+  }
+
+  if (opts.githubOutput) {
+    const outPath = path.resolve(opts.githubOutput);
+    fs.appendFileSync(
+      outPath,
+      `mode=${result.mode}\ntargets=${result.targets.join(" ")}\n`,
+      "utf8",
+    );
+  }
+
+  if (opts.json) {
+    console.log(
+      JSON.stringify(
+        { mode: result.mode, targets: result.targets, direct: result.direct, reason: result.reason },
+        null,
+        2,
+      ),
+    );
+  } else {
+    console.log(`mode: ${result.mode}`);
+    console.log(`reason: ${result.reason}`);
+    if (result.direct.length) console.log(`direct: ${result.direct.join(" ")}`);
+    if (result.mode === "packages") {
+      console.log(`targets (${result.targets.length}): ${result.targets.join(" ")}`);
+    } else if (result.mode === "none") {
+      console.log("targets: (none)");
+    } else {
+      console.log("targets: (full workspace)");
+    }
+  }
+
+  if (opts.run) {
+    if (result.mode === "none") {
+      console.log("No Blood packages affected; skipping blood test.");
+      return;
+    }
+    const args = result.mode === "all" ? ["test"] : ["test", ...result.targets];
+    const runResult = spawnSync("blood", args, { stdio: "inherit", cwd: root });
+    if (runResult.error) fail(`failed to run blood: ${runResult.error.message}`);
+    process.exit(runResult.status ?? 1);
+  }
+}
+
+if ((import.meta as { main?: boolean }).main) {
+  main();
+}
