@@ -2,9 +2,13 @@
 
 Parse and edit dotenv documents in memory while preserving comments, blank
 lines, quoting, and key order. A Blood port of
-[`neotales-dotenv`](https://github.com/neotales/rs-dotenv) with identical
-semantics. Zero dependencies, pure in-memory (no I/O, no `$NAME`
-interpolation, no key-naming policy), and written for Blood 0.0.19.
+[`neotales-dotenv`](https://github.com/neotales/rs-dotenv). Core parsing,
+quoting, escapes, CRLF/BOM handling, and edit semantics match the Rust
+original; the deliberate divergences are listed under
+[Semantics notes](#semantics-notes) (notably `ParseErrorKind` variants,
+`Node.Variable` vs Rust's `Node::Assignment`, and span field names).
+Zero dependencies, pure in-memory (no I/O, no `$NAME` interpolation, and
+no key-naming policy), and written for Blood 0.0.19.
 
 ## Install
 
@@ -168,6 +172,14 @@ assert document.render() == "OK=1\nmissing_equals\n"
   `ParseError` (`InputTooLarge { len, limit }` or
   `TooManyNodes { limit }`). `ParseOptions.new()` plus
   `with_max_input_bytes(limit)` / `with_max_nodes(limit)`.
+  For untrusted input, prefer the OS-entropy-seeded variants
+  `parse_with_random_seed(input)` /
+  `parse_with_options_random_seed(input, options)` (and their
+  `Document.` aliases), which `needs { std.sys.Random }` and fail with
+  `std.sys.IoError` (plus `ParseError`, unreachable without limits in
+  the unbounded form): the pure
+  `parse`/`parse_with_options` index seed is predictable and is **not**
+  HashDoS-resistant (see [Semantics notes](#semantics-notes)).
 - **Lookups** (borrow the document, return owned clones) — `get(key)`,
   `get_assignment(key)`, `contains_key(key)`, `occurrence_count(key)`
   are O(1) `std.SecureMap<str, u64>` index lookups; `keys()`,
@@ -176,8 +188,11 @@ assert document.render() == "OK=1\nmissing_equals\n"
   `key_count()`, `is_empty()`, `invalids()`, `first_invalid()`.
   `Document.new_with_random_seed()` additionally builds a document
   whose index is seeded from OS entropy (`needs { std.sys.Random }`,
-  `fails { std.sys.IoError }`); `Document.new()`, `parse`, and
-  `parse_with_options` stay pure and effect-free.
+  `fails { std.sys.IoError }`), as does `Document.with_capacity(keys)`
+  in pure form (preallocates index room for at least `keys` distinct
+  keys); `Document.new()`, `parse`, and `parse_with_options` stay pure
+  and effect-free. `render_into(out)` / `exports_into(out)` append the
+  rendered text to a caller-owned `std.bytes.Bytes` buffer.
 - **Edits** — `set`, `add_variable`, `add_exported_variable`,
   `add_quoted_variable(key, value, quote)`, `add_comment(text)`, and
   `add_inline_comment(text)` fail with `EditError` (`EmptyKey`,
@@ -207,27 +222,62 @@ assert document.render() == "OK=1\nmissing_equals\n"
   nodes carry the all-zero synthetic span.
 - A single leading BOM is stripped on parse. Unknown escapes are
   preserved literally, so the parser never emits `InvalidEscape`.
-- Whitespace trimming is the full Unicode `Pattern_White_Space` set in
-  both the parser and the editor methods, matching `rs-dotenv` (e.g.
-  U+00A0, U+2000–U+200A, U+202F, and U+3000 around lines, keys, values,
-  and comments are all trimmed; interior whitespace is preserved, and
-  a line containing only such whitespace is blank).
+- Whitespace trimming is the full Unicode `White_Space` property set in
+  both the parser and the editor methods, matching Rust's
+  `char::is_whitespace` / `str::trim` (e.g. U+00A0, U+2000–U+200A,
+  U+202F, and U+3000 around lines, keys, values, and comments are all
+  trimmed; interior whitespace is preserved, and a line containing only
+  such whitespace is blank). (This is `White_Space`, not the smaller
+  `Pattern_White_Space` set.)
+- **Divergences from `rs-dotenv`** (core semantics otherwise match):
+  - `ParseErrorKind`: for `=value`, this port emits `EmptyKey` where
+    Rust emits `MissingEquals`. For unterminated quotes, this port emits
+    `UnterminatedSingleQuote` / `UnterminatedDoubleQuote` /
+    `UnterminatedBacktickQuote` where Rust emits the unified
+    `UnterminatedQuote` (retained here for parity but never emitted).
+    Code ported from Rust matching only `MissingEquals` or
+    `UnterminatedQuote` must also handle the `EmptyKey` and
+    `Unterminated*Quote` variants (see `ParseErrorKind.is_unterminated()`).
+  - `Node`: the assignment variant is `Node.Variable(Assignment)` here,
+    `Node::Assignment` in Rust.
+  - `Span` fields are `start_col`/`end_col` (`u64`) here,
+    `start_column`/`end_column` in Rust.
+  - `Document` has a manual `std.Eq` (comparing `trailing_newline` and
+    the node list; the index is derived state) and redacted `std.Show`
+    impls on `Document`, `Assignment`, `Node`, and `ParseDiagnostic`
+    that never print values, inline comments, comment text, or invalid
+    source (mirroring Rust's redacted `Debug`). Never use a derived
+    `Show` on those types.
+  - There is no `$NAME`/`${VAR:-default}` interpolation in either
+    implementation; `$NAME` stays literal in every quoting style.
 - Key lookup is backed by a `std.SecureMap<str, u64>` index: each
   distinct key maps to a slot in parallel vectors holding insertion
   order, the occurrence count, and the last assignment's node position,
   so `get`, `get_assignment`, `contains_key`, and `occurrence_count`
   are O(1) SipHash-keyed lookups (`get_cloned_str` / `contains_str`)
   while `keys()` / `entries()` keep insertion order with
-  last-assignment-wins. The index is rebuilt on every structural edit
-  (`set`, `add_variable`, `add_exported_variable`,
-  `add_quoted_variable`, `remove`, `retain_keys`, `merge`, `clear`)
-  and seeded purely — without OS entropy — from
-  `std.sync.latch_process_seed(...)` mixed with
-  `std.sync.next_unique_id()`, so `Document.new()` and the parsers
-  remain effect-free; `Document.new_with_random_seed()` is the
-  entropy-backed alternative. Because `SecureMap` has no `Eq` impl,
-  `Document` does not derive `Eq`; compare documents via `render()`,
-  `keys()`, or `entries()`.
+  last-assignment-wins. The index is maintained incrementally on edits:
+  appends note the new assignment in O(1), `set`/`add_*` upserts and
+  `add_inline_comment` rewrite matching nodes in place, and `merge` is
+  a single pass over both documents; only position-shifting removals
+  (`remove`, `retain_keys`) and `clear` rebuild it (one O(N) pass).
+  Seeding: the pure constructors (`Document.new()`, `parse`,
+  `parse_with_options`) seed purely — without OS entropy — from
+  `std.sync.next_unique_id()` mixed with fixed constants, keeping them
+  effect-free. They **never** call `std.sync.latch_process_seed(...)`:
+  latching the process seed with a hardcoded literal would permanently
+  poison the runtime root's seed with a public value and block every
+  later caller from latching real entropy. The price is that the pure
+  seed sequence is predictable, so pure parsing of untrusted keys is
+  **not** HashDoS-resistant against offline collision precomputation.
+  For untrusted input use the entropy-backed entry points
+  (`parse_with_random_seed`, `parse_with_options_random_seed`,
+  `Document.new_with_random_seed`), whose `SecureMap` index is seeded
+  from `std.sys.Random`. If your runtime root latches OS entropy at
+  startup via `std.sync.latch_process_seed`, other packages' pure
+  paths are unaffected by this package either way. `Document` equality
+  is a manual `std.Eq` over `trailing_newline` and nodes (the
+  `SecureMap` index itself has no `Eq` impl and is ignored).
 - Remaining deviation from the Rust original, by design of the port:
   decoded strings are owned per node and the original source is not
   retained (no `source()`).
