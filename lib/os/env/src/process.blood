@@ -61,10 +61,15 @@ priv fn utf8_or_none(bytes: [u8]) -> Option<str> {
 /// ignored without inspecting their values).
 ///
 /// Unlike `std.sys.Env.vars`, which silently skips entries that are not
-/// valid UTF-8, this strict reader fails: with `NonUnicode { target: .Key }`
-/// or `.Value` for a non-UTF-8 key or value, with `InvalidKey` for a pair
-/// outside the storable-key domain (including a Windows `=`-prefixed
-/// pseudo-variable), and with `NulValue` for a value containing NUL.
+/// valid UTF-8, this strict reader fails with `NonUnicode { target: .Key }`
+/// or `.Value` for a non-UTF-8 key or value among the entries the snapshot
+/// kept. It is built on `std.sys.Env.snapshot().entries_bytes()`, and the
+/// snapshot already skips entries violating OS key/value invariants
+/// (empty key, `=` in key, embedded NUL) before this reader sees them —
+/// so a Windows `=C:=...` per-drive pseudo-variable (whose empty key
+/// `std.sys.Env` omits entirely) can never trigger `InvalidKey` here, and
+/// `NulValue` is likewise unreachable through this path; those errors
+/// remain for pairs that do reach the reader's own validation.
 pub fn vars() -> Vec<(str, str)> needs { std.sys.Env } fails { EnvError } {
     let snapshot = Environment.new(Platform.host())
     let entries = std.sys.Env.snapshot().entries_bytes()
@@ -80,18 +85,25 @@ pub fn vars() -> Vec<(str, str)> needs { std.sys.Env } fails { EnvError } {
             .Some(v) => v,
             .None => fail EnvError { kind: .NonUnicode { target: .Value } },
         }
-        snapshot.insert(key, value)?
+        if !valid_key(key) {
+            fail EnvError { kind: .InvalidKey { key: key.clone(), reason: InvalidKeyReason.of(key) } }
+        }
+        check_value(value)?
+        push_valid(mut snapshot, key, value)
     }
     snapshot.entries()
 }
 
 /// Returns every representable process binding as `(key, value)` text,
-/// including empty values, in OS order. Non-UTF-8 pairs and pairs outside
-/// the storable-key domain (including Windows `=`-prefixed pseudo-variables
-/// and NUL values) are skipped without recording their key, so the first
-/// *representable* occurrence of a duplicate key wins: when a key's first OS
-/// entry is unrepresentable and a later entry is valid, this yields the
-/// later value even though [`get_var`] returns `.None` and [`vars`] fails.
+/// including empty values, in OS order. Pairs the snapshot kept but this
+/// reader cannot represent (non-UTF-8 key or value, key outside the
+/// storable domain, NUL value) are skipped without recording their key,
+/// so the first *representable* occurrence of a duplicate key wins: when
+/// a key's first OS entry is unrepresentable and a later entry is valid,
+/// this yields the later value even though [`get_var`] returns `.None`
+/// and [`vars`] fails. Entries the snapshot itself omits (empty key,
+/// `=` in key, embedded NUL, Windows `=C:` pseudo-variables) never reach
+/// this reader at all.
 pub fn vars_lossy() -> Vec<(str, str)> needs { std.sys.Env } {
     let snapshot = Environment.new(Platform.host())
     let entries = std.sys.Env.snapshot().entries_bytes()
@@ -107,8 +119,9 @@ pub fn vars_lossy() -> Vec<(str, str)> needs { std.sys.Env } {
             .Some(v) => v,
             .None => continue,
         }
-        let inserted = try { snapshot.insert(key, value)?; true } catch { EnvError { .. } => false }
-        let _ = inserted
+        if valid_key(key) && !contains_byte(value, 0u8) {
+            push_valid(mut snapshot, key, value)
+        }
     }
     snapshot.entries()
 }
@@ -116,28 +129,39 @@ pub fn vars_lossy() -> Vec<(str, str)> needs { std.sys.Env } {
 /// A lazy copy-on-write view over the process environment.
 ///
 /// `ProcessEnv.new()` allocates nothing and reads straight from
-/// `std.sys.Env`. The first `set_var` or `unset_var` snapshots
-/// `std.sys.Env.vars()` into an internal [`Environment`] (keeping the
-/// first occurrence of any duplicate key); from then on reads and writes
-/// go to that private copy. The real process environment is never
-/// modified — pass [`ProcessEnv.snapshot`] to `expand`, `EnvDiff.apply`,
-/// or a child process command to use the mutated view. Until cloned, the
-/// internal `env` field is an empty placeholder that reads never consult.
+/// `std.sys.Env`. The first `set_var` or `unset_var` snapshots the process
+/// bindings into an internal [`Environment`] (keeping the first
+/// occurrence of any duplicate key); from then on reads and writes go to
+/// that private copy. The real process environment is never modified —
+/// pass [`ProcessEnv.snapshot`] to `expand`, `EnvDiff.apply`, or a child
+/// process command to use the mutated view. Until cloned, the internal
+/// `env` field is an empty placeholder that reads never consult.
+///
+/// Non-UTF-8 limitation: `Environment` stores `str` only, so a binding
+/// whose value is not valid UTF-8 cannot be represented in the snapshot.
+/// The view remembers such keys separately, so `has_var` stays `true`
+/// across the lazy clone and `unset_var` reports and removes them; but
+/// `get_var` returns `.None` for them before and after cloning (exactly
+/// as `std.sys.Env.var` does), and `vars`/`snapshot` omit them. Setting
+/// such a key replaces the raw binding with the new text value.
 pub struct ProcessEnv {
     priv cloned: bool,
     priv env: Environment,
+    /// Keys present in the process environment whose raw value is not
+    /// representable text, in snapshot order; disjoint from `env` keys.
+    priv raw_keys: Vec<str>,
 }
 
 /// Creates an uninitialized view: no snapshot is taken and no allocation
 /// is made until the first write.
 pub fn ProcessEnv.new() -> ProcessEnv {
-    ProcessEnv { cloned: false, env: Environment.new(Platform.host()) }
+    ProcessEnv { cloned: false, env: Environment.new(Platform.host()), raw_keys: [] }
 }
 
 /// Creates a view that starts already cloned around `initial`. Later
 /// writes go to the private copy; `initial` itself is not aliased.
 pub fn ProcessEnv.from_environment(move initial: Environment) -> ProcessEnv {
-    ProcessEnv { cloned: true, env: initial }
+    ProcessEnv { cloned: true, env: initial, raw_keys: [] }
 }
 
 /// Reports whether the lazy snapshot has been taken, i.e. whether a
@@ -146,30 +170,111 @@ pub fn ProcessEnv.is_cloned(p: ProcessEnv) -> bool {
     p.cloned
 }
 
-/// Builds an `Environment` from the current `std.sys.Env.vars()`, keeping
-/// the first occurrence of any duplicate key and skipping entries that
-/// are not storable bindings.
-priv fn process_snapshot() -> Environment needs { std.sys.Env } {
+/// Returns the position of `key` in `p`'s raw-presence list, if any,
+/// under the view platform's comparison.
+priv fn raw_index(p: ProcessEnv, key: str) -> Option<u64> {
+    let platform = p.env.platform()
+    let i = 0u64
+    while i < p.raw_keys.len() {
+        if platform.text_eq(p.raw_keys[i].clone(), key) {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+/// Removes `key` from `p`'s raw-presence list, returning whether it was
+/// recorded there.
+priv fn raw_remove(mut p: ProcessEnv, key: str) -> bool {
+    match raw_index(p, key) {
+        .Some(i) => {
+            let _ = p.raw_keys.try_remove(i)
+            true
+        }
+        .None => false,
+    }
+}
+
+/// Builds an `Environment` from the current process bindings, keeping the
+/// first occurrence of any duplicate key and skipping entries that are
+/// not storable bindings; also returns the keys whose raw value is not
+/// representable text (non-UTF-8 or NUL), which the `Environment` drops
+/// but [`ProcessEnv.has_var`] still reports as present. Built on the raw
+/// snapshot entries (one scan per entry), not the UTF-8-collapsing text
+/// read, so non-UTF-8 bindings are seen rather than silently lost.
+priv fn process_snapshot_with_raw() -> (Environment, Vec<str>) needs { std.sys.Env } {
     let out = Environment.new(Platform.host())
-    let pairs = std.sys.Env.vars()
-    for pair in pairs {
-        if valid_key(pair.0) && !contains_byte(pair.1, 0u8) && !out.contains_key(pair.0) {
-            insert_valid(mut out, pair.0, pair.1)
+    let raw_keys: Vec<str> = []
+    let entries = std.sys.Env.snapshot().entries_bytes()
+    for entry in entries {
+        let key = match utf8_or_none(entry.key.view_of()) {
+            .Some(k) => k,
+            .None => continue,
+        }
+        if !valid_key(key) {
+            continue
+        }
+        if out.contains_key(key) {
+            continue
+        }
+        let platform = out.platform()
+        let already_raw = false
+        let ri = 0u64
+        while ri < raw_keys.len() {
+            if platform.text_eq(raw_keys[ri], key) {
+                already_raw = true
+            }
+            ri = ri + 1
+        }
+        if already_raw {
+            continue
+        }
+        match utf8_or_none(entry.value.view_of()) {
+            .Some(value) => {
+                if contains_byte(value, 0u8) {
+                    raw_keys.push(key)
+                } else {
+                    push_valid(mut out, key, value)
+                }
+            }
+            .None => {
+                raw_keys.push(key)
+            }
         }
     }
-    out
+    (out, raw_keys)
+}
+
+/// Builds an `Environment` from the current process bindings; see
+/// `process_snapshot_with_raw` for what is kept. Non-UTF-8 values are
+/// dropped (they cannot be represented as `str`).
+priv fn process_snapshot() -> Environment needs { std.sys.Env } {
+    process_snapshot_with_raw().0
+}
+
+/// Returns an owned snapshot of the current process environment: every
+/// representable binding, first occurrence of a duplicate key wins,
+/// non-UTF-8 values dropped. This is the `Environment` form of
+/// [`vars_lossy`]; prefer it when building a base environment for
+/// `expand` or `EnvDiff.apply`.
+pub fn process_environment_snapshot() -> Environment needs { std.sys.Env } {
+    process_snapshot()
 }
 
 /// Takes the lazy snapshot into `p` if it has not been taken yet.
 priv fn ensure_cloned(mut p: ProcessEnv) needs { std.sys.Env } {
     if !p.cloned {
-        p.env = process_snapshot()
+        let (env, raw_keys) = process_snapshot_with_raw()
+        p.env = env
+        p.raw_keys = raw_keys
         p.cloned = true
     }
 }
 
 /// Reads a variable from this view: from `std.sys.Env` before the first
-/// write, from the private copy afterwards.
+/// write, from the private copy afterwards. A binding whose raw value is
+/// not valid UTF-8 reads as `.None` both before and after cloning.
 ///
 /// Fails with `InvalidKey` for an empty key or a key containing `=` or NUL.
 pub fn ProcessEnv.get_var(p: ProcessEnv, key: str) -> Option<str> needs { std.sys.Env } fails { EnvError } {
@@ -183,8 +288,11 @@ pub fn ProcessEnv.get_var(p: ProcessEnv, key: str) -> Option<str> needs { std.sy
     }
 }
 
-/// Tests for a binding in this view, including an empty value: in
-/// `std.sys.Env` before the first write, in the private copy afterwards.
+/// Tests for a binding in this view, including an empty value and a
+/// binding whose raw value is not valid UTF-8: in `std.sys.Env` before
+/// the first write, in the private copy (or its raw-presence list)
+/// afterwards, so presence does not change when the lazy snapshot is
+/// taken.
 ///
 /// Fails with `InvalidKey` for an empty key or a key containing `=` or NUL.
 pub fn ProcessEnv.has_var(p: ProcessEnv, key: str) -> bool needs { std.sys.Env } fails { EnvError } {
@@ -192,15 +300,41 @@ pub fn ProcessEnv.has_var(p: ProcessEnv, key: str) -> bool needs { std.sys.Env }
         fail EnvError { kind: .InvalidKey { key: key.clone(), reason: InvalidKeyReason.of(key) } }
     }
     if p.cloned {
-        p.env.contains_key(key)
+        p.env.contains_key(key) || raw_index(p, key).is_some()
     } else {
         std.os.env_bytes(key).is_some()
     }
 }
 
+/// Tests for a nonempty entry in this view's PATH value (the platform
+/// `path_key`), comparing fields under the host platform's rules. A
+/// missing or non-UTF-8 PATH value has no entries.
+pub fn ProcessEnv.has_path(p: ProcessEnv, entry: str) -> bool needs { std.sys.Env } {
+    if p.cloned {
+        p.env.has_path(entry)
+    } else {
+        match std.sys.Env.var(Platform.host().path_key()) {
+            .Some(value) => has_path_platform(value, entry, Platform.host()),
+            .None => false,
+        }
+    }
+}
+
+/// Tests for a nonempty `entry` in the process PATH (`path_key` under the
+/// host platform's rules), read directly from `std.sys.Env`. A missing or
+/// non-UTF-8 PATH value has no entries.
+pub fn has_path(entry: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(Platform.host().path_key()) {
+        .Some(value) => has_path_platform(value, entry, Platform.host()),
+        .None => false,
+    }
+}
+
 /// Sets a variable in this view, taking the lazy snapshot on the first
 /// write. The process environment itself is unchanged. A rejected call
-/// (invalid key or NUL value) does not take the snapshot.
+/// (invalid key or NUL value) does not take the snapshot. Setting a key
+/// whose process value was non-UTF-8 replaces that raw binding with the
+/// new text value.
 ///
 /// Fails with `InvalidKey` for an empty key or a key containing `=` or
 /// NUL, and with `NulValue` for a value containing NUL.
@@ -210,11 +344,14 @@ pub fn ProcessEnv.set_var(mut p: ProcessEnv, key: str, value: str) needs { std.s
     }
     check_value(value)?
     ensure_cloned(mut p)
+    raw_remove(mut p, key)
     let _ = p.env.insert(key, value)?
 }
 
 /// Removes a variable from this view, taking the lazy snapshot on the
-/// first write, and returns whether it existed in the view.
+/// first write, and returns whether it existed in the view — including a
+/// binding whose raw value is not valid UTF-8, which is removed from the
+/// raw-presence list.
 ///
 /// Fails with `InvalidKey` for an empty key or a key containing `=` or NUL.
 pub fn ProcessEnv.unset_var(mut p: ProcessEnv, key: str) -> bool needs { std.sys.Env } fails { EnvError } {
@@ -222,11 +359,15 @@ pub fn ProcessEnv.unset_var(mut p: ProcessEnv, key: str) -> bool needs { std.sys
         fail EnvError { kind: .InvalidKey { key: key.clone(), reason: InvalidKeyReason.of(key) } }
     }
     ensure_cloned(mut p)
-    p.env.remove(key).is_some()
+    let removed = p.env.remove(key).is_some()
+    let raw_removed = raw_remove(mut p, key)
+    removed || raw_removed
 }
 
-/// Returns every binding in this view: `std.sys.Env.vars()` before the
-/// first write, else the private copy's entries in insertion order.
+/// Returns every representable binding in this view: `std.sys.Env.vars()`
+/// before the first write, else the private copy's entries in insertion
+/// order. Bindings with non-UTF-8 values are omitted after cloning (and
+/// by the text read before it); see the struct docs.
 pub fn ProcessEnv.vars(p: ProcessEnv) -> Vec<(str, str)> needs { std.sys.Env } {
     if p.cloned {
         p.env.entries()
@@ -235,10 +376,12 @@ pub fn ProcessEnv.vars(p: ProcessEnv) -> Vec<(str, str)> needs { std.sys.Env } {
     }
 }
 
-/// Returns this view as an owned [`Environment`], lazily built from
-/// `std.sys.Env.vars()` if not yet cloned, else a clone of the mutated
-/// copy. Pass the result to `expand`, `EnvDiff.apply`, or a child
-/// process command. Taking a snapshot does not clone `p`.
+/// Returns this view as an owned [`Environment`], lazily built from the
+/// process bindings if not yet cloned, else a clone of the mutated copy.
+/// Bindings with non-UTF-8 values cannot be represented and are dropped
+/// from the result (they remain visible to `has_var`). Pass the result
+/// to `expand`, `EnvDiff.apply`, or a child process command. Taking a
+/// snapshot does not clone `p`.
 pub fn ProcessEnv.snapshot(p: ProcessEnv) -> Environment needs { std.sys.Env } {
     if p.cloned {
         p.env.clone()
