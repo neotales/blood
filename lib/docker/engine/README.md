@@ -40,14 +40,23 @@ pub service DockerTransport {
   order, so tests can assert method, path, and body.
 - `DockerTransport.Tcp(address)` — one short-lived plain-HTTP
   connection per request to an address such as `"127.0.0.1:2375"`
-  (`needs { std.sys.Net }`). The request encoder emits
-  `Connection: close`, and the response is read to EOF and parsed.
+  (`needs { std.sys.Net }`), with a 10 s connect timeout. The request
+  encoder emits `Connection: close`; the response is read to EOF and
+  parsed, bounded by `MAX_RESPONSE_BYTES` (16 MiB — the read loop
+  probes one byte past the cap and fails `Transport` instead of
+  growing without bound).
 - `DockerTransport.Unix(socket_path)` — the same one-connection-per-
   request shape over an `AF_UNIX` stream socket such as
   `"/var/run/docker.sock"`, carried by a small per-OS C shim
   (`c/uds_unix.c` on Linux/macOS, an unsupported stub on Windows).
-  Wire the native service beside it at an authorized root;
-  `is_uds_supported()` probes the platform first. External consumers
+  The shim's split open-send/recv/close ABI sends the request
+  exactly once (never retried on a second connection, so mutating
+  calls stay at-most-once) and the Blood side reads the response in
+  chunks capped at 32 MiB total. Sockets are close-on-exec with
+  30 s send/receive timeouts and per-call `SIGPIPE` suppression
+  (no process-global signal changes). Wire the native service
+  beside it at an authorized root; `is_uds_supported()` probes the
+  platform first. External consumers
   need `Dep { name: "neotales.docker", allow_ffi: true }`.
 
 ```blood
@@ -76,8 +85,9 @@ provide { neotales.docker.UdsSys } {
 `DockerClient` defaults to the `v1.47` path prefix
 (`DockerClient.with_api_version("v1.47")` to pin another). Every
 method `needs { DockerTransport }`, fails with `DockerError`, and
-turns an HTTP error status into `DockerError.Http` carrying the
-redacted body text.
+turns any non-2xx status into `DockerError.Http` carrying the
+redacted body text (`start_container`/`stop_container` also accept
+the daemon's `304` already-in-state answer).
 
 | Method | Route | Returns |
 | --- | --- | --- |
@@ -98,8 +108,10 @@ redacted body text.
 | `create_network(req)` / `create_network_full(req)` | `POST /networks/create` | id / `CreateNetworkResult` |
 | `remove_network(id)` | `DELETE /networks/{id}` | `()` |
 | `wait_container(id)` | `POST /containers/{id}/wait?condition=not-running` | `ContainerWaitResult` |
-| `pull_image(ref)` | `POST /images/create?fromImage=…&tag=…` | `()` (stream errors surface as `Http`) |
+| `pull_image(ref)` | `POST /images/create?fromImage=…&tag=…` | `()` (first in-stream error record surfaces as `Http`) |
 | `remove_image(name, force)` | `DELETE /images/{name}?force=…` | `()` |
+| `image_exists(ref)` | `GET /images/{ref}/json` | `bool` (404 → `false`) |
+| `put_archive(id, path, tar_bytes)` | `PUT /containers/{id}/archive?path=…` | `()` |
 | `container_logs(id, opts)` | `GET /containers/{id}/logs` | decoded `Vec<LogFrame>` |
 | `exec_create(id, cfg)` | `POST /containers/{id}/exec` | exec id |
 | `exec_start(id)` / `exec_start_demuxed(id)` | `POST /exec/{id}/start` | frames / `(stdout, stderr)` |
@@ -132,7 +144,7 @@ decode.
 
 - `DockerEvent` (`event_type`, `action`, `actor_id`, `time`, and the
   verbatim `raw_json` line), `SystemVersion`, `SystemInfo`, `ContainerSummary` (with
-  `ContainerPort`), `ContainerInspect`, `CreateContainerRequest`
+  `ContainerPort`), `ContainerInspect`, `PortBinding`, `CreateContainerRequest`
   (`to_json()` emits the create body, omitting empty members),
   `CreateContainerResult`, `ImageSummary`, `VolumeInfo`,
   `NetworkInfo`, `CreateVolumeRequest`, `CreateNetworkRequest` +
@@ -144,36 +156,69 @@ decode.
 
 ## HTTP wire codec
 
-- `DockerRequest` (`new`, `get`, `post`, `delete`, `with_header`,
-  `with_body`, `with_json`, `with_registry_auth`, `to_bytes`)
+- `DockerRequest` (`new`, `get`, `post`, `delete`, `put`,
+  `with_header`, `with_body`, `with_json`, `with_registry_auth`,
+  `to_bytes`/`encode`)
   encodes `METHOD path HTTP/1.1`, `Host: docker`, caller headers,
   `Content-Length` when a body exists, and `Connection: close`.
+  Encoding validates the request line and headers and fails
+  `Invalid` on anything that could break the framing: a non-token
+  method, a path not starting with `/` or containing whitespace,
+  controls, `#`, or a second `?`, a non-token header name, CR/LF/
+  NUL/control bytes in a header value, or a caller `Host`/
+  `Content-Length`/`Connection` header duplicating the encoder's
+  own. CRLF/header injection never reaches the wire.
+- `escape_path_segment(s)` percent-encodes one whole path segment
+  with the component set (`/` → `%2F`, `:` → `%3A`, `%` → `%25`,
+  space → `%20`, …); every client route escapes its id/name/image
+  segment with it, so caller text cannot traverse or break out.
 - `parse_response` / `parse_response_text` parse the status line and
   headers, then decode the body by `Transfer-Encoding: chunked`
-  (extensions and trailers handled), `Content-Length`, or
-  read-to-EOF. Truncated or malformed framing fails `Malformed`.
+  (extensions and trailers handled, every chunk boundary CRLF-
+  checked), `Content-Length`, or read-to-EOF. Framing is strict:
+  CRLFCRLF head terminator only, exactly three status digits in
+  `100..=599` (the full multi-word reason phrase is kept), a
+  parseable `Content-Length` that agrees across duplicates, no
+  `Transfer-Encoding` + `Content-Length` combination, and
+  `chunked` matched as a whole token. Truncated or malformed
+  framing — including chunk sizes that would overflow `u64` —
+  fails `Malformed` rather than trapping or silently truncating.
 - `encode_query(params)` / `path_with_query(path, params)`
   percent-encode keys and values with the component set (`/` → `%2F`,
   space → `%20`, `&` → `%26`), so values cannot break out of their
   query pair.
 - `encode_registry_auth(RegistryAuth { username, password, email,
-  server })` builds the `X-Registry-Auth` value: base64 of the JSON
-  credential object (`server` maps to `serveraddress`; empty
-  `email`/`server` are omitted).
+  server })` builds the `X-Registry-Auth` value: URL-safe base64
+  (padded `=`; `-`/`_` instead of `+`/`/`, the alphabet Docker
+  Engine's Go decoder accepts) of the JSON credential object
+  (`server` maps to `serveraddress`; empty `email`/`server` are
+  omitted).
 
 ### Redaction
 
 Registry credentials are the one secret this client handles, and the
 contract is:
 
-- `DockerRequest.describe()` prints only `METHOD path` — never a body
-  or a header value.
-- `DockerRequest.redacted_headers()` replaces any `X-Registry-Auth`
-  value with `<redacted>` (case-insensitive).
+- `DockerRequest.describe()` prints only `METHOD path` with any
+  query string replaced wholesale by `?<redacted>` — never a body,
+  a header value, or a query value.
+- `DockerRequest.redacted_headers()` replaces every credential
+  header value with `<redacted>` (case-insensitive):
+  `X-Registry-Auth`, `X-Registry-Config`, `Authorization`,
+  `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`.
 - `DockerError.describe()` runs `redact_registry_auth` over the
-  message, so a daemon error echoing a credential cannot leak it
-  through a log line. The value is still written to the wire where it
-  belongs (`to_bytes`).
+  message: header-shaped credential values (tabs/multiple spaces,
+  `=` or `:` separators, and JSON-quoted `"Name": "value"` spellings
+  all count) are replaced to end-of-line (or the closing quote), and
+  bare strong base64-looking tokens (48+ alphabet characters mixing
+  cases and digits — an encoded credential's shape, unlike a hex
+  digest) are replaced wherever they appear. A logged error can
+  therefore never carry the credential back out. Values are still
+  written to the wire where they belong (`to_bytes`).
+- The client goes one step further for requests that carry
+  credentials: on a non-2xx answer the response body is withheld
+  wholesale (fixed placeholder text, status preserved) before it
+  can reach `DockerError` at all.
 
 ## Log frames
 
@@ -181,7 +226,9 @@ Docker's multiplexed stream (non-TTY `GET …/logs`) is decoded by
 `decode_log_frames(bytes) -> Vec<LogFrame>`: an 8-byte header (stream
 byte `0`/`1`/`2` = stdin/stdout/stderr, three reserved bytes,
 big-endian `u32` length) plus payload, repeated. Truncated headers,
-unknown stream bytes, and over-long lengths fail `Malformed`.
+unknown stream bytes, non-zero reserved bytes (so an unframed TTY
+stream is rejected, not mis-decoded), and declared lengths over
+`MAX_FRAME_BYTES` (8 MiB) fail `Malformed`.
 `LogFrame.encode()` writes the same framing (used by tests and
 fixtures), `LogFrame.text()` is lossy UTF-8 payload text, and
 `LogStream.byte()` / `.name()` give the wire byte and canonical name.
@@ -231,7 +278,9 @@ Headers are 512-byte blocks with a real checksum, octal numeric
 fields, `ustar` magic, and zeroed uid/gid/mtime so archives are
 deterministic. Names over 100 bytes split into USTAR `prefix`/`name`
 at a `/` when possible and fail with `Invalid` otherwise — never a
-silent truncation. `finish()` appends the two terminating zero
+silent truncation. Numeric fields that overflow their octal width
+(mode above `0o7777777`, size at/over 8 GiB) also fail `Invalid`
+instead of truncating. `finish()` appends the two terminating zero
 blocks; `len()` counts entries.
 
 ## Errors
@@ -244,15 +293,19 @@ problems such as an empty container id). `describe()` is safe to log;
 
 ## Limits
 
-API version `v1.47` paths only; the TCP and Unix layers are plain
-HTTP (no TLS, no SSH); the Unix layer is unsupported on Windows
-(probe with `is_uds_supported()`); one request per connection;
-container/image ids are interpolated into paths as supplied (pass
-daemon ids, not untrusted text, or percent-encode them first).
+The default API prefix is `v1.47`; `with_api_version` accepts any
+string, but the result must still encode as a clean leading-`/`
+path (see the wire-codec validation above). The TCP and Unix layers
+are plain HTTP (no TLS, no SSH); the Unix layer is unsupported on
+Windows (probe with `is_uds_supported()`); one request per
+connection, sent exactly once. Container/image ids, names, and
+image references are percent-escaped as whole path segments by the
+client, so untrusted text is safe to pass. Responses are bounded
+whole bodies (TCP 16 MiB, Unix 32 MiB; log frames 8 MiB each).
 Open-ended streaming (events without a bounded `until`, stats
 follow, live attach) and image push/build transfer are outside this
-slice — responses are whole bodies (`pull_image` consumes the whole
-chunked progress stream and surfaces in-stream errors as `Http`).
+slice — `pull_image` consumes the whole chunked progress stream and
+surfaces the first in-stream error record's message as `Http`.
 
 ## Test
 

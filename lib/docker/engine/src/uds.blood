@@ -4,21 +4,31 @@ namespace neotales.docker
 /// `c/uds_stub.c`), declared as a `shareable extern service` because
 /// the underlying `socket` / `connect` / `send` / `recv` calls are
 /// thread-safe (each round trip uses its own short-lived connection).
-/// `blood_docker_uds_round_trip` returns the response byte count on
-/// success, or a negative status: `-1` unsupported, `-2` invalid
-/// argument, `-3` connect failed, `-4` send failed, `-5` receive
-/// failed, `-7` output buffer too small (the first four bytes of the
-/// output buffer then hold the required length, little-endian).
+///
+/// `blood_docker_uds_open_send` connects and writes the whole request
+/// exactly once, returning the socket fd (`>= 0`) or a negative
+/// status: `-1` unsupported, `-2` invalid argument, `-3` connect
+/// failed, `-4` send failed. `blood_docker_uds_recv` performs one
+/// recv into a caller chunk: `> 0` bytes read, `0` at EOF, `-2`
+/// invalid argument, `-5` receive failed. `blood_docker_uds_close`
+/// closes the fd. The shim sets close-on-exec on the socket, 30 s
+/// send/receive timeouts, and per-call SIGPIPE suppression
+/// (`MSG_NOSIGNAL` on Linux, `SO_NOSIGPIPE` on macOS) instead of
+/// mutating the process-global signal disposition.
 ///
 /// Wire it at an authorized root alongside the transport (nested
 /// `provide` scopes, `UdsSys` outermost).
 /// External consumers need `Dep { name: "neotales.docker", allow_ffi: true }`.
 pub shareable extern service UdsSys {
     priv fn blood_docker_uds_supported() -> i32 = "blood_docker_uds_supported";
-    priv fn blood_docker_uds_round_trip(path: [u8], req: [u8], mut out: [u8]) -> i32 = "blood_docker_uds_round_trip";
+    priv fn blood_docker_uds_open_send(path: [u8], req: [u8]) -> i32 = "blood_docker_uds_open_send";
+    priv fn blood_docker_uds_recv(fd: i32, mut out: [u8]) -> i32 = "blood_docker_uds_recv";
+    priv fn blood_docker_uds_close(fd: i32) -> i32 = "blood_docker_uds_close";
 }
 
-/// Largest response a single Unix-socket round trip may grow to.
+/// Largest response a single Unix-socket round trip may grow to,
+/// enforced by the Blood side while reading (the shim never buffers
+/// a response itself, so nothing is ever drained unboundedly).
 priv const MAX_UDS_RESPONSE_BYTES: u64 = 33554432u64
 
 /// Whether the Unix-socket transport is usable on this platform.
@@ -29,60 +39,58 @@ pub fn is_uds_supported() -> bool needs { UdsSys } {
     UdsSys.blood_docker_uds_supported() != 0i32
 }
 
-/// Reads a little-endian `u32` at `at`, or `0` when out of range (the
-/// buffer-too-small path bounds-checks before trusting the value).
-priv fn uds_u32le(b: [u8], at: u64) -> u64 {
-    if at + 4u64 <= b.len() {
-        b[at].to_u64() | (b[at + 1u64].to_u64() << 8u64) | (b[at + 2u64].to_u64() << 16u64) | (b[at + 3u64].to_u64() << 24u64)
-    } else {
-        0u64
+/// Maps a negative shim status to the matching `DockerError`.
+priv fn uds_error(rc: i32) -> DockerError {
+    match rc {
+        -1i32 => DockerError.Transport { message: "docker unix socket transport is unsupported on this platform" },
+        -2i32 => DockerError.Invalid { message: "docker unix socket path is empty or invalid" },
+        -3i32 => DockerError.Transport { message: "could not connect to docker daemon unix socket" },
+        -4i32 => DockerError.Transport { message: "could not send docker request over unix socket" },
+        _ => DockerError.Transport { message: "could not read docker response over unix socket" },
     }
 }
 
-/// Carries one request over a Unix socket at `socket_path`, following
-/// the buffer-too-small retry protocol of the C shim: start with a
-/// 64 KiB buffer, and on status `-7` retry once per growth step with
-/// the required size the shim reported. The socket path is never
-/// echoed into an error message.
+/// Carries one request over a Unix socket at `socket_path`.
+///
+/// The request is encoded and sent exactly once on one connection;
+/// the response is then read in 64 KiB recv chunks into a buffer
+/// capped at `MAX_UDS_RESPONSE_BYTES`. (The previous single-buffer
+/// `-7` retry protocol re-sent the whole request on a fresh
+/// connection whenever a response exceeded the first buffer, so a
+/// mutating `POST` returning > 64 KiB executed repeatedly — an
+/// at-most-once violation. The split open/recv ABI removes that
+/// class of retry entirely.) The socket path is never echoed into
+/// an error message.
 priv fn uds_round_trip(socket_path: str, request: DockerRequest) -> DockerResponse needs { UdsSys } fails { DockerError } {
     if socket_path.is_empty() || socket_path.contains("\0") {
         fail DockerError.Invalid { message: "docker unix socket path is empty or invalid" }
     }
-    let cap: u64 = 65536u64
-    let attempts = 0u64
-    while attempts < 8u64 {
-        attempts += 1u64
-        let out: Vec<u8> = Vec.zeroed_u8(cap)
-        let wire = request.to_bytes()
-        let rc = UdsSys.blood_docker_uds_round_trip(socket_path, wire, mut out)
-        if rc >= 0i32 {
-            let n = rc.to_u64()
-            if n > cap {
+    let wire = request.to_bytes()?
+    let fd = UdsSys.blood_docker_uds_open_send(socket_path, wire)
+    if fd < 0i32 {
+        fail uds_error(fd)
+    }
+    defer UdsSys.blood_docker_uds_close(fd)
+    let buf = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = Vec.zeroed_u8(65536u64)
+    let done = false
+    while !done {
+        let n = UdsSys.blood_docker_uds_recv(fd, mut chunk)
+        if n < 0i32 {
+            fail uds_error(n)
+        }
+        if n == 0i32 {
+            done = true
+        } else {
+            let got = n.to_u64()
+            if got > chunk.len() {
                 fail DockerError.Transport { message: "docker unix socket response overran its buffer" }
             }
-            return parse_response(out[0u64..n].to_vec())?
-        }
-        if rc == -7i32 {
-            let need = uds_u32le(out, 0u64)
-            if need == 0u64 || need > MAX_UDS_RESPONSE_BYTES {
+            if buf.len() + got > MAX_UDS_RESPONSE_BYTES {
                 fail DockerError.Transport { message: "docker unix socket response is too large" }
             }
-            cap = need
-            continue
+            buf.push_bytes(chunk[0u64..got])
         }
-        if rc == -1i32 {
-            fail DockerError.Transport { message: "docker unix socket transport is unsupported on this platform" }
-        }
-        if rc == -2i32 {
-            fail DockerError.Invalid { message: "docker unix socket path is empty or invalid" }
-        }
-        if rc == -3i32 {
-            fail DockerError.Transport { message: "could not connect to docker daemon unix socket" }
-        }
-        if rc == -4i32 {
-            fail DockerError.Transport { message: "could not send docker request over unix socket" }
-        }
-        fail DockerError.Transport { message: "could not read docker response over unix socket" }
     }
-    fail DockerError.Transport { message: "docker unix socket response is too large" }
+    parse_response(buf.view_of())?
 }

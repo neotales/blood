@@ -681,36 +681,59 @@ pub fn LogFrame.encode(frame: LogFrame) -> Vec<u8> {
     buf.push_byte(0u8)
     buf.push_byte(0u8)
     buf.push_u32_be(frame.payload.len().to_u32())
-    buf.push_bytes(frame.payload.clone())
+    buf.push_bytes(frame.payload)
     buf.into_vec()
+}
+
+/// Largest payload one multiplexed log frame may declare (8 MiB).
+/// Declared lengths above this fail `Malformed` before any slicing,
+/// so a hostile/corrupt length (`u32` up to 4 GiB) is never trusted.
+pub const MAX_FRAME_BYTES: u64 = 8388608u64
+
+/// Parses the 8-byte frame header at `at`: returns `(stream, length,
+/// payload_start)`. Fails with `Malformed` on a truncated header, an
+/// unknown stream byte, non-zero reserved bytes (an unframed TTY
+/// stream starting with a stream-like byte is rejected rather than
+/// silently mis-decoded as framed), or a declared length over
+/// `MAX_FRAME_BYTES` or past the input (overflow-free comparison).
+priv fn log_frame_header(bytes: [u8], at: u64) -> (LogStream, u64, u64) fails { DockerError } {
+    if at + 8u64 > bytes.len() {
+        fail DockerError.Malformed { message: "truncated log frame header" }
+    }
+    let stream = match bytes[at] {
+        0u8 => LogStream.Stdin,
+        1u8 => LogStream.Stdout,
+        2u8 => LogStream.Stderr,
+        _ => fail DockerError.Malformed { message: "unknown log stream byte" },
+    }
+    if bytes[at + 1u64] != 0u8 || bytes[at + 2u64] != 0u8 || bytes[at + 3u64] != 0u8 {
+        fail DockerError.Malformed { message: "non-zero reserved bytes in log frame header" }
+    }
+    let length = (bytes[at + 4u64].to_u64() * 16777216u64)
+        + (bytes[at + 5u64].to_u64() * 65536u64)
+        + (bytes[at + 6u64].to_u64() * 256u64)
+        + bytes[at + 7u64].to_u64()
+    if length > MAX_FRAME_BYTES {
+        fail DockerError.Malformed { message: "log frame payload exceeds maximum frame size" }
+    }
+    let start = at + 8u64
+    if length > bytes.len() - start {
+        fail DockerError.Malformed { message: "truncated log frame payload" }
+    }
+    (stream, length, start)
 }
 
 /// Decodes a complete multiplexed log stream into frames. An empty
 /// input decodes to no frames.
 ///
 /// Fails with `Malformed` on a truncated header, an unknown stream
-/// byte, or a payload length that runs past the input.
+/// byte, non-zero reserved header bytes, a declared length over
+/// `MAX_FRAME_BYTES`, or a payload length that runs past the input.
 pub fn decode_log_frames(bytes: [u8]) -> Vec<LogFrame> fails { DockerError } {
     let frames: Vec<LogFrame> = []
     let at = 0u64
     while at < bytes.len() {
-        if at + 8u64 > bytes.len() {
-            fail DockerError.Malformed { message: "truncated log frame header" }
-        }
-        let stream = match bytes[at] {
-            0u8 => LogStream.Stdin,
-            1u8 => LogStream.Stdout,
-            2u8 => LogStream.Stderr,
-            _ => fail DockerError.Malformed { message: "unknown log stream byte" },
-        }
-        let length = (bytes[at + 4u64].to_u64() * 16777216u64)
-            + (bytes[at + 5u64].to_u64() * 65536u64)
-            + (bytes[at + 6u64].to_u64() * 256u64)
-            + bytes[at + 7u64].to_u64()
-        let start = at + 8u64
-        if start + length > bytes.len() {
-            fail DockerError.Malformed { message: "truncated log frame payload" }
-        }
+        let (stream, length, start) = log_frame_header(bytes, at)?
         frames.push(LogFrame { stream, payload: bytes[start..start + length].to_vec() })
         at = start + length
     }
@@ -725,16 +748,21 @@ pub fn decode_log_frames(bytes: [u8]) -> Vec<LogFrame> fails { DockerError } {
 /// `GET /containers/{id}/logs` and `POST /exec/{id}/start` bodies use.
 ///
 /// Fails with `Malformed` on the same truncated/unknown framing as
-/// `decode_log_frames`.
+/// `decode_log_frames`. Decodes in a single pass straight into the
+/// two output buffers — no intermediate `Vec<LogFrame>` (and no
+/// per-frame payload copy) is materialized.
 pub fn demux_docker_stream(raw: [u8]) -> (Vec<u8>, Vec<u8>) fails { DockerError } {
     let stdout = std.bytes.Bytes.new()
     let stderr = std.bytes.Bytes.new()
-    for frame in decode_log_frames(raw)? {
-        match frame.stream {
-            .Stdout => stdout.push_bytes(frame.payload.clone()),
-            .Stderr => stderr.push_bytes(frame.payload.clone()),
+    let at = 0u64
+    while at < raw.len() {
+        let (stream, length, start) = log_frame_header(raw, at)?
+        match stream {
+            .Stdout => stdout.push_bytes(raw[start..start + length]),
+            .Stderr => stderr.push_bytes(raw[start..start + length]),
             .Stdin => (),
         }
+        at = start + length
     }
     (stdout.into_vec(), stderr.into_vec())
 }
@@ -744,8 +772,8 @@ pub fn demux_docker_stream(raw: [u8]) -> (Vec<u8>, Vec<u8>) fails { DockerError 
 /// handy for assertions against short-lived command output.
 pub fn demux_docker_stream_text(raw: [u8]) -> str fails { DockerError } {
     let parts = demux_docker_stream(raw)?
-    let text = std.text.from_utf8_lossy(parts.0.clone())
-    text.push(std.text.from_utf8_lossy(parts.1.clone()))
+    let text = std.text.from_utf8_lossy(parts.0)
+    text.push(std.text.from_utf8_lossy(parts.1))
     text
 }
 
@@ -1172,12 +1200,37 @@ pub fn CreateNetworkResult.from_value(v: std.json.Value) -> CreateNetworkResult 
 }
 
 /// Decodes a container-wait answer (`StatusCode` may be omitted by
-/// older daemons, which then decode to `0`).
+/// older daemons, which then decode to `0`). The daemon reports
+/// `Error` as an object (`{"Message": "..."}`), not a string; a plain
+/// string `Error` is still accepted for older/fixture shapes.
 pub fn ContainerWaitResult.from_value(v: std.json.Value) -> ContainerWaitResult {
     ContainerWaitResult {
         status_code: get_i64(v, "StatusCode"),
-        error: get_str(v, "Error"),
+        error: wait_error_text(v),
     }
+}
+
+/// Extracts the wait-result error text: `Error.Message` for the
+/// daemon's object shape, the string itself for a string shape, else
+/// empty. Also tries the lower-case `error` spelling.
+priv fn wait_error_text(v: std.json.Value) -> str {
+    let keys: Vec<str> = ["Error", "error"]
+    for key in keys {
+        match field(v, key) {
+            .Some(err) => {
+                let message = get_str(err, "Message")
+                if !message.is_empty() {
+                    return message
+                }
+                let text = value_str(err)
+                if !text.is_empty() {
+                    return text
+                }
+            }
+            .None => (),
+        }
+    }
+    ""
 }
 
 /// Decodes an exec-inspect answer.
@@ -1201,11 +1254,22 @@ priv fn first_of(v: std.json.Value, keys: [str]) -> str {
 
 /// Decodes a JSON list body into the items `decode` accepts. A body that
 /// is not a list fails with `Malformed`.
+///
+/// With a non-empty `field_name` the named member must hold the list:
+/// a missing member or a non-list, non-null value fails `Malformed`
+/// (a present `null` — the daemon's empty-list spelling for wrapped
+/// answers like `{"Volumes": null}` — decodes to `[]`).
 pub fn list_from_value(v: std.json.Value, field_name: str) -> Vec<std.json.Value> fails { DockerError } {
     if !field_name.is_empty() {
         match field(v, field_name) {
-            .Some(child) => return value_list(child),
-            .None => return [],
+            .Some(child) => {
+                match child.clone() {
+                    .Null => return [],
+                    .List { .. } => return value_list(child),
+                    _ => fail malformed("expected a JSON list from daemon"),
+                }
+            }
+            .None => fail malformed("expected a JSON list from daemon"),
         }
     }
     match v.clone() {
