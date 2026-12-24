@@ -25,9 +25,23 @@ pub shareable extern service Sys {
 /// Largest output buffer a single query/list retry may grow to.
 priv const MAX_PACKED_BYTES: u64 = 16777216u64
 
+/// First query/list attempt size. Typical packed responses fit in
+/// 4 KiB; larger ones retry at the size the shim reports.
+priv const INITIAL_PACKED_BYTES: u64 = 4096u64
+
+/// `SystemError` code for local packed-buffer/protocol failures, and
+/// the saturation value for a Win32 code whose positive magnitude
+/// does not fit `i32` (`i32.MIN`, where negation would trap under
+/// `@overflow(trap)`). Always positive: `SystemError` carries a
+/// positive magnitude (see `types.blood`).
+priv const PROTOCOL_ERROR_CODE: i32 = 2147483647i32
+
 /// Maps a native status code to a `ServiceError`. Status `7` is handled
-/// by the retry loops in `query_status` / `list` and never reaches here;
-/// any other unlisted positive code surfaces as `SystemError(code)`.
+/// by the retry loops in `query_status` / `list` and never reaches here
+/// (if it somehow does, it maps to the protocol `SystemError`, not to
+/// `SystemError(7)` which would collide with a raw Win32 code). A
+/// negative code is negated (saturating at `i32.MIN`); any other
+/// unlisted positive code surfaces as `SystemError(code)`.
 priv fn error_of(rc: i32) -> ServiceError {
     match rc {
         1i32 => .UnsupportedPlatform,
@@ -36,70 +50,103 @@ priv fn error_of(rc: i32) -> ServiceError {
         4i32 => .AccessDenied,
         5i32 => .InvalidState,
         6i32 => .InvalidName,
-        _ => if rc < 0i32 { .SystemError(-rc) } else { .SystemError(rc) },
+        7i32 => .SystemError(PROTOCOL_ERROR_CODE),
+        _ => if rc < 0i32 {
+            if rc == -2147483647i32 - 1i32 {
+                .SystemError(PROTOCOL_ERROR_CODE)
+            } else {
+                .SystemError(-rc)
+            }
+        } else {
+            .SystemError(rc)
+        },
     }
 }
 
 /// Reads a little-endian `u32` at `at`, or `0` when out of range (the
 /// packed-buffer parsers bounds-check against the declared total first).
+/// Written as `b.len() - at >= 4` so a huge `at` cannot overflow.
 priv fn u32le(b: [u8], at: u64) -> u64 {
-    if at + 4u64 <= b.len() {
+    if at <= b.len() && b.len() - at >= 4u64 {
         b[at].to_u64() | (b[at + 1u64].to_u64() << 8u64) | (b[at + 2u64].to_u64() << 16u64) | (b[at + 3u64].to_u64() << 24u64)
     } else {
         0u64
     }
 }
 
-/// Takes one length-prefixed field from a packed buffer, advancing `at`.
-priv fn take_field(b: [u8], mut at: u64, total: u64) -> Vec<u8> fails { ServiceError } {
+/// Takes one length-prefixed UTF-8 field from a packed buffer,
+/// advancing `at`. Bounds are checked against the declared `total`
+/// (which must itself fit the buffer) before any read, using
+/// subtraction form so no addition can overflow under
+/// `@overflow(trap)`. The borrowed slice is decoded strictly (the
+/// shim produces UTF-8 with `WC_ERR_INVALID_CHARS`), so invalid
+/// UTF-8 is a protocol failure, never silently lossy-decoded and
+/// never copied twice.
+priv fn take_field(b: [u8], mut at: u64, total: u64) -> str fails { ServiceError } {
+    if total > b.len() || at > total || total - at < 4u64 {
+        fail .SystemError(PROTOCOL_ERROR_CODE)
+    }
     let len = u32le(b, at)
     at += 4u64
-    if at + len > total {
-        fail .SystemError(-1i32)
+    if len > total - at {
+        fail .SystemError(PROTOCOL_ERROR_CODE)
     }
-    let out = b[at..at + len].to_vec()
+    let field: [u8] = b[at..at + len]
+    let text: str = try { std.text.from_utf8_slice(field)? } catch { std.Malformed { .. } => fail .SystemError(PROTOCOL_ERROR_CODE) }
     at += len
-    out
-}
-
-/// Decodes a field as UTF-8 text. Native fields are produced as UTF-8 by
-/// the shim, so the lossy path is only a defensive fallback.
-priv fn text_of(bytes: Vec<u8>) -> str {
-    std.text.from_utf8_lossy(bytes)
+    text
 }
 
 /// Parses a packed `query` result (see `c/win_svc_win.c` for the layout).
+/// The fields must consume the declared total exactly; a truncated
+/// packet or declared trailing bytes are a protocol failure.
 priv fn status_from_packed(b: [u8]) -> ServiceStatus fails { ServiceError } {
     let total = u32le(b, 0u64)
     if total < 20u64 || total > b.len() {
-        fail .SystemError(-1i32)
+        fail .SystemError(PROTOCOL_ERROR_CODE)
     }
     let state = ServiceState.from_code(u32le(b, 4u64).to_i32())
     let pid = u32le(b, 8u64).to_u32()
     let at = 12u64
-    let name = text_of(take_field(b, mut at, total)?)
-    let display_name = text_of(take_field(b, mut at, total)?)
+    let name = take_field(b, mut at, total)?
+    let display_name = take_field(b, mut at, total)?
+    if at != total {
+        fail .SystemError(PROTOCOL_ERROR_CODE)
+    }
     ServiceStatus { name, display_name, state, pid }
 }
 
-/// Parses a packed `list` result into status rows.
+/// Parses a packed `list` result into status rows. A `count` that
+/// cannot fit the declared total (each row needs at least 16 bytes),
+/// a truncated row header, or declared trailing bytes are a protocol
+/// failure. Bytes past the declared total are the caller's zero
+/// padding and are ignored.
 priv fn statuses_from_packed(b: [u8]) -> Vec<ServiceStatus> fails { ServiceError } {
     let total = u32le(b, 0u64)
     if total < 8u64 || total > b.len() {
-        fail .SystemError(-1i32)
+        fail .SystemError(PROTOCOL_ERROR_CODE)
     }
     let count = u32le(b, 4u64)
+    if count > (total - 8u64) / 16u64 {
+        fail .SystemError(PROTOCOL_ERROR_CODE)
+    }
     let at = 8u64
     let out: Vec<ServiceStatus> = []
     let i = 0u64
     while i < count {
+        if total - at < 16u64 {
+            fail .SystemError(PROTOCOL_ERROR_CODE)
+        }
         let state = ServiceState.from_code(u32le(b, at).to_i32())
         let pid = u32le(b, at + 4u64).to_u32()
         at += 8u64
-        let name = text_of(take_field(b, mut at, total)?)
-        let display_name = text_of(take_field(b, mut at, total)?)
+        let name = take_field(b, mut at, total)?
+        let display_name = take_field(b, mut at, total)?
         out.push(ServiceStatus { name, display_name, state, pid })
         i += 1u64
+    }
+    if at != total {
+        fail .SystemError(PROTOCOL_ERROR_CODE)
     }
     out
 }
@@ -120,13 +167,17 @@ pub fn is_available() -> bool needs { Sys } {
 }
 
 /// Installs a service natively (`CreateServiceW`, plus
-/// `ChangeServiceConfig2W` for a non-empty description). Fails with
-/// `AlreadyExists` when the name is taken. Creating a service requires
-/// elevation. On Linux/macOS this fails with `UnsupportedPlatform`.
-/// Needs `Sys` wired; most callers want `ServiceManager.install`.
+/// `ChangeServiceConfig2W` for a non-empty description). The binary
+/// path is validated and normalized by `build_binary_path_name`
+/// (absolute executable, auto-quoted when it contains spaces;
+/// CWE-428) before the native call. Fails with `AlreadyExists` when
+/// the name is taken. Creating a service requires elevation. On
+/// Linux/macOS this fails with `UnsupportedPlatform`. Needs `Sys`
+/// wired; most callers want `ServiceManager.install`.
 pub fn install(cfg: ServiceConfig) -> () needs { Sys } fails { ServiceError } {
     validate_config(cfg)?
-    let rc = Sys.blood_win_svc_install(cfg.name, cfg.display_name, cfg.binary_path, cfg.description, cfg.start_type.code(), cfg.account)
+    let binary_path = build_binary_path_name(cfg.binary_path)?
+    let rc = Sys.blood_win_svc_install(cfg.name, cfg.display_name, binary_path, cfg.description, cfg.start_type.code(), cfg.account)
     if rc != 0i32 {
         fail error_of(rc)
     }
@@ -170,7 +221,7 @@ pub fn stop(name: str) -> () needs { Sys } fails { ServiceError } {
 /// with `UnsupportedPlatform`.
 pub fn query_status(name: str) -> ServiceStatus needs { Sys } fails { ServiceError } {
     validate_name(name)?
-    let cap: u64 = 65536u64
+    let cap: u64 = INITIAL_PACKED_BYTES
     let attempts = 0u64
     while attempts < 8u64 {
         attempts += 1u64
@@ -181,22 +232,22 @@ pub fn query_status(name: str) -> ServiceStatus needs { Sys } fails { ServiceErr
         }
         if rc == 7i32 {
             let need = u32le(out, 0u64)
-            if need == 0u64 || need > MAX_PACKED_BYTES {
-                fail .SystemError(-1i32)
+            if need == 0u64 || need <= cap || need > MAX_PACKED_BYTES {
+                fail .SystemError(PROTOCOL_ERROR_CODE)
             }
             cap = need + 16u64
             continue
         }
         fail error_of(rc)
     }
-    fail .SystemError(-1i32)
+    fail .SystemError(PROTOCOL_ERROR_CODE)
 }
 
 /// Enumerates every Win32 service natively (`EnumServicesStatusExW`)
 /// with its state and process id. On Linux/macOS this fails with
 /// `UnsupportedPlatform`.
 pub fn list() -> Vec<ServiceStatus> needs { Sys } fails { ServiceError } {
-    let cap: u64 = 65536u64
+    let cap: u64 = INITIAL_PACKED_BYTES
     let attempts = 0u64
     while attempts < 10u64 {
         attempts += 1u64
@@ -207,13 +258,13 @@ pub fn list() -> Vec<ServiceStatus> needs { Sys } fails { ServiceError } {
         }
         if rc == 7i32 {
             let need = u32le(out, 0u64)
-            if need == 0u64 || need > MAX_PACKED_BYTES {
-                fail .SystemError(-1i32)
+            if need == 0u64 || need <= cap || need > MAX_PACKED_BYTES {
+                fail .SystemError(PROTOCOL_ERROR_CODE)
             }
             cap = need + 16u64
             continue
         }
         fail error_of(rc)
     }
-    fail .SystemError(-1i32)
+    fail .SystemError(PROTOCOL_ERROR_CODE)
 }

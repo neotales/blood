@@ -82,12 +82,21 @@ priv struct MemService {
     priv pid: u32 = 0u32,
 }
 
-/// Clones every stored service out of the mutex.
-priv fn mem_snapshot(state: view std.sync.Shared<std.sync.Mutex<Vec<MemService>>>) -> Vec<MemService> {
-    std.sync.Shared.with_mutex(state, { mut v => v.clone() })
+/// The whole memory-layer state, guarded by one mutex. Every
+/// operation finds, checks, and mutates (or projects) inside a single
+/// `with_mutex` critical section: no snapshot is cloned out and no
+/// stale index or state is ever acted on after unlocking, so
+/// concurrent operations cannot delete the wrong service, delete a
+/// service another call just started, double-start, or trap on a
+/// shrunk list. `next_pid` is a monotonic synthetic-pid counter, so
+/// a remove+reinstall can never reuse a pid a live service reports.
+priv struct MemState {
+    priv entries: Vec<MemService> = [],
+    priv next_pid: u32 = 4100u32,
 }
 
-/// The memory layer's status view of one entry.
+/// The memory layer's status view of one entry. Called only while
+/// the mutex is held, on the borrowed entry.
 priv fn mem_status(entry: MemService) -> ServiceStatus {
     let display = if entry.cfg.display_name.is_empty() { entry.cfg.name.clone() } else { entry.cfg.display_name.clone() }
     ServiceStatus {
@@ -98,11 +107,12 @@ priv fn mem_status(entry: MemService) -> ServiceStatus {
     }
 }
 
-/// Finds the index of the service named `name`, or `None`.
-priv fn mem_find(entries: Vec<MemService>, name: str) -> Option<u64> {
+/// Finds the index of the service named `name`, or `None`. Called
+/// only while the mutex is held, on the borrowed state.
+priv fn mem_find(state: MemState, name: str) -> Option<u64> {
     let i = 0u64
-    while i < entries.len() {
-        if same_service(entries[i].cfg.name, name) {
+    while i < state.entries.len() {
+        if same_service(state.entries[i].cfg.name, name) {
             return .Some(i)
         }
         i += 1u64
@@ -110,100 +120,131 @@ priv fn mem_find(entries: Vec<MemService>, name: str) -> Option<u64> {
     .None
 }
 
-priv fn mem_install(state: view std.sync.Shared<std.sync.Mutex<Vec<MemService>>>, cfg: ServiceConfig) -> () fails { ServiceError } {
+priv fn mem_install(state: view std.sync.Shared<std.sync.Mutex<MemState>>, cfg: ServiceConfig) -> () fails { ServiceError } {
     validate_config(cfg)?
-    let stored = cfg.clone()
-    let added: bool = std.sync.Shared.with_mutex(state, { mut v => {
-        let exists = mem_find(v, stored.name).is_some()
-        if !exists {
-            v.push(MemService { cfg: stored.clone(), state: .Stopped, pid: 0u32 })
+    let err: Option<ServiceError> = std.sync.Shared.with_mutex(state, { mut v => {
+        if mem_find(v, cfg.name).is_some() {
+            .Some(.AlreadyExists)
+        } else {
+            v.entries.push(MemService { cfg: cfg.clone(), state: .Stopped, pid: 0u32 })
+            .None
         }
-        !exists
     }})
-    if !added {
-        fail .AlreadyExists
+    match err {
+        .Some(e) => fail e,
+        .None => (),
     }
 }
 
-priv fn mem_remove(state: view std.sync.Shared<std.sync.Mutex<Vec<MemService>>>, name: str) -> () fails { ServiceError } {
+priv fn mem_remove(state: view std.sync.Shared<std.sync.Mutex<MemState>>, name: str) -> () fails { ServiceError } {
     validate_name(name)?
-    let all = mem_snapshot(state)
-    let idx = match mem_find(all, name) {
-        .Some(i) => i,
+    let err: Option<ServiceError> = std.sync.Shared.with_mutex(state, { mut v => {
+        match mem_find(v, name) {
+            .None => .Some(.NotFound),
+            .Some(idx) => {
+                if v.entries[idx].state.is_running() {
+                    .Some(.InvalidState)
+                } else {
+                    // `remove` shifts later entries up, preserving
+                    // install order in `list()` (unlike swap-remove).
+                    let gone: Option<MemService> = try { .Some(v.entries.remove(idx)?) } catch { std.NotFound { .. } => .None }
+                    match gone {
+                        .Some(_) => .None,
+                        .None => .Some(.NotFound),
+                    }
+                }
+            }
+        }
+    }})
+    match err {
+        .Some(e) => fail e,
+        .None => (),
+    }
+}
+
+priv fn mem_start(state: view std.sync.Shared<std.sync.Mutex<MemState>>, name: str) -> () fails { ServiceError } {
+    validate_name(name)?
+    let err: Option<ServiceError> = std.sync.Shared.with_mutex(state, { mut v => {
+        match mem_find(v, name) {
+            .None => .Some(.NotFound),
+            .Some(idx) => {
+                if v.entries[idx].state.is_running() {
+                    .Some(.InvalidState)
+                } else {
+                    let pid = v.next_pid
+                    let next = pid.wrapping_add(1u32)
+                    // Never hand out pid 0 (the stopped marker), even
+                    // after the counter wraps.
+                    v.next_pid = if next == 0u32 { 1u32 } else { next }
+                    v.entries[idx].state = .Running
+                    v.entries[idx].pid = pid
+                    .None
+                }
+            }
+        }
+    }})
+    match err {
+        .Some(e) => fail e,
+        .None => (),
+    }
+}
+
+priv fn mem_stop(state: view std.sync.Shared<std.sync.Mutex<MemState>>, name: str) -> () fails { ServiceError } {
+    validate_name(name)?
+    let err: Option<ServiceError> = std.sync.Shared.with_mutex(state, { mut v => {
+        match mem_find(v, name) {
+            .None => .Some(.NotFound),
+            .Some(idx) => {
+                if !v.entries[idx].state.is_running() {
+                    .Some(.InvalidState)
+                } else {
+                    v.entries[idx].state = .Stopped
+                    v.entries[idx].pid = 0u32
+                    .None
+                }
+            }
+        }
+    }})
+    match err {
+        .Some(e) => fail e,
+        .None => (),
+    }
+}
+
+priv fn mem_query(state: view std.sync.Shared<std.sync.Mutex<MemState>>, name: str) -> ServiceStatus fails { ServiceError } {
+    validate_name(name)?
+    let found: Option<ServiceStatus> = std.sync.Shared.with_mutex(state, { mut v => {
+        match mem_find(v, name) {
+            .None => .None,
+            .Some(idx) => .Some(mem_status(v.entries[idx])),
+        }
+    }})
+    match found {
+        .Some(st) => st,
         .None => fail .NotFound,
     }
-    if all[idx].state.is_running() {
-        fail .InvalidState
-    }
+}
+
+priv fn mem_list(state: view std.sync.Shared<std.sync.Mutex<MemState>>) -> Vec<ServiceStatus> {
     std.sync.Shared.with_mutex(state, { mut v => {
-        let last = v.len() - 1u64
-        v.swap(idx, last)
-        v.truncate(last)
-        ()
+        let out: Vec<ServiceStatus> = []
+        let i = 0u64
+        while i < v.entries.len() {
+            out.push(mem_status(v.entries[i]))
+            i += 1u64
+        }
+        out
     }})
-}
-
-priv fn mem_start(state: view std.sync.Shared<std.sync.Mutex<Vec<MemService>>>, name: str) -> () fails { ServiceError } {
-    validate_name(name)?
-    let all = mem_snapshot(state)
-    let idx = match mem_find(all, name) {
-        .Some(i) => i,
-        .None => fail .NotFound,
-    }
-    if all[idx].state.is_running() {
-        fail .InvalidState
-    }
-    let pid = (4100u64 + idx).to_u32()
-    std.sync.Shared.with_mutex(state, { mut v => {
-        v[idx].state = .Running
-        v[idx].pid = pid
-        ()
-    }})
-}
-
-priv fn mem_stop(state: view std.sync.Shared<std.sync.Mutex<Vec<MemService>>>, name: str) -> () fails { ServiceError } {
-    validate_name(name)?
-    let all = mem_snapshot(state)
-    let idx = match mem_find(all, name) {
-        .Some(i) => i,
-        .None => fail .NotFound,
-    }
-    if !all[idx].state.is_running() {
-        fail .InvalidState
-    }
-    std.sync.Shared.with_mutex(state, { mut v => {
-        v[idx].state = .Stopped
-        v[idx].pid = 0u32
-        ()
-    }})
-}
-
-priv fn mem_query(state: view std.sync.Shared<std.sync.Mutex<Vec<MemService>>>, name: str) -> ServiceStatus fails { ServiceError } {
-    validate_name(name)?
-    let all = mem_snapshot(state)
-    let idx = match mem_find(all, name) {
-        .Some(i) => i,
-        .None => fail .NotFound,
-    }
-    mem_status(all[idx].clone())
-}
-
-priv fn mem_list(state: view std.sync.Shared<std.sync.Mutex<Vec<MemService>>>) -> Vec<ServiceStatus> {
-    let all = mem_snapshot(state)
-    let out: Vec<ServiceStatus> = []
-    for entry in all {
-        out.push(mem_status(entry))
-    }
-    out
 }
 
 /// The deterministic in-memory layer: same validation and error shapes
 /// as `Live`, stored in a mutex-guarded list, with a simulated
-/// lifecycle. `start` marks the service `Running` with a synthetic
-/// pid (`4100 + install index`) and `stop` returns it to `Stopped`
-/// with pid `0`. Never touches a host Windows SCM.
+/// lifecycle. `start` marks the service `Running` with the next
+/// synthetic pid from a monotonic counter (starting at `4100`) and
+/// `stop` returns it to `Stopped` with pid `0`. Never touches a host
+/// Windows SCM.
 pub layer ServiceManager.Memory: ServiceManager {
-    let state: std.sync.Shared<std.sync.Mutex<Vec<MemService>>> = std.sync.Shared.new_mutex(Vec.new<MemService>())
+    let state: std.sync.Shared<std.sync.Mutex<MemState>> = std.sync.Shared.new_mutex(MemState { entries: Vec.new<MemService>(), next_pid: 4100u32 })
     fn is_supported() -> bool {
         true
     }
