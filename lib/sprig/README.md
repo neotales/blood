@@ -79,7 +79,7 @@ pub fn is_helper(name: str) -> bool
 
 - An unknown name is refused with `GotmplError.unknown_function(name)`.
   That is the signal `render_custom` uses to fall back to the `neotales.gotmpl`
-  built-ins, so a Sprig name and a built-in (`len`, `printf`, `index`, …)
+  built-ins, so a Sprig name and a built-in (`printf`, `index`, …)
   coexist in one template.
 - A known helper with wrong arguments is refused with
   `GotmplError.function(name, message)` — arity messages read
@@ -121,7 +121,10 @@ assert neotales.sprig.render_selected(template, data, names)? == "ACME"
 Registered names take precedence over `neotales.gotmpl` built-ins of the same
 name (notably `slice`: Sprig's clamping `slice` replaces the built-in
 when registered, and `render_custom` consults Sprig first). `len` is
-not a Sprig helper here and stays the built-in.
+also a Sprig helper here (see [Types](#types) and [Deviations](#deviations-and-deliberate-choices)):
+through `call`/`render_custom` it answers before the built-in, returning
+0 for numbers, booleans, and null where the built-in refuses. Plain
+`Template.render` still uses the built-in `len`.
 
 ## Function catalog
 
@@ -268,13 +271,19 @@ let found = neotales.sprig.call("dig", [neotales.gotmpl.Value.Str("a"), neotales
 | `sha1sum` | `sha1sum s` | lower-case hex SHA-1 digest |
 | `sha256sum` / `sha512sum` | `sha256sum s` | lower-case hex digest of the rendered argument |
 | `adler32sum` | `adler32sum s` | decimal Adler-32 (`adler32sum "abc"` → `"38600999"`) |
-| `toJson` | `toJson v` | compact JSON (`std.json`), map keys sorted |
+| `toJson` | `toJson v` | compact JSON (`std.json`), map keys sorted; `<`, `>`, `&` are left raw (see the XSS note under Deviations) |
 | `toPrettyJson` | `toPrettyJson v` | two-space indented JSON |
 | `toRawJson` | `toRawJson v` | compact JSON without HTML escaping (see Deviations) |
-| `fromJson` | `fromJson s` | parsed JSON value; unreadable input → `""` |
+| `fromJson` | `fromJson s` | parsed JSON value; unreadable input → `""`, as is any input holding a number that overflows `f64` (e.g. `1e500`); `mustFromJson` refuses both as `"invalid JSON"` |
 
-`b64dec` never fails a render: unreadable input answers Go's error text
-as a value, e.g. `b64dec "!"` renders `illegal base64 data at input byte 0`.
+`b64dec` never fails a render for unreadable input: it answers Go's error
+text as a value, e.g. `b64dec "!"` renders
+`illegal base64 data at input byte 0`. Both decoders strip `\r`/`\n`
+line breaks before decoding, as Go's do. Error offsets follow Go: the
+first byte outside the alphabet, the first `=` when the padding shape
+is wrong (`b64dec "ab=c"` → byte 2), or the start of the incomplete
+final quantum (`b64dec "a"` → byte 0). Input past `max_string_bytes`
+is refused as a `Function` error instead (see Resource budgets).
 `fromJson` numbers without fraction/exponent become integers when they
 fit, others floats, so `toJson`/`fromJson` round-trip (a whole float
 keeps its `.0` through `std.json`, so `3.0` stays a float).
@@ -305,7 +314,10 @@ characters are refused.
 Patterns and subjects run on Blood's first-party `regex` package
 (`regex.Matcher`). A pattern it refuses is an error for every helper
 except plain `regexMatch`, which answers `false` for it. The `must*`
-spellings (see below) additionally refuse when nothing matches.
+spellings (see below) additionally refuse when nothing matches —
+except `mustRegexMatch` itself, which refuses only an uncompilable
+pattern and answers `false` when nothing matches, as the reference
+does.
 
 | Helper | Call shape | Behaviour |
 | --- | --- | --- |
@@ -329,7 +341,7 @@ These transformations are not validation or authorization.
 | Helper | Call shape | Behaviour |
 | --- | --- | --- |
 | `urlParse` | `urlParse s` | map with `scheme`, `host`, `hostname`, `port`, `path`, `query`, `opaque`, `fragment`, `userinfo` |
-| `urlJoin` | `urlJoin map` | rebuilds the URL; a missing key is `""`, an opaque value wins over the authority, and a separate `port` joins a host that does not already carry one |
+| `urlJoin` | `urlJoin map` | rebuilds the URL; a missing key is `""`, an opaque value wins over the authority, and a separate `port` joins a host that does not already carry one. `scheme` must be a valid scheme (a letter, then letters/digits/`+`/`-`/`.`), `userinfo` must not contain `/`, `?`, `#`, or `@`, and a present `port` must be well-formed whenever given — even when it would not be appended — or the call is refused. A `path` without a leading `/` concatenates directly onto the host |
 
 ### Semver
 
@@ -389,6 +401,11 @@ machine's time.
 | `env` | `env name` | the context value for `name`, or `""` (a number is a fine name; a collection is refused) |
 | `expandenv` | `expandenv s` | Go `os.Expand` substitution from the context: `${NAME}`, `$NAME`, and one-character names after `$` (`$$`, `$1`); an unterminated `${` and `${}` are dropped, a trailing `$` is literal, unset names are `""` |
 
+When the environment holds a name more than once, the last value wins
+(as a map keeps the last value for a duplicated key). `SprigContext`
+fields are public and there is no redacted rendering of it: do not log
+a context (or its `env` list) verbatim where secrets may be present.
+
 ```blood
 let ctx = neotales.sprig.SprigContext.new()
     .with_env([("USER", "dev")])
@@ -397,33 +414,45 @@ let template = neotales.gotmpl.Template.parse("{{ env "USER" }} {{ now }}")?
 assert neotales.sprig.render_with_context(template, neotales.gotmpl.Value.Map([]), ctx)? == "dev 2019-06-13T20:39:39.0000000+00:00"
 ```
 
+`with_now_nanos` normalises its nanosecond argument into
+`0..<1_000_000_000`, carrying whole seconds either way. A clock sum
+past the `i64` range saturates to that end of the range instead of
+trapping; such a clock is far outside the calendar range, so `now`
+and `ago` then refuse it (`"a clock timestamp within range"`) rather
+than reporting a wrong instant.
+
 ### Resource budgets (SprigLimits)
 
 High-amplification helpers are bounded by `SprigLimits`, carried on
 `SprigContext`, so an untrusted template cannot make a helper allocate
 without bound. `SprigLimits.default()` is 4 MiB of string, 1,000,000
-collection items, and depth 128 — all nonzero — and a default context
-(plain `call`/`render`) enforces exactly those ceilings:
+collection items, depth 128, and 10,000,000 units of work — all
+nonzero — and a default context (plain `call`/`render`) enforces
+exactly those ceilings:
 
 ```blood
 let limits = neotales.sprig.SprigLimits.default()
     .with_max_string_bytes(1024u64)
     .with_max_collection_items(100u64)
     .with_max_depth(16u64)
+    .with_max_work(1000000u64)
 let ctx = neotales.sprig.SprigContext.new().with_limits(limits)
 ```
 
 | Field | Default | Bounds |
 | --- | --- | --- |
-| `max_string_bytes` | 4194304 | string inputs/results of `repeat`, `nospace`, `replace`, `seq`, `toJson`/`toPrettyJson`/`toRawJson` |
-| `max_collection_items` | 1000000 | results of `list`/`tuple`, `append`/`push`, `prepend`, `concat`, `seq`, `until`, `untilStep` |
-| `max_depth` | 128 | nesting walked by `deepCopy`, `merge`/`mergeOverwrite`, `toJson`/`toPrettyJson` (with total node count also capped by `max_collection_items`) |
+| `max_string_bytes` | 4194304 | string inputs/results of `repeat`, `nospace`, `replace` (including its `old` argument), `seq`, `indent`/`nindent`, `wrap`/`wrapWith`, `quote`/`squote`/`cat`/`join`, `env`/`expandenv`, `split`/`splitList`/`splitn`, every `regex*` helper (including the `$`-expanded result of `regexReplaceAll` and the doubled output of `regexQuoteMeta`), `b64enc`/`b64dec`/`b32enc`/`b32dec`, `urlParse`/`urlJoin` (including percent-escape expansion), and the string leaves and results of `toJson`/`toPrettyJson`/`toRawJson` (`toPrettyJson` checks its compact form before formatting). `date`/`dateInZone`/`toDate` and `semver`/`semverCompare` inputs are additionally capped at `min(max_string_bytes, 16384)` bytes |
+| `max_collection_items` | 1000000 | results of `list`/`tuple`, `append`/`push`, `prepend`, `concat`, `seq`, `until`, `untilStep`, `split`/`splitList`/`splitn`, `regexFindAll`, `regexSplit`, `chunk` (outer list, chunk lists, and elements together), and the combined node count of every argument to `merge`/`mergeOverwrite` |
+| `max_depth` | 128 | nesting walked by `deepCopy`, `merge`/`mergeOverwrite`, `toJson`/`toPrettyJson`/`toRawJson` (with total node count also capped by `max_collection_items`) |
+| `max_work` | 10000000 | match scanning in `regexFindAll`/`regexSplit` and the match list of `regexReplaceAll` |
 
 A helper that would cross a ceiling refuses before building the result,
 with a `Function` error naming the helper (results past a smaller hard
-ceiling — 4 MiB for `repeat`, 1,000,000 entries for `seq`/`until` — keep
-their existing refusals). The `must*` forms re-raise the refusal under
-the `must*` name, as usual.
+ceiling — 4 MiB for `repeat`/`indent`, 1,000,000 entries for
+`seq`/`until` — keep their existing refusals; `repeat` and `indent`
+report those as `"result too large"` where the other string helpers
+report `"result exceeds maximum string bytes"`). The `must*` forms
+re-raise the refusal under the `must*` name, as usual.
 
 ### Types
 
@@ -453,9 +482,13 @@ under the `must*` name with the plain helper's reason:
 Where the plain helper silently falls back, the `must*` form refuses:
 `mustFromJson` on unreadable JSON (`"invalid JSON"`, where `fromJson`
 answers `""`), the `mustRegex*` forms when the pattern is uncompilable
-or does not match (`"pattern does not match"`), `mustDateModify` on an
-unreadable duration (`"a valid duration"`), and `mustToDate` when the
-layout does not match (`"a date matching the layout"`).
+or does not match (`"pattern does not match"`) — except
+`mustRegexMatch`, which refuses only an uncompilable pattern
+(`"cannot compile regex pattern"`) and answers `false` on a non-match,
+matching the reference — `mustDateModify` on an unreadable duration
+(`"a valid duration"`) or an unreadable date (`"a valid date"`), and
+`mustToDate` when the layout does not match
+(`"a date matching the layout"`).
 
 ## Deviations and deliberate choices
 
@@ -469,6 +502,9 @@ reference or imposed by Blood/gotmpl:
   `SprigContext`. Through plain `call`/`render` the context is empty and
   clock-less: `env "USER"` answers `""` even on a machine with `USER` set,
   and `now` refuses with `helper requires a caller-supplied clock`.
+- **`trim` strips Go whitespace**, including U+0085 (NEL) and U+00A0 —
+  the set `unicode.IsSpace` uses — where Blood's `str.trim` alone
+  would leave U+0085 behind.
 - **Byte measurement.** `substr`, `trunc`, `abbrev`, and `wrap` measure
   bytes like Go's `strings`, widening cut points outwards to a character
   boundary (`trunc 2 "éclair"` → `"é"`). `wrap` breaking uses byte widths.
@@ -491,8 +527,10 @@ reference or imposed by Blood/gotmpl:
   **`dict` with a trailing key** stores it against `""` rather than
   failing. `keys` is sorted with cross-map duplicates kept; `values`
   follows sorted-key order.
-- **`merge`'s destination wins** at every depth (Masterminds agrees);
-  there is no `mergeOverwrite` in this subset.
+- **`merge`'s destination wins** at every depth (Masterminds agrees).
+  `mergeOverwrite` is implemented alongside it: sources (later
+  arguments) win every conflict the destination does not merge into,
+  at every depth.
 - **`dig` ending on a nested map answers the default.** A path such as
   `dig "a" "nope" $d` where `a` holds a map returns `"nope"` — only a
   scalar final step returns the found value.
@@ -521,6 +559,9 @@ reference or imposed by Blood/gotmpl:
   `semver.VersionReq` is not used because its Cargo dialect differs
   (no `||`, no `!=`, bare `1.2` means `^1.2` there but `1.2.x` here).
   `==` is accepted as an equality operator, per the parity brief.
+  Version components are capped at the `i32` range in both `semver`
+  and `semverCompare`, so the two helpers accept exactly the same
+  spellings (`semver "2147483648.0.0"` is refused).
 - **Dates:** zones are fixed offsets with no zone database — an unknown
   zone name renders as UTC exactly as the reference's lookup failure
   does. `-0700` and `MST` layouts print the offset with a colon
@@ -540,7 +581,12 @@ reference or imposed by Blood/gotmpl:
 - **`toRawJson` currently matches `toJson`** byte for byte: Blood's
   `std.json` writer leaves `<`, `>`, and `&` raw already, so the relaxed
   and compact spellings coincide until `std.json` grows a distinct
-  relaxed mode.
+  relaxed mode. **Security note:** because neither `toJson` nor
+  `toPrettyJson` HTML-escapes `<`, `>`, or `&` (unlike Go Sprig v3's
+  `encoding/json` output), their output must not be embedded unescaped
+  inside an HTML `<script>` element or other HTML context — the
+  sequence `</script>` inside a string would break out. Escape or
+  sanitize at the embedding site.
 - **No typed per-helper Blood functions.** As in the Rust crate and
   `neotales.gotmpl`'s own design, helpers are reached through `call` on
   `neotales.gotmpl.Value`s; build values with `neotales.gotmpl.Value` constructors (or
