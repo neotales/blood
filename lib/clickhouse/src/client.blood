@@ -18,29 +18,27 @@ pub service ClickhouseTransport {
 }
 
 /// Queue plus recording held behind the fixture layer's mutex.
+/// `pos` is a cursor into `queue` (index of the next scripted
+/// response), so consuming a response is O(1) instead of
+/// rebuilding the remaining queue on every call.
 pub struct FixtureState {
     priv queue: Vec<ClickhouseResponse>,
+    priv pos: u64,
     priv requests: Vec<ClickhouseRequest>,
 }
 
 /// Creates fixture state from scripted `responses`, in order.
 pub fn FixtureState.new(move responses: Vec<ClickhouseResponse>) -> FixtureState {
-    FixtureState { queue: responses, requests: [] }
+    FixtureState { queue: responses, pos: 0u64, requests: [] }
 }
 
 priv fn fixture_next(mut state: FixtureState, request: ClickhouseRequest) -> ClickhouseResponse fails { ClickhouseError } {
     state.requests.push(request.clone())
-    if state.queue.is_empty() {
+    if state.pos >= state.queue.len() {
         fail ClickhouseError.Connection { message: "no scripted fixture response" }
     }
-    let first = state.queue[0u64].clone()
-    let rest: Vec<ClickhouseResponse> = []
-    let i = 1u64
-    while i < state.queue.len() {
-        rest.push(state.queue[i].clone())
-        i = i + 1u64
-    }
-    state.queue = rest
+    let first = state.queue[state.pos].clone()
+    state.pos += 1u64
     first
 }
 
@@ -49,7 +47,7 @@ priv fn fixture_recorded(state: FixtureState) -> Vec<ClickhouseRequest> {
 }
 
 priv fn fixture_shared(move responses: Vec<ClickhouseResponse>) -> std.sync.Shared<std.sync.Mutex<FixtureState>> {
-    std.sync.Shared.new_mutex(FixtureState { queue: responses, requests: [] })
+    std.sync.Shared.new_mutex(FixtureState.new(move responses))
 }
 
 /// The deterministic fixture layer: each `round_trip` records the
@@ -72,62 +70,226 @@ pub layer ClickhouseTransport.Fixture(move responses: Vec<ClickhouseResponse>): 
     }
 }
 
-/// The connect timeout for `timeout_ms`, clamped to `i64`
-/// range for `std.time.millis` and converted to the
-/// `std.os.Timespec` `Net.connect` expects (via
-/// `std.sys.poll_timespec`); `0` means no timeout.
-priv fn connect_timeout(timeout_ms: u64) -> Option<std.os.Timespec> {
-    if timeout_ms == 0u64 {
-        return .None
+/// Splits an authority (`"host:port"` or `"[::1]:8123"`) into
+/// host and port text. The port is required.
+priv fn parse_authority(address: str) -> (str, str) fails { ClickhouseError } {
+    if address.starts_with("[") {
+        match find_byte_in(address, 93u8) {
+            .Some(close_at) => {
+                let tail: str = address[close_at + 1u64..].clone()
+                if !tail.starts_with(":") || tail.len() < 2u64 {
+                    fail ClickhouseError.Connection { message: "invalid clickhouse tcp address" }
+                }
+                return (address[1u64..close_at].clone(), tail[1u64..].clone())
+            }
+            .None => fail ClickhouseError.Connection { message: "invalid clickhouse tcp address" },
+        }
     }
-    let clamped = if timeout_ms > 2147483647u64 { 2147483647u64 } else { timeout_ms }
-    let duration = std.time.millis(clamped.to_i64())
-    std.sys.poll_timespec(.Some(duration.ns.to_u64()))
+    match find_last_byte_str(address, 58u8) {
+        .Some(at) => {
+            let host: str = address[0u64..at].clone()
+            let port_text: str = address[at + 1u64..].clone()
+            if host.is_empty() || port_text.is_empty() {
+                fail ClickhouseError.Connection { message: "invalid clickhouse tcp address" }
+            }
+            (host, port_text)
+        }
+        .None => fail ClickhouseError.Connection { message: "invalid clickhouse tcp address" },
+    }
 }
 
-/// Maps a `"localhost"` authority onto `"127.0.0.1"` so the
-/// default config (`ClickhouseConfig.new()`) dials out of the box.
-priv fn loopback_address(address: str) -> str {
-    if address == "localhost" {
-        return "127.0.0.1"
+/// The numeric socket-address literal for `host`/`port_text`
+/// when `host` is an IP literal (bracketed IPv6 on output).
+priv fn literal_authority(host: str, port_text: str) -> Option<str> {
+    let literal: str = if host.contains(":") {
+        "[${host}]:${port_text}"
+    } else {
+        "${host}:${port_text}"
     }
-    if address.starts_with("localhost:") {
-        return "127.0.0.1${address[9u64..].clone()}"
+    let ok: bool = try {
+        let _addr = std.sys.SocketAddr.parse(literal)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
     }
-    address.clone()
+    if ok { .Some(literal) } else { .None }
 }
 
-/// Dials `address` (`"127.0.0.1:8123"`), writes the request,
-/// reads until the peer closes (bounded by
-/// `DEFAULT_MAX_RESPONSE_BYTES`), and parses one HTTP/1.1
-/// response. `timeout_ms` bounds the connect when positive.
-priv fn tcp_round_trip(address: str, request: ClickhouseRequest, timeout_ms: u64) -> ClickhouseResponse needs { std.sys.Net } fails { ClickhouseError } {
-    request.validate()?
-    let dial = loopback_address(address)
-    let addr = try { std.sys.SocketAddr.parse(dial)? } catch { std.Malformed { .. } => fail ClickhouseError.Connection { message: "invalid clickhouse tcp address" } }
-    let fd = try { std.sys.Net.connect(addr, connect_timeout(timeout_ms))? } catch { std.sys.IoError { .. } => fail ClickhouseError.Connection { message: "could not connect to clickhouse" } }
+/// Resolves an authority to a numeric literal without DNS:
+/// IP literals pass through and `"localhost"` (any case) maps
+/// to `127.0.0.1`. Other hostnames fail — the direct-client
+/// path intentionally needs only `std.sys.Net`, so callers
+/// behind `neotales.db.clickhouse` keep their existing
+/// `needs { std.sys.Net }` wiring; use the `Tcp` transport
+/// layer (which also needs `std.sys.Dns`) for hostnames.
+priv fn resolve_authority(address: str) -> str fails { ClickhouseError } {
+    let parts = parse_authority(address)?
+    match literal_authority(parts.0, parts.1) {
+        .Some(literal) => literal,
+        .None => {
+            if lower_ascii(parts.0) == "localhost" {
+                "127.0.0.1:${parts.1}"
+            } else {
+                fail ClickhouseError.Connection { message: "clickhouse tcp address is not an IP literal or localhost" }
+            }
+        },
+    }
+}
+
+/// Resolves an authority via `std.sys.Dns` when it is not an IP
+/// literal or `"localhost"` (the first resolved address wins).
+priv fn resolve_authority_dns(address: str) -> str needs { std.sys.Dns } fails { ClickhouseError } {
+    let parts = parse_authority(address)?
+    match literal_authority(parts.0, parts.1) {
+        .Some(literal) => literal,
+        .None => {
+            if lower_ascii(parts.0) == "localhost" {
+                return "127.0.0.1:${parts.1}"
+            }
+            let resolved = try { std.sys.Dns.resolve(parts.0)? } catch {
+                err => fail ClickhouseError.Connection { message: "could not resolve clickhouse host" },
+            }
+            if resolved.is_empty() {
+                fail ClickhouseError.Connection { message: "could not resolve clickhouse host" }
+            }
+            let first: str = resolved[0u64].clone()
+            if first.contains(":") {
+                "[${first}]:${parts.1}"
+            } else {
+                "${first}:${parts.1}"
+            }
+        },
+    }
+}
+
+/// Whether an `IoError` just means "try again" (would block or
+/// interrupted) rather than a dead socket.
+priv fn is_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+/// Fails with a timeout `Connection` error once `deadline_ns`
+/// (a `std.perf.now_ns()` reading) has passed.
+priv fn check_deadline(deadline_ns: u64) -> () fails { ClickhouseError } {
+    if std.perf.now_ns() >= deadline_ns {
+        fail ClickhouseError.Connection { message: "clickhouse request timed out" }
+    }
+}
+
+/// One TCP exchange with an already-resolved numeric
+/// `literal` address under a single overall deadline
+/// (`timeout_ms`, clamped): the blocking connect is bounded by
+/// the same budget, then the socket goes non-blocking and the
+/// send/read loops retry would-block results until the
+/// deadline — a peer that accepts and stalls, or drips one
+/// byte at a time, times out instead of hanging forever.
+/// (Poll-based waiting would force `std.sys.Poll` into every
+/// direct caller's `needs`, breaking `Net`-only wrappers such
+/// as `neotales.db.clickhouse`; the deadline here is enforced
+/// with the service-free monotonic clock.)
+priv fn tcp_exchange(literal: str, request: ClickhouseRequest, timeout_ms: u64) -> ClickhouseResponse needs { std.sys.Net } fails { ClickhouseError } {
+    let addr = try { std.sys.SocketAddr.parse(literal)? } catch { std.Malformed { .. } => fail ClickhouseError.Connection { message: "invalid clickhouse tcp address" } }
+    let clamped_ms = if timeout_ms > 2147483647u64 { 2147483647u64 } else { timeout_ms }
+    let budget_ns = clamped_ms * 1000000u64
+    let deadline_ns = std.perf.now_ns() + budget_ns
+    let fd = try { std.sys.Net.connect(addr, std.sys.poll_timespec(.Some(budget_ns)))? } catch {
+        std.sys.IoError { .. } => fail ClickhouseError.Connection { message: "could not connect to clickhouse" },
+    }
     defer std.sys.Net.close_quiet(move fd)
-    try { std.sys.Net.send(fd, request.to_bytes())? } catch { std.sys.IoError { .. } => fail ClickhouseError.Connection { message: "could not send clickhouse request" } }
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch {
+        std.sys.IoError { .. } => fail ClickhouseError.Connection { message: "could not configure clickhouse socket" },
+    }
+    let tx = std.bytes.Bytes.from_vec(request.to_bytes())
+    let sent_at = 0u64
+    while sent_at < tx.len() {
+        check_deadline(deadline_ns)?
+        let step: Option<u64> = try {
+            .Some(std.sys.Net.send_from(fd, tx, sent_at)?)
+        } catch {
+            err => {
+                if is_retryable(err) {
+                    .None
+                } else {
+                    fail ClickhouseError.Connection { message: "could not send clickhouse request" }
+                }
+            },
+        }
+        match step {
+            .Some(n) => sent_at += n,
+            .None => (),
+        }
+    }
     let buf = std.bytes.Bytes.new()
-    loop (total: u64 = 0u64) {
-        let got = try { std.sys.Net.recv_upto(fd, mut buf, 65536u64)? } catch { std.sys.IoError { .. } => fail ClickhouseError.Connection { message: "could not read clickhouse response" } }
-        if got == 0u64 {
-            break total
+    let done = false
+    while !done {
+        check_deadline(deadline_ns)?
+        let got: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut buf, 65536u64)?)
+        } catch {
+            err => {
+                if is_retryable(err) {
+                    .None
+                } else {
+                    fail ClickhouseError.Connection { message: "could not read clickhouse response" }
+                }
+            },
         }
-        if total + got > DEFAULT_MAX_RESPONSE_BYTES {
-            fail ClickhouseError.Protocol { message: "response exceeds maximum size" }
+        match got {
+            .Some(n) => {
+                if n == 0u64 {
+                    done = true
+                } else if buf.len() > DEFAULT_MAX_RESPONSE_BYTES {
+                    fail ClickhouseError.Protocol { message: "response exceeds maximum size" }
+                }
+            },
+            .None => (),
         }
-        continue(total + got)
     }
     parse_response(buf.view_of())?
 }
 
+/// Dials `address` (an IP-literal authority such as
+/// `"127.0.0.1:8123"` or `"[::1]:8123"`, or `"localhost:..."`),
+/// writes the request, reads until the peer closes (bounded by
+/// `DEFAULT_MAX_RESPONSE_BYTES`), and parses one HTTP/1.1
+/// response. Connect, send, and read share the `timeout_ms`
+/// deadline (`0` means the 30s default, never unbounded).
+priv fn tcp_round_trip(address: str, request: ClickhouseRequest, timeout_ms: u64) -> ClickhouseResponse needs { std.sys.Net } fails { ClickhouseError } {
+    request.validate()?
+    let effective_ms = if timeout_ms == 0u64 { 30000u64 } else { timeout_ms }
+    let literal = resolve_authority(address)?
+    tcp_exchange(literal, request, effective_ms)?
+}
+
 /// The plain-TCP layer: one short-lived connection per request,
 /// which matches the `Connection: close` framing the request
-/// encoder emits.
-pub layer ClickhouseTransport.Tcp(move address: str): ClickhouseTransport needs { std.sys.Net } {
+/// encoder emits. Hostnames are resolved via `std.sys.Dns`. A
+/// 30 second overall timeout bounds connect, send, and read;
+/// use `ClickhouseTransport.TcpTimeout` for a different budget.
+pub layer ClickhouseTransport.Tcp(move address: str): ClickhouseTransport needs { std.sys.Net, std.sys.Dns } {
     fn round_trip(request: ClickhouseRequest) -> ClickhouseResponse fails { ClickhouseError } {
-        tcp_round_trip(address, request, 0u64)?
+        request.validate()?
+        let literal = resolve_authority_dns(address)?
+        tcp_exchange(literal, request, 30000u64)?
+    }
+    fn recorded() -> Vec<ClickhouseRequest> {
+        []
+    }
+}
+
+/// The plain-TCP layer with an explicit overall timeout in
+/// milliseconds (connect + send + read). `0` falls back to the
+/// 30 second default rather than waiting forever.
+pub layer ClickhouseTransport.TcpTimeout(move address: str, move timeout_ms: u64): ClickhouseTransport needs { std.sys.Net, std.sys.Dns } {
+    fn round_trip(request: ClickhouseRequest) -> ClickhouseResponse fails { ClickhouseError } {
+        request.validate()?
+        let effective_ms = if timeout_ms == 0u64 { 30000u64 } else { timeout_ms }
+        let literal = resolve_authority_dns(address)?
+        tcp_exchange(literal, request, effective_ms)?
     }
     fn recorded() -> Vec<ClickhouseRequest> {
         []
@@ -188,10 +350,30 @@ priv fn build_request(cfg: ClickhouseConfig, method: str, path: str) -> Clickhou
     req
 }
 
+/// Whether a configured setting name is owned by the client
+/// (compared case-insensitively): the query/format/parameter
+/// keys and the sync/async write keys the client always sets
+/// itself. Configured copies are dropped here — defense in
+/// depth behind `ClickhouseConfig.validate`, which rejects
+/// `query`/`default_format`/`param_*`/`mutations_sync=0`
+/// outright — so a config can never shadow or contradict the
+/// pairs a request builder adds.
+priv fn is_client_owned_setting(name: str) -> bool {
+    let key = lower_ascii(name)
+    key == "query" || key == "default_format" || key.starts_with("param_")
+        || key == "mutations_sync" || key == "lightweight_deletes_sync"
+        || key == "async_insert" || key == "wait_for_async_insert"
+}
+
 /// The settings query pairs for a request: configured settings
-/// first (in order), then `extra`.
+/// first (in order, minus client-owned keys), then `extra`.
 priv fn settings_pairs(cfg: ClickhouseConfig, extra: Vec<(str, str)>) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = cfg.settings.clone()
+    let out: Vec<(str, str)> = []
+    for pair in cfg.settings.clone() {
+        if !is_client_owned_setting(pair.0) {
+            out.push(pair.clone())
+        }
+    }
     for pair in extra {
         out.push(pair.clone())
     }
@@ -199,52 +381,70 @@ priv fn settings_pairs(cfg: ClickhouseConfig, extra: Vec<(str, str)>) -> Vec<(st
 }
 
 /// Truncates/sanitizes a server error body for an error
-/// message: first line only, control characters stripped, and
-/// capped at 256 bytes on a character boundary.
+/// message: first line only, capped at 256 bytes on a character
+/// boundary, control characters stripped. The configured
+/// password (and its percent-encoded form, as a proxy or URL
+/// echo would carry it) is scrubbed from the *full* first line
+/// BEFORE any stripping or truncation — scrubbing after the
+/// 256-byte cap would leak a password straddling the boundary,
+/// and stripping controls first (e.g. a tab inside the
+/// password) would stop the match and leak the rest.
 priv fn sanitized_error_message(text: str, password: str) -> str {
-    let bytes = std.bytes.of_str(text)
-    let clean: Vec<u8> = []
-    let i = 0u64
-    while i < bytes.len() && clean.len() < 256u64 {
-        let b = bytes[i]
+    let n = text.len()
+    let line_end = 0u64
+    while line_end < n {
+        let b = text.byte(line_end)
         if b == 10u8 || b == 13u8 {
             break
         }
+        line_end += 1u64
+    }
+    let mut_line: str = text[0u64..line_end].clone()
+    if !password.is_empty() {
+        if mut_line.contains(password) {
+            mut_line = mut_line.replace(password, "<redacted>")
+        }
+        let encoded = ""
+        std.enc.push_percent(mut encoded, password, std.enc.PercentSet.Component)
+        if encoded != password && mut_line.contains(encoded) {
+            mut_line = mut_line.replace(encoded, "<redacted>")
+        }
+    }
+    let bytes = std.bytes.of_str(mut_line)
+    let clean: Vec<u8> = []
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
         if b >= 32u8 && b != 127u8 {
             clean.push(b)
         }
         i += 1u64
     }
-    let decoded = std.text.from_utf8_lossy(clean)
-    // A server or proxy may echo the configured password back in
-    // an error body; scrub it like d1's scrub_error does.
-    let decoded = if !password.is_empty() && decoded.contains(password) {
-        decoded.replace(password, "<redacted>")
+    let decoded = std.text.from_utf8_lossy(clean).trim().clone()
+    if decoded.len() > 256u64 {
+        decoded[0u64..decoded.floor_char_boundary(256u64)].clone()
     } else {
-        decoded.clone()
-    }
-    let trimmed = decoded.trim().clone()
-    if trimmed.len() > 256u64 {
-        trimmed[0u64..trimmed.floor_char_boundary(256u64)].clone()
-    } else {
-        trimmed
+        decoded
     }
 }
 
 /// Fails with `Server` on an HTTP error status, taking the code
-/// from `X-ClickHouse-Exception-Code` when present and the
-/// sanitized (first line, capped, control-stripped) body text
-/// as the message.
+/// from `X-ClickHouse-Exception-Code` when present (`0` when
+/// the header is absent — the HTTP status is never substituted,
+/// since it would collide with ClickHouse's own numeric
+/// exception codes) and the sanitized (first line, capped,
+/// control-stripped, password-scrubbed) body text as the message.
 priv fn check_ok(resp: ClickhouseResponse, password: str) -> () fails { ClickhouseError } {
     if resp.status >= 400u64 {
-        let code = resp.exception_code()
-        let code = if code != 0i64 { code } else { resp.status.to_i64() }
-        fail ClickhouseError.Server { code, message: sanitized_error_message(resp.body_text(), password.clone()) }
+        fail ClickhouseError.Server { code: resp.exception_code(), message: sanitized_error_message(resp.body_text(), password) }
     }
 }
 
-/// The rows written/read reported in the `X-ClickHouse-Summary`
-/// header (JSON), or `0` when absent or unparseable.
+/// The rows written reported in the `X-ClickHouse-Summary`
+/// header (JSON), or `0` when absent or unparseable. This is
+/// the *written* count only: falling back to `read_rows` would
+/// report rows merely scanned by an `INSERT ... SELECT` that
+/// wrote nothing as rows written.
 priv fn summary_rows(resp: ClickhouseResponse) -> u64 {
     let text = resp.header("X-ClickHouse-Summary")
     if text.is_empty() {
@@ -252,14 +452,7 @@ priv fn summary_rows(resp: ClickhouseResponse) -> u64 {
     }
     let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
     match parsed {
-        .Some(v) => {
-            let written = json_summary_u64(v, "written_rows")
-            if written > 0u64 {
-                written
-            } else {
-                json_summary_u64(v, "read_rows")
-            }
-        }
+        .Some(v) => json_summary_u64(v, "written_rows"),
         .None => 0u64,
     }
 }
@@ -304,11 +497,19 @@ priv fn handle_execute(resp: ClickhouseResponse, password: str) -> ClickhouseRes
 /// (an empty body is an empty result, for DDL run through `query`).
 priv fn handle_query(resp: ClickhouseResponse, password: str) -> ClickhouseResult fails { ClickhouseError } {
     check_ok(resp, password)?
-    let text = resp.body_text()
-    if text.trim().is_empty() {
+    let is_empty = true
+    let bi = 0u64
+    while bi < resp.body.len() {
+        let b = resp.body[bi]
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            is_empty = false
+        }
+        bi += 1u64
+    }
+    if is_empty {
         return ClickhouseResult.empty()
     }
-    decode_json_compact(text)?
+    decode_json_compact_bytes(resp.body)?
 }
 
 /// Pings the server (`GET /ping` over direct TCP). Returns
@@ -330,7 +531,7 @@ pub fn ClickhouseClient.ping_via(client: ClickhouseClient) -> bool needs { Click
 /// DDL/INSERT/DELETE succeed cleanly.
 priv fn execute_request(cfg: ClickhouseConfig, sql: str, params: Vec<ClickhouseValue>) -> ClickhouseRequest fails { ClickhouseError } {
     let rewritten = rewrite_positional_params(sql, params)?
-    let pairs: Vec<(str, str)> = settings_pairs(cfg, [("mutations_sync", "1"), ("lightweight_deletes_sync", "2")])
+    let pairs: Vec<(str, str)> = settings_pairs(cfg, [("mutations_sync", "1"), ("lightweight_deletes_sync", "2"), ("async_insert", "0")])
     for pair in rewritten.1.clone() {
         pairs.push(pair.clone())
     }
@@ -380,7 +581,7 @@ priv fn named_request(cfg: ClickhouseConfig, sql: str, params: Vec<(str, Clickho
     let extra: Vec<(str, str)> = if json_format {
         [("default_format", "JSONCompact"), ("mutations_sync", "1"), ("lightweight_deletes_sync", "2")]
     } else {
-        [("mutations_sync", "1"), ("lightweight_deletes_sync", "2")]
+        [("mutations_sync", "1"), ("lightweight_deletes_sync", "2"), ("async_insert", "0")]
     }
     let pairs: Vec<(str, str)> = settings_pairs(cfg, extra)
     for pair in encode_named_params(params)? {
@@ -421,28 +622,51 @@ pub fn ClickhouseClient.execute_named_via(client: ClickhouseClient, sql: str, pa
 /// `POST /?query=INSERT INTO <table> FORMAT JSONEachRow` with a
 /// JSONEachRow body.
 priv fn insert_request(cfg: ClickhouseConfig, table: str, rows: Vec<Vec<(str, ClickhouseValue)>>) -> ClickhouseRequest fails { ClickhouseError } {
-    let quoted = quote_table_name(table)
-    let pairs: Vec<(str, str)> = settings_pairs(cfg, [("query", "INSERT INTO ${quoted} FORMAT JSONEachRow"), ("mutations_sync", "1")])
+    let quoted = quote_table_name(table)?
+    let pairs: Vec<(str, str)> = settings_pairs(cfg, [("query", "INSERT INTO ${quoted} FORMAT JSONEachRow"), ("mutations_sync", "1"), ("async_insert", "0")])
     build_request(cfg, "POST", path_with_query("/", pairs))?.with_text(encode_json_each_row(rows)?)
 }
 
-/// Backtick-quotes a (possibly dotted) table name, doubling any
-/// embedded backticks in each part.
-priv fn quote_table_name(table: str) -> str {
-    let parts: Vec<str> = []
-    for part in table.split(".") {
-        parts.push("`${part.replace("`", "``")}`")
+/// Backtick-quotes a `table` or `database.table` name for
+/// `INSERT INTO ...`. Each segment is escaped for ClickHouse's
+/// backtick identifiers — backslash first (`\` → `\\`), then
+/// backtick (` → \`) — so neither a trailing `\` nor an
+/// embedded `` ` `` can close the identifier early and inject
+/// SQL into the `query=` parameter. Empty names/segments, more
+/// than two segments, and control characters (incl. NUL) fail
+/// with `InvalidConfig` (the name is never echoed).
+priv fn quote_table_name(table: str) -> str fails { ClickhouseError } {
+    if table.is_empty() {
+        fail ClickhouseError.InvalidConfig { message: "clickhouse table name is empty" }
     }
-    let out: str = ""
+    let out = std.bytes.Bytes.new()
+    let parts = table.split(".")
+    if parts.len() > 2u64 {
+        fail ClickhouseError.InvalidConfig { message: "clickhouse table name has too many segments" }
+    }
     let first = true
     for part in parts {
+        if part.is_empty() {
+            fail ClickhouseError.InvalidConfig { message: "clickhouse table name has an empty segment" }
+        }
+        let pi = 0u64
+        while pi < part.len() {
+            let b = part.byte(pi)
+            if b < 32u8 || b == 127u8 {
+                fail ClickhouseError.InvalidConfig { message: "clickhouse table name contains a control character" }
+            }
+            pi += 1u64
+        }
         if !first {
-            out = "${out}."
+            out.push_byte(46u8)
         }
         first = false
-        out = "${out}${part}"
+        out.push_byte(96u8)
+        let escaped = part.replace("\\", "\\\\").replace("`", "\\`")
+        out.push_str(escaped)
+        out.push_byte(96u8)
     }
-    out
+    try { out.into_str()? } catch { std.Malformed { .. } => fail ClickhouseError.InvalidConfig { message: "clickhouse table name is not valid UTF-8" } }
 }
 
 /// Inserts `rows` into `table` as `FORMAT JSONEachRow`, over
