@@ -6,23 +6,32 @@ namespace neotales.exec
 ///
 /// Multi-stage pipelines stream: every stage is spawned up front and
 /// run in its own forked task (`std.tasks`), pumping stdout chunks to
-/// the next stage's stdin through unbounded channels while draining
-/// stderr and feeding stdin concurrently (a poll loop over the
-/// non-blocking `IoChild` operations), so a stage producing more than
-/// a pipe buffer of output cannot deadlock the chain on Linux, macOS,
-/// or Windows. Stdin is closed on EOF and on error, an error in any
-/// stage cancels the scope (aborting the remaining children) before
-/// the first failure — by stage order — is reported, and only the
-/// last stage's exit code decides success. Intermediate stages are
-/// always captured (their configured stdout mode is overridden so the
-/// bytes can reach the next stage); the last stage's configured modes
-/// apply. Two cases fall back to the sequential buffered handoff
-/// (each stage to completion, its captured stdout the next stdin):
-/// a single stage, and layers that cannot spawn natively
-/// (`std.sys.Process.Test`, where `spawn_io` fails `Denied`).
+/// the next stage's stdin through bounded channels (16 chunks of
+/// backpressure, never unbounded buffering) while draining stderr and
+/// feeding stdin concurrently (a poll loop over slice-timed
+/// `read_*_within` operations), so a stage producing more than a pipe
+/// buffer of output cannot deadlock the chain on Linux, macOS, or
+/// Windows. All stages are validated before any stage is spawned.
+/// Stdin is closed on EOF and on error; a failure in any stage cancels
+/// a cancellation source shared by every stage (aborting siblings in
+/// both directions: a blocked downstream stage is stopped when an
+/// earlier stage fails, and an upstream producer is stopped when a
+/// downstream stage closes its stdin by exiting early — `yes | head`
+/// terminates instead of pumping forever). The earliest stage's real
+/// failure is reported, and only the last stage's exit code decides
+/// success. Intermediate stages are always captured (their configured
+/// stdout mode is overridden so the bytes can reach the next stage);
+/// the last stage's configured modes apply. Captured stderr (every
+/// stage) and captured last-stage stdout are capped per stream at
+/// `std.sys.MAX_CAPTURE_BYTES`. Two cases fall back to the sequential
+/// buffered handoff (each stage to completion, its captured stdout
+/// the next stdin): a single stage, and layers that cannot spawn
+/// natively (`!std.sys.allows_native_spawn()`, such as
+/// `std.sys.Process.Test`); a real OS `EACCES` under a native layer is
+/// reported as `SpawnFailed`, never retried sequentially.
 /// An empty pipeline fails `EmptyPipeline`. Running a pipeline
-/// therefore needs `std.tasks.Tasks` in addition to
-/// `std.sys.Process`: provide `std.tasks.PoolTasks` at the root
+/// therefore needs `std.tasks.Tasks` and `std.sys.Clock` in addition
+/// to `std.sys.Process`: provide `std.tasks.PoolTasks` at the root
 /// alongside `std.sys.Host` (or `std.sys.Process.Test` in tests).
 pub struct Pipeline {
     priv stages: Vec<Command>,
@@ -37,18 +46,14 @@ pub fn Pipeline.new() -> Pipeline {
 
 /// Appends a stage whose stdin is the previous stage's stdout (or this
 /// pipeline's stdin, for the first stage).
-pub fn Pipeline.pipe(move p: Pipeline, cmd: Command) -> Pipeline {
-    p.stages.push(cmd.clone())
+pub fn Pipeline.pipe(move p: Pipeline, move cmd: Command) -> Pipeline {
+    p.stages.push(cmd)
     p
 }
 
 /// Feeds `bytes` to the first stage's stdin.
 pub fn Pipeline.stdin_bytes(move p: Pipeline, bytes: Vec<u8>) -> Pipeline {
-    let data: Vec<u8> = []
-    for b in bytes {
-        data.push(b)
-    }
-    p.stdin_data = data
+    p.stdin_data = bytes.clone()
     p.stdin_set = true
     p
 }
@@ -70,44 +75,55 @@ pub fn Pipeline.stage_count(p: Pipeline) -> u64 {
 /// Fails with `EmptyPipeline` when there are no stages, or with
 /// whatever stage execution fails with (the earliest stage's failure,
 /// once every stage has been cancelled and joined).
-pub fn Pipeline.output(move p: Pipeline) -> Output needs { std.sys.Process, std.tasks.Tasks } fails { ExecError } {
+pub fn Pipeline.output(move p: Pipeline) -> Output needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { ExecError } {
     if p.stages.is_empty() {
         fail ExecError.EmptyPipeline
     }
     let Pipeline { stages, stdin_data, stdin_set } = move p
+    // Validate every stage before spawning any of them (and before
+    // the feeder sends a byte), so a malformed later stage can never
+    // fire an earlier stage or a `ExecLogger` entry.
+    let vi = 0u64
+    while vi < stages.len() {
+        require_valid(stages[vi])?
+        vi = vi + 1u64
+    }
     if stages.len() == 1u64 {
         return run_sequential_seeded(stages, stdin_data, stdin_set)?
     }
-    let in_ch = std.sync.Channel.unbounded<Vec<u8>>()
-    let feeder = in_ch.sink()
-    if stdin_set && !stdin_data.is_empty() {
-        let _sent = feeder.send(stdin_data.clone())
-    }
-    std.sync.Sink.release(move feeder)
-    let outcomes = run_stages_from(0u64, stages, in_ch, stages.len())
-    in_ch.release()
-    if all_outcomes_denied(outcomes) {
+    if !std.sys.allows_native_spawn() {
         // The layer cannot spawn natively (std.sys.Process.Test):
-        // every stage task reported Denied before running anything,
-        // so fall back to the sequential buffered handoff.
+        // go straight to the sequential buffered handoff. A real OS
+        // EACCES under a native layer never reaches this branch and
+        // is reported as SpawnFailed by the streaming stages below.
         return run_sequential_seeded(stages, stdin_data, stdin_set)?
     }
+    let in_ch = std.sync.Channel.new<Vec<u8>>(STREAM_CHANNEL_CAP)
+    let feeder = in_ch.sink()
+    if stdin_set && !stdin_data.is_empty() {
+        let _sent = feeder.send(stdin_data)
+    }
+    std.sync.Sink.release(move feeder)
+    let shared = std.tasks.CancelSource.new()
+    let outcomes = run_stages_from(0u64, stages, in_ch, stages.len(), shared.share())
+    shared.close()
+    in_ch.release()
     let last_code: i32 = -1i32
     let last_stdout: Vec<u8> = []
     let last_stderr: Vec<u8> = []
-    let first_error: Option<ExecError> = std.Option.None
+    let last_had_error = false
+    let first_cancelled_error: Option<ExecError> = std.Option.None
     let first_real_error: Option<ExecError> = std.Option.None
     for outcome in move outcomes {
-        let StageOutcome { code, stdout, stderr, error, cancelled, .. } = move outcome
+        let StageOutcome { code, stdout, stderr, error, cancelled } = move outcome
+        last_had_error = error.is_some()
         match error {
             .Some(e) => {
-                if first_error.is_none() {
-                    // Fallback slot (every stage cancelled): keep a
-                    // clone here so the real-error slot below can take
-                    // the error itself when this one is genuine.
-                    first_error = .Some(e.clone())
-                }
-                if !cancelled && first_real_error.is_none() {
+                if cancelled {
+                    if first_cancelled_error.is_none() {
+                        first_cancelled_error = .Some(e)
+                    }
+                } else if first_real_error.is_none() {
                     first_real_error = .Some(e)
                 }
             }
@@ -119,16 +135,25 @@ pub fn Pipeline.output(move p: Pipeline) -> Output needs { std.sys.Process, std.
     }
     match first_real_error {
         .Some(e) => fail e,
-        .None => match first_error {
-            .Some(e) => fail e,
-            .None => Output { code: last_code, stdout: last_stdout, stderr: last_stderr },
-        },
+        .None => {
+            if !last_had_error {
+                // The last stage succeeded: a cancelled upstream stage
+                // (stopped because a downstream stage exited early,
+                // e.g. `yes | head`) must not fail the pipeline.
+                Output { code: last_code, stdout: last_stdout, stderr: last_stderr }
+            } else {
+                match first_cancelled_error {
+                    .Some(e) => fail e,
+                    .None => Output { code: last_code, stdout: last_stdout, stderr: last_stderr },
+                }
+            }
+        }
     }
 }
 
 /// Runs the pipeline like `output`, but also fails with
 /// `NonZeroExit` when the last stage's exit code is non-zero.
-pub fn Pipeline.run(move p: Pipeline) -> Output needs { std.sys.Process, std.tasks.Tasks } fails { ExecError } {
+pub fn Pipeline.run(move p: Pipeline) -> Output needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { ExecError } {
     let prog = last_program(p.stages)
     p.output()?.require_ok(prog)?
 }
@@ -139,10 +164,7 @@ priv fn last_program(stages: Vec<Command>) -> str {
         return ""
     }
     let last = stages.len() - 1u64
-    match stages.get_cloned(last) {
-        .Some(cmd) => cmd.program(),
-        .None => "",
-    }
+    stages[last].prog.clone()
 }
 
 /// Sequential buffered handoff (the fallback, and the single-stage
@@ -155,57 +177,42 @@ priv fn last_program(stages: Vec<Command>) -> str {
 priv fn run_sequential_seeded(move stages: Vec<Command>, stdin_data: Vec<u8>, stdin_set: bool) -> Output needs { std.sys.Process } fails { ExecError } {
     let input: Vec<u8> = if stdin_set { stdin_data } else { [] }
     let last = Output.new()
+    let total = stages.len()
+    let idx = 0u64
     for stage in move stages {
         stage.stdin_data = input.clone()
         stage.stdin_set = true
         let out = stage.output()?
-        input = out.stdout.clone()
-        last = out
+        let Output { code, stdout, stderr } = move out
+        idx = idx + 1u64
+        if idx >= total {
+            last = Output { code, stdout, stderr }
+            input = []
+        } else {
+            input = stdout
+            last = Output.new()
+        }
     }
     last
 }
 
 /// What one streaming stage finished with: its exit code and captured
-/// bytes on success, or the `ExecError` that ended it. `denied` marks
-/// the native-spawn refusal that selects the sequential fallback.
+/// bytes on success, or the `ExecError` that ended it.
 priv struct StageOutcome {
     priv code: i32,
     priv stdout: Vec<u8>,
     priv stderr: Vec<u8>,
     priv error: Option<ExecError>,
-    priv denied: bool,
     priv cancelled: bool,
 }
 
 /// The outcome for a stage that never got to run cleanly. `cancelled`
-/// marks a stage aborted because a sibling failed (or the scope was
-/// cancelled): such outcomes never mask the sibling's real error.
-priv fn failed_outcome(code: i32, move error: ExecError, denied: bool) -> StageOutcome {
-    StageOutcome { code, stdout: [], stderr: [], error: .Some(error), denied, cancelled: false }
-}
-
-/// Whether every outcome is a native-spawn refusal.
-priv fn all_outcomes_denied(outcomes: Vec<StageOutcome>) -> bool {
-    if outcomes.is_empty() {
-        return false
-    }
-    let all = true
-    for outcome in outcomes {
-        if !outcome.denied {
-            all = false
-        }
-    }
-    all
-}
-
-/// Whether any outcome carries an error.
-priv fn any_outcome_failed(outcomes: Vec<StageOutcome>) -> bool {
-    for outcome in outcomes {
-        if outcome.error.is_some() {
-            return true
-        }
-    }
-    false
+/// marks a stage aborted because a sibling failed, a downstream stage
+/// closed its stdin, or the shared cancellation source fired: such
+/// outcomes never mask a sibling's real error, and never fail a
+/// pipeline whose last stage succeeded.
+priv fn failed_outcome(code: i32, move error: ExecError) -> StageOutcome {
+    StageOutcome { code, stdout: [], stderr: [], error: .Some(error), cancelled: false }
 }
 
 /// Runs stages `idx..count` as a fork-per-stage streaming chain and
@@ -213,12 +220,19 @@ priv fn any_outcome_failed(outcomes: Vec<StageOutcome>) -> bool {
 /// stage's channel locals alive until its scope has joined the
 /// stage's task: stage `idx` is forked, stages `idx+1..` run (and
 /// finish) inside the same scope, and only then is stage `idx`
-/// joined — cancelling its scope token first when a downstream
-/// stage failed, so a still-running stage is aborted, not awaited.
-/// Pipeline depths are small, so the recursion depth is the stage
-/// count.
-priv fn run_stages_from(idx: u64, stages: Vec<Command>, in_ch: std.sync.Channel<Vec<u8>>, count: u64) -> Vec<StageOutcome> needs { std.sys.Process, std.tasks.Tasks } {
-    let out_ch = std.sync.Channel.unbounded<Vec<u8>>()
+/// joined. Before joining, this stage's output channel is closed
+/// (and released after the join) and, except for the last stage, its
+/// scope token is cancelled: the
+/// downstream stages have
+/// finished, so a producer still trying to send wakes with `Closed`
+/// (see `run_stage`) and a producer still polling aborts, instead of
+/// hanging forever (`yes | head`) or buffering unboundedly. Every
+/// stage also shares one `CancelSource` (`shared`), so a stage that
+/// fails cancels siblings in both directions even while a parent
+/// scope is blocked joining a downstream stage. Pipeline depths are
+/// small, so the recursion depth is the stage count.
+priv fn run_stages_from(idx: u64, stages: Vec<Command>, in_ch: std.sync.Channel<Vec<u8>>, count: u64, move shared: std.tasks.CancelSource) -> Vec<StageOutcome> needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
+    let out_ch = std.sync.Channel.new<Vec<u8>>(STREAM_CHANNEL_CAP)
     let is_last = idx + 1u64 >= count
     let stage = match stages.get_cloned(idx) {
         .Some(cmd) => cmd,
@@ -226,16 +240,25 @@ priv fn run_stages_from(idx: u64, stages: Vec<Command>, in_ch: std.sync.Channel<
     }
     scope {
         let tok = std.tasks.scope_token()
-        let task = fork { run_stage(stage, in_ch, out_ch, is_last, tok) }
-        let rest: Vec<StageOutcome> = if is_last { Vec.new<StageOutcome>() } else { run_stages_from(idx + 1u64, stages, out_ch, count) }
-        if any_outcome_failed(rest) {
+        let task = fork {
+            let job_shared = shared.share()
+            run_stage(stage, in_ch, out_ch, is_last, tok, job_shared)
+        }
+        let rest: Vec<StageOutcome> = if is_last { Vec.new<StageOutcome>() } else { run_stages_from(idx + 1u64, stages, out_ch, count, shared.share()) }
+        // Close (before joining) so a producer blocked in `Sink.send`
+        // on this channel wakes with `Closed` instead of hanging;
+        // the handle itself is released after the join, when the
+        // forked task's view of it is no longer live.
+        out_ch.close()
+        if !is_last {
             tok.cancel()
         }
         let mine = match task.join() {
             .Ok(o) => o,
-            .Err(_) => failed_outcome(-1i32, ExecError.IoError { program: stage.program(), message: "pipeline stage cancelled" }, false),
+            .Err(_) => failed_outcome(-1i32, ExecError.IoError { program: stage.program(), message: "pipeline stage cancelled" }),
         }
         out_ch.release()
+        shared.close()
         let all: Vec<StageOutcome> = [mine]
         for o in move rest {
             all.push(move o)
@@ -249,23 +272,47 @@ priv fn run_stages_from(idx: u64, stages: Vec<Command>, in_ch: std.sync.Channel<
 /// and the stage timeout.
 priv const STAGE_POLL_NS: u64 = 1000000u64;
 
+/// Backpressure bound for inter-stage channels, in chunks: a fast
+/// producer feeding a slow consumer buffers at most this many chunks
+/// (then `Sink.send` waits for room, or fails `Closed` when the
+/// consumer is gone) instead of growing without bound.
+priv const STREAM_CHANNEL_CAP: u64 = 16u64;
+
 /// Runs one streaming stage to completion inside its forked task and
 /// reports a `StageOutcome` (this function never fails: failures ride
 /// in the outcome). The child is spawned here, so the task owns the
 /// handle outright; the loop multiplexes feeding stdin (`try_recv` +
 /// non-blocking `write_some`), forwarding stdout (to the next stage's
-/// channel, or the captured buffer for the last stage), and draining
-/// stderr, using slice-timed reads so no single direction can starve
-/// or deadlock the others. The producer sink for `out_ch` is minted
-/// before spawning — so even a spawn failure releases it and closes
-/// the next stage's stdin — and released on every exit path, which
-/// is what sends EOF downstream. On error or scope cancellation the
-/// child is aborted (killed and reaped); otherwise it is reaped with
-/// `wait` after both pipes reach EOF.
-priv fn run_stage(cmd: Command, in_ch: std.sync.Channel<Vec<u8>>, out_ch: std.sync.Channel<Vec<u8>>, is_last: bool, tok: std.tasks.CancelToken) -> StageOutcome needs { std.sys.Process, std.tasks.Tasks } {
+/// bounded channel, or the captured buffer for the last stage), and
+/// draining stderr, using slice-timed reads so no single direction can
+/// starve or deadlock the others. The stage timeout is a monotonic
+/// `std.sys.Clock.now()` deadline checked every iteration (not a sum
+/// of timed-out slices, which stalls when the child closes its pipes
+/// early or trickles bytes); when both pipes are at EOF but the child
+/// is still running the loop waits in `wait_within` slices instead of
+/// busy-spinning. Captured stderr, and captured stdout for the last
+/// stage, are capped at `std.sys.MAX_CAPTURE_BYTES`. The producer
+/// sink for `out_ch` is minted before spawning — so even a spawn
+/// failure releases it and closes the next stage's stdin — and
+/// released on every exit path, which is what sends EOF downstream;
+/// if a send reports `Closed` the downstream stage is gone, so this
+/// stage stops (marked cancelled) instead of pumping forever. Every
+/// stage shares a `CancelSource` with its siblings: a failure (or a
+/// clean early exit that left input unconsumed) cancels it, stopping
+/// the other stages in both directions. On error or cancellation the
+/// child is aborted (killed and reaped, process group included via
+/// `SpawnOptions.piped()`); otherwise it is reaped with `wait` after
+/// both pipes reach EOF. The stage's share of the source is closed on
+/// every exit path.
+priv fn run_stage(cmd: Command, in_ch: std.sync.Channel<Vec<u8>>, out_ch: std.sync.Channel<Vec<u8>>, is_last: bool, tok: std.tasks.CancelToken, move shared: std.tasks.CancelSource) -> StageOutcome needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
     let prog = cmd.prog.clone()
     let sink = out_ch.sink()
     let timeout_ns = cmd.timeout_ns_value
+    let deadline_ns = if timeout_ns > 0u64 {
+        std.sys.Clock.now().saturating_add(timeout_ns)
+    } else {
+        0u64
+    }
     let sc = build_sys_command(cmd)
     let opts = std.sys.SpawnOptions.piped()
     opts.stdin = std.sys.StdinMode.Pipe
@@ -283,37 +330,44 @@ priv fn run_stage(cmd: Command, in_ch: std.sync.Channel<Vec<u8>>, out_ch: std.sy
     let child = match spawned {
         .Ok(c) => c,
         .Err(kind) => {
+            shared.cancel()
             std.sync.Sink.release(move sink)
-            return failed_outcome(-1i32, map_spawn_error(prog, kind), kind == std.sys.IoKind.Denied)
+            shared.close()
+            return failed_outcome(-1i32, map_spawn_error(prog, kind))
         }
     }
     let pending: Vec<u8> = Vec.new<u8>()
     let pending_off = 0u64
+    let out_pending: Vec<u8> = Vec.new<u8>()
+    let out_pending_ready = false
     let input_done = false
     let stdout_done = false
     let stderr_done = false
     let exited = false
     let stdout_buf = std.bytes.Bytes.new()
     let stderr_buf = std.bytes.Bytes.new()
-    let waited_ns = 0u64
     let failure: Option<ExecError> = std.Option.None
     let was_cancelled = false
+    let downstream_closed = false
     while !stdout_done || !stderr_done || !exited {
         if failure.is_some() {
             break
         }
-        if tok.is_cancelled() {
+        if tok.is_cancelled() || shared.is_cancelled() {
             was_cancelled = true
             failure = .Some(ExecError.IoError { program: prog.clone(), message: "pipeline cancelled" })
             break
         }
-        if timeout_ns > 0u64 && waited_ns >= timeout_ns && !exited {
+        if timeout_ns > 0u64 && !exited && std.sys.Clock.now() >= deadline_ns {
             failure = .Some(ExecError.Timeout { program: prog.clone() })
             break
         }
         if !input_done && pending_off >= pending.len() {
             match in_ch.try_recv() {
                 .Ok(chunk) => {
+                    // `chunk` is a view borrowed from the channel
+                    // handle, so keeping it in `pending` across loop
+                    // iterations requires an owned copy.
                     pending = chunk.clone()
                     pending_off = 0u64
                 }
@@ -326,7 +380,7 @@ priv fn run_stage(cmd: Command, in_ch: std.sync.Channel<Vec<u8>>, out_ch: std.sy
         }
         if failure.is_none() && !input_done && pending_off < pending.len() {
             let wr: Result<u64, std.sys.IoKind> = try {
-                .Ok(child.write_some(pending.slice(pending_off, pending.len()))?)
+                .Ok(child.write_some(pending.view_range(pending_off, pending.len()))?)
             } catch {
                 std.sys.IoError { kind, .. } => .Err(kind)
             }
@@ -343,7 +397,29 @@ priv fn run_stage(cmd: Command, in_ch: std.sync.Channel<Vec<u8>>, out_ch: std.sy
                 .Err(kind) => failure = .Some(map_pipe_error(prog, kind)),
             }
         }
-        if failure.is_none() && !stdout_done {
+        if failure.is_none() && out_pending_ready {
+            // Retry a chunk that did not fit in the bounded channel
+            // last time. `try_send` (never blocking `send`) keeps the
+            // deadline and cancellation checks above reachable while
+            // a slow downstream stage applies backpressure.
+            match sink.try_send(out_pending) {
+                .Ok(()) => {
+                    out_pending_ready = false
+                    out_pending = Vec.new<u8>()
+                }
+                .Err(std.sync.SendError.Full { item }) => out_pending = item,
+                .Err(std.sync.SendError.Closed { item }) => {
+                    downstream_closed = true
+                    out_pending = item
+                    out_pending_ready = false
+                    failure = .Some(ExecError.IoError {
+                        program: prog.clone(),
+                        message: "downstream stage closed",
+                    })
+                }
+            }
+        }
+        if failure.is_none() && !stdout_done && (is_last || !out_pending_ready) {
             let scratch = std.bytes.Bytes.new()
             let rr: Result<u64, std.sys.IoKind> = try {
                 .Ok(child.read_stdout_within(mut scratch, STAGE_POLL_NS)?)
@@ -355,11 +431,30 @@ priv fn run_stage(cmd: Command, in_ch: std.sync.Channel<Vec<u8>>, out_ch: std.sy
                 .Ok(_) => {
                     if is_last {
                         stdout_buf.push_bytes(scratch.view_of())
+                        if stdout_buf.len() > std.sys.MAX_CAPTURE_BYTES {
+                            failure = .Some(ExecError.IoError {
+                                program: prog.clone(),
+                                message: "captured output exceeded the capture limit",
+                            })
+                        }
                     } else {
-                        let _sent = sink.send(scratch.into_vec())
+                        match sink.try_send(scratch.into_vec()) {
+                            .Ok(()) => {},
+                            .Err(std.sync.SendError.Full { item }) => {
+                                out_pending = item
+                                out_pending_ready = true
+                            }
+                            .Err(std.sync.SendError.Closed { item }) => {
+                                downstream_closed = true
+                                failure = .Some(ExecError.IoError {
+                                    program: prog.clone(),
+                                    message: "downstream stage closed",
+                                })
+                            }
+                        }
                     }
                 }
-                .Err(std.sys.IoKind.TimedOut) => waited_ns = waited_ns + STAGE_POLL_NS,
+                .Err(std.sys.IoKind.TimedOut) => {},
                 .Err(kind) => failure = .Some(map_pipe_error(prog, kind)),
             }
         }
@@ -372,56 +467,100 @@ priv fn run_stage(cmd: Command, in_ch: std.sync.Channel<Vec<u8>>, out_ch: std.sy
             }
             match rr {
                 .Ok(0u64) => stderr_done = true,
-                .Ok(_) => stderr_buf.push_bytes(scratch.view_of()),
-                .Err(std.sys.IoKind.TimedOut) => waited_ns = waited_ns + STAGE_POLL_NS,
+                .Ok(_) => {
+                    stderr_buf.push_bytes(scratch.view_of())
+                    if stderr_buf.len() > std.sys.MAX_CAPTURE_BYTES {
+                        failure = .Some(ExecError.IoError {
+                            program: prog.clone(),
+                            message: "captured output exceeded the capture limit",
+                        })
+                    }
+                }
+                .Err(std.sys.IoKind.TimedOut) => {},
                 .Err(kind) => failure = .Some(map_pipe_error(prog, kind)),
             }
         }
         if failure.is_none() && !exited {
-            let tr: Result<std.Option<std.sys.Exit>, std.sys.IoKind> = try {
-                .Ok(child.try_wait()?)
-            } catch {
-                std.sys.IoError { kind, .. } => .Err(kind)
-            }
-            match tr {
-                .Ok(.Some(exit)) => {
-                    exited = true
+            if stdout_done && stderr_done {
+                // Both pipes are at EOF but the child keeps running:
+                // wait in slices instead of busy-spinning, so the
+                // deadline and cancellation checks above still fire.
+                let tr: Result<std.Option<std.sys.Exit>, std.sys.IoKind> = try {
+                    .Ok(child.wait_within(STAGE_POLL_NS)?)
+                } catch {
+                    std.sys.IoError { kind, .. } => .Err(kind)
                 }
-                .Ok(.None) => {},
-                .Err(std.sys.IoKind.TimedOut) => failure = .Some(ExecError.Timeout { program: prog.clone() }),
-                .Err(kind) => failure = .Some(map_pipe_error(prog, kind)),
+                match tr {
+                    .Ok(.Some(_)) => exited = true,
+                    .Ok(.None) => {},
+                    .Err(std.sys.IoKind.TimedOut) => failure = .Some(ExecError.Timeout { program: prog.clone() }),
+                    .Err(kind) => failure = .Some(map_pipe_error(prog, kind)),
+                }
+            } else {
+                let tr: Result<std.Option<std.sys.Exit>, std.sys.IoKind> = try {
+                    .Ok(child.try_wait()?)
+                } catch {
+                    std.sys.IoError { kind, .. } => .Err(kind)
+                }
+                match tr {
+                    .Ok(.Some(_)) => exited = true,
+                    .Ok(.None) => {},
+                    .Err(std.sys.IoKind.TimedOut) => failure = .Some(ExecError.Timeout { program: prog.clone() }),
+                    .Err(kind) => failure = .Some(map_pipe_error(prog, kind)),
+                }
             }
         }
     }
     match failure {
         .Some(e) => {
+            let sibling_cancelled = was_cancelled || tok.is_cancelled() || shared.is_cancelled()
+            shared.cancel()
             child.abort()
             std.sync.Sink.release(move sink)
-            let outcome = failed_outcome(-1i32, move e, false)
-            StageOutcome { code: outcome.code, stdout: outcome.stdout, stderr: outcome.stderr, error: outcome.error, denied: outcome.denied, cancelled: was_cancelled || tok.is_cancelled() }
+            shared.close()
+            let outcome = failed_outcome(-1i32, move e)
+            StageOutcome {
+                code: outcome.code,
+                stdout: outcome.stdout,
+                stderr: outcome.stderr,
+                error: outcome.error,
+                cancelled: sibling_cancelled || downstream_closed,
+            }
         }
         .None => {
+            if !input_done {
+                // This stage exited cleanly before consuming all of
+                // its input (e.g. `head`): stop the upstream producer
+                // instead of leaving it pumping into a closed sink.
+                shared.cancel()
+            }
             let waited: Result<std.sys.Exit, std.sys.IoKind> = try {
                 .Ok(child.wait()?)
             } catch {
                 std.sys.IoError { kind, .. } => .Err(kind)
             }
             std.sync.Sink.release(move sink)
-            match waited {
+            let outcome = match waited {
                 .Ok(exit) => StageOutcome {
                     code: exit_code_of(exit),
                     stdout: if is_last { stdout_buf.into_vec() } else { [] },
                     stderr: stderr_buf.into_vec(),
                     error: std.Option.None,
-                    denied: false,
                     cancelled: false,
                 },
                 .Err(kind) => {
-                    let outcome = failed_outcome(-1i32, map_pipe_error(prog, kind), false)
-                    StageOutcome { code: outcome.code, stdout: outcome.stdout, stderr: outcome.stderr, error: outcome.error, denied: outcome.denied, cancelled: tok.is_cancelled() }
+                    let failed = failed_outcome(-1i32, map_pipe_error(prog, kind))
+                    StageOutcome {
+                        code: failed.code,
+                        stdout: failed.stdout,
+                        stderr: failed.stderr,
+                        error: failed.error,
+                        cancelled: tok.is_cancelled() || shared.is_cancelled(),
+                    }
                 }
             }
+            shared.close()
+            outcome
         }
     }
 }
-

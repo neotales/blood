@@ -37,9 +37,12 @@ them.
 even when the program exits non-zero: the exit code is reported in
 `Output.code`, not raised. Capture is lossless raw bytes (via
 `std.sys.run_bytes`, or `std.sys.IoChild` pipe draining when stdin is fed):
-invalid UTF-8 comes back byte for byte in `Output.stdout`/`Output.stderr`,
-up to the std capture cap of 128 MiB per stream, beyond which the run
-fails `IoError`. Use `status()` when you only want the code.
+invalid UTF-8 comes back byte for byte in `Output.stdout`/`Output.stderr`.
+Every capture path enforces the std capture cap of 128 MiB per stream
+(`std.sys.MAX_CAPTURE_BYTES`): the `run_bytes` path stops at the std limit,
+stdin-fed commands abort the child once a stream passes the cap, and
+pipelines cap the last stage's stdout and every stage's stderr — beyond
+the cap the run fails `IoError`. Use `status()` when you only want the code.
 
 ```blood
 pub fn version() -> neotales.exec.Output needs { std.sys.Process } fails { neotales.exec.ExecError } {
@@ -65,7 +68,7 @@ you store an intermediate command, rebind it (`let cmd = cmd.env_remove("B")`).
 `arg_line` splits its line with `neotales.args.split` (quoting only — no expansion or
 shell evaluation, so nothing is ever re-parsed by a shell). Environment
 semantics mirror `std.sys.Command`: it takes an exact replacement list, so
-once any `neotales.os.env`/`envs`/`env_remove`/`env_clear` call is made the child
+once any `env`/`envs`/`env_remove`/`env_clear` call is made the child
 receives exactly the variables set here (`env_clear` starts from empty);
 making no environment calls lets the child inherit this process's
 environment unchanged. Resolve the program to an absolute path first
@@ -141,24 +144,36 @@ test "run fails with NonZeroExit" {
 and `next` as the second; further stages use `Pipeline.pipe`, and
 `stdin_text`/`stdin_bytes` feed the first stage. Multi-stage pipelines
 stream: every stage is spawned up front and run in its own forked task
-(`std.tasks`), pumping stdout chunks into the next stage's stdin while
-concurrently feeding stdin and draining stderr (non-blocking `IoChild`
-reads/writes in a poll loop), so a stage producing far more than a pipe
-buffer cannot deadlock the chain on Linux, macOS, or Windows. Stdin is
-closed on EOF and on error; a failure in any stage cancels the pipeline
-scope — aborting the remaining children — and the earliest stage's real
-failure is reported. Intermediate stages are always captured (their
+(`std.tasks`), pumping stdout chunks into the next stage's stdin through
+bounded channels (16 chunks of backpressure, never unbounded buffering)
+while concurrently feeding stdin and draining stderr (slice-timed
+`read_*_within`/`write_some` operations in a poll loop, with a monotonic
+`Clock.now()` deadline per stage), so a stage producing far more than a
+pipe buffer cannot deadlock the chain on Linux, macOS, or Windows. Stdin
+is closed on EOF and on error; a failure in any stage cancels a
+cancellation source shared by all stages — aborting siblings in both
+directions, so a blocked downstream stage stops when an earlier stage
+fails and an upstream producer stops when a downstream stage exits early
+(`yes | head` terminates instead of pumping forever) — and the earliest
+stage's real failure is reported. Intermediate stages are always captured (their
 configured stdout mode is overridden so bytes can flow onward); the last
 stage's configured modes apply. Only the last stage's exit code decides
 success, so `run()` fails only when the last stage fails *or* an earlier
 stage could not run at all; an empty pipeline fails `EmptyPipeline`.
-Running a pipeline needs `std.tasks.Tasks` in addition to
-`std.sys.Process`. Two cases use the sequential buffered handoff instead
+Running a pipeline needs `std.tasks.Tasks` and `std.sys.Clock` in
+addition to `std.sys.Process` (the clock drives per-stage deadlines;
+`std.sys.Host` provides it, and `std.sys.Process.Test` bundles do not,
+so provide `std.sys.Clock.Live` alongside `std.tasks.PoolTasks` there). Two cases use the sequential buffered handoff instead
 (each stage runs to completion, its captured stdout the next stage's
 stdin): a single-stage pipeline, and layers that cannot spawn natively
-(`std.sys.Process.Test`, where `spawn_io` is not mocked and fails
-`Denied` — every stage reports that before running anything, and the
-pipeline falls back cleanly to the deterministic empty success).
+(`!std.sys.allows_native_spawn()`, such as `std.sys.Process.Test`, where
+the pipeline goes straight to the sequential handoff and its
+deterministic empty success). The fallback is gated on
+`allows_native_spawn()`, never on the error kind: a real OS `EACCES`
+(`Denied`) under a native layer is reported as `SpawnFailed` and is
+never retried through a second spawn path. Every stage is also
+validated (empty program, NULs, malformed environment keys) before any
+stage is spawned, so a bad later stage cannot fire an earlier one.
 
 ```blood
 pub fn piped() -> neotales.exec.Output needs { std.sys.Process, std.tasks.Tasks } fails { neotales.exec.ExecError } {
@@ -228,8 +243,8 @@ into the finder before any searching.
 with no trailing empty line, and `stdout_bytes()`/`stderr_bytes()` borrow
 the captured bytes. `require_ok(program)` turns a non-zero `Output` into a
 `NonZeroExit` failure carrying the bytes. `ExecError.describe()` names only
-the program and kind — captured bytes never appear in it, so it is safe to
-log.
+the (sanitized) program and kind — captured bytes, arguments, and
+environment never appear in it, so it is safe to log.
 
 ```blood
 pub fn output_demo() -> (bool, Vec<str>, str) {
@@ -265,8 +280,11 @@ at the root:
   `Shared<Mutex<Vec<LogEntry>>>`; read them back in the same scope with
   `ExecLogger.entries()`. This is the layer tests should use.
 - `ExecLogger.Stderr` — prints each display line to standard error via
-  `std.sys.Stdio.eprintln` (provide `std.sys.Stdio`, e.g. through
-  `std.sys.Host`, alongside it); `entries()` stays empty.
+  `std.sys.Stdio.eprintln`, after escaping newlines/carriage returns and
+  replacing other C0/C1 controls, ANSI escapes, and Unicode bidi
+  characters, so untrusted arguments cannot inject terminal or log
+  lines (provide `std.sys.Stdio`, e.g. through `std.sys.Host`,
+  alongside it); `entries()` stays empty.
 
 ```blood
 test "logged commands are collected" {
@@ -302,8 +320,8 @@ running anything, for callers that source their own reporting.
   the rest the arguments; an empty line, empty program token, or
   unterminated quote fails `InvalidCommand` immediately). Builders, each
   consuming and returning the command:
-  `arg`, `neotales.args`, `arg_line` (split via `neotales.args.split`, quoting only), `cwd`,
-  `neotales.os.env`, `envs`, `env_remove`, `env_clear`, `stdin_bytes`, `stdin_text`,
+  `arg`, `args`, `arg_line` (split via `neotales.args.split`, quoting only), `cwd`,
+  `env`, `envs`, `env_remove`, `env_clear`, `stdin_bytes`, `stdin_text`,
   `stdout(mode)`/`stderr(mode)` with `StdioMode` (`.Inherit`, `.Piped` —
   the default, `.Null`), `timeout_ms`, `with_defaults`, and `pipe(next)`.
   Getters: `program()`, `get_args()`, `get_cwd()`, `get_envs()`,
@@ -325,7 +343,7 @@ running anything, for callers that source their own reporting.
   output, `fails { ExecError }`).
 - **`Pipeline`** (`pipeline.blood`): `new()`, `pipe(cmd)`,
   `stdin_bytes`/`stdin_text`, `stage_count()`, `output()`, `run()` — the
-  last two `needs { std.sys.Process, std.tasks.Tasks } fails { ExecError }`,
+  last two `needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { ExecError }`,
   and an empty pipeline fails `EmptyPipeline`. Multi-stage pipelines
   stream concurrently between forked stage tasks (see §4); single-stage
   pipelines and layers without native spawn (`std.sys.Process.Test`) use
@@ -338,8 +356,17 @@ running anything, for callers that source their own reporting.
   line via `std.sys.Stdio.eprintln`; needs `std.sys.Stdio`).
 - **Finding executables** (`finder.blood`, `executables.blood`):
   `which(name)` needs `{ std.sys.Env, std.sys.Fs }` (on Windows it also
-  reads `PATHEXT`, valid `.EXT` entries only, defaulting to `.exe`, `.cmd`,
-  `.bat`); `which_in(name, path_var, is_windows)` needs `{ std.sys.Fs }`.
+  reads `PATHEXT`, keeping only allowed executable suffixes — `.exe`,
+  `.com`, `.cmd`, `.bat`, case-insensitive — and defaulting to those);
+  `which_in(name, path_var, is_windows)` needs `{ std.sys.Fs }`. On
+  Windows a name without an extension resolves only via a configured
+  suffix (an extensionless file never shadows `name.exe`), a name with
+  an extension resolves only when that extension is allowed,
+  drive-relative (`C:foo`) and rooted (`\foo`) names are rejected, and
+  `PathFinder.with_pathext` drops malformed/arbitrary entries the same
+  way. A leading dot (`.tool`) is a dotfile, not an extension, so
+  suffix probing still applies. Names containing NUL never resolve on
+  any platform.
   `PathFinder`: `new()`, `with_paths(dirs, is_windows)`, `add_dir`,
   `with_pathext`, `register(name, path)`, `forget(name)`, and
   `find(mut finder, name)` needs `{ std.sys.Fs }` — overrides first, then
@@ -348,7 +375,12 @@ running anything, for callers that source their own reporting.
   `lookup`, `contains`, `len`, `unregister`, and `register_on(finder)`
   (`register_if_absent` and `unregister` return `(Executables, bool)`). A candidate must
   be a regular file with an executable bit where the filesystem tracks
-  modes (a zero mode, as on `MemFs`, is accepted).
+  modes (a zero mode, as on `MemFs`, is accepted); symbolic links are
+  followed, so symlinked executables (`/usr/bin/sh`, most Homebrew/Nix
+  binaries) resolve, while directories, dangling links, and loops do
+  not. Results are returned as constructed from the search entry — a
+  relative `PATH` entry yields a relative result; resolve it before
+  changing the working directory.
 - **Errors** (`error.blood`): `ExecError` is `NotFound`, `SpawnFailed`,
   `NonZeroExit` (program, code, stdout, stderr), `Timeout`,
   `InvalidCommand`, `IoError`, `EmptyPipeline`, `Utf8Error`; `describe()`
@@ -356,12 +388,15 @@ running anything, for callers that source their own reporting.
   unreportable status is `-1`. Captured stdout/stderr are the child's exact
   raw bytes (`std.sys.run_bytes` / `IoChild` drains); only the
   `std.sys.Process.Test` fallback path converts through lossy text, where
-  output is empty anyway. A timeout kills the *direct* child and fails
-  `Timeout`, losing partial output (the std run budget): honestly,
-  Blood's `std.sys.Process` exposes no portable process-group / Job
-  Object kill for grandchildren, so a grandchild the timed-out (or
-  pipeline-aborted) child spawned may outlive it — wrap such children in
-  their own supervisor if that matters.
+  output is empty anyway. Process-group isolation depends on the path:
+  stdin-fed commands and streaming pipeline stages spawn with
+  `std.sys.SpawnOptions.piped()` (`own_group` plus `SIGPIPE` reset), so
+  aborting or timing out kills the child's whole group on POSIX (its
+  Job Object tree on Windows); only the no-stdin `run_bytes` path relies
+  on the std run budget, whose group behaviour is std-internal. A
+  grandchild that leaves the group (its own session/`setsid`) can still
+  outlive its parent — wrap such children in their own supervisor if
+  that matters. A timeout fails `Timeout` and loses partial output.
 
 ## Develop
 
@@ -372,9 +407,13 @@ blood lint lib/exec
 ```
 
 Everything also works under `std.sys.Process.Test`: layers that cannot
-spawn natively fail the raw runners with `Denied`, and every path falls
-back cleanly (empty program name fails `InvalidCommand`, everything else
-succeeds with empty output, stdin bytes ignored, pipelines sequential).
+spawn natively (`!std.sys.allows_native_spawn()`) fall back cleanly
+(empty program name — and, like every invalid command, a malformed
+environment key, NUL, or empty program — fails `InvalidCommand` before
+any spawn or log entry; everything else succeeds with empty output,
+stdin bytes ignored, pipelines sequential). Under a native layer a
+`Denied` is a real `EACCES` and propagates as `SpawnFailed` with no
+fallback retry.
 Streaming pipelines additionally need `std.tasks.PoolTasks` provided
 (even under `Process.Test`, where the sequential fallback runs).
 `ExecLogger` layers are explicit: provide `ExecLogger.Null`,
