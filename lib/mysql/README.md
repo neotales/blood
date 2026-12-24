@@ -22,7 +22,13 @@ exchange over plaintext TCP), a live TCP client
 >   `Disable` today). Note the plaintext `caching_sha2_password`
 >   full-auth path still never sends the cleartext password:
 >   it RSA-encrypts it (RSAES-OAEP-SHA1) with the server's
->   public key, and `mysql_clear_password` fails closed.
+>   public key, and `mysql_clear_password` fails closed. But
+>   the server seed and PEM travel unauthenticated, so that
+>   exchange only runs to a numeric loopback host
+>   (`127.0.0.0/8` or `::1`) unless you explicitly opt in with
+>   `MysqlConfig.with_allow_plaintext_rsa(true)`; otherwise a
+>   MITM could substitute its own RSA key and recover the
+>   password. The fast-auth scramble path is unaffected.
 > - **Hosts must be IP literals.** `std.sys.Net` connects by
 >   address, so `MysqlConnection.connect` does no DNS resolution
 >   (a name fails with a generic `Connection` error). Resolve
@@ -32,13 +38,20 @@ exchange over plaintext TCP), a live TCP client
 >   typed row getters. MySQL `BOOLEAN` is `TINYINT(1)` and
 >   reads back as `Int(1)`/`Int(0)` (`MysqlRow.get_bool` accepts
 >   both `Bool` and `Int(0)`/`Int(1)`); `DECIMAL` and temporal
->   columns read as `Text`; `BIT` reads as `Int`; a binary-
->   charset column reads as `Blob`. An unsigned integer above
->   `i64` range fails instead of wrapping.
+>   columns read as `Text`; `ENUM`/`SET` and JSON read as
+>   `Text` (a `VARCHAR ... COLLATE utf8mb4_bin` column is text
+>   too -- only the binary pseudo-charset 63 reads as `Blob`);
+>   `BIT` reads as `Int`. An unsigned integer (or `BIT(64)`)
+>   above `i64` range fails instead of wrapping. The
+>   `collation` config field is stored and validated but not
+>   yet sent on the wire (only the numeric charset id is).
 > - One statement per `query`/`execute` call (the text protocol
 >   path collects multi-result responses, but the client does
 >   not enable multi-statements). The default charset is
 >   utf8mb4 (id 45).
+>   Connect/read/write timeouts are bounded
+>   (`connect_timeout_ms` 15000, `read_timeout_ms` /
+>   `write_timeout_ms` 30000 per packet by default).
 > - Blood's crypto is pre-alpha and unaudited — do not use this
 >   package with production secrets.
 
@@ -62,15 +75,24 @@ cfg.describe()
 ```
 
 `mysql://user:pass@host:3306/db` parses with percent-decoding
-of user, password, database, and query values; both `ssl_mode`
-and `ssl-mode` are honoured, as are `charset` and `collation`;
-the default port is 3306, and bracketed IPv6 hosts work.
+of user, password, database, query keys, and query values;
+both `ssl_mode` and `ssl-mode` are honoured, as are `charset`,
+`collation`, `connect_timeout_ms`, `read_timeout_ms`,
+`write_timeout_ms`, and `allow_plaintext_rsa`; the default
+port is 3306, and bracketed IPv6 hosts work. Malformed input
+fails closed: a `#fragment`, a garbage IPv6 tail, `charset=0`,
+a zero timeout, invalid UTF-8 from percent-decoding, and any
+unknown query key (a misspelled `sslmod` must never silently
+leave you at the plaintext default) are all `InvalidConfig`.
 `describe()` never includes the password, and every parse or
 validation error is a generic `InvalidConfig` that never echoes
 the URL. `MysqlConfig.for_database(user, host, port, database)
 .with_password(...).with_ssl_mode(...)` builds configs without
-a URL; `validate()` requires a non-empty user and host and a
-port in 1..=65535 (the database may be empty).
+a URL; `validate()` requires a non-empty user and host, a
+port in 1..=65535, no embedded NUL bytes in
+host/user/database/password/collation, host/user at most 255
+bytes, database at most 64 bytes, a non-zero charset, and
+positive timeouts (the database may be empty).
 
 ## Quick start
 
@@ -126,7 +148,8 @@ message }`, `TypeMismatch { message }`, and
 `ColumnNotFound { name }`, with `message()`, `describe()`,
 `kind()`, and `is_constraint_violation()` (duplicate key 1062,
 foreign-key 1451/1452/1216/1217, NOT NULL 1048, check
-constraints 3819/4025, and the whole `23000` SQLSTATE class).
+constraints 3819/4025, and any SQLSTATE in the `23xxx`
+integrity class).
 This package's own error messages never contain the password;
 `Server.message` is the server's text verbatim and can mention
 parameter values (e.g. a duplicate key).
@@ -147,8 +170,19 @@ pool.close_all()
 Defaults: `max_size` 4, `validate_on_acquire` true. At
 capacity, `acquire` fails with `Connection("pool exhausted")`
 instead of blocking; dead idle connections are transparently
-discarded and replaced. The pool is a single-owner value (not
-shared across tasks).
+discarded and replaced. `release` never pools a poisoned
+connection (a transport/framing/decode error sets its
+`is_broken()` flag) or one still inside a transaction
+(`in_transaction()`), and healthy connections are returned
+through `COM_RESET_CONNECTION` so session state cannot leak
+to the next borrower. The pool config retains the dial
+password (it must, to open new connections); connections
+themselves zeroize it out of their retained state after the
+handshake, so `MysqlConnection.config()` returns a
+password-free config. Never `.clone()` a `MysqlConnection`:
+it holds a raw descriptor integer, so a clone aliases the
+same socket (move it; `close` exactly once). The pool is a
+single-owner value (not shared across tasks).
 
 ## Wire protocol (sans-I/O)
 
@@ -160,23 +194,34 @@ length-encoded ints/strings, `HandshakeV10` parsing and
 `AuthSwitchRequest`/`AuthMoreData` decoding, column-definition
 parsing, text- and binary-protocol resultset decoding, and the
 `COM_QUERY` / `COM_PING` / `COM_QUIT` / `COM_STMT_PREPARE` /
-`COM_STMT_EXECUTE` / `COM_STMT_CLOSE` encoders (binary
+`COM_STMT_EXECUTE` / `COM_STMT_CLOSE` /
+`COM_RESET_CONNECTION` encoders (binary
 parameter encoding covers NULL bitmap and the MySQL types for
 `Null`/`Bool`/`Int`/`Float`/`Text`/`Blob`). `src/auth.blood`
 holds the scrambles and `encrypt_caching_sha2_rsa` (PEM →
 SPKI DER → RSAES-OAEP-SHA1 via `neotales.crypto.BigUint.mod_pow`
-and `std.sys.Random`).
+and `std.sys.Random`). Handshake-phase packets are capped
+at `MAX_HANDSHAKE_PACKET_BYTES` (64 KiB), result columns at
+`MAX_RESULT_COLUMNS` (4096) with metadata capped at
+`MAX_METADATA_BYTES` (1 MiB), rows at `MAX_RESULT_ROWS`
+(1,000,000), and the auth exchange at `MAX_AUTH_ROUNDS` (8,
+with at most one RSA full-auth).
 
 ## Tests
 
 `blood test lib/mysql` runs the protocol/unit tests
 (`src/mysql_tests.blood`) plus live tests against a real
-`mysql:8.4` container (`src/mysql_live_tests.blood`, gated on
-Docker availability): `caching_sha2_password` fast and full
-auth, CRUD over every value type, transactions, and the pool.
-One harness note: the live tests build their container request
-locally (same image/env/publish as
-`neotales.test_containers_lite.mysql_request`, but `wait_tcp`
-instead of a log wait) because mysqld writes its ready line to
-stderr while the harness's log wait reads container stdout —
-see the comment on `mysql_container_request` in the test file.
+`mysql:8.4` container (`src/mysql_live_tests.blood`, gated on Docker
+availability; like the other live tests in this repo they
+skip vacuously when Docker is unavailable): `caching_sha2_password`
+fast and full auth, CRUD over every value type plus
+`DECIMAL`, temporal, `ENUM`/`SET`, `BIT`, unsigned `BIGINT`,
+`VARBINARY`, `utf8mb4_bin` collation and `JSON` columns over
+both protocols, transactions, and the pool. One harness
+note: the live tests build their container request locally
+(same image/env/publish as
+`neotales.test_containers_lite.mysql_request`, with a tmpfs
+datadir, faster boot flags, and `wait_tcp` instead of a log
+wait because the temporary init server also prints the ready
+line) — see the comment on `mysql_container_request` in the
+test file.
