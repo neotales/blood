@@ -95,8 +95,10 @@ response. `AsExchange` implements that spine. Middleware-resolved state
 in a `RequestExtras` snapshot keyed by `meta.request_id` in an
 `ExtrasStore` that the spine evicts on `on_close`; handlers receive it
 inside a typed `Ctx` together with the matched `http.Request`. Sessions
-are loaded into the snapshot before dispatch and saved back (with a fresh
-cookie) after the handler returns, so handlers mutate plain values.
+are loaded into the snapshot before dispatch and saved back (with a
+fresh cookie) after the handler returns only when modified, created,
+or rotated — untouched sessions are neither stored nor re-cookied, so
+handlers mutate plain values without anonymous store growth.
 
 ## Routing and groups
 
@@ -144,16 +146,16 @@ with `MiddlewareMask.default()` / `.api()` / `.none()` presets and
 | 1 | Request ID + extras | `check_head` | Sanitize inbound `X-Request-Id` (visible ASCII, ≤128) or mint `req-<flight>-<counter>`; resolve client IP; per-request CSP nonce |
 | 2 | Host allowlist | `check_head` | Mismatch → `421` problem, before any body is read |
 | 3 | CORS preflight | `handle` | `http.cors_preflight` short-circuits `OPTIONS` |
-| 4 | Session load | `handle` | Load/promote flash, or mint a fresh session shell |
-| 5 | CSRF mint + check | `handle` | Mint/reuse double-submit token; verify mutations (matched routes only) |
-| 6 | Rate limit | `handle` | GCRA check → `429` + `Retry-After` + `X-RateLimit-*` |
+| 4 | Rate limit | `handle` | GCRA check → `429` + `Retry-After` + `X-RateLimit-*` (before any session/CSRF/body work) |
+| 5 | Session load | `handle` | Load/promote flash, or mint a fresh (unsaved) session shell |
+| 6 | CSRF mint + check | `handle` | Mint/reuse double-submit token; verify mutations (matched routes only) |
 | 7 | Dispatch | `handle` | `WebApp.handle_outcome` (Reply/Sse/Pull/Pipe/Upgrade) |
 | 8 | Redirect rewrite | post | Inertia `301`/`302` → `303` after PUT/PATCH/DELETE |
 | 9 | Compression | post | Gzip when gated in (see *Compression*) |
-| 10 | Cookies | post | Session (`save` + `Set-Cookie`), CSRF cookie |
+| 10 | Cookies | post | Session save + `Set-Cookie` only when modified/created/rotated (clearing cookie on `destroy_session()`), CSRF cookie |
 | 11 | CORS headers | post | On every buffered response, errors included |
 | 12 | Security headers + `X-Request-Id` | `on_send` | HSTS/CSP/nosniff/frame/referrer/permissions/COOP… (mask-gated) |
-| 13 | Access log + metrics | post | `WebEvent.Access` to `EventSink`; counters |
+| 13 | Access log + metrics | post | `WebEvent.Access` to `EventSink` **and** `AuditEventHook`; counters |
 | 14 | Extras eviction | `on_close` | Drop the `RequestExtras` entry |
 
 Pure helpers for every step live in `mw_*.blood` and are usable from
@@ -184,9 +186,10 @@ Handlers `fail` with `WebError` from helpers; the edge converts with
 `400` bad request / bad JSON, `401`, `403`, `404`, `405` (+`Allow`),
 `409`, `413`, `419` CSRF, `421`, `422` validation, `429` (+`Retry-After`),
 `500` internal. `http.ProblemPolicy.production()` is
-`ProblemPolicy.Redact` and **redacts `detail` on every `5xx`** — internal
-messages are log-only. Never put secrets, paths, SQL, or driver text in
-client-visible fields; use `IncludeDetails` only in development.
+`ProblemPolicy.Redact`, and `WebError` responses (JSON and HTML alike)
+**always redact `detail` on every `5xx`, under both policies** — internal
+messages are log-only and `IncludeDetails` cannot surface them here.
+Never put secrets, paths, SQL, or driver text in client-visible fields.
 
 `Validator` accumulates Laravel-style failures into `ValidationErrors`
 (field → messages, optional Inertia error bag): `required`, `min_len`,
@@ -201,18 +204,29 @@ client-visible fields; use `IncludeDetails` only in development.
 `SessionStore` service, three layers:
 
 - `SessionStore.Memory` — in-process `SecureMap`, lost on restart.
+  Bounded (`SESSION_MEMORY_MAX_ENTRIES`, 24 h sliding TTL via the
+  provided clock) so anonymous floods cannot grow it without limit;
+  `SessionStore.MemoryBounded(max_entries, ttl_secs)` tunes both.
 - `SessionStore.SignedCookie(secret)` — self-contained signed payload
   (keyed BLAKE3). Not confidential, not revocable; rotating the secret
-  invalidates everything.
+  invalidates everything. Saves stamp a server-side expiry (30 days
+  default, `SessionStore.SignedCookieWithTtl(secret, ttl_secs)` to
+  tune) checked on load, and refuse values over the 4 KiB browser
+  cookie ceiling instead of silently vanishing.
 - `SessionStore.Cache(cache.Config)` — `pkg/cache`-backed.
 
 Data and flash maps are `std.SecureMap` (attacker-influenced keys).
 Flash values set during request *N* are readable during *N+1* only
 (`flash_get` reads the current bucket; `flash_set` queues into the next;
-stores promote on load). Rotate on privilege change: `session.rotated(new_id)` +
-`SessionStore.destroy(old_id)` + `ctx.set_session(rotated)` in your login
-handler — the spine then saves under the new cookie (exact recipe in
-`docs/middleware-and-ctx.md`).
+stores promote on load). The spine persists a session (and refreshes
+the cookie) only when the handler modified it, created it by writing,
+or rotated it — untouched anonymous shells are never stored. Log out
+with `ctx.destroy_session()`: the stored id is forgotten, the clearing
+cookie is emitted, and the old session cannot resurrect. Rotate on
+privilege change: `session.rotated(new_id)` + `ctx.set_session(rotated)`
+in your login handler (the spine destroys the old id when it sees the
+rotation; `SessionStore.destroy(old_id)` explicitly also works —
+exact recipe in `docs/middleware-and-ctx.md`).
 Cookie attributes come from `SessionConfig.cookie`
 (`http.CookieOptions`, `HttpOnly; Secure; SameSite=Lax; Path=/` defaults).
 
@@ -308,10 +322,12 @@ Full protocol in `src/inertia.blood` (guide: `docs/inertia.md`):
 - `AssertablePage` parses responses in tests (component, props,
   deferred groups, merge lists, bagged error messages).
 
-Inertia handlers should still compute regular props **lazily** on
-partial reloads: `wants_prop(ireq, component, key)` tells you whether
-the client asked before you run the query — Blood has no boxed lazy
-closures in props, by design.
+Inertia handlers should still compute props **lazily** on partial
+reloads: `wants_prop(ireq, component, key)` for normal props, and the
+kind-aware `wants_optional(ireq, component, key)` /
+`wants_deferred(ireq, component, group, key)` for optional/deferred
+props (both `false` on full loads, where those kinds are never sent) —
+Blood has no boxed lazy closures in props, by design.
 
 ## Static assets and SPA fallback
 
@@ -342,9 +358,12 @@ See `docs/testing-and-workers.md`.
 bulkhead (`neotales.resilience`), bounded retries with exponential
 backoff and `Retry-After` honoring capped by config
 (`neotales.retry` pacing), returning `http.ClientResponse` or
-`ResilientError.{CircuitOpen,BulkheadFull,Client}`. Build one per
-downstream host at the app root; stub `http.Client` in tests
-(`http.Client.Stub` + `ClientStubCtrl.on_get`, zero sockets).
+`ResilientError.{CircuitOpen,BulkheadFull,Client,InvalidConfig}`.
+Retries are restricted to idempotent methods by default (an
+`Idempotency-Key` header opts a single request in),
+and `execute` blocks on backoff sleeps — run it on a worker lane.
+Build one per downstream host at the app root; stub `http.Client` in
+tests (`http.Client.Stub` + `ClientStubCtrl.on_get`, zero sockets).
 
 ## Testing
 
@@ -352,7 +371,7 @@ Everything is testable without sockets: `TestClient` (wraps
 `http.TestServer`) or `http.call_exchange`, fixed
 `std.sys.Clock.Fixed` / `std.sys.Random.Fixed`, `SessionStore.Memory`,
 `EventSink.Memory`, and `http.Client.Stub` for outbound calls. The
-package's own `src/web_tests.blood` (32 tests) is the reference —
+package's own `src/web_tests.blood` (51 tests) is the reference —
 including cookie extraction across calls (headers are not auto-carried)
 and the Inertia assertion matrix. Patterns:
 `docs/testing-and-workers.md`.

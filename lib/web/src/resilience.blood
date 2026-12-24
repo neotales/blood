@@ -10,6 +10,10 @@ pub enum ResilientError {
     BulkheadFull,
     /// The downstream call failed after all retries.
     Client(http.ClientError),
+    /// Invalid client configuration (for example breaker tuning the
+    /// underlying breaker rejects); no call was attempted. Surfaced by
+    /// `ResilientHttpClient.new_checked`.
+    InvalidConfig,
 }
 
 /// Tuning for `ResilientHttpClient`.
@@ -40,6 +44,33 @@ pub fn is_retryable_status(status: u16) -> bool {
         || status == 504u16
 }
 
+/// Whether `method` is idempotent (safe to replay per RFC 9110 §9.2.2):
+/// `GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`.
+pub fn is_idempotent_method(method: http.Method) -> bool {
+    match method {
+        .Get => true,
+        .Head => true,
+        .Options => true,
+        .Put => true,
+        .Delete => true,
+        _ => false,
+    }
+}
+
+/// Whether this request may be retried under `cfg`: the method is
+/// idempotent, or the request carries a non-empty `Idempotency-Key`
+/// header (the upstream can deduplicate the replay).
+pub fn resilient_retryable(cfg: ResilientConfig, req: http.ClientRequest) -> bool {
+    let _cfg = cfg
+    if is_idempotent_method(req.method) {
+        return true
+    }
+    match req.headers.get("Idempotency-Key") {
+        .Some(key) => key.trim().len() > 0u64,
+        .None => false,
+    }
+}
+
 /// Exponential backoff in milliseconds for retry `attempt` (0-based),
 /// saturating at `cap_ms`.
 priv fn backoff_ms(base_ms: u64, cap_ms: u64, attempt: u64) -> u64 {
@@ -68,18 +99,29 @@ pub struct ResilientHttpClient {
     priv cfg: ResilientConfig,
 }
 
-/// Builds a client from `cfg`. Invalid breaker tuning fails with
-/// `WebError.Internal` (static message, no config echoed).
-pub fn ResilientHttpClient.new(move cfg: ResilientConfig) -> ResilientHttpClient fails { WebError } {
+/// Builds a client from `cfg`, failing with `ResilientError.InvalidConfig`
+/// (static, no config echoed) on invalid breaker tuning.
+pub fn ResilientHttpClient.new_checked(move cfg: ResilientConfig) -> ResilientHttpClient fails { ResilientError } {
     let breaker_cfg: neotales.resilience.CircuitBreakerConfig =
         neotales.resilience.CircuitBreakerConfig.new(cfg.breaker_failures, cfg.breaker_open_ms)
     let breaker: neotales.resilience.CircuitBreaker = match (try neotales.resilience.CircuitBreaker.new(breaker_cfg)) {
         .Ok(b) => b,
-        .Err(_) => fail WebError.Internal { message: "invalid circuit breaker configuration" },
+        .Err(_) => fail ResilientError.InvalidConfig,
     }
     let bulkhead: neotales.resilience.Bulkhead =
         neotales.resilience.Bulkhead.new(cfg.bulkhead_max, cfg.bulkhead_queue)
     ResilientHttpClient { breaker, bulkhead, cfg }
+}
+
+/// Builds a client from `cfg`. Invalid breaker tuning fails with
+/// `WebError.Internal` (static message, no config echoed).
+/// Prefer `new_checked` in new code so configuration failures are
+/// distinguishable from downstream client failures.
+pub fn ResilientHttpClient.new(move cfg: ResilientConfig) -> ResilientHttpClient fails { WebError } {
+    match (try ResilientHttpClient.new_checked(cfg)) {
+        .Ok(client) => client,
+        .Err(_) => fail WebError.Internal { message: "invalid circuit breaker configuration" },
+    }
 }
 
 /// Current time in milliseconds from the provided clock.
@@ -93,6 +135,13 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } {
 /// up to `cfg.max_attempts` total attempts with exponential backoff; a
 /// `Retry-After` header (delta seconds) raises the delay, capped by
 /// `cfg.retry_after_cap_secs`. Non-retryable responses return immediately.
+///
+/// Retries are restricted to idempotent methods (`GET`/`HEAD`/`OPTIONS`/
+/// `PUT`/`DELETE`) unless the request carries an `Idempotency-Key`
+/// header — replaying a `POST` after a timeout can duplicate
+/// payments/emails. **`execute` blocks the calling thread**
+/// (backoff sleeps via `neotales.retry`): run it on a worker lane, never
+/// on the HTTP reactor.
 /// The breaker records success on any non-retryable final status and
 /// failure on exhausted retryable statuses/errors. The bulkhead is
 /// acquired before the breaker, so a `BulkheadFull` rejection never
@@ -147,10 +196,11 @@ priv fn ResilientHttpClient.execute_attempts(
     req: http.ClientRequest,
 ) -> Result<http.ClientResponse, ResilientError> needs { http.Client, std.sys.Clock } {
     let max_attempts: u64 = if client.cfg.max_attempts == 0u64 { 1u64 } else { client.cfg.max_attempts }
+    let may_retry: bool = resilient_retryable(client.cfg, req)
     let result: Result<http.ClientResponse, ResilientError> = loop (attempt: u64 = 0u64) {
         match (try http.Client.execute(req)) {
             .Ok(resp) => {
-                if is_retryable_status(resp.status) && attempt + 1u64 < max_attempts {
+                if may_retry && is_retryable_status(resp.status) && attempt + 1u64 < max_attempts {
                     let delay: u64 = backoff_ms(client.cfg.base_delay_ms, client.cfg.max_delay_ms, attempt)
                     let effective: u64 = match resp.retry_after_secs() {
                         .Some(secs) => {
@@ -169,7 +219,7 @@ priv fn ResilientHttpClient.execute_attempts(
                 break Result.Ok(resp)
             },
             .Err(err) => {
-                if attempt + 1u64 < max_attempts {
+                if may_retry && attempt + 1u64 < max_attempts {
                     let delay: u64 = backoff_ms(client.cfg.base_delay_ms, client.cfg.max_delay_ms, attempt)
                     if delay > 0u64 {
                         neotales.retry.sleep_ms(delay)
