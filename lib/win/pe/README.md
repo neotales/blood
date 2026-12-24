@@ -8,7 +8,7 @@ the package builds and runs identically on Linux, macOS, and Windows.
 
 | Platform | Behavior |
 | --- | --- |
-| Windows | Full parsing of PE32/PE32+ images (no Win32 APIs involved) |
+| Windows | Full parsing of PE32/PE32+ images (no Win32 APIs involved); `parse_file` needs `std.sys.Fs` wired |
 | Linux / macOS | Identical parsing; `parse_file` needs `std.sys.Fs` wired |
 
 Malformed or truncated inputs never trap: every offset, count, and
@@ -48,12 +48,33 @@ Safety limits (all enforced before allocation-like scans):
 
 - Image size: `MAX_PE_BYTES` (64 MiB), sections: `MAX_SECTIONS` (256).
 - Imports: `MAX_IMPORT_DESCRIPTORS` (4096) descriptors,
-  `MAX_IMPORT_FUNCTIONS` (65536) thunks per descriptor, and an 8 KiB cap
-  on any followed name string.
-- Exports: `MAX_EXPORT_FUNCTIONS` (1,000,000) functions/names.
+  `MAX_IMPORT_FUNCTIONS` (65536) thunks per descriptor,
+  `MAX_TOTAL_IMPORT_FUNCTIONS` (65536) thunks across *all* descriptors,
+  `MAX_IMPORT_STRING_BYTES` (4 MiB) of decoded DLL/function names in
+  total, and an 8 KiB cap on any single followed name string.
+- Exports: `MAX_EXPORT_FUNCTIONS` (1,000,000) functions/names and
+  `MAX_EXPORT_STRING_BYTES` (8 MiB) of decoded DLL/export/forwarder
+  strings in total. Repeated RVAs are charged on every decode, so one
+  shared long string cannot be amplified into gigabytes of copies.
 - Version resources: `MAX_VERSION_RESOURCE_BYTES` (1 MiB) payload,
-  4096 resource-directory entries per level, 1024 version strings.
-- Certificates: 1024 `WIN_CERTIFICATE` entries per table.
+  `MAX_RSRC_ENTRIES` (4096) resource-directory entries per level,
+  `MAX_VERSION_STRINGS` (1024) version strings, and at most
+  `MAX_VERSION_TRANSLATIONS` (128) retained translations.
+- Certificates: `MAX_CERTIFICATE_ENTRIES` (1024) `WIN_CERTIFICATE`
+  entries per table.
+- `parse_file` reads through a bounded regular-file read
+  (`MAX_PE_BYTES`): non-regular files, directories, and oversize files
+  are refused before allocation, and a writerless FIFO cannot hang it.
+
+Section headers are validated for raw-data/header overlap, overlapping
+raw or virtual ranges between sections, and virtual ranges running past
+the 32-bit RVA space. Import/export tables and strings are confined to
+the headers region or the one section backing them, so a string cannot
+spill from `.rdata` into `.rsrc`, the overlay, or the certificate table.
+A directory entry with a non-zero size but a zero address is malformed:
+`imports()`, `exports()`, `version_info()`, and `certificate_entries()`
+fail on it (for the security entry, `security_directory()` simply
+returns `None` and the overlay is not clipped).
 
 Note on the security directory: unlike every other directory entry, its
 `virtual_address` is a **file offset**, not an RVA. `rva_to_offset()`
@@ -71,7 +92,8 @@ pub fn inspect_app() -> neotales.win.pe.PeFile needs { std.sys.Fs } fails { neot
 ```
 
 `parse_file(path)` fails with `PeError.Io` when the file cannot be
-read. From bytes instead: `PeFile.parse(bytes)` where `bytes` is a
+read, and with `PeError.TooLarge` for a regular file over
+`MAX_PE_BYTES`. From bytes instead: `PeFile.parse(bytes)` where `bytes` is a
 `Vec<u8>` (or any `[u8]` view). The resulting `PeFile` exposes flat
 mirrors of the COFF and optional-header fields:
 
@@ -189,7 +211,11 @@ let size = pe.overlay_size()   // u32, 0 when there is none
 ```
 
 The overlay is the trailing data after the last section's raw data,
-excluding any Authenticode certificate table. It is where appended
+excluding any Authenticode certificate table. Only a validly placed
+certificate table (present, 8-byte aligned, wholly inside the file, and
+starting at or after the end of the section data) is excluded; a
+malformed or section-overlapping security directory is ignored here
+and does not clip `overlay_offset()`/`overlay_size()`. It is where appended
 data (installers, self-extracting stubs, steganographic payloads)
 lives, which makes it a useful triage signal.
 
@@ -217,9 +243,13 @@ export directory with a forwarder, a `VS_VERSIONINFO` blob with string
 table and translation, `WIN_CERTIFICATE` tables, and overlay tails —
 and asserts header decoding, section lookup, RVA translation (including
 gaps and virtual tails), imports/exports/Authenticode/version/overlay
-extraction, `parse_file` through an in-memory filesystem, and clean
-`PeError` rejections for truncated headers, wild `e_lfanew` values,
-oversized tables, and malformed directory payloads. It reads no real
+extraction for both PE32 and PE32+, `parse_file` through an in-memory
+filesystem (including oversize and NUL-path refusal), regression tests
+for characteristics-at-+36, export ordinal overflow, out-of-range name
+ordinals, import/export amplification caps, zero-address sized
+directories, section/header/certificate overlaps, and reserved import
+thunk bits, and clean `PeError` rejections for truncated headers, wild
+`e_lfanew` values, oversized tables, and malformed directory payloads. It reads no real
 PE files, so it is safe in CI on every OS.
 
 ## API summary
@@ -231,11 +261,12 @@ PE files, so it is safe in CI on every OS.
 | `PeFile` directories | methods | `imports`, `exports`, `version_info`, `certificate_entries` (all strict, `fails { PeError }`), `security_directory`, `has_authenticode_signature` (`fails { PeError }`) |
 | `PeFile` sections | methods | `rva_to_offset(rva)`, `section_by_name(name)`, `overlay_offset()`, `overlay_size()`, `has_overlay()` |
 | `CoffHeader` / `OptionalHeader` | structs | Full COFF and optional headers, with the `is_dll` / ASLR / DEP / CFG flag helpers on each |
-| `PeSection` | struct | `name`, `virtual_size`, `virtual_address`, `raw_size`, `raw_offset`, `characteristics`; `is_executable`, `is_readable`, `is_writable`, `virtual_span` |
+| `PeSection` | struct | `name`, `virtual_size`, `virtual_address`, `raw_size`, `raw_offset`, `characteristics` (read at the spec offset +36); `is_executable`, `is_readable`, `is_writable`, `has_characteristic`, `virtual_span` |
 | `MachineType` / `Subsystem` / `PeFormat` | enums | Normalized header fields with `from_raw` / `raw` (and `is_plus` / `magic` for the format) |
-| `DataDirectory` / `DataDirectoryKind` | struct / enum | The 16 standard entries (`Export` … `ClrRuntime`); `is_present`, `rva`, `file_offset` |
+| `DataDirectory` / `DataDirectoryKind` | struct / enum | The 16 standard entries (`Export` … `ClrRuntime`, plus `Reserved` at index 15); `is_present`, `rva`, `file_offset` |
 | `ImportDescriptor` / `ImportFunction` | structs | DLL name plus named/ordinal imports (`hint`, `ordinal`, `is_by_ordinal`) |
 | `ExportDirectory` / `ExportSymbol` | structs | DLL name, ordinal base, symbols with `forwarder` strings |
 | `CertificateEntry` | struct | One `WIN_CERTIFICATE` entry; `is_pkcs_signed_data`, `is_x509`, `revision_major` |
 | `VersionInfo` / `VersionParts` / `VsFixedFileInfo` | structs | Fixed versions, `string_values`, `string_tables`, `translations` |
+| `StringTable` / `Translation` | structs | One language/codepage table (`entries` is a `std.SecureMap<str, str>`, as is `VersionInfo.string_values` — keys come from untrusted inputs; read with `get_cloned`/`get_view` instead of the old `Map.lookup`) and one `(language, codepage)` pair |
 | `PeError` | enum | `TooLarge`, `InvalidHeader`, `InvalidImportTable`, `InvalidExportTable`, `InvalidResource`, `InvalidCertificate`, `Io`; `describe()` |
