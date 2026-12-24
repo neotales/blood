@@ -20,6 +20,23 @@ pub const CLIENT_DEPRECATE_EOF: u32 = 16777216u32
 pub const SERVER_MORE_RESULTS_EXISTS: u16 = 8u16
 /// Server status flag: a transaction is active.
 pub const SERVER_STATUS_IN_TRANS: u16 = 1u16
+/// Column flag: the column is unsigned.
+pub const FLAG_UNSIGNED: u16 = 32u16
+/// Column flag: the column uses a binary collation. NOT used
+/// for Blob-vs-Text decisions (see `ColumnDef.is_binary_charset`).
+pub const FLAG_BINARY: u16 = 128u16
+/// Column flag: the column is an `ENUM` (always decodes as text).
+pub const FLAG_ENUM: u16 = 256u16
+/// Column flag: the column is a `SET` (always decodes as text).
+pub const FLAG_SET: u16 = 2048u16
+/// Hard cap on result-set columns per result set.
+pub const MAX_RESULT_COLUMNS: u64 = 4096u64
+/// Hard cap on total column-definition metadata bytes per
+/// result set (applies to the column-count and definition
+/// payloads accumulated by the client).
+pub const MAX_METADATA_BYTES: u64 = 1048576u64
+/// Hard cap on rows (row packets) per result set.
+pub const MAX_RESULT_ROWS: u64 = 1000000u64
 /// The largest payload in a single MySQL packet frame.
 pub const MAX_PACKET_PAYLOAD: u64 = 16777215u64
 
@@ -100,6 +117,24 @@ priv fn u32_to_i64_wrap(u: u32) -> i64 {
     }
 }
 
+/// Strictly decodes UTF-8 wire bytes, failing `Protocol` on
+/// malformed input (never silently substituting U+FFFD).
+priv fn utf8_strict(bytes: [u8]) -> str fails { MysqlError } {
+    let text = try { std.text.from_utf8_slice(bytes)? } catch {
+        std.Malformed { .. } => fail MysqlError.Protocol { message: "invalid utf-8 in mysql packet" },
+    }
+    text
+}
+
+/// Saturating `u64` addition (never traps `integer_overflow`).
+pub fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if 18446744073709551615u64 - a < b {
+        18446744073709551615u64
+    } else {
+        a + b
+    }
+}
+
 /// Reads a NUL-terminated string at `pos`, advancing past the NUL.
 priv fn read_cstr(bytes: [u8], mut pos: u64) -> str fails { MysqlError } {
     let start = pos
@@ -116,7 +151,7 @@ priv fn read_cstr(bytes: [u8], mut pos: u64) -> str fails { MysqlError } {
     }
     let slice = bytes[start..pos].to_vec()
     pos += 1u64
-    std.text.from_utf8_lossy(slice.clone())
+    utf8_strict(slice)?
 }
 
 /// Reads `n` bytes at `pos`, advancing past them.
@@ -174,7 +209,12 @@ pub fn read_lenenc_int_or_null(bytes: [u8], mut pos: u64) -> Option<u64> fails {
 pub fn read_lenenc_bytes(bytes: [u8], mut pos: u64) -> Option<Vec<u8>> fails { MysqlError } {
     match read_lenenc_int_or_null(bytes, mut pos)? {
         .Some(len) => {
-            if pos + len < pos || pos + len > bytes.len() {
+            // Overflow-safe bounds check: `pos <= bytes.len()`
+            // is maintained by `read_lenenc_int_or_null`, so
+            // this subtraction cannot underflow and `pos + len`
+            // is never computed (a huge `len` traps checked
+            // addition instead of failing cleanly).
+            if pos > bytes.len() || len > bytes.len() - pos {
                 fail MysqlError.Protocol { message: "truncated mysql packet" }
             }
             let slice = bytes[pos..pos + len].to_vec()
@@ -218,6 +258,7 @@ pub fn write_lenenc_bytes(mut out: Vec<u8>, data: [u8]) -> () {
 /// framed bytes and the next sequence id.
 pub fn frame_packet(payload: [u8], seq: u8) -> (Vec<u8>, u8) {
     let out: Vec<u8> = []
+    out.reserve(payload.len() + 8u64)
     let next_seq = seq
     let offset = 0u64
     loop {
@@ -238,7 +279,7 @@ pub fn frame_packet(payload: [u8], seq: u8) -> (Vec<u8>, u8) {
             break
         }
     }
-    (out.clone(), next_seq)
+    (out, next_seq)
 }
 
 /// Tries to decode one logical packet (possibly several physical
@@ -247,6 +288,16 @@ pub fn frame_packet(payload: [u8], seq: u8) -> (Vec<u8>, u8) {
 /// sequence id, and the bytes consumed; `.None` means more bytes
 /// are needed. A sequence mismatch fails with `Protocol`.
 pub fn try_decode_logical_packet(buf: [u8], seq: u8) -> Option<(Vec<u8>, u8, u64)> fails { MysqlError } {
+    try_decode_logical_packet_bounded(buf, seq, 67108864u64)?
+}
+
+/// Like `try_decode_logical_packet`, but fails `Protocol` as
+/// soon as the reassembled payload would exceed `max_bytes`
+/// (checked from each frame header, before the frame bytes
+/// arrive), so a hostile peer cannot force unbounded buffering
+/// through this entry point. `max_bytes` caps the payload,
+/// not the framed bytes.
+pub fn try_decode_logical_packet_bounded(buf: [u8], seq: u8, max_bytes: u64) -> Option<(Vec<u8>, u8, u64)> fails { MysqlError } {
     let payload: Vec<u8> = []
     let next_seq = seq
     let pos = 0u64
@@ -258,10 +309,14 @@ pub fn try_decode_logical_packet(buf: [u8], seq: u8) -> Option<(Vec<u8>, u8, u64
         if buf[pos + 3u64] != next_seq {
             fail MysqlError.Protocol { message: "mysql packet sequence mismatch" }
         }
+        if len > max_bytes - payload.len() {
+            fail MysqlError.Protocol { message: "mysql packet exceeds maximum size" }
+        }
         if buf.len() - pos - 4u64 < len {
             return .None
         }
         let start = pos + 4u64
+        payload.reserve(len)
         let i = 0u64
         while i < len {
             payload.push(buf[start + i])
@@ -273,7 +328,7 @@ pub fn try_decode_logical_packet(buf: [u8], seq: u8) -> Option<(Vec<u8>, u8, u64
             break
         }
     }
-    .Some((payload.clone(), next_seq, pos))
+    .Some((payload, next_seq, pos))
 }
 
 // ---------------------------------------------------------------------
@@ -347,6 +402,9 @@ pub fn parse_handshake_v10(payload: [u8]) -> HandshakeV10 fails { MysqlError } {
             a
         }
     }
+    if pos > payload.len() || payload.len() - pos < 10u64 {
+        fail MysqlError.Protocol { message: "truncated mysql handshake" }
+    }
     pos += 10u64
     let seed: Vec<u8> = []
     for b in part1.clone() {
@@ -359,7 +417,10 @@ pub fn parse_handshake_v10(payload: [u8]) -> HandshakeV10 fails { MysqlError } {
             if sub < 13u64 { 13u64 } else { sub }
         }
         let remaining = if pos < payload.len() { payload.len() - pos } else { 0u64 }
-        let take = if want < remaining { want } else { remaining }
+        if remaining < want {
+            fail MysqlError.Protocol { message: "truncated mysql handshake" }
+        }
+        let take = want
         let part2 = read_bytes_at(payload, mut pos, take)?
         let trimmed = if !part2.is_empty() && part2[part2.len() - 1u64] == 0u8 {
             part2[0u64..part2.len() - 1u64].to_vec()
@@ -369,6 +430,9 @@ pub fn parse_handshake_v10(payload: [u8]) -> HandshakeV10 fails { MysqlError } {
         for b in trimmed.clone() {
             seed.push(b)
         }
+    }
+    if (capability_flags & CLIENT_SECURE_CONNECTION) != 0u32 && seed.is_empty() {
+        fail MysqlError.Protocol { message: "truncated mysql handshake" }
     }
     let plugin = if (capability_flags & CLIENT_PLUGIN_AUTH) != 0u32 && pos < payload.len() {
         read_cstr(payload, mut pos)?
@@ -388,11 +452,18 @@ pub fn parse_handshake_v10(payload: [u8]) -> HandshakeV10 fails { MysqlError } {
 }
 
 /// The client capability flags for a handshake: protocol 41,
-/// secure connection, plugin auth (length-encoded client data),
-/// transactions, deprecate-EOF when the server offers it, and
-/// connect-with-db when `has_database` is set.
+/// secure connection, plugin auth, transactions, length-encoded
+/// client data only when the server advertised
+/// `CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA`, deprecate-EOF when
+/// the server offers it, and connect-with-db when
+/// `has_database` is set.
 pub fn handshake_capabilities(has_database: bool, server_capabilities: u32) -> u32 {
-    let caps = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA | CLIENT_TRANSACTIONS
+    let caps = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_TRANSACTIONS
+    let caps = if (server_capabilities & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) != 0u32 {
+        caps | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+    } else {
+        caps
+    }
     if has_database {
         caps = caps | CLIENT_CONNECT_WITH_DB
     }
@@ -450,7 +521,17 @@ pub fn HandshakeResponse41.encode(r: HandshakeResponse41) -> Vec<u8> {
         out.push(b)
     }
     out.push(0u8)
-    write_lenenc_bytes(mut out, r.auth_response.clone())
+    if (r.capability_flags & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) != 0u32 {
+        write_lenenc_bytes(mut out, r.auth_response)
+    } else {
+        // 1-byte length prefix fallback (no lenenc capability):
+        // auth responses are at most 32 bytes for the plugins
+        // this client speaks, well under the 255-byte limit.
+        out.push(r.auth_response.len().to_u8())
+        for b in r.auth_response {
+            out.push(b)
+        }
+    }
     if (r.capability_flags & CLIENT_CONNECT_WITH_DB) != 0u32 {
         for b in std.bytes.of_str(r.database) {
             out.push(b)
@@ -529,8 +610,8 @@ pub struct ErrPacket {
     pub code: u16,
     /// The 5-byte SQLSTATE, when the packet carries one.
     pub sql_state: Option<str>,
-    /// The server's human-readable message (never surfaced in
-    /// `MysqlError`s directly; see `to_mysql_error`).
+    /// The server's human-readable message (surfaced verbatim
+    /// as `MysqlError.Server.message` via `to_mysql_error`).
     pub message: str,
 }
 
@@ -547,11 +628,11 @@ pub fn parse_err_packet(payload: [u8]) -> ErrPacket fails { MysqlError } {
         if pos + 6u64 > payload.len() {
             fail MysqlError.Protocol { message: "malformed mysql ERR packet" }
         }
-        sql_state = .Some(std.text.from_utf8_lossy(payload[pos + 1u64..pos + 6u64].to_vec()))
+        sql_state = .Some(utf8_strict(payload[pos + 1u64..pos + 6u64].to_vec())?)
         pos += 6u64
     }
     let message = if pos < payload.len() {
-        std.text.from_utf8_lossy(payload[pos..payload.len()].to_vec())
+        utf8_strict(payload[pos..payload.len()].to_vec())?
     } else {
         ""
     }
@@ -634,7 +715,8 @@ pub struct ColumnDef {
     pub column_length: u64,
     /// The MySQL column type code (e.g. `0xFD` VAR_STRING).
     pub column_type: u8,
-    /// The column flags (bit `0x20` = unsigned, `0x80` = binary).
+    /// The column flags (`0x20` unsigned, `0x80` binary
+    /// collation, `0x0100` enum, `0x0800` set).
     pub flags: u16,
     /// The decimal-places byte.
     pub decimals: u8,
@@ -645,9 +727,24 @@ pub fn ColumnDef.is_unsigned(c: ColumnDef) -> bool {
     (c.flags & 32u16) != 0u16
 }
 
-/// Whether this column's charset is binary (values are bytes).
+/// Whether this column's charset is the binary pseudo-charset
+/// (63), in which case string values are bytes. Deliberately
+/// ignores `FLAG_BINARY`: a `VARCHAR ... COLLATE utf8mb4_bin`
+/// column carries `flags & 0x80` with charset 46 and must
+/// decode as text, and MySQL sends charset 63 for genuinely
+/// binary/numeric columns.
 pub fn ColumnDef.is_binary_charset(c: ColumnDef) -> bool {
-    c.charset == 63u16 || (c.flags & 128u16) != 0u16
+    c.charset == 63u16
+}
+
+/// Whether this column is an `ENUM` (values are always text).
+pub fn ColumnDef.is_enum(c: ColumnDef) -> bool {
+    (c.flags & FLAG_ENUM) != 0u16
+}
+
+/// Whether this column is a `SET` (values are always text).
+pub fn ColumnDef.is_set(c: ColumnDef) -> bool {
+    (c.flags & FLAG_SET) != 0u16
 }
 
 /// Parses a `ColumnDefinition41` packet payload.
@@ -685,7 +782,7 @@ pub fn parse_column_definition(payload: [u8]) -> ColumnDef fails { MysqlError } 
         0u8
     }
     ColumnDef {
-        name: std.text.from_utf8_lossy(name_bytes.clone()),
+        name: utf8_strict(name_bytes)?,
         charset,
         column_length,
         column_type,
@@ -706,21 +803,23 @@ pub fn decode_text_row(payload: [u8], columns: Vec<ColumnDef>) -> MysqlRow fails
     let pos = 0u64
     let names: Vec<str> = []
     let values: Vec<MysqlValue> = []
-    for col in columns.clone() {
-        names.push(col.name.clone())
+    let idx = 0u64
+    while idx < columns.len() {
+        names.push(columns[idx].name.clone())
         match read_lenenc_bytes(payload, mut pos)? {
             .None => values.push(MysqlValue.Null),
-            .Some(raw) => values.push(decode_text_cell(raw.clone(), col.clone())?),
+            .Some(raw) => values.push(decode_text_cell(raw, columns[idx])?),
         }
+        idx += 1u64
     }
-    MysqlRow { columns: names.clone(), values: values.clone() }
+    MysqlRow { columns: names, values }
 }
 
 /// Converts one text-cell byte string using the column type.
-priv fn decode_text_cell(raw: Vec<u8>, col: ColumnDef) -> MysqlValue fails { MysqlError } {
+priv fn decode_text_cell(move raw: Vec<u8>, col: ColumnDef) -> MysqlValue fails { MysqlError } {
     let t = col.column_type
     if t == 1u8 || t == 2u8 || t == 3u8 || t == 8u8 || t == 9u8 || t == 13u8 {
-        let text = std.text.from_utf8_lossy(raw.clone())
+        let text = utf8_strict(raw)?
         if col.is_unsigned() {
             let u = try { std.num.parse_u64(text)? } catch {
                 std.Malformed { .. } | std.Overflow { .. } => fail MysqlError.Protocol { message: "invalid unsigned integer from mysql" },
@@ -736,7 +835,7 @@ priv fn decode_text_cell(raw: Vec<u8>, col: ColumnDef) -> MysqlValue fails { Mys
             MysqlValue.Int(n)
         }
     } else if t == 4u8 || t == 5u8 {
-        let text = std.text.from_utf8_lossy(raw.clone())
+        let text = utf8_strict(raw)?
         let x = try { std.num.parse_f64(text)? } catch {
             std.Malformed { .. } => fail MysqlError.Protocol { message: "invalid float from mysql" },
         }
@@ -745,25 +844,34 @@ priv fn decode_text_cell(raw: Vec<u8>, col: ColumnDef) -> MysqlValue fails { Mys
         }
         MysqlValue.Float(x)
     } else if t == 16u8 {
-        MysqlValue.Int(bit_bytes_to_i64(raw.clone())?)
+        MysqlValue.Int(bit_bytes_to_i64(raw)?)
     } else if t == 6u8 {
         MysqlValue.Null
     } else if t == 255u8 {
-        MysqlValue.Blob(raw.clone())
-    } else if t == 0u8 || t == 246u8 || t == 7u8 || t == 10u8 || t == 11u8 || t == 12u8 || t == 14u8 || t == 15u8 || t == 247u8 || t == 248u8 || t == 253u8 || t == 254u8 {
-        if col.is_binary_charset() && t != 247u8 && t != 248u8 {
-            MysqlValue.Blob(raw.clone())
+        MysqlValue.Blob(raw)
+    } else if t == 0u8 || t == 246u8 || t == 7u8 || t == 10u8 || t == 11u8 || t == 12u8 || t == 14u8 {
+        // DECIMAL/NEWDECIMAL and temporal columns arrive with
+        // charset 63 (binary) on real MySQL 8.4 servers, yet
+        // their text-protocol encoding is plain ASCII text.
+        MysqlValue.Text(utf8_strict(raw)?)
+    } else if t == 247u8 || t == 248u8 || col.is_enum() || col.is_set() {
+        // ENUM/SET (old type codes 247/248, or type 254 with
+        // FLAG_ENUM/FLAG_SET) are always text.
+        MysqlValue.Text(utf8_strict(raw)?)
+    } else if t == 15u8 || t == 253u8 || t == 254u8 {
+        if col.is_binary_charset() {
+            MysqlValue.Blob(raw)
         } else {
-            MysqlValue.Text(std.text.from_utf8_lossy(raw.clone()))
+            MysqlValue.Text(utf8_strict(raw)?)
         }
     } else if t == 249u8 || t == 250u8 || t == 251u8 || t == 252u8 {
         if col.is_binary_charset() {
-            MysqlValue.Blob(raw.clone())
+            MysqlValue.Blob(raw)
         } else {
-            MysqlValue.Text(std.text.from_utf8_lossy(raw.clone()))
+            MysqlValue.Text(utf8_strict(raw)?)
         }
     } else if t == 245u8 {
-        MysqlValue.Text(std.text.from_utf8_lossy(raw.clone()))
+        MysqlValue.Text(utf8_strict(raw)?)
     } else {
         fail MysqlError.Protocol { message: "unsupported mysql column type" }
     }
@@ -775,10 +883,13 @@ priv fn bit_bytes_to_i64(raw: Vec<u8>) -> i64 fails { MysqlError } {
         fail MysqlError.Protocol { message: "mysql BIT value too wide" }
     }
     let v: u64 = 0u64
-    for b in raw.clone() {
+    for b in raw {
         v = (v << 8u64) | b.to_u64()
     }
-    u64_to_i64_wrap(v)
+    if v > 9223372036854775807u64 {
+        fail MysqlError.Protocol { message: "unsigned integer from mysql exceeds i64" }
+    }
+    v.to_i64()
 }
 
 /// Decodes one binary-protocol row (`0x00` header, NULL bitmap
@@ -805,11 +916,11 @@ pub fn decode_binary_row(payload: [u8], columns: Vec<ColumnDef>) -> MysqlRow fai
         if is_null {
             values.push(MysqlValue.Null)
         } else {
-            values.push(decode_binary_cell(payload, mut pos, col.clone())?)
+            values.push(decode_binary_cell(payload, mut pos, col)?)
         }
         idx += 1u64
     }
-    MysqlRow { columns: names.clone(), values: values.clone() }
+    MysqlRow { columns: names, values }
 }
 
 /// Decodes one binary cell at `pos`, advancing past it.
@@ -884,36 +995,36 @@ priv fn decode_binary_cell(payload: [u8], mut pos: u64, col: ColumnDef) -> Mysql
         MysqlValue.Float(x)
     } else if t == 16u8 {
         match read_lenenc_bytes(payload, mut pos)? {
-            .Some(raw) => MysqlValue.Int(bit_bytes_to_i64(raw.clone())?),
+            .Some(raw) => MysqlValue.Int(bit_bytes_to_i64(raw)?),
             .None => MysqlValue.Null,
         }
     } else if t == 10u8 || t == 14u8 || t == 12u8 || t == 7u8 {
         match read_lenenc_bytes(payload, mut pos)? {
-            .Some(raw) => MysqlValue.Text(format_binary_datetime(raw.clone())),
+            .Some(raw) => MysqlValue.Text(format_binary_datetime(raw)?),
             .None => MysqlValue.Null,
         }
     } else if t == 11u8 {
         match read_lenenc_bytes(payload, mut pos)? {
-            .Some(raw) => MysqlValue.Text(format_binary_time(raw.clone())),
+            .Some(raw) => MysqlValue.Text(format_binary_time(raw)?),
             .None => MysqlValue.Null,
         }
-    } else if t == 0u8 || t == 246u8 || t == 245u8 || t == 247u8 || t == 248u8 {
+    } else if t == 0u8 || t == 246u8 || t == 245u8 || t == 247u8 || t == 248u8 || col.is_enum() || col.is_set() {
         match read_lenenc_bytes(payload, mut pos)? {
-            .Some(raw) => MysqlValue.Text(std.text.from_utf8_lossy(raw.clone())),
+            .Some(raw) => MysqlValue.Text(utf8_strict(raw)?),
             .None => MysqlValue.Null,
         }
     } else if t == 255u8 {
         match read_lenenc_bytes(payload, mut pos)? {
-            .Some(raw) => MysqlValue.Blob(raw.clone()),
+            .Some(raw) => MysqlValue.Blob(raw),
             .None => MysqlValue.Null,
         }
     } else if t == 15u8 || t == 253u8 || t == 254u8 || t == 249u8 || t == 250u8 || t == 251u8 || t == 252u8 {
         match read_lenenc_bytes(payload, mut pos)? {
             .Some(raw) => {
                 if col.is_binary_charset() {
-                    MysqlValue.Blob(raw.clone())
+                    MysqlValue.Blob(raw)
                 } else {
-                    MysqlValue.Text(std.text.from_utf8_lossy(raw.clone()))
+                    MysqlValue.Text(utf8_strict(raw)?)
                 }
             }
             .None => MysqlValue.Null,
@@ -923,58 +1034,87 @@ priv fn decode_binary_cell(payload: [u8], mut pos: u64, col: ColumnDef) -> Mysql
     }
 }
 
-/// Formats a binary DATE/DATETIME/TIMESTAMP payload as ISO text.
-/// Accepts both the bare 4/7/11-byte form and the length-prefixed
-/// 5/8/12-byte form the server sends.
-priv fn format_binary_datetime(raw: Vec<u8>) -> str {
-    let data = if raw.len() >= 5u64 && raw[0].to_u64() == raw.len() - 1u64 {
-        raw[1u64..raw.len()].to_vec()
-    } else {
-        raw.clone()
+/// Formats a bare binary DATE/DATETIME/TIMESTAMP payload
+/// (the length prefix was already consumed by
+/// `read_lenenc_bytes`) as ISO text. Lengths other than
+/// 0/4/7/11, and out-of-range calendar fields, fail
+/// `Protocol`. A zero-length payload is the zero date
+/// `0000-00-00`; an all-zero 4/7/11-byte payload likewise.
+priv fn format_binary_datetime(raw: Vec<u8>) -> str fails { MysqlError } {
+    if raw.is_empty() {
+        return "0000-00-00"
     }
-    if data.len() < 4u64 {
-        return ""
+    if raw.len() != 4u64 && raw.len() != 7u64 && raw.len() != 11u64 {
+        fail MysqlError.Protocol { message: "malformed binary datetime from mysql" }
     }
-    let year = data[0].to_i64() | (data[1].to_i64() << 8i64)
-    let text: str = "${pad_num(year, 4u64)}-${pad_num(data[2].to_i64(), 2u64)}-${pad_num(data[3].to_i64(), 2u64)}"
-    if data.len() >= 7u64 {
-        format_binary_time_tail(text, data)
-    } else {
-        text.clone()
+    let year = raw[0].to_i64() | (raw[1].to_i64() << 8i64)
+    let month = raw[2].to_i64()
+    let day = raw[3].to_i64()
+    let hour: i64 = 0i64
+    let minute: i64 = 0i64
+    let second: i64 = 0i64
+    let micros: i64 = 0i64
+    if raw.len() >= 7u64 {
+        hour = raw[4].to_i64()
+        minute = raw[5].to_i64()
+        second = raw[6].to_i64()
     }
+    if raw.len() >= 11u64 {
+        micros = raw[7].to_i64() | (raw[8].to_i64() << 8i64) | (raw[9].to_i64() << 16i64) | (raw[10].to_i64() << 24i64)
+    }
+    let zero_date = year == 0i64 && month == 0i64 && day == 0i64
+    if !zero_date && (month < 1i64 || month > 12i64 || day < 1i64 || day > 31i64) {
+        fail MysqlError.Protocol { message: "malformed binary datetime from mysql" }
+    }
+    if zero_date && (month != 0i64 || day != 0i64) {
+        fail MysqlError.Protocol { message: "malformed binary datetime from mysql" }
+    }
+    if hour > 23i64 || minute > 59i64 || second > 59i64 || micros < 0i64 || micros >= 1000000i64 {
+        fail MysqlError.Protocol { message: "malformed binary datetime from mysql" }
+    }
+    let date: str = "${pad_num(year, 4u64)}-${pad_num(month, 2u64)}-${pad_num(day, 2u64)}"
+    if raw.len() < 7u64 {
+        return date
+    }
+    let text: str = "${date} ${pad_num(hour, 2u64)}:${pad_num(minute, 2u64)}:${pad_num(second, 2u64)}"
+    if micros != 0i64 {
+        return "${text}.${pad_num(micros, 6u64)}"
+    }
+    text
 }
 
-/// Appends `HH:MM:SS` (from bytes 4..7) and an optional fraction
-/// (bytes 7..11, microseconds) to a date string.
-priv fn format_binary_time_tail(date: str, data: Vec<u8>) -> str {
-    let text: str = "${date} ${pad_num(data[4].to_i64(), 2u64)}:${pad_num(data[5].to_i64(), 2u64)}:${pad_num(data[6].to_i64(), 2u64)}"
-    if data.len() >= 11u64 {
-        let micros = data[7].to_i64() | (data[8].to_i64() << 8i64) | (data[9].to_i64() << 16i64) | (data[10].to_i64() << 24i64)
-        if micros != 0i64 {
-            text = "${text}.${pad_num(micros, 6u64)}"
-        }
-    }
-    text.clone()
-}
-
-/// Formats a binary TIME payload as `HH:MM:SS[.ffffff]` text.
-priv fn format_binary_time(raw: Vec<u8>) -> str {
-    let data = if raw.len() >= 1u64 && raw[0].to_u64() == raw.len() - 1u64 && (raw.len() == 9u64 || raw.len() == 13u64 || raw.len() == 1u64) {
-        raw[1u64..raw.len()].to_vec()
-    } else {
-        raw.clone()
-    }
-    if data.len() < 8u64 {
+/// Formats a bare binary TIME payload (8 bytes, or 12 with
+/// microseconds; the length prefix was already consumed by
+/// `read_lenenc_bytes`) as `HH:MM:SS[.ffffff]` text. Any
+/// other length, or out-of-range fields, fails `Protocol`.
+/// A zero-length payload is `00:00:00`.
+priv fn format_binary_time(raw: Vec<u8>) -> str fails { MysqlError } {
+    if raw.is_empty() {
         return "00:00:00"
     }
-    let negative = data[0] != 0u8
-    let days = data[1].to_i64() | (data[2].to_i64() << 8i64) | (data[3].to_i64() << 16i64) | (data[4].to_i64() << 24i64)
-    let hours = days * 24i64 + data[5].to_i64()
-    let text: str = "${pad_num(hours, 2u64)}:${pad_num(data[6].to_i64(), 2u64)}:${pad_num(data[7].to_i64(), 2u64)}"
-    if negative {
-        text = "-${text}"
+    if raw.len() != 8u64 && raw.len() != 12u64 {
+        fail MysqlError.Protocol { message: "malformed binary time from mysql" }
     }
-    text.clone()
+    let micros: i64 = 0i64
+    if raw.len() >= 12u64 {
+        micros = raw[8].to_i64() | (raw[9].to_i64() << 8i64) | (raw[10].to_i64() << 16i64) | (raw[11].to_i64() << 24i64)
+    }
+    let minute = raw[6].to_i64()
+    let second = raw[7].to_i64()
+    if raw[5] > 23u8 || minute > 59i64 || second > 59i64 || micros < 0i64 || micros >= 1000000i64 {
+        fail MysqlError.Protocol { message: "malformed binary time from mysql" }
+    }
+    let negative = raw[0] != 0u8
+    let days = raw[1].to_i64() | (raw[2].to_i64() << 8i64) | (raw[3].to_i64() << 16i64) | (raw[4].to_i64() << 24i64)
+    let hours = days * 24i64 + raw[5].to_i64()
+    let text: str = "${pad_num(hours, 2u64)}:${pad_num(minute, 2u64)}:${pad_num(second, 2u64)}"
+    if micros != 0i64 {
+        text = "${text}.${pad_num(micros, 6u64)}"
+    }
+    if negative {
+        return "-${text}"
+    }
+    text
 }
 
 /// Zero-pads the decimal form of `n` to `width` (never truncates).
@@ -1061,11 +1201,13 @@ priv fn binary_param_type(v: MysqlValue) -> u8 {
 /// for `params`, used by `COM_STMT_EXECUTE`.
 pub fn binary_param_types(params: Vec<MysqlValue>) -> Vec<u8> {
     let out: Vec<u8> = []
-    for p in params.clone() {
-        out.push(binary_param_type(p.clone()))
+    let idx = 0u64
+    while idx < params.len() {
+        out.push(binary_param_type(params[idx]))
         out.push(0u8)
+        idx += 1u64
     }
-    out.clone()
+    out
 }
 
 /// The NULL bitmap for `params` (bit `i` set when parameter `i`
@@ -1089,7 +1231,7 @@ pub fn binary_null_bitmap(params: Vec<MysqlValue>) -> Vec<u8> {
         }
         idx += 1u64
     }
-    out.clone()
+    out
 }
 
 /// Encodes the execute parameter block: NULL bitmap, the
@@ -1100,15 +1242,16 @@ pub fn encode_binary_params(params: Vec<MysqlValue>) -> Vec<u8> fails { MysqlErr
         return []
     }
     let out: Vec<u8> = []
-    for b in binary_null_bitmap(params.clone()) {
+    for b in binary_null_bitmap(params) {
         out.push(b)
     }
     out.push(1u8)
-    for b in binary_param_types(params.clone()) {
+    for b in binary_param_types(params) {
         out.push(b)
     }
-    for p in params.clone() {
-        match p.clone() {
+    let idx = 0u64
+    while idx < params.len() {
+        match params[idx].clone() {
             .Null => (),
             .Bool(b) => push_le64(mut out, if b { 1u64 } else { 0u64 }),
             .Int(n) => push_le64(mut out, n.to_u64()),
@@ -1119,8 +1262,9 @@ pub fn encode_binary_params(params: Vec<MysqlValue>) -> Vec<u8> fails { MysqlErr
                 push_le64(mut out, std.f64.to_bits(x))
             }
             .Text(s) => write_lenenc_bytes(mut out, std.bytes.of_str(s)),
-            .Blob(bytes) => write_lenenc_bytes(mut out, bytes.clone()),
+            .Blob(bytes) => write_lenenc_bytes(mut out, bytes),
         }
+        idx += 1u64
     }
     out
 }
@@ -1132,7 +1276,7 @@ pub fn encode_com_stmt_execute(stmt_id: u32, params: Vec<MysqlValue>) -> Vec<u8>
     push_le32(mut out, stmt_id)
     out.push(0u8)
     push_le32(mut out, 1u32)
-    for b in encode_binary_params(params.clone())? {
+    for b in encode_binary_params(params)? {
         out.push(b)
     }
     out
@@ -1145,8 +1289,15 @@ pub fn encode_com_stmt_close(stmt_id: u32) -> Vec<u8> {
     out
 }
 
-/// Encodes `COM_STMT_CLOSE` framed bytes are the caller's job; this
-/// is an alias kept for symmetry with the other command encoders.
+/// Encodes `COM_STMT_CLOSE` (`0x19`); an alias of
+/// `encode_com_stmt_close` kept for call-site symmetry.
 pub fn encode_stmt_close(stmt_id: u32) -> Vec<u8> {
     encode_com_stmt_close(stmt_id)
+}
+
+/// Encodes `COM_RESET_CONNECTION` (`0x1F`): resets session
+/// state (variables, temporary tables, transaction and
+/// advisory-lock state) on the server side.
+pub fn encode_com_reset_connection() -> Vec<u8> {
+    [31u8]
 }
