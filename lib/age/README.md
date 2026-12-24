@@ -7,7 +7,10 @@ payload encryption, strict ASCII armor, and whole-buffer
 encrypt/decrypt APIs. It follows the reference implementation in
 `rs/age` (MIT/Apache) byte-for-byte at the format level: files produced
 here are intended to decrypt with the Go `age` CLI and vice versa. The
-test suite pins this with official C2SP CCTV vectors and checked-in
+test suite pins this with a selected subset of the official C2SP CCTV
+vectors (8 embedded verbatim, plus mutation-equivalent regressions for
+additional corpus cases such as `hmac_no_space`, `header_crlf`, and
+`stream_short_chunk`; not the full 147-vector corpus) and checked-in
 Go/CLI fixture payloads copied from `rs/age` tests; it does not invoke
 the Go `age` binary.
 
@@ -37,8 +40,8 @@ Package {
 }
 ```
 
-Consume it from another Blood project with
-`blood pkg add github:neotales/blood@v0.1.0 --path lib/age`.
+Consume it from another Blood project by adding this package
+(`lib/age`, `neotales.age`) as a path dependency.
 Call its items with the `neotales.age.` prefix, as in the examples below.
 All source files declare `namespace neotales.age;`.
 
@@ -118,7 +121,10 @@ Supported SSH key forms:
   PKCS#8 Ed25519 PEMs.
 - `ssh-rsa` authorized_keys public lines (modulus must be
   2048..=16384 bits), unencrypted OpenSSH private keys, and PKCS#1 /
-  PKCS#8 RSA PEMs (unencrypted).
+  PKCS#8 RSA PEMs (unencrypted). RSA private keys parsed from PEM or
+  OpenSSH are algebraically validated (`p * q == n`, `0 < d < n`,
+  `e * d == 1` modulo both `p - 1` and `q - 1`); `from_components`
+  (which takes no `p`/`q`) checks `0 < d < n`.
 
 ### 4. ASCII armor and identity files
 
@@ -154,6 +160,10 @@ authorized_keys lines.
 `Recipient.describe()` and `Identity.describe()` print only public
 material: the `age1...` string for X25519, type plus 4-byte fingerprint
 for SSH keys, and the work factor (never the passphrase) for scrypt.
+The same redacted text is produced by `std.Show` impls on `Recipient`,
+`Identity`, and every key type (`X25519Recipient`, `X25519Identity`,
+`SshEd25519Recipient`, `SshEd25519Identity`, `SshRsaRecipient`,
+`SshRsaIdentity`).
 
 ## Format notes
 
@@ -174,7 +184,12 @@ for SSH keys, and the work factor (never the passphrase) for scrypt.
   the decimal work factor; the wrapping key is
   `scrypt(passphrase, "age-encryption.org/v1/scrypt" ‖ salt, log_n =
   work factor, r = 8, p = 1, 32 bytes)`, sealed as above. Work-factor
-  parsing is strict (digits only, no leading zero, no overflow).
+  parsing is strict (digits only, no leading zero, no overflow). The
+  `scrypt` primitive itself rejects `log_n == 0` (RFC 7914 requires
+  `N > 1`), enforces `r * p < 2^30` and a 4 GiB estimated-memory cap
+  (`MAX_SCRYPT_MEMORY_BYTES`) before allocating, stores ROMix words as
+  `Vec<u32>` (128·r·N bytes), and reuses BlockMix scratch buffers
+  instead of allocating per call.
 - **ssh-ed25519 stanza.** Arguments are the 4-byte SHA-256 tag of the
   SSH wire public key and the ephemeral share. The Ed25519 key is
   converted to Montgomery form (point validity and small-order points
@@ -185,7 +200,11 @@ for SSH keys, and the work factor (never the passphrase) for scrypt.
 - **ssh-rsa stanza.** The single argument is the 4-byte key tag; the
   body is RSA-OAEP-SHA256 (MGF1-SHA-256, label
   `"age-encryption.org/v1/ssh-rsa"`) of the file key. Keys under 2048
-  bits (or with even/tiny/oversized exponents) are rejected.
+  bits, over 16384 bits, or with even/tiny/oversized exponents are
+  rejected. OAEP decryption accumulates all validity checks without
+  early exit (Manger hardening); note `BigUint.mod_pow` itself is not
+  constant-time and no RSA blinding is applied, so this package must
+  not be exposed to timing observers (see the pre-alpha warning).
 - **STREAM payload.** 16-byte random nonce, then 64 KiB plaintext
   chunks under HKDF-SHA256(file key, salt = nonce, info `"payload"`).
   Chunk nonce = 11-byte big-endian counter ‖ final-flag byte. Empty
@@ -219,10 +238,15 @@ Explicitly **not** implemented, by design for this package:
 
 ## Tests
 
-`src/age_tests.blood` (31 tests) covers: BIP-0173 valid/invalid Bech32
+`src/age_tests.blood` (43 tests) covers: BIP-0173 valid/invalid Bech32
 vectors; C2SP CCTV known-answer vectors (`x25519`, `scrypt`,
 `stream_empty_payload`, `armor_x25519`, `x25519_multiple_recipients`,
-`x25519_low_order`, `hmac_bad`, `scrypt_and_x25519`); Go age CLI and age
+`x25519_low_order`, `hmac_bad`, `scrypt_and_x25519`) plus
+mutation-equivalent regressions for further corpus cases
+(`hmac_no_space`/trailing/extra space, `header_crlf`,
+`stanza_spurious_cr`, `stanza_long_line`,
+`stanza_multiple_short_lines`, `armor_double_crlf`, `armor_cr_in_body`,
+`stream_short_chunk`, `scrypt_work_factor_overflow`); Go age CLI and age
 CLI fixtures from `rs/age`; RFC 7914 scrypt KATs; X25519 round trips,
 multi-recipient, wrong-identity and low-order rejection; passphrase
 round trip, wrong passphrase, empty passphrase, work-factor bounds and
@@ -233,7 +257,15 @@ malformed-armor rejection; header MAC tampering and padded-MAC
 rejection; `ssh-ed25519` (OpenSSH + PKCS#8) and `ssh-rsa` (PKCS#1 +
 PKCS#8) round trips, undersized-RSA rejection, and Edwards→Montgomery
 conversion agreement; identity-file parsing (comments, blanks, PEM
-blocks, bad lines); and secret redaction in `describe()` and errors.
+blocks, bad lines, 16 MiB / 64 KiB key-file caps, empty-recipient
+`.NoRecipients`); scrypt parameter guards (zero/oversized work
+factors, `r * p` bound, memory cap) and empty-passphrase unwrap
+guards; header/armor size bounds and CRLF whitespace counting; PEM
+1 MiB decoded cap and legacy-header colon handling; strict DER
+lengths/integers and OpenSSH padding bounds; RSA private-component
+algebra validation and OAEP tamper closure; a short non-final STREAM
+chunk reported as `.AuthenticationFailed`; and secret redaction in
+`describe()`, `std.Show` output, and errors.
 
 Vector provenance is annotated at each test. CCTV vectors are
 0BSD/CC0 (C2SP/CCTV); the Go/CLI and SSH-Ed25519 fixtures come from
