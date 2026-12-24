@@ -6,6 +6,15 @@ pub const REDACTED: str = "[REDACTED]"
 /// Maximum accepted length of one credential component, in bytes.
 pub const MAX_CREDENTIAL_BYTES: u64 = 8192
 
+/// Maximum accepted length of an `Authorization` header value, in bytes:
+/// `"Basic "` plus the base64 encoding of a maximum-length
+/// `username:password` pair (8192 + 1 + 8192 bytes), so a credential at the
+/// component bound always round-trips through `from_authorization`.
+pub const MAX_AUTHORIZATION_BYTES: u64 = 21854
+
+/// Maximum accepted length of one challenge parameter value, in bytes.
+pub const MAX_CHALLENGE_PARAMETER_BYTES: u64 = 2048
+
 /// Maximum accepted length of a `WWW-Authenticate` header value, in bytes.
 pub const MAX_CHALLENGE_HEADER_BYTES: u64 = 8192
 
@@ -81,32 +90,28 @@ priv fn credential_component_invalid(value: str) -> bool {
 }
 
 /// Credential fingerprint: SHA-256 over scheme tag, username presence and
-/// name, a 0xff separator, and the secret. Comparing fingerprints keeps the
-/// comparison loop's length independent of the secret's length.
-priv fn credential_fingerprint(scheme: CredentialScheme, username: Option<str>, secret: str) -> Vec<u8> {
-    let seed: Vec<u8> = []
+/// name, a 0xff separator, and the secret, streamed through
+/// `std.crypto.Sha256` (no heap copy of the secret is built) and finished
+/// with `finish_into_wipe` so the hasher state is zeroed. Comparing
+/// fingerprints keeps the comparison loop's length independent of the
+/// secret's length.
+priv fn credential_fingerprint(scheme: CredentialScheme, username: Option<str>, secret: str) -> [u8; 32] {
+    let hasher = std.crypto.Sha256.new()
     match scheme {
-        .Basic => seed.push(1u8),
-        .Bearer => seed.push(2u8),
+        .Basic => hasher.update([1u8]),
+        .Bearer => hasher.update([2u8]),
     }
     match username {
         .Some(name) => {
-            seed.push(1u8)
-            for byte in std.bytes.of_str(name) {
-                seed.push(byte)
-            }
+            hasher.update([1u8])
+            hasher.update(name)
         }
-        .None => seed.push(0u8),
+        .None => hasher.update([0u8]),
     }
-    seed.push(0xffu8)
-    for byte in std.bytes.of_str(secret) {
-        seed.push(byte)
-    }
-    let raw = std.crypto.sha256(seed)
-    let out: Vec<u8> = []
-    for byte in raw {
-        out.push(byte)
-    }
+    hasher.update([0xffu8])
+    hasher.update(secret)
+    let out: [u8; 32] = [0u8; 32]
+    hasher.finish_into_wipe(mut out)
     out
 }
 
@@ -159,7 +164,7 @@ pub fn RegistryCredential.try_bearer(token: str) -> RegistryCredential fails { C
 /// Parses one `Authorization` header value (`Basic <base64>` or
 /// `Bearer <token>`).
 pub fn RegistryCredential.from_authorization(value: str) -> RegistryCredential fails { CredentialError } {
-    if value.is_empty() || value.len() > MAX_CREDENTIAL_BYTES + 128u64 || contains_control(value) {
+    if value.is_empty() || value.len() > MAX_AUTHORIZATION_BYTES || contains_control(value) {
         fail CredentialError.InvalidAuthorization
     }
     // Split at the first whitespace run.
@@ -178,6 +183,9 @@ pub fn RegistryCredential.from_authorization(value: str) -> RegistryCredential f
     if eq_ignore_ascii_case(scheme_text.clone(), "basic") {
         let decoded_bytes: Vec<u8> = try { std.enc.base64_decode_vec(parameter, std.enc.Base64.Standard)? } catch { std.Malformed { ..  } => fail CredentialError.InvalidAuthorization }
         let decoded: Option<str> = try { .Some(std.text.from_utf8_slice(decoded_bytes)?) } catch { std.Malformed { ..  } => .None }
+        // The decoded `user:password` bytes are secret: wipe the buffer as
+        // soon as the (copied) text exists, on success and failure alike.
+        std.mem.volatile_zero(mut decoded_bytes)
         let text = match decoded {
             .Some(decoded_text) => decoded_text,
             .None => fail CredentialError.InvalidAuthorization,
@@ -237,23 +245,16 @@ pub fn RegistryCredential.describe(credential: RegistryCredential) -> str {
 }
 
 /// Returns whether this credential authenticates the supplied header value.
-/// Comparison runs over fixed-size fingerprints, not the secrets directly.
+/// Comparison runs over fixed-size fingerprints (which cover scheme,
+/// username, and secret, so there is no early exit on a username or scheme
+/// mismatch) via `std.crypto.ct_eq_fixed`, not the secrets directly.
 pub fn RegistryCredential.matches_authorization(credential: RegistryCredential, value: str) -> bool {
     let candidate: Option<RegistryCredential> = try { .Some(RegistryCredential.from_authorization(value)?) } catch { CredentialError.Unavailable(_) | CredentialError.InvalidCredential | CredentialError.InvalidAuthorization | CredentialError.UnsupportedScheme | CredentialError.InvalidChallenge | CredentialError.InvalidRealm => .None  }
     match candidate {
         .Some(other) => {
-            if other.scheme_value != credential.scheme_value || other.username_value != credential.username_value {
-                return false
-            }
             let left = credential_fingerprint(credential.scheme_value, credential.username_value, credential.secret_value)
             let right = credential_fingerprint(other.scheme_value, other.username_value, other.secret_value)
-            let difference = 0u8
-            let i = 0u64
-            while i < left.len() {
-                difference = difference | (left[i] ^ right[i])
-                i = i + 1u64
-            }
-            difference == 0u8
+            std.crypto.ct_eq_fixed(left, right)
         }
         .None => false,
     }
@@ -284,19 +285,28 @@ pub fn AuthChallenge.realm(challenge: AuthChallenge) -> Option<str> {
     }
 }
 
-/// Escapes a value for a quoted challenge parameter.
+/// Escapes a value for a quoted challenge parameter, working on raw bytes
+/// (slicing a `str` per byte would trap on multi-byte UTF-8). Quotes and
+/// backslashes are backslash-escaped; ASCII control characters (including
+/// CR and LF, which would otherwise allow header injection through the
+/// public `AuthChallenge` variants) are replaced with `_`.
 priv fn escape_quoted(value: str) -> str {
-    let out = ""
+    let bytes: [u8] = value
+    let out = std.bytes.Bytes.new()
     let i = 0u64
-    while i < value.len() {
-        let byte = value.byte(i)
-        if byte == 0x22u8 || byte == 0x5cu8 {
-            out = "${out}\\"
+    while i < bytes.len() {
+        let byte = bytes[i]
+        if is_control_byte(byte) {
+            out.push_byte(0x5fu8)
+        } else {
+            if byte == 0x22u8 || byte == 0x5cu8 {
+                out.push_byte(0x5cu8)
+            }
+            out.push_byte(byte)
         }
-        out = "${out}${value[i..i + 1u64]}"
         i = i + 1u64
     }
-    out
+    try { out.to_str()? } catch { std.Malformed { ..  } => value.clone() }
 }
 
 /// Renders a challenge header. The output contains no credential secret.
@@ -343,11 +353,19 @@ pub fn AuthChallenge.describe(challenge: AuthChallenge) -> str {
                 .Some(_) => "true",
                 .None => "false",
             }
+            let service_bytes = match service.clone() {
+                .Some(text) => "${text.len()}",
+                .None => "none",
+            }
             let scope_present = match scope.clone() {
                 .Some(_) => "true",
                 .None => "false",
             }
-            "AuthChallenge.Bearer { realm_bytes: ${realm.len()}, service_present: ${service_present}, scope_present: ${scope_present} }"
+            let scope_bytes = match scope.clone() {
+                .Some(text) => "${text.len()}",
+                .None => "none",
+            }
+            "AuthChallenge.Bearer { realm_bytes: ${realm.len()}, service_present: ${service_present}, service_bytes: ${service_bytes}, scope_present: ${scope_present}, scope_bytes: ${scope_bytes} }"
         }
     }
 }
@@ -365,18 +383,33 @@ pub enum RealmPolicy {
     AllowInsecureLoopback,
 }
 
-/// Whether `host` is a loopback host name or address.
+/// Whether a *canonical* host (as produced by `RegistryEndpoint`, so
+/// trailing dots are already stripped and IPv6 literals canonicalized) is
+/// a loopback host: `localhost`, an IPv4 address in `127.0.0.0/8`, or
+/// `[::1]`. A name such as `127.evil.com` or `127.0.0.1.nip.io` is not.
+/// (Parameter: a canonical host string.)
 priv fn is_loopback_host(host: str) -> bool {
-    let lowered = lower_ascii(host)
-    if lowered == "localhost" || lowered.starts_with("127.") || lowered == "[::1]" || lowered == "::1" {
+    if host == "localhost" || host == "[::1]" {
         return true
     }
-    false
+    let parsed: Option<std.sys.Ipv4Addr> = try { .Some(std.sys.Ipv4Addr.parse(host)?) } catch { std.Malformed { ..  } => .None }
+    match parsed {
+        .Some(address) => address.octets()[0u64] == 0x7fu8,
+        .None => false,
+    }
 }
 
-/// Validates a bearer realm URL under `policy`, returning it unchanged.
+/// Validates a bearer realm URL under `policy`, returning it normalized
+/// (lowercase scheme, canonical authority).
+///
+/// The authority is parsed with the same bracket-aware, IP-validating
+/// parser as registry endpoints, so malformed hosts and ports (including
+/// port `0` and ports above 65535) are rejected for both schemes.
+/// Fragments, backslashes, whitespace, and controls anywhere in the realm
+/// are rejected. Under `AllowInsecureLoopback`, cleartext HTTP is allowed
+/// only for true loopback hosts (`localhost`, `127.0.0.0/8`, `[::1]`).
 priv fn validate_bearer_realm(realm: str, policy: RealmPolicy) -> str fails { CredentialError } {
-    if realm.len() > 2048u64 || contains_control(realm) {
+    if realm.len() > 2048u64 || contains_control(realm) || contains_whitespace(realm) || realm.contains("\\") || realm.contains("#") {
         fail CredentialError.InvalidRealm
     }
     let pair = match split_once_byte(realm, 0x3au8) {
@@ -384,70 +417,84 @@ priv fn validate_bearer_realm(realm: str, policy: RealmPolicy) -> str fails { Cr
         _ => fail CredentialError.InvalidRealm,
     }
     let scheme = lower_ascii(pair.0)
-    let after: view str = pair.1[2u64..pair.1.len()]
-    let slash = match find_from(after.clone(), "/", 0u64) {
-        .Some(index) => index,
-        .None => after.len(),
-    }
-    let authority: view str = after[0u64..slash]
-    if authority.is_empty() || authority.contains("@") || authority.contains("#") {
+    if scheme != "http" && scheme != "https" {
         fail CredentialError.InvalidRealm
     }
-    let host_end = match find_from(authority.clone(), ":", 0u64) {
-        .Some(index) => index,
-        .None => authority.len(),
+    let after: view str = pair.1[2u64..pair.1.len()]
+    let authority_end = after.len()
+    match find_from(after.clone(), "/", 0u64) {
+        .Some(index) => authority_end = index,
+        .None => {}
     }
-    let host_text: view str = authority[0u64..host_end]
-    if authority.starts_with("[") {
-        match find_from(authority.clone(), "]", 0u64) {
-            .Some(_) => {}
-            .None => fail CredentialError.InvalidRealm,
+    match find_from(after.clone(), "?", 0u64) {
+        .Some(index) => {
+            if index < authority_end {
+                authority_end = index
+            }
         }
+        .None => {}
     }
+    let authority = after[0u64..authority_end].clone()
+    if authority.is_empty() || authority.contains("@") {
+        fail CredentialError.InvalidRealm
+    }
+    let rest = after[authority_end..after.len()].clone()
+    let endpoint = try { RegistryEndpoint.parse("${scheme}://${authority}")? } catch { _ => fail CredentialError.InvalidRealm }
     let allowed = if scheme == "https" {
         true
-    } else if scheme == "http" {
+    } else {
         match policy {
             .RequireHttps => false,
-            .AllowInsecureLoopback => is_loopback_host(host_text.clone()),
+            .AllowInsecureLoopback => is_loopback_host(endpoint.host()),
         }
-    } else {
-        false
     }
     if !allowed {
         fail CredentialError.InvalidRealm
     }
-    realm.clone()
+    "${scheme}://${endpoint.authority()}${rest}"
 }
 
 /// Unquotes a parameter value: strips surrounding quotes and resolves
-/// backslash escapes.
-priv fn unquote_parameter(value: str) -> str {
+/// backslash escapes, working on raw bytes (slicing a `str` per byte
+/// would trap on multi-byte UTF-8).
+///
+/// Fails with `InvalidChallenge` for an unterminated quote, a trailing
+/// escape (which would make the closing quote itself escaped), or a
+/// control byte in an unquoted value.
+priv fn unquote_parameter(value: str) -> str fails { CredentialError } {
     let text = trim_ascii(value)
-    if text.len() >= 2u64 && text.starts_with("\"") && text.ends_with("\"") {
-        let inner: view str = text[1u64..text.len() - 1u64]
-        let out = ""
-        let i = 0u64
-        while i < inner.len() {
-            let byte = inner.byte(i)
-            if byte == 0x5cu8 && i + 1u64 < inner.len() {
-                out = "${out}${inner[i + 1u64..i + 2u64]}"
+    let bytes: [u8] = text
+    if text.starts_with("\"") {
+        if text.len() < 2u64 || !text.ends_with("\"") {
+            fail CredentialError.InvalidChallenge
+        }
+        let inner_end = text.len() - 1u64
+        let out = std.bytes.Bytes.new()
+        let i = 1u64
+        while i < inner_end {
+            let byte = bytes[i]
+            if byte == 0x5cu8 {
+                if i + 1u64 >= inner_end {
+                    fail CredentialError.InvalidChallenge
+                }
+                out.push_byte(bytes[i + 1u64])
                 i = i + 2u64
             } else {
-                out = "${out}${inner[i..i + 1u64]}"
+                out.push_byte(byte)
                 i = i + 1u64
             }
         }
-        return out
+        return try { out.to_str()? } catch { std.Malformed { ..  } => fail CredentialError.InvalidChallenge }
     }
-    if text.starts_with("\"") || text.ends_with("\"") {
-        // Unterminated quote: keep the interior.
-        let start = if text.starts_with("\"") { 1u64 } else { 0u64 }
-        let end = if text.ends_with("\"") && text.len() > start { text.len() - 1u64 } else { text.len() }
-        if end >= start {
-            return text[start..end].clone()
+    if text.ends_with("\"") {
+        fail CredentialError.InvalidChallenge
+    }
+    let i = 0u64
+    while i < bytes.len() {
+        if is_control_byte(bytes[i]) {
+            fail CredentialError.InvalidChallenge
         }
-        return ""
+        i = i + 1u64
     }
     text
 }
@@ -460,9 +507,20 @@ priv fn parse_challenge_segment(segment: str, policy: RealmPolicy) -> AuthChalle
     }
     let pieces = split_header_parts(text)
     let head = trim_ascii(pieces[0].clone())
-    let scheme_word = match split_once_byte(head, 0x20u8) {
-        .Some(pair) => trim_ascii(pair.0),
-        .None => head.clone(),
+    // The scheme is separated from the first parameter by any whitespace
+    // (space or tab).
+    let scheme_end = head.len()
+    let hi = 0u64
+    while hi < head.len() {
+        if is_whitespace_byte(head.byte(hi)) {
+            scheme_end = hi
+            break
+        }
+        hi = hi + 1u64
+    }
+    let scheme_word = head[0u64..scheme_end].clone()
+    if scheme_word.is_empty() {
+        fail CredentialError.InvalidChallenge
     }
     // Parameters may follow the scheme in the first piece after whitespace
     // (e.g. `Bearer realm="..."` with no comma before the first parameter is
@@ -472,11 +530,13 @@ priv fn parse_challenge_segment(segment: str, policy: RealmPolicy) -> AuthChalle
     let service: Option<str> = .None
     let scope: Option<str> = .None
     let count = 0u64
+    let seen_keys: Vec<str> = []
     // Collect `key=value` fragments from every piece after the first token.
     let fragments: Vec<str> = []
-    let head_rest = match split_once_byte(head, 0x20u8) {
-        .Some(pair) => trim_ascii(pair.1),
-        .None => "",
+    let head_rest = if scheme_end < head.len() {
+        trim_ascii(head[scheme_end..head.len()].clone())
+    } else {
+        ""
     }
     if !head_rest.is_empty() {
         fragments.push(head_rest.clone())
@@ -501,8 +561,30 @@ priv fn parse_challenge_segment(segment: str, policy: RealmPolicy) -> AuthChalle
             .Some(pair) => pair,
             .None => fail CredentialError.InvalidChallenge,
         }
-        let key = lower_ascii(trim_ascii(kv.0))
-        let value = unquote_parameter(kv.1)
+        let key_raw = trim_ascii(kv.0)
+        if key_raw.is_empty() || key_raw.len() > 64u64 {
+            fail CredentialError.InvalidChallenge
+        }
+        let ki = 0u64
+        while ki < key_raw.len() {
+            let byte = key_raw.byte(ki)
+            if !(is_alphanumeric_byte(byte) || byte == 0x2du8 || byte == 0x5fu8 || byte == 0x2eu8) {
+                fail CredentialError.InvalidChallenge
+            }
+            ki = ki + 1u64
+        }
+        let key = lower_ascii(key_raw)
+        // A duplicated parameter key is rejected rather than silently
+        // overwritten (last-wins), which would let a hostile second
+        // `realm=` redirect the token exchange.
+        if seen_keys.contains(key.clone()) {
+            fail CredentialError.InvalidChallenge
+        }
+        seen_keys.push(key.clone())
+        let value = unquote_parameter(kv.1)?
+        if value.len() > MAX_CHALLENGE_PARAMETER_BYTES {
+            fail CredentialError.InvalidChallenge
+        }
         if key == "realm" {
             realm = .Some(value.clone())
         } else if key == "service" {
@@ -535,9 +617,20 @@ priv fn split_challenge_parts(value: str) -> Vec<str> {
     let out: Vec<str> = []
     let start = 0u64
     let in_quotes = false
+    let escaped = false
     let i = 0u64
     while i < value.len() {
         let byte = value.byte(i)
+        if escaped {
+            escaped = false
+            i = i + 1u64
+            continue
+        }
+        if in_quotes && byte == 0x5cu8 {
+            escaped = true
+            i = i + 1u64
+            continue
+        }
         if byte == 0x22u8 {
             in_quotes = !in_quotes
             i = i + 1u64
@@ -707,8 +800,12 @@ pub fn AuthScope.describe(scope: AuthScope) -> str {
 ///
 /// Credentials are stored per registry only; nothing is read from Docker
 /// Engine state, credential helpers, or the process environment. Lookups
-/// normalize the registry key, so `docker.io` and `registry-1.docker.io`
-/// address the same entry.
+/// normalize the registry key by scheme, host, and port (paths rejected),
+/// so `docker.io` and `registry-1.docker.io` address the same entry while
+/// an HTTPS credential is never returned for a cleartext HTTP endpoint
+/// (nor for an endpoint carrying a path). A registry named without a
+/// scheme uses HTTPS. `registries()` reports authorities, without schemes,
+/// as before.
 pub struct RegistryCredentialProvider {
     priv credentials: Vec<(str, RegistryCredential)>,
 }
@@ -722,7 +819,7 @@ pub fn RegistryCredentialProvider.new() -> RegistryCredentialProvider {
 ///
 /// Fails with `Unavailable` when the registry key cannot be normalized.
 pub fn RegistryCredentialProvider.insert(mut provider: RegistryCredentialProvider, registry: str, credential: RegistryCredential) -> () fails { CredentialError } {
-    let key: Option<str> = try { .Some(normalize_registry(registry)?) } catch { ReferenceError.EmptyEndpoint | ReferenceError.EmptyReference | ReferenceError.InvalidEndpoint | ReferenceError.UnsupportedScheme(_) | ReferenceError.CredentialsInUrl | ReferenceError.EndpointHasQueryOrFragment | ReferenceError.InvalidRepository | ReferenceError.InvalidTag | ReferenceError.MissingReference | ReferenceError.InvalidDigest(_) | ReferenceError.InvalidLocation | ReferenceError.ForeignOrigin => .None  }
+    let key: Option<str> = try { .Some(registry_scheme_key(registry)?) } catch { ReferenceError.EmptyEndpoint | ReferenceError.EmptyReference | ReferenceError.InvalidEndpoint | ReferenceError.UnsupportedScheme(_) | ReferenceError.CredentialsInUrl | ReferenceError.EndpointHasQueryOrFragment | ReferenceError.InvalidRepository | ReferenceError.InvalidTag | ReferenceError.MissingReference | ReferenceError.InvalidDigest(_) | ReferenceError.InvalidLocation | ReferenceError.ForeignOrigin => .None  }
     let normalized = match key {
         .Some(value) => value,
         .None => fail CredentialError.Unavailable("<invalid registry>"),
@@ -742,13 +839,15 @@ pub fn RegistryCredentialProvider.insert(mut provider: RegistryCredentialProvide
 /// Returns whether a credential is configured for `registry` without
 /// exposing it.
 pub fn RegistryCredentialProvider.contains(provider: RegistryCredentialProvider, registry: str) -> bool {
-    let key: Option<str> = try { .Some(normalize_registry(registry)?) } catch { ReferenceError.EmptyEndpoint | ReferenceError.EmptyReference | ReferenceError.InvalidEndpoint | ReferenceError.UnsupportedScheme(_) | ReferenceError.CredentialsInUrl | ReferenceError.EndpointHasQueryOrFragment | ReferenceError.InvalidRepository | ReferenceError.InvalidTag | ReferenceError.MissingReference | ReferenceError.InvalidDigest(_) | ReferenceError.InvalidLocation | ReferenceError.ForeignOrigin => .None  }
+    let key: Option<str> = try { .Some(registry_scheme_key(registry)?) } catch { ReferenceError.EmptyEndpoint | ReferenceError.EmptyReference | ReferenceError.InvalidEndpoint | ReferenceError.UnsupportedScheme(_) | ReferenceError.CredentialsInUrl | ReferenceError.EndpointHasQueryOrFragment | ReferenceError.InvalidRepository | ReferenceError.InvalidTag | ReferenceError.MissingReference | ReferenceError.InvalidDigest(_) | ReferenceError.InvalidLocation | ReferenceError.ForeignOrigin => .None  }
     match key {
         .Some(normalized) => {
-            for pair in provider.credentials.clone() {
-                if pair.0 == normalized {
+            let i = 0u64
+            while i < provider.credentials.len() {
+                if provider.credentials[i].0 == normalized {
                     return true
                 }
+                i = i + 1u64
             }
             false
         }
@@ -756,12 +855,14 @@ pub fn RegistryCredentialProvider.contains(provider: RegistryCredentialProvider,
     }
 }
 
-/// Returns the normalized registry keys with configured credentials, in
-/// insertion order.
+/// Returns the normalized registry authorities with configured credentials,
+/// in insertion order.
 pub fn RegistryCredentialProvider.registries(provider: RegistryCredentialProvider) -> Vec<str> {
     let out: Vec<str> = []
-    for pair in provider.credentials.clone() {
-        out.push(pair.0.clone())
+    let i = 0u64
+    while i < provider.credentials.len() {
+        out.push(authority_of_registry_key(provider.credentials[i].0.clone()))
+        i = i + 1u64
     }
     out
 }
@@ -770,17 +871,19 @@ pub fn RegistryCredentialProvider.registries(provider: RegistryCredentialProvide
 ///
 /// Fails with `Unavailable` when the registry is invalid or unconfigured.
 pub fn RegistryCredentialProvider.credential_for(provider: RegistryCredentialProvider, registry: str) -> RegistryCredential fails { CredentialError } {
-    let key: Option<str> = try { .Some(normalize_registry(registry)?) } catch { ReferenceError.EmptyEndpoint | ReferenceError.EmptyReference | ReferenceError.InvalidEndpoint | ReferenceError.UnsupportedScheme(_) | ReferenceError.CredentialsInUrl | ReferenceError.EndpointHasQueryOrFragment | ReferenceError.InvalidRepository | ReferenceError.InvalidTag | ReferenceError.MissingReference | ReferenceError.InvalidDigest(_) | ReferenceError.InvalidLocation | ReferenceError.ForeignOrigin => .None  }
+    let key: Option<str> = try { .Some(registry_scheme_key(registry)?) } catch { ReferenceError.EmptyEndpoint | ReferenceError.EmptyReference | ReferenceError.InvalidEndpoint | ReferenceError.UnsupportedScheme(_) | ReferenceError.CredentialsInUrl | ReferenceError.EndpointHasQueryOrFragment | ReferenceError.InvalidRepository | ReferenceError.InvalidTag | ReferenceError.MissingReference | ReferenceError.InvalidDigest(_) | ReferenceError.InvalidLocation | ReferenceError.ForeignOrigin => .None  }
     let normalized = match key {
         .Some(value) => value,
         .None => fail CredentialError.Unavailable("<invalid registry>"),
     }
-    for pair in provider.credentials.clone() {
-        if pair.0 == normalized {
-            return pair.1.clone()
+    let i = 0u64
+    while i < provider.credentials.len() {
+        if provider.credentials[i].0 == normalized {
+            return provider.credentials[i].1.clone()
         }
+        i = i + 1u64
     }
-    fail CredentialError.Unavailable(normalized.clone())
+    fail CredentialError.Unavailable(authority_of_registry_key(normalized))
 }
 
 /// Returns the credential for a scope's registry.
@@ -818,10 +921,10 @@ priv fn sensitive_key_at(text_bytes: [u8], cursor: u64, key: str) -> bool {
     true
 }
 
-/// Sensitive assignment keys redacted by `redact_sensitive_text`.
-priv fn sensitive_keys() -> Vec<str> {
-    ["authorization", "proxy-authorization", "password", "passwd", "secret", "client_secret", "token", "access_token", "accessToken", "refresh_token", "refreshToken", "identitytoken", "identityToken", "authToken", "credential"]
-}
+/// Sensitive assignment keys redacted by `redact_sensitive_text`. This is a
+/// constant table: `redact_sensitive_text` binds it once before its scan
+/// loop instead of rebuilding (and heap-allocating) it per byte.
+priv const SENSITIVE_KEYS: [str; 15] = ["authorization", "proxy-authorization", "password", "passwd", "secret", "client_secret", "token", "access_token", "accessToken", "refresh_token", "refreshToken", "identitytoken", "identityToken", "authToken", "credential"]
 
 /// Consumes a quoted value starting at `start` (the quote byte), returning
 /// the index just past the closing quote.
@@ -855,7 +958,7 @@ priv fn consume_unquoted_bytes(text_bytes: [u8], start: u64) -> u64 {
                     i = i + 1u64
                 }
                 if i < text_bytes.len() && (text_bytes[i] == 0x22u8 || text_bytes[i] == 0x27u8) {
-                    return consume_quoted_after(text_bytes, i)
+                    return consume_quoted_bytes(text_bytes, i)
                 }
                 let j = i
                 while j < text_bytes.len() && !is_whitespace_byte(text_bytes[j]) {
@@ -876,12 +979,6 @@ priv fn consume_unquoted_bytes(text_bytes: [u8], start: u64) -> u64 {
     i
 }
 
-/// Consumes a quoted value where the quote byte differs from the delimiter
-/// tracking in `consume_quoted_bytes` (kept for clarity at call sites).
-priv fn consume_quoted_after(text_bytes: [u8], start: u64) -> u64 {
-    consume_quoted_bytes(text_bytes, start)
-}
-
 /// Redacts common bearer, basic, token, password, and secret assignments.
 ///
 /// Intended for diagnostics assembled from headers or fixture errors; it is
@@ -890,11 +987,17 @@ priv fn consume_quoted_after(text_bytes: [u8], start: u64) -> u64 {
 pub fn redact_sensitive_text(value: str) -> str {
     let text_bytes = std.bytes.of_str(value)
     let out: Vec<u8> = []
+    // Hoisted out of the per-byte scan loop: the key table, the scheme
+    // words, and the redaction marker bytes are bound once, not rebuilt
+    // (and heap-allocated) at every cursor position.
+    let keys = SENSITIVE_KEYS
+    let schemes = ["Bearer", "Basic"]
+    let redacted_bytes = std.bytes.of_str(REDACTED)
     let cursor = 0u64
     while cursor < text_bytes.len() {
         let consumed_to: Option<u64> = .None
         let key_end = cursor
-        for key in sensitive_keys() {
+        for key in keys {
             if sensitive_key_at(text_bytes, cursor, key) {
                 let probe = cursor + key.len()
                 if probe < text_bytes.len() && (text_bytes[probe] == 0x22u8 || text_bytes[probe] == 0x27u8) {
@@ -922,12 +1025,10 @@ pub fn redact_sensitive_text(value: str) -> str {
         }
         if consumed_to is .None {
             // Bare `Bearer <token>` / `Basic <token>` with no assignment key.
-            for scheme in ["Bearer", "Basic"] {
+            for scheme in schemes {
                 if sensitive_key_at(text_bytes, cursor, scheme) {
                     let after_scheme = cursor + scheme.len()
                     if after_scheme < text_bytes.len() && is_whitespace_byte(text_bytes[after_scheme]) {
-                        consumed_to = .Some(consume_unquoted_bytes(text_bytes, cursor))
-                        let _ = consumed_to
                         // Emit the scheme, then the redaction marker, and
                         // jump past the credential.
                         let e = 0u64
@@ -935,13 +1036,11 @@ pub fn redact_sensitive_text(value: str) -> str {
                             out.push(text_bytes[cursor + e])
                             e = e + 1u64
                         }
-                        for byte in std.bytes.of_str(REDACTED) {
+                        for byte in redacted_bytes {
                             out.push(byte)
                         }
-                        if consumed_to is .Some(end) {
-                            let .Some(end) = consumed_to else { break }
-                            cursor = end
-                        }
+                        cursor = consume_unquoted_bytes(text_bytes, cursor)
+                        consumed_to = .Some(cursor)
                     }
                     break
                 }
@@ -957,7 +1056,7 @@ pub fn redact_sensitive_text(value: str) -> str {
                     out.push(text_bytes[e])
                     e = e + 1u64
                 }
-                for byte in std.bytes.of_str(REDACTED) {
+                for byte in redacted_bytes {
                     out.push(byte)
                 }
                 cursor = end
