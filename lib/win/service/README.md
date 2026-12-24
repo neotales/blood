@@ -48,9 +48,11 @@ provide { neotales.win.service.Sys, neotales.win.service.ServiceManager.Live } {
 provide { neotales.win.service.ServiceManager.Memory } { ... }
 ```
 
-The `Memory` layer simulates the lifecycle in a mutex-guarded list:
-`start` marks a service `Running` with a synthetic pid (`4100 + install
-index`), `stop` returns it to `Stopped` with pid `0`. Unlike the native
+The `Memory` layer simulates the lifecycle in a mutex-guarded list,
+with every find/check/mutate done inside one lock hold: `start` marks
+a service `Running` with the next synthetic pid from a monotonic
+counter (starting at `4100`, never reused after a remove+reinstall),
+`stop` returns it to `Stopped` with pid `0`. Unlike the native
 SCM, it refuses to remove a running service (`InvalidState`) — stop it
 first. This layer is for tests and development only; it installs
 nothing on the host.
@@ -60,10 +62,17 @@ nothing on the host.
 ### 1. Install a service
 
 `ServiceConfig` names the service, its binary, and how the SCM treats
-it. `binary_path` goes verbatim to `CreateServiceW`, so quote paths
-with spaces (and append arguments) yourself. An empty `display_name`
+it. `binary_path` must be an absolute Windows executable path
+(drive-absolute, UNC, or `\\?\` device path) with no `.`/`..`
+segments or ASCII control characters. The install layer validates it
+and normalizes it for `CreateServiceW` (CWE-428): a clean unquoted
+executable containing spaces is auto-quoted, an already-quoted
+executable passes through unchanged, and an ambiguous unquoted
+spaced path followed by another executable argument is rejected —
+quote the executable yourself in that case. An empty `display_name`
 defaults to the service name, an empty `account` is LocalSystem, and a
-non-empty `description` is applied with `ChangeServiceConfig2W`.
+non-empty `description` is applied with `ChangeServiceConfig2W`
+(rolling the install back with `DeleteService` if that fails).
 Installing requires elevation.
 
 ```blood
@@ -151,15 +160,23 @@ pub fn probe() -> bool needs { neotales.win.service.Sys } {
 Every failure is a `ServiceError` (`UnsupportedPlatform`, `NotFound`,
 `AlreadyExists`, `AccessDenied`, `InvalidState`, `InvalidName`,
 `SystemError(i32)`). Errors never contain service names, binary paths,
-or account names — `SystemError` carries only the numeric Win32 code —
-so an error value is safe to log. `ServiceError.describe()` renders a
-short, secret-free message.
+or account names — `SystemError` carries only the numeric Win32 code
+as a positive magnitude (a magnitude that does not fit `i32`
+saturates to `2147483647`, which is also the code for local
+packed-buffer/protocol failures detected on the Blood side) — so an
+error value is safe to log. `ServiceError.describe()` renders a
+short, secret-free message, and `std.Show` for `ServiceError`
+delegates to it; `StartType`, `ServiceState`, and `ServiceStatus`
+derive `std.Show`, and `ServiceConfig` has a manual `std.Show` that
+redacts the account to its length.
 
 Validation happens before any native call on every layer: names must
-be non-empty, at most 256 characters, and free of NUL, `/`, and `\`;
-the binary path must be non-empty and NUL-free; display name,
-description, and account must be NUL-free. Violations are
-`InvalidName`.
+be non-empty, at most 256 UTF-16 code units (the Win32 limit counts
+code units, not UTF-8 bytes), have no leading/trailing whitespace,
+and be free of NUL, ASCII control characters, `/`, and `\`; the
+binary path must be a valid absolute executable command line (see
+above); display name, description, and account must be NUL-free.
+Violations are `InvalidName`.
 
 Start types mirror the Win32 `SERVICE_*_START` codes: `Boot` (0),
 `System` (1), `Auto` (2), `Manual` (3, the demand-start default), and
@@ -187,7 +204,10 @@ blood lint lib/win/service
 
 The suite (`src/service_tests.blood`) exercises `ServiceManager.Memory`
 end to end (install/query/list, start/stop state machine, already-exists,
-not-found, invalid names, remove-while-running, layer isolation) and
+not-found, invalid names, remove-while-running, layer isolation),
+regression-tests the binary-path builder, UTF-16 name limit,
+3-service remove order, synthetic-pid uniqueness, packed-buffer
+parsers, `error_of` saturation, and `std.Show` redaction, and
 asserts that the native surface and `Live` layer report
 `UnsupportedPlatform` off Windows. It never installs a real service, so
 it is safe in CI on every OS.
@@ -196,11 +216,11 @@ it is safe in CI on every OS.
 
 | Symbol | Kind | Notes |
 | --- | --- | --- |
-| `ServiceError` | enum | `UnsupportedPlatform`, `NotFound`, `AlreadyExists`, `AccessDenied`, `InvalidState`, `InvalidName`, `SystemError(i32)`; `describe()` is secret-free |
+| `ServiceError` | enum | `UnsupportedPlatform`, `NotFound`, `AlreadyExists`, `AccessDenied`, `InvalidState`, `InvalidName`, `SystemError(i32)` (positive magnitude; `2147483647` = protocol/saturation); `describe()` and `std.Show` are secret-free |
 | `StartType` | enum | `Auto`, `Manual`, `Disabled`, `Boot`, `System`; `code()` / `from_code()` |
 | `ServiceState` | enum | `Stopped`, `StartPending`, `StopPending`, `Running`, `ContinuePending`, `PausePending`, `Paused`, `Unknown`; `code()` / `from_code()` / `is_running()` |
-| `ServiceConfig` | struct | `name`, `display_name`, `binary_path`, `description`, `start_type`, `account`; `new`, `auto` |
-| `ServiceStatus` | struct | `name`, `display_name`, `state`, `pid` |
+| `ServiceConfig` | struct | `name`, `display_name`, `binary_path`, `description`, `start_type`, `account`; `new`, `auto`; manual `std.Show` redacts `account` |
+| `ServiceStatus` | struct | `name`, `display_name`, `state`, `pid`; derived `std.Show` |
 | `ServiceManager` | service | `is_supported`, `install`, `remove`, `start`, `stop`, `query_status`, `list` |
 | `ServiceManager.Live` | layer | Native SCM; needs `Sys` provided alongside |
 | `ServiceManager.Memory` | layer | Deterministic in-memory manager (tests only) |
