@@ -19,15 +19,18 @@ with:
 
 ```toml
 deps: [
+    Dep { name: "neotales.test_containers" },
     Dep { name: "neotales.docker", allow_ffi: true },
 ]
 ```
 
-(the `allow_ffi` on the `neotales.docker` dependency is for its
-Unix-socket C shim; `neotales.test_containers` itself declares the
-matching FFI symbols so `is_available()` may provide the Unix
-transport). All symbols live in the `neotales.test_containers`
-namespace.
+(`neotales.test_containers` is the dependency you actually call;
+the `allow_ffi` on the `neotales.docker` dependency is for its
+Unix-socket C shim. `neotales.test_containers` itself declares the
+matching FFI symbols (`blood_docker_uds_*`) so `is_available()`
+may provide the Unix transport — external consumers do not need
+`allow_ffi` on the `neotales.test_containers` dep.) All symbols
+live in the `neotales.test_containers` namespace.
 
 Wiring: provide the host services plus one transport at the root
 of the test —
@@ -52,12 +55,29 @@ test "postgres round trip" {
     provide { std.sys.Host } {
         provide { neotales.docker.UdsSys } {
             if neotales.test_containers.is_available() {
-                provide { neotales.docker.DockerTransport.Unix("/var/run/docker.sock") } {
-                    let c = neotales.test_containers.start(
-                        neotales.test_containers.postgres("alice", "secret", "appdb"))?
-                    defer c.stop_and_rm()
-                    let port = c.get_host_port_ipv4(5432u16)?
-                    // ... talk Postgres to 127.0.0.1:port ...
+                // Provide the transport matching DOCKER_HOST
+                // (the same resolution is_available() used), so
+                // rootless/remote daemons are dialled correctly.
+                match neotales.test_containers.resolve_docker_host() {
+                    .Some(.Unix { path }) => {
+                        provide { neotales.docker.DockerTransport.Unix(path) } {
+                            let c = neotales.test_containers.start(
+                                neotales.test_containers.postgres("alice", "secret", "appdb"))?
+                            defer c.stop_and_rm()
+                            let port = c.get_host_port_ipv4(5432u16)?
+                            // ... talk Postgres to 127.0.0.1:port ...
+                        }
+                    }
+                    .Some(.Tcp { address }) => {
+                        provide { neotales.docker.DockerTransport.Tcp(address) } {
+                            let c = neotales.test_containers.start(
+                                neotales.test_containers.postgres("alice", "secret", "appdb"))?
+                            defer c.stop_and_rm()
+                            let port = c.get_host_port_ipv4(5432u16)?
+                            // ... talk Postgres to 127.0.0.1:port ...
+                        }
+                    }
+                    .None => (),
                 }
             }
         }
@@ -76,7 +96,7 @@ test "postgres round trip" {
 | Ports | `mapped_port` (live `docker port` lookup) | `get_host_port_ipv4` / `ports()` (captured from inspect at start) |
 | Exec | `exec(args)` → `neotales.exec.Output` | `exec(ExecCommand)` → `ExecResult` (demultiplexed stdout/stderr + exit code) |
 | Cleanup | `stop()` (`docker rm -f`) | `stop()` / `rm()` / `stop_and_rm()`, all idempotent |
-| Recipes | `postgres_request`, `dind_request`, `alpine_cmd_request`, … | `postgres`, `mysql`, `mssql`, `redis`, `nats`, `rabbitmq`, `libsql`, `floci`, `dind`, `alpine` |
+| Recipes | `postgres_request`, `dind_request`, `alpine_cmd_request`, … | `postgres`, `mysql`, `mssql`, `redis`, `nats`, `rabbitmq`, `libsql`, `clickhouse`, `floci`, `dind`, `alpine` |
 
 Reach for `test_containers_lite` when a test specifically wants
 the CLI's behaviour; reach for this package everywhere the API
@@ -103,9 +123,26 @@ let req = neotales.test_containers.ContainerRequest.new("alpine:3.21")
     .with_network("appnet")
     .with_wait_for(.MessageOnStdout { message: "ready", timeout_ms: 15000u64 })
     .with_pull_policy(.IfNotPresent)            // Always | IfNotPresent | Never
-    .with_startup_timeout_ms(30000u64)
+    .with_startup_timeout_ms(30000u64)          // overall wait-sequence budget (see below)
 let create = req.to_create_request()            // pure: neotales.docker.CreateContainerRequest
 ```
+
+`start` validates the whole request (`validate_request`, before
+any wire traffic) and fails `InvalidConfig` on: empty or
+whitespace/`-`-leading image refs; explicit names outside
+`[a-zA-Z0-9_.-]`; env/label keys that are empty or contain `=` or
+whitespace; zero or duplicate ports; negative `shm_size`; mount
+sources/targets/options containing `:` (bind-spec smuggling) or
+targets that are empty/relative; copy targets that are empty,
+contain a `..` segment, or carry modes above
+`0o7777777`; empty `Message*` needles; zero `Tcp`/`Http` wait
+ports; HTTP statuses outside `100..=599`; HTTP paths not starting
+with `/` or containing whitespace/controls/`#`; and `Duration`
+values beyond the `std.time.millis` range. `with_startup_timeout_ms`
+is enforced by `start`: each wait's timeout is clamped to the
+remaining overall budget (measured from just after the container
+starts), so the wait sequence as a whole never outlives it; `0`
+means no overall budget.
 
 `to_create_request()` is pure and unit-testable: exposed ports
 become `ExposedPorts` plus a `127.0.0.1:0` `PortBindings` entry
@@ -167,6 +204,11 @@ before start, as a tar archive (`TarBuilder` +
 
 The destination is the full in-container file path; the tar entry
 is its basename and the archive path parameter is its directory.
+Special cases: a target ending in `/` is a directory — the entry
+keeps the default name `file` under it (`"/app/"` → dir `/app`,
+entry `file`); a bare name with no slash yields dir `/`
+(`"cfg.txt"` → `("/", "cfg.txt")`). Empty targets and `..`
+segments are rejected by `start` validation.
 
 ## Readiness: `WaitFor`
 
@@ -189,7 +231,15 @@ so a half-started Postgres never leaks.
 ```
 
 Unmapped ports for `Tcp`/`Http` fail `PortNotMapped` before the
-first probe instead of timing out.
+first probe instead of timing out. `Http` probes are bounded
+(connect timeout = remaining budget, non-blocking reads capped
+at 64 KiB, status line parsed without reading the body) and
+reject CRLF/whitespace/`#` injection in `path`/`host` before
+anything is sent; IPv6 hosts are bracketed in the `Host:` header
+with non-default ports included. `Tcp` connects honour the
+remaining wait budget instead of blocking indefinitely. A failed
+start (copy/start/inspect/wait) removes the container with a
+brief 1 s stop grace before failing, so failures never leak.
 
 ## Running containers
 
@@ -197,7 +247,12 @@ first probe instead of timing out.
 not on loopback) pulls per policy (`Always` → pull;
 `IfNotPresent` → pull only when `image_exists` says absent;
 `Never` → never), creates, copies, starts, inspects to capture
-mapped ports, then runs the waits. The returned `Container`:
+mapped ports, then runs the waits. Created containers carry an
+ownership label (`neotales.test_containers=true`, unless the
+caller set the key) for reaper/orphan sweeps; generated names
+fingerprint env *keys* only, never values, so secret env values
+cannot be guessed offline from a container name. The returned
+`Container`:
 
 ```blood
 let c = neotales.test_containers.start(req)?
@@ -212,8 +267,8 @@ c.stderr_to_vec()?                          // demultiplexed stderr bytes
 c.logs_text()?                              // stdout then stderr, lossy text
 c.is_running()?
 c.exit_code()?                              // Option<i64>; .None while running
-c.stop()                                    // stop, errors ignored
-c.rm()                                      // force-remove (+volumes), errors ignored
+c.stop()                                    // stop (10 s grace), errors ignored
+c.rm()                                      // force-remove (+anonymous volumes; named volumes are preserved), errors ignored
 c.stop_and_rm()                             // both; the defer cleanup
 ```
 
@@ -232,9 +287,13 @@ assert result.stderr_text() == ""
 ### Availability
 
 `is_available()` never spawns a CLI: it resolves `DOCKER_HOST`
-(`tcp://…` → TCP transport, `unix://…` → that socket, unset/empty
-→ `/var/run/docker.sock`) and checks `GET /_ping == "OK"`. Gate
-live tests with it so Docker-less hosts skip cleanly.
+via `resolve_docker_host()` (`tcp://…` → TCP transport,
+`unix://…` → that socket, unset/empty → `/var/run/docker.sock`,
+anything else → unavailable) and checks `GET /_ping == "OK"`.
+Gate live tests with it so Docker-less hosts skip cleanly — and
+provide the transport from the same `resolve_docker_host()`
+match (see the quick start), never a hardcoded socket, so
+rootless and remote daemons work.
 
 ## Module recipes (`modules.blood`)
 
@@ -244,12 +303,13 @@ testcontainers-modules:
 | Recipe | Image | Port | Readiness |
 | --- | --- | --- | --- |
 | `postgres(user, password, db)` | `postgres:17-alpine` | 5432 | ready log line + TCP |
-| `mysql(root_password, user, password, db)` | `mysql:8.4` | 3306 | "ready for connections" (either stream) + TCP |
+| `mysql(MysqlOptions { root_password, user, password, db })` | `mysql:8.4` | 3306 | "ready for connections" (either stream) + TCP |
 | `mssql(sa_password)` | `mcr.microsoft.com/mssql/server:2022-latest` | 1433 | ready log line (either) + TCP |
 | `redis()` | `redis:7.4.2-alpine` | 6379 | "Ready to accept connections" + TCP |
 | `nats()` | `nats:2-alpine` (`-js`) | 4222 | TCP |
 | `rabbitmq()` | `rabbitmq:4-alpine` | 5672 | TCP |
 | `libsql()` | `ghcr.io/tursodatabase/libsql-server:latest` | 8080 | TCP |
+| `clickhouse(user, password, db)` | `clickhouse/clickhouse-server:24.8-alpine` | 8123 | TCP |
 | `floci()` | `floci/floci:latest` | 4566 | TCP |
 | `dind()` | `docker:27-dind` (privileged, `DOCKER_TLS_CERTDIR=""`) | 2375 | TCP |
 | `alpine(cmd)` | `alpine:3.21` running `cmd` | — | — |
@@ -265,15 +325,20 @@ builders before calling `start`.
 
 ## Errors
 
-`TestcontainersError` (`describe()` renders one log-safe line):
+`TestcontainersError` (`describe()` renders one log-safe line:
+every field is flattened — CR/LF and control/ANSI bytes can never
+inject extra lines or terminal escapes into a test log):
 
 - `Docker { message }` — an Engine API failure (already redacted
   of registry-auth material by `neotales.docker`).
-- `WaitTimeout { strategy, timeout_ms, logs_tail }`
+- `WaitTimeout { strategy, timeout_ms, logs_tail }` — the tail is
+  the last ~4096 bytes of combined logs, scrubbed of configured
+  env values (≥ 4 bytes) and registry-auth material.
 - `PortNotMapped { container_port }`
-- `ContainerExited { exit_code, logs_tail }`
-- `InvalidConfig { message }` — empty image, zero ports, empty
-  exec argv; raised before anything is started.
+- `ContainerExited { exit_code, logs_tail }` — scrubbed likewise.
+- `InvalidConfig { message }` — the validation failures listed
+  under "Building requests" (and empty exec argv); raised before
+  anything is started.
 - `Unavailable { message }` — no daemon answers.
 
 ## Develop
@@ -288,7 +353,8 @@ The unit tests (`test_containers_tests.blood`) run anywhere:
 they script `DockerTransport.Fixture` responses and assert the
 exact wire (paths, headers, tar bodies), with TCP/HTTP waits
 exercised against loopback listeners the test binds itself. The
-live tests (`test_containers_live_tests.blood`) run against
-`/var/run/docker.sock` when `is_available()` — an alpine
-message-wait + exec round trip, an exit-code wait, and a real
-Redis `PING`/`+PONG` — and skip cleanly without a daemon.
+live tests (`test_containers_live_tests.blood`) run against the
+`DOCKER_HOST`-resolved daemon (see `resolve_docker_host()`)
+when `is_available()` — an alpine message-wait + exec round
+trip, an exit-code wait, and a real Redis `PING`/`+PONG` — and
+skip cleanly without a daemon.

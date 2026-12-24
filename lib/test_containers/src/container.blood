@@ -17,6 +17,10 @@ pub struct Container {
     priv image_value: str,
     priv host_value: str,
     priv mapped_ports: Map<u16, u16>,
+    // Configured env values, kept only so error log tails can be
+    // scrubbed of secrets before they reach a test failure. Never
+    // written to the wire after create.
+    priv log_secrets: Vec<str>,
 }
 
 /// The globally unique container name for `req`: the sanitized
@@ -40,14 +44,18 @@ priv fn unique_container_name(req: ContainerRequest) -> str needs { std.sys.Cloc
 }
 
 /// A fingerprint of the parts of `req` that distinguish one start
-/// from another (image, env entries, command and entrypoint args),
+/// from another (image, env *keys*, command and entrypoint args),
 /// seeded with `seed` so identical requests started at different
-/// times differ.
+/// times differ. Env values are deliberately NOT hashed: the
+/// fingerprint lands in the container name, and `seed` mixes a
+/// guessable clock stamp with a small sequence/pid, so hashing a
+/// low-entropy secret value would hand an offline guessing oracle
+/// to anyone who can see container names on the daemon.
 priv fn container_fingerprint(req: ContainerRequest, seed: u64) -> u64 {
     let material = std.bytes.Bytes.new()
     material.push_str("${req.image_value.len()}:${req.image_value};")
-    for entry in req.env_entries.clone() {
-        material.push_str("${entry.len()}:${entry};")
+    for entry in req.env_entries {
+        material.push_str("${entry.0.len()}:${entry.0};")
     }
     for a in req.command_args.clone() {
         material.push_str("${a.len()}:${a};")
@@ -85,15 +93,15 @@ priv fn mix_unique64(value: u64) -> u64 {
 
 /// `value` as exactly 16 lowercase hex characters (zero-padded).
 priv fn hex16(value: u64) -> str {
-    let digits = "0123456789abcdef"
-    let out = ""
+    let digits: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
     let i = 0u64
     while i < 16u64 {
         let nibble = (value >> (60u64 - i * 4u64)) & 15u64
-        out.push(digits[nibble..nibble + 1u64].clone())
+        out.push_byte(digits[nibble])
         i = i + 1u64
     }
-    out
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Whether `b` is a byte allowed in a Docker container name.
@@ -111,28 +119,299 @@ priv fn is_docker_name_alnum(b: u8) -> bool {
 /// trailing non-alphanumerics are stripped, and the result is
 /// capped at 48 bytes. An empty result falls back to `fallback`.
 priv fn sanitize_name_prefix(prefix: str, fallback: str) -> str {
-    let cleaned = ""
+    let cleaned = std.bytes.Bytes.new()
+    let bytes: [u8] = prefix
     let i = 0u64
     while i < prefix.len() && cleaned.len() < 48u64 {
-        let b = prefix.byte(i)
+        let b = bytes[i]
         if is_docker_name_byte(b) {
-            cleaned.push(prefix[i..i + 1u64].clone())
-        } else if !cleaned.is_empty() && !cleaned.ends_with("-") {
-            cleaned.push("-")
+            cleaned.push_byte(b)
+        } else if !cleaned.is_empty() && cleaned.view_of()[cleaned.len() - 1u64] != 45u8 {
+            cleaned.push_byte(45u8)
         }
         i = i + 1u64
     }
-    while !cleaned.is_empty() && !is_docker_name_alnum(cleaned.byte(0u64)) {
-        cleaned = cleaned[1u64..cleaned.len()].clone()
+    // Trim leading/trailing non-alphanumerics by index (the old
+    // loop re-sliced and re-cloned the whole string per byte).
+    let lo = {
+        let at = 0u64
+        while at < cleaned.len() && !is_docker_name_alnum(cleaned.view_of()[at]) {
+            at = at + 1u64
+        }
+        at
     }
-    while !cleaned.is_empty() && !is_docker_name_alnum(cleaned.byte(cleaned.len() - 1u64)) {
-        cleaned = cleaned[0u64..cleaned.len() - 1u64].clone()
+    let hi = {
+        let at = cleaned.len()
+        while at > lo && !is_docker_name_alnum(cleaned.view_of()[at - 1u64]) {
+            at = at - 1u64
+        }
+        at
     }
-    if cleaned.is_empty() {
+    if lo >= hi {
         fallback.clone()
     } else {
-        cleaned.clone()
+        std.text.from_utf8_lossy(cleaned.view_of()[lo..hi])
     }
+}
+
+/// Largest `WaitFor.Duration` sleep `start` accepts: beyond
+/// `i64::MAX / 1_000_000` the `n * 1_000_000` inside
+/// `std.time.millis` would trap `integer_overflow`.
+priv const MAX_DURATION_MILLIS: u64 = 9223372036854u64
+
+/// Largest copy file mode accepted (permission + setuid/setgid/
+/// sticky bits, `0o7777777`).
+priv const MAX_COPY_MODE: u64 = 2097151u64
+
+/// Whether any byte of `s` is `<= limit` or DEL (127).
+priv fn str_has_low_byte(s: str, limit: u8) -> bool {
+    let bytes: [u8] = s
+    let i = 0u64
+    let bad = false
+    while i < s.len() {
+        let b = bytes[i]
+        if b <= limit || b == 127u8 {
+            bad = true
+        }
+        i = i + 1u64
+    }
+    bad
+}
+
+/// Whether `s` contains a NUL byte.
+priv fn str_has_nul(s: str) -> bool {
+    let bytes: [u8] = s
+    let i = 0u64
+    let bad = false
+    while i < s.len() {
+        if bytes[i] == 0u8 {
+            bad = true
+        }
+        i = i + 1u64
+    }
+    bad
+}
+
+/// Whether `s` contains `needle` as a byte.
+priv fn str_has_byte(s: str, needle: u8) -> bool {
+    let bytes: [u8] = s
+    let i = 0u64
+    let found = false
+    while i < s.len() {
+        if bytes[i] == needle {
+            found = true
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+/// A valid `WaitFor.Http` path / `Host` header value fragment:
+/// must start with `/`, and carry no byte `<= 32` (space, CR, LF,
+/// tab, NUL, other controls — the HTTP request-line injection
+/// set), no DEL, and no `#` (fragment smuggling).
+priv fn valid_http_path(path: str) -> bool {
+    if path.is_empty() || !path.starts_with("/") {
+        return false
+    }
+    !str_has_low_byte(path, 32u8) && !str_has_byte(path, 35u8)
+}
+
+/// A valid dial `host` for `start_with_host` and the `Host:`
+/// header: non-empty, with no byte `<= 32`, DEL, `/`, `?`, or `#`.
+/// Colons pass (IPv6 literals); `http_host_header` brackets them.
+priv fn valid_dial_host(host: str) -> bool {
+    if host.is_empty() {
+        return false
+    }
+    !str_has_low_byte(host, 32u8) && !str_has_byte(host, 47u8) && !str_has_byte(host, 63u8) && !str_has_byte(host, 35u8)
+}
+
+/// An env/label key: non-empty, no `=`, and no byte `<= 32`, DEL,
+/// or NUL (NUL is covered by `<= 32`).
+priv fn valid_map_key(key: str) -> bool {
+    !key.is_empty() && !str_has_low_byte(key, 32u8) && !str_has_byte(key, 61u8)
+}
+
+/// An env/label value: NUL-free (whitespace and `=` are data).
+priv fn valid_map_value(value: str) -> bool {
+    !str_has_nul(value)
+}
+
+/// Whether `s` is a non-empty absolute container path with no
+/// `:` and no NUL/control byte (mount targets).
+priv fn valid_mount_target(target: str) -> bool {
+    target.starts_with("/") && !str_has_byte(target, 58u8) && !str_has_low_byte(target, 32u8)
+}
+
+/// Validates `req` and `host` before any daemon traffic. Rejects
+/// (as `InvalidConfig`): empty/whitespace/`-`-leading/NUL/control
+/// image refs; explicit names outside `[a-zA-Z0-9_.-]` or not
+/// starting alphanumeric; env/label keys that are empty or carry
+/// `=`/whitespace/controls; NUL in env/label values; zero or
+/// duplicate ports (container side across ephemeral+fixed, host
+/// side across fixed); negative `shm_size`; mount smuggling
+/// (`:`/NUL in source/target/options, empty source, empty or
+/// relative target); copy targets that are empty, NUL/control
+/// bearing, carry a `..` segment, or modes beyond `0o7777777`;
+/// whitespace/control in network/user; degenerate waits (empty
+/// `Message*` needle — `contains("")` would match instantly —
+/// zero `Tcp`/`Http` port, HTTP status outside `100..=599`, HTTP
+/// path or dial host failing `valid_http_path`/`valid_dial_host`,
+/// `Duration` beyond `MAX_DURATION_MILLIS`).
+priv fn validate_request(req: ContainerRequest, host: str) -> () fails { TestcontainersError } {
+    let image = req.image_value
+    if image.trim().is_empty() {
+        fail TestcontainersError.InvalidConfig { message: "image must not be empty" }
+    }
+    if str_has_low_byte(image, 32u8) || image.starts_with("-") || str_has_byte(image, 35u8) {
+        fail TestcontainersError.InvalidConfig { message: "image must not contain whitespace, controls, '#', or start with '-'" }
+    }
+    if !req.name_value.is_empty() {
+        let name = req.name_value
+        let bytes: [u8] = name
+        let bad = !is_docker_name_alnum(bytes[0u64])
+        let i = 0u64
+        let bad_name = bad
+        while i < name.len() {
+            if !is_docker_name_byte(bytes[i]) {
+                bad_name = true
+            }
+            i = i + 1u64
+        }
+        if bad_name {
+            fail TestcontainersError.InvalidConfig { message: "container name must match [a-zA-Z0-9_.-] and start alphanumeric" }
+        }
+    }
+    if !valid_dial_host(host) {
+        fail TestcontainersError.InvalidConfig { message: "host must be non-empty with no whitespace, controls, '/', '?', or '#'" }
+    }
+    for entry in req.env_entries {
+        if !valid_map_key(entry.0) {
+            fail TestcontainersError.InvalidConfig { message: "env key must be non-empty with no '=', whitespace, or controls" }
+        }
+        if !valid_map_value(entry.1) {
+            fail TestcontainersError.InvalidConfig { message: "env value must not contain NUL" }
+        }
+    }
+    for entry in req.label_entries {
+        if !valid_map_key(entry.0) {
+            fail TestcontainersError.InvalidConfig { message: "label key must be non-empty with no '=', whitespace, or controls" }
+        }
+        if !valid_map_value(entry.1) {
+            fail TestcontainersError.InvalidConfig { message: "label value must not contain NUL" }
+        }
+    }
+    let seen_container: Vec<u16> = []
+    for port in req.ephemeral_ports {
+        if port == 0u16 {
+            fail TestcontainersError.InvalidConfig { message: "exposed container port must not be 0" }
+        }
+        if seen_container.contains(port) {
+            fail TestcontainersError.InvalidConfig { message: "duplicate container port" }
+        }
+        seen_container.push(port)
+    }
+    let seen_host: Vec<u16> = []
+    for pair in req.fixed_ports {
+        if pair.0 == 0u16 || pair.1 == 0u16 {
+            fail TestcontainersError.InvalidConfig { message: "host and container ports must not be 0" }
+        }
+        if seen_host.contains(pair.0) {
+            fail TestcontainersError.InvalidConfig { message: "duplicate host port" }
+        }
+        if seen_container.contains(pair.1) {
+            fail TestcontainersError.InvalidConfig { message: "duplicate container port" }
+        }
+        seen_host.push(pair.0)
+        seen_container.push(pair.1)
+    }
+    if req.shm_size_value < 0i64 {
+        fail TestcontainersError.InvalidConfig { message: "shm_size must not be negative" }
+    }
+    if !req.network_value.is_empty() && str_has_low_byte(req.network_value, 32u8) {
+        fail TestcontainersError.InvalidConfig { message: "network must not contain whitespace or controls" }
+    }
+    if !req.user_value.is_empty() && str_has_low_byte(req.user_value, 32u8) {
+        fail TestcontainersError.InvalidConfig { message: "user must not contain whitespace or controls" }
+    }
+    for mount in req.mounts {
+        if mount.is_tmpfs() {
+            if !valid_mount_target(mount.target()) {
+                fail TestcontainersError.InvalidConfig { message: "tmpfs target must be a non-empty absolute path with no ':' or controls" }
+            }
+            if str_has_nul(mount.options_value) {
+                fail TestcontainersError.InvalidConfig { message: "tmpfs options must not contain NUL" }
+            }
+        } else {
+            let source = mount.source()
+            if source.is_empty() || str_has_byte(source, 58u8) || str_has_low_byte(source, 32u8) {
+                fail TestcontainersError.InvalidConfig { message: "mount source must be non-empty with no ':' or controls" }
+            }
+            if !valid_mount_target(mount.target()) {
+                fail TestcontainersError.InvalidConfig { message: "mount target must be a non-empty absolute path with no ':' or controls" }
+            }
+            if str_has_byte(mount.options_value, 58u8) || str_has_nul(mount.options_value) {
+                fail TestcontainersError.InvalidConfig { message: "mount options must not contain ':' or NUL" }
+            }
+        }
+    }
+    for copy in req.copies {
+        let target = copy.target_path()
+        if target.is_empty() || str_has_low_byte(target, 32u8) {
+            fail TestcontainersError.InvalidConfig { message: "copy target must be non-empty with no controls" }
+        }
+        if target.split("/").contains("..") {
+            fail TestcontainersError.InvalidConfig { message: "copy target must not contain '..' segments" }
+        }
+        if copy.mode() > MAX_COPY_MODE {
+            fail TestcontainersError.InvalidConfig { message: "copy mode exceeds 0o7777777" }
+        }
+    }
+    for wait in req.waits {
+        match wait {
+            .Nothing => (),
+            .MessageOnStdout { message, .. } => {
+                if message.is_empty() {
+                    fail TestcontainersError.InvalidConfig { message: "wait message must not be empty" }
+                }
+            }
+            .MessageOnStderr { message, .. } => {
+                if message.is_empty() {
+                    fail TestcontainersError.InvalidConfig { message: "wait message must not be empty" }
+                }
+            }
+            .MessageOnEitherStd { message, .. } => {
+                if message.is_empty() {
+                    fail TestcontainersError.InvalidConfig { message: "wait message must not be empty" }
+                }
+            }
+            .Healthcheck { .. } => (),
+            .Tcp { port, .. } => {
+                if port == 0u16 {
+                    fail TestcontainersError.InvalidConfig { message: "wait tcp port must not be 0" }
+                }
+            }
+            .Http { port, path, expected_status, .. } => {
+                if port == 0u16 {
+                    fail TestcontainersError.InvalidConfig { message: "wait http port must not be 0" }
+                }
+                if !valid_http_path(path) {
+                    fail TestcontainersError.InvalidConfig { message: "wait http path must start with '/' and contain no whitespace, controls, or '#'" }
+                }
+                if expected_status < 100u16 || expected_status > 599u16 {
+                    fail TestcontainersError.InvalidConfig { message: "wait http expected_status must be within 100..=599" }
+                }
+            }
+            .Duration { millis } => {
+                if millis > MAX_DURATION_MILLIS {
+                    fail TestcontainersError.InvalidConfig { message: "wait duration millis exceeds the std.time.millis range" }
+                }
+            }
+            .Exit { .. } => (),
+        }
+    }
+    ()
 }
 
 /// Starts the container described by `req` on `127.0.0.1` (see
@@ -143,27 +422,15 @@ priv fn sanitize_name_prefix(prefix: str, fallback: str) -> str {
 /// → run each `WaitFor` in order. Any failure after create removes
 /// the container (`stop_and_rm`) before failing, so a failed start
 /// never leaks one.
-pub fn start(req: ContainerRequest) -> Container needs { neotales.docker.DockerTransport, std.sys.Net, std.sys.Clock } fails { TestcontainersError } {
-    start_with_host(move req.clone(), "127.0.0.1")?
+pub fn start(move req: ContainerRequest) -> Container needs { neotales.docker.DockerTransport, std.sys.Net, std.sys.Clock } fails { TestcontainersError } {
+    start_with_host(move req, "127.0.0.1")?
 }
 
 /// Starts the container described by `req`, reachable on `host`
 /// (the mapped ports are bound to loopback by `to_create_request`;
 /// `host` is where waits and callers dial).
 pub fn start_with_host(move req: ContainerRequest, host: str) -> Container needs { neotales.docker.DockerTransport, std.sys.Net, std.sys.Clock } fails { TestcontainersError } {
-    if req.image_value.trim().is_empty() {
-        fail TestcontainersError.InvalidConfig { message: "image must not be empty" }
-    }
-    for port in req.ephemeral_ports.clone() {
-        if port == 0u16 {
-            fail TestcontainersError.InvalidConfig { message: "exposed container port must not be 0" }
-        }
-    }
-    for pair in req.fixed_ports.clone() {
-        if pair.0 == 0u16 || pair.1 == 0u16 {
-            fail TestcontainersError.InvalidConfig { message: "host and container ports must not be 0" }
-        }
-    }
+    validate_request(req, host)?
     let client = neotales.docker.DockerClient.new()
     match req.pull_policy_value {
         .Always => {
@@ -181,6 +448,21 @@ pub fn start_with_host(move req: ContainerRequest, host: str) -> Container needs
     // name is preserved exactly as the caller set it.
     if req.name_value.is_empty() {
         req.name_value = unique_container_name(req)
+    }
+    // Ownership label for reaper/orphan sweeps (unless the caller
+    // set the key themselves). Added here rather than in the pure
+    // `to_create_request`, so request rendering stays caller-exact.
+    let has_owner_label = {
+        let found = false
+        for entry in req.label_entries {
+            if entry.0 == "neotales.test_containers" {
+                found = true
+            }
+        }
+        found
+    }
+    if !has_owner_label {
+        req.label_entries.push(("neotales.test_containers", "true"))
     }
     let container_id = create_or_fail(client, req.to_create_request())?
     // From here on a failure must not leak the container.
@@ -222,22 +504,30 @@ pub fn start_with_host(move req: ContainerRequest, host: str) -> Container needs
             fail e
         }
     }
+    let log_secrets: Vec<str> = []
+    for entry in req.env_entries {
+        log_secrets.push(entry.1.clone())
+    }
     let container = Container {
         container_id: container_id.clone(),
         image_value: req.image_value.clone(),
         host_value: host.clone(),
         mapped_ports: ports_map(inspect.ports),
+        log_secrets,
     }
-    for wait in req.waits.clone() {
+    let waits_started = std.sys.Clock.now()
+    for wait in req.waits {
+        let remaining = remaining_budget_ms(waits_started, req.startup_timeout_value)
+        let effective = clamped_wait(wait, remaining)
         let outcome: Result<(), TestcontainersError> = try {
-            .Ok(container.wait_one(wait, host)?)
+            .Ok(container.wait_one(effective, host)?)
         } catch {
             e => .Err(e),
         }
         match outcome {
             .Ok(()) => (),
             .Err(e) => {
-                container.stop_and_rm()
+                stop_and_rm_id(container_id)
                 fail e
             }
         }
@@ -245,16 +535,83 @@ pub fn start_with_host(move req: ContainerRequest, host: str) -> Container needs
     container
 }
 
+/// Remaining overall startup budget in ms (`u64::MAX` when unset,
+/// `0` once exhausted), measured from `started`.
+priv fn remaining_budget_ms(started: u64, overall_ms: u64) -> u64 needs { std.sys.Clock } {
+    if overall_ms == 0u64 {
+        18446744073709551615u64
+    } else {
+        let elapsed = elapsed_ms(started)
+        if elapsed >= overall_ms {
+            0u64
+        } else {
+            overall_ms - elapsed
+        }
+    }
+}
+
+/// Remaining budget of a single wait (`0` once exhausted;
+/// unlike `remaining_budget_ms`, a zero timeout is a real zero).
+priv fn remaining_ms(started: u64, timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let elapsed = elapsed_ms(started)
+    if elapsed >= timeout_ms {
+        0u64
+    } else {
+        timeout_ms - elapsed
+    }
+}
+
+/// `wait` with its timeout clamped to `remaining_ms` (the
+/// `Duration` sleep is clamped the same way). A `u64::MAX`
+/// remaining budget (no overall budget set) leaves `wait`
+/// untouched.
+priv fn clamped_wait(wait: WaitFor, remaining_ms: u64) -> WaitFor {
+    match wait {
+        .Nothing => .Nothing,
+        .MessageOnStdout { message, timeout_ms } => .MessageOnStdout { message: message.clone(), timeout_ms: std.num.min(timeout_ms, remaining_ms) },
+        .MessageOnStderr { message, timeout_ms } => .MessageOnStderr { message: message.clone(), timeout_ms: std.num.min(timeout_ms, remaining_ms) },
+        .MessageOnEitherStd { message, timeout_ms } => .MessageOnEitherStd { message: message.clone(), timeout_ms: std.num.min(timeout_ms, remaining_ms) },
+        .Healthcheck { timeout_ms } => .Healthcheck { timeout_ms: std.num.min(timeout_ms, remaining_ms) },
+        .Http { port, path, expected_status, timeout_ms } => .Http { port, path: path.clone(), expected_status, timeout_ms: std.num.min(timeout_ms, remaining_ms) },
+        .Tcp { port, timeout_ms } => .Tcp { port, timeout_ms: std.num.min(timeout_ms, remaining_ms) },
+        .Duration { millis } => .Duration { millis: std.num.min(millis, remaining_ms) },
+        .Exit { expected_code, timeout_ms } => .Exit { expected_code, timeout_ms: std.num.min(timeout_ms, remaining_ms) },
+    }
+}
+
 /// Builds the container→host port map from an inspect answer
-/// (entries with no host binding are not mapped).
+/// (entries with no host binding are not mapped). Only TCP
+/// bindings (or untyped ones) for ports in `1..=65535` on BOTH
+/// sides are kept — an out-of-range private port previously
+/// silently truncated through `to_u16()`. When the same private
+/// port is published more than once (tcp+udp, IPv4+IPv6), the TCP
+/// IPv4 binding wins, matching `get_host_port_ipv4`: pass 1 takes
+/// IPv4 (non-`:`) bindings only, pass 2 fills gaps.
 priv fn ports_map(ports: Vec<neotales.docker.ContainerPort>) -> Map<u16, u16> {
     let map: Map<u16, u16> = Map.new<u16, u16>()
     for port in ports {
-        if port.public_port != 0u64 && port.public_port <= 65535u64 {
+        if is_publishable_tcp(port) && is_ipv4_bind(port.ip) {
+            map.insert(port.private_port.to_u16(), port.public_port.to_u16())
+        }
+    }
+    for port in ports {
+        if is_publishable_tcp(port) && !map.contains(port.private_port.to_u16()) {
             map.insert(port.private_port.to_u16(), port.public_port.to_u16())
         }
     }
     map
+}
+
+/// Whether `port` is a usable TCP publication: both ports within
+/// `1..=65535` and the type empty or `"tcp"`.
+priv fn is_publishable_tcp(port: neotales.docker.ContainerPort) -> bool {
+    port.private_port != 0u64 && port.private_port <= 65535u64 && port.public_port != 0u64 && port.public_port <= 65535u64 && (port.type_.is_empty() || port.type_ == "tcp")
+}
+
+/// Whether `ip` names an IPv4 (or unspecified) bind: empty, or no
+/// `:` (IPv6 literals contain colons).
+priv fn is_ipv4_bind(ip: str) -> bool {
+    ip.is_empty() || !ip.contains(":")
 }
 
 /// Pulls `image`, mapping a docker failure to `Docker`.
@@ -317,14 +674,34 @@ priv fn copy_into(client: neotales.docker.DockerClient, container_id: str, copy:
 }
 
 /// Best-effort stop + force-remove by id (cleanup on failed start).
+/// Failed-start teardown uses a 1 s stop grace instead of the
+/// public `stop_and_rm` 10 s: the container never became usable,
+/// so there is nothing worth gracefully draining.
 priv fn cleanup_container(container_id: str) -> () needs { neotales.docker.DockerTransport } {
-    let probe = Container {
-        container_id: container_id.clone(),
-        image_value: "",
-        host_value: "127.0.0.1",
-        mapped_ports: Map.new<u16, u16>(),
+    stop_and_rm_id(container_id)
+}
+
+/// Best-effort `stop?t=1` + force-remove by exact id, ignoring
+/// every failure (failed-start cleanup must never mask the real
+/// error or leak on a second failure).
+priv fn stop_and_rm_id(container_id: str) -> () needs { neotales.docker.DockerTransport } {
+    let client = neotales.docker.DockerClient.new()
+    let stopped: bool = try {
+        client.stop_container(container_id, 1u64)?
+        true
+    } catch {
+        neotales.docker.DockerError.Http { .. } | neotales.docker.DockerError.Transport { .. } | neotales.docker.DockerError.Malformed { .. } | neotales.docker.DockerError.Invalid { .. } => false,
     }
-    probe.stop_and_rm()
+    let _ = stopped
+    let options = neotales.docker.RemoveContainerOptions { force: true, remove_volumes: true }
+    let removed: bool = try {
+        client.remove_container(container_id, options)?
+        true
+    } catch {
+        neotales.docker.DockerError.Http { .. } | neotales.docker.DockerError.Transport { .. } | neotales.docker.DockerError.Malformed { .. } | neotales.docker.DockerError.Invalid { .. } => false,
+    }
+    let _ = removed
+    ()
 }
 
 /// Returns the container id.
@@ -373,8 +750,8 @@ priv fn log_parts(c: Container) -> (Vec<u8>, Vec<u8>) needs { neotales.docker.Do
         let stderr = std.bytes.Bytes.new()
         for frame in frames {
             match frame.stream {
-                .Stdout => stdout.push_bytes(frame.payload.clone()),
-                .Stderr => stderr.push_bytes(frame.payload.clone()),
+                .Stdout => stdout.push_bytes(frame.payload.view_of()),
+                .Stderr => stderr.push_bytes(frame.payload.view_of()),
                 .Stdin => (),
             }
         }
@@ -390,33 +767,47 @@ priv fn log_parts(c: Container) -> (Vec<u8>, Vec<u8>) needs { neotales.docker.Do
 
 /// Returns everything the container wrote to stdout.
 pub fn Container.stdout_to_vec(c: Container) -> Vec<u8> needs { neotales.docker.DockerTransport } fails { TestcontainersError } {
-    log_parts(c)?.0.clone()
+    log_parts(c)?.0
 }
 
 /// Returns everything the container wrote to stderr.
 pub fn Container.stderr_to_vec(c: Container) -> Vec<u8> needs { neotales.docker.DockerTransport } fails { TestcontainersError } {
-    log_parts(c)?.1.clone()
+    log_parts(c)?.1
 }
 
 /// Returns the combined log text (stdout, then stderr, as lossy
 /// UTF-8) — the tail callers and waits read readiness lines from.
 pub fn Container.logs_text(c: Container) -> str needs { neotales.docker.DockerTransport } fails { TestcontainersError } {
     let parts = log_parts(c)?
-    let text = std.text.from_utf8_lossy(parts.0.clone())
-    text.push(std.text.from_utf8_lossy(parts.1.clone()))
+    let text = std.text.from_utf8_lossy(parts.0.view_of())
+    text.push(std.text.from_utf8_lossy(parts.1.view_of()))
     text
 }
 
-/// The last ~4096 bytes of `text` (for error tails).
+/// The last ~4096 bytes of `text` (for error tails). The start
+/// index advances to the next UTF-8 char boundary, so a multi-byte
+/// character straddling byte `len - 4096` (including `U+FFFD` from
+/// lossy-decoded binary logs) can never trap `utf8_boundary` on the
+/// failure path — where a trap would unwind past failed-start
+/// cleanup and leak the container. The result is at most 4096
+/// bytes.
 priv fn tail_text(text: str) -> str {
     if text.len() <= 4096u64 {
         text.clone()
     } else {
-        text[text.len() - 4096u64..text.len()].clone()
+        let start = {
+            let at = text.len() - 4096u64
+            while at < text.len() && !text.is_char_boundary(at) {
+                at = at + 1u64
+            }
+            at
+        }
+        text[start..text.len()].clone()
     }
 }
 
-/// The combined-log tail for a failed wait.
+/// The combined-log tail for a failed wait, scrubbed of configured
+/// env secrets and registry-auth material.
 priv fn logs_tail(c: Container) -> str needs { neotales.docker.DockerTransport } {
     let outcome: Result<str, TestcontainersError> = try {
         .Ok(c.logs_text()?)
@@ -424,7 +815,7 @@ priv fn logs_tail(c: Container) -> str needs { neotales.docker.DockerTransport }
         e => .Err(e),
     }
     match outcome {
-        .Ok(text) => tail_text(text),
+        .Ok(text) => scrub_log_secrets(tail_text(text), c.log_secrets),
         .Err(_) => "",
     }
 }
@@ -499,7 +890,7 @@ pub fn Container.exec(c: Container, cmd: ExecCommand) -> ExecResult needs { neot
         .Ok(value) => value,
         .Err(e) => fail e,
     }
-    ExecResult { exit_code: exec_inspect.exit_code, stdout: parts.0.clone(), stderr: parts.1.clone() }
+    ExecResult { exit_code: exec_inspect.exit_code, stdout: parts.0, stderr: parts.1 }
 }
 
 /// Stops the container (10 s grace), ignoring every failure: safe
@@ -572,7 +963,7 @@ priv fn Container.wait_one(c: Container, wait: WaitFor, host: str) -> () needs {
         .Nothing => (),
         .Duration { millis } => {
             if millis > 0u64 {
-                std.sys.Clock.sleep(std.time.millis(millis.to_i64()))
+                std.sys.Clock.sleep(std.time.millis(duration_sleep_millis(millis).to_i64()))
             }
         }
         .MessageOnStdout { message, timeout_ms } => c.wait_message(message, timeout_ms, 0u64)?,
@@ -585,16 +976,34 @@ priv fn Container.wait_one(c: Container, wait: WaitFor, host: str) -> () needs {
     }
 }
 
+/// `millis` clamped to the range `std.time.millis` accepts
+/// without its internal `n * 1_000_000` overflowing (validation
+/// rejects larger values up front; this clamp is the belt-and-
+/// braces that keeps `wait_one` trap-free regardless).
+priv fn duration_sleep_millis(millis: u64) -> u64 {
+    if millis > MAX_DURATION_MILLIS {
+        MAX_DURATION_MILLIS
+    } else {
+        millis
+    }
+}
+
 /// Polls the logs for `message` (`kind`: 0 stdout, 1 stderr,
 /// 2 either); the strategy name follows `kind` for timeouts.
+/// The container is inspected only every 10th tick (the first
+/// tick always inspects): inspecting + refetching the full log
+/// on every 100 ms tick was two connections and a full re-decode
+/// per tick. An exit is therefore noticed within ~1 s.
 priv fn Container.wait_message(c: Container, message: str, timeout_ms: u64, kind: u64) -> () needs { neotales.docker.DockerTransport, std.sys.Clock } fails { TestcontainersError } {
     let strategy = if kind == 0u64 { "message-stdout" } else if kind == 1u64 { "message-stderr" } else { "message-either-std" }
     let started = std.sys.Clock.now()
-    loop {
-        fail_if_exited(c, inspect_container(c)?)?
+    loop (tick: u64 = 0u64) {
+        if tick % 10u64 == 0u64 {
+            fail_if_exited(c, inspect_container(c)?)?
+        }
         let parts = log_parts(c)?
-        let stdout_text = std.text.from_utf8_lossy(parts.0.clone())
-        let stderr_text = std.text.from_utf8_lossy(parts.1.clone())
+        let stdout_text = std.text.from_utf8_lossy(parts.0.view_of())
+        let stderr_text = std.text.from_utf8_lossy(parts.1.view_of())
         let hit = if kind == 0u64 {
             stdout_text.contains(message)
         } else if kind == 1u64 {
@@ -606,9 +1015,10 @@ priv fn Container.wait_message(c: Container, message: str, timeout_ms: u64, kind
             return ()
         }
         if elapsed_ms(started) >= timeout_ms {
-            fail TestcontainersError.WaitTimeout { strategy: strategy.clone(), timeout_ms, logs_tail: tail_text("${stdout_text}${stderr_text}") }
+            fail TestcontainersError.WaitTimeout { strategy: strategy.clone(), timeout_ms, logs_tail: scrub_log_secrets(tail_text("${stdout_text}\n${stderr_text}"), c.log_secrets) }
         }
         sleep_poll()
+        continue(tick + 1u64)
     }
 }
 
@@ -635,7 +1045,7 @@ priv fn Container.wait_tcp(c: Container, port: u16, timeout_ms: u64, host: str) 
     let started = std.sys.Clock.now()
     loop {
         fail_if_exited(c, inspect_container(c)?)?
-        if tcp_connectable(host, host_port) {
+        if tcp_connectable(host, host_port, remaining_ms(started, timeout_ms)) {
             return ()
         }
         if elapsed_ms(started) >= timeout_ms {
@@ -651,7 +1061,7 @@ priv fn Container.wait_http(c: Container, port: u16, path: str, expected_status:
     let started = std.sys.Clock.now()
     loop {
         fail_if_exited(c, inspect_container(c)?)?
-        match http_status_once(host, host_port, path) {
+        match http_status_once(host, host_port, path, remaining_ms(started, timeout_ms)) {
             .Some(status) => {
                 if status == expected_status.to_u64() {
                     return ()
@@ -709,11 +1119,42 @@ priv fn dial_address(host: str, port: u16) -> Option<std.sys.SocketAddr> {
     }
 }
 
-/// Whether a TCP connect to `host:port` succeeds right now.
-priv fn tcp_connectable(host: str, port: u16) -> bool needs { std.sys.Net } {
+/// `ms` clamped to a positive budget (at least 1 ms) and to the
+/// range `poll_timespec` accepts comfortably (the `* 1_000_000`
+/// into nanoseconds cannot overflow).
+priv fn bounded_ms(ms: u64) -> u64 {
+    if ms == 0u64 {
+        1u64
+    } else if ms > 2147483647u64 {
+        2147483647u64
+    } else {
+        ms
+    }
+}
+
+/// The `Net.connect` timeout for a remaining readiness budget:
+/// a non-responsive host fails the probe instead of hanging the
+/// wait past its deadline.
+priv fn connect_timeout(remaining_ms: u64) -> Option<std.os.Timespec> {
+    std.sys.poll_timespec(.Some(bounded_ms(remaining_ms) * 1000000u64))
+}
+
+/// Whether a socket error kind is worth retrying during a bounded
+/// read (would-block / interrupted) rather than failing the probe.
+priv fn io_kind_retryable(kind: std.sys.IoKind) -> bool {
+    match kind {
+        std.sys.IoKind.WouldBlock => true,
+        std.sys.IoKind.Other { code } => code == std.os.EINTR,
+        _ => kind.is_interrupted(),
+    }
+}
+
+/// Whether a TCP connect to `host:port` succeeds within
+/// `budget_ms`.
+priv fn tcp_connectable(host: str, port: u16, budget_ms: u64) -> bool needs { std.sys.Net } {
     match dial_address(host, port) {
         .Some(addr) => {
-            let fd: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, .None)?) } catch {
+            let fd: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, connect_timeout(budget_ms))?) } catch {
                 std.sys.IoError { .. } => .None,
             }
             match fd {
@@ -728,15 +1169,104 @@ priv fn tcp_connectable(host: str, port: u16) -> bool needs { std.sys.Net } {
     }
 }
 
+/// The `Host:` header value for `host:port`: IPv6 literals are
+/// bracketed (`[::1]:8080`), already-bracketed input is kept, and
+/// the port is omitted for the default HTTP port.
+priv fn http_host_header(host: str, port: u16) -> str {
+    let bare = if host.starts_with("[") && host.ends_with("]") && host.len() >= 3u64 {
+        host[1u64..host.len() - 1u64].clone()
+    } else {
+        host.clone()
+    }
+    let shown = if bare.contains(":") { "[${bare}]" } else { bare }
+    if port == 80u16 {
+        shown
+    } else {
+        "${shown}:${port}"
+    }
+}
+
+/// The status code from a response head (`"HTTP/1.1 200 OK"`), or
+/// `.None` when the first line is not a parseable HTTP status
+/// line. Only bare decimal digits are accepted after the version.
+priv fn http_status_code_of(bytes: [u8]) -> Option<u64> {
+    let text = std.text.from_utf8_lossy(bytes)
+    let line_end = {
+        let at = bytes.len()
+        let i = 0u64
+        let found = false
+        while i < bytes.len() && !found {
+            if bytes[i] == 10u8 {
+                at = i
+                found = true
+            }
+            i = i + 1u64
+        }
+        at
+    }
+    let line: view str = text[0u64..line_end]
+    if !line.starts_with("HTTP/") {
+        return .None
+    }
+    let line_bytes: [u8] = line
+    let i = 0u64
+    let space: Option<u64> = {
+        let found: Option<u64> = .None
+        while i < line.len() && found.is_none() {
+            if line_bytes[i] == 32u8 {
+                found = .Some(i)
+            }
+            i = i + 1u64
+        }
+        found
+    }
+    let at = match space {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let code = {
+        let value = 0u64
+        let j = at + 1u64
+        let digits = 0u64
+        while j < line.len() && line_bytes[j] >= 48u8 && line_bytes[j] <= 57u8 {
+            value = value * 10u64 + (line_bytes[j] - 48u8).to_u64()
+            digits = digits + 1u64
+            j = j + 1u64
+        }
+        if digits == 0u64 || digits > 5u64 || value < 100u64 || value > 599u64 {
+            return .None
+        }
+        value
+    }
+    .Some(code)
+}
+
+/// Largest response head `http_status_once` reads: status line +
+/// headers are all a readiness probe needs, and one byte past the
+/// cap is probed so an oversized/endless body fails the probe
+/// instead of growing without bound.
+priv const MAX_HTTP_RESPONSE_BYTES: u64 = 65536u64
+
 /// One plain-HTTP `GET`, returning the status code or `.None` on
 /// any dial/parse failure (a not-yet-ready server is expected
-/// while polling).
-priv fn http_status_once(host: str, port: u16, path: str) -> Option<u64> needs { std.sys.Net } {
+/// while polling). Bounded on every axis: `path`/`host` are
+/// re-validated (CRLF/request-line/`Host` injection never reaches
+/// the wire), the connect honours `budget_ms`, the socket is
+/// non-blocking with reads retried until `budget_ms` expires,
+/// and at most `MAX_HTTP_RESPONSE_BYTES` (+1 probe byte) are read
+/// — stopping as soon as the status line parses. A slow-drip,
+/// keep-alive, or oversized server therefore fails this probe
+/// instead of hanging the wait or exhausting memory.
+priv fn http_status_once(host: str, port: u16, path: str, budget_ms: u64) -> Option<u64> needs { std.sys.Net, std.sys.Clock } {
+    if !valid_http_path(path) || !valid_dial_host(host) {
+        return .None
+    }
     let addr = match dial_address(host, port) {
         .Some(value) => value,
         .None => return .None,
     }
-    let fd: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, .None)?) } catch {
+    let started = std.sys.Clock.now()
+    let fd: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, connect_timeout(budget_ms))?) } catch {
         std.sys.IoError { .. } => .None,
     }
     let socket = match fd {
@@ -744,74 +1274,125 @@ priv fn http_status_once(host: str, port: u16, path: str) -> Option<u64> needs {
         .None => return .None,
     }
     defer std.sys.Net.close_quiet(move socket)
-    let request_path = if path.is_empty() { "/" } else { path.clone() }
-    let wire = "GET ${request_path} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n"
-    let sent: Option<()> = try { std.sys.Net.send(socket, std.bytes.of_str(wire))?; .Some(()) } catch {
-        std.sys.IoError { .. } => .None,
+    let nb: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(socket, true)?
+        .None
+    } catch {
+        err => .Some(err)
     }
-    match sent {
-        .Some(_) => (),
-        .None => return .None,
+    match nb {
+        .Some(_) => return .None,
+        .None => (),
+    }
+    let wire = "GET ${path} HTTP/1.1\r\nHost: ${http_host_header(host, port)}\r\nConnection: close\r\n\r\n"
+    let sent: bool = try {
+        std.sys.Net.send(socket, std.bytes.of_str(wire))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !sent {
+        return .None
     }
     let buf = std.bytes.Bytes.new()
-    let read: Option<u64> = try {
-        let total = loop (done: u64 = 0u64) {
-            let got = std.sys.Net.recv_upto(socket, mut buf, 65536u64)?
-            if got == 0u64 {
-                break done
-            }
-            continue(done + got)
+    let done = false
+    while !done && buf.len() <= MAX_HTTP_RESPONSE_BYTES && remaining_ms(started, budget_ms) > 0u64 {
+        let room = MAX_HTTP_RESPONSE_BYTES + 1u64 - buf.len()
+        let want = if room > 4096u64 { 4096u64 } else { room }
+        let step: Result<u64, std.sys.IoKind> = try { .Ok(std.sys.Net.recv_upto(socket, mut buf, want)?) } catch {
+            err => .Err(err.kind),
         }
-        .Some(total)
-    } catch {
-        std.sys.IoError { .. } => .None,
+        match step {
+            .Ok(0u64) => done = true,
+            .Ok(_) => {
+                match http_status_code_of(buf.view_of()) {
+                    .Some(_) => done = true,
+                    .None => {
+                        if buf.len() > MAX_HTTP_RESPONSE_BYTES {
+                            done = true
+                        }
+                    }
+                }
+            }
+            .Err(kind) => {
+                if io_kind_retryable(kind) {
+                    std.sys.Clock.sleep(std.time.millis(10))
+                } else {
+                    done = true
+                }
+            }
+        }
     }
-    match read {
-        .Some(_) => (),
-        .None => return .None,
-    }
-    let parsed: Option<neotales.docker.DockerResponse> = try { .Some(neotales.docker.parse_response(buf.view_of())?) } catch {
-        neotales.docker.DockerError.Http { .. } | neotales.docker.DockerError.Transport { .. } | neotales.docker.DockerError.Malformed { .. } | neotales.docker.DockerError.Invalid { .. } => .None,
-    }
-    match parsed {
-        .Some(resp) => .Some(resp.status),
-        .None => .None,
+    http_status_code_of(buf.view_of())
+}
+
+/// Where the Docker daemon lives, resolved from `DOCKER_HOST`.
+@derive(Eq)
+pub enum DockerHostEndpoint {
+    /// A Unix socket at `path` (the default when `DOCKER_HOST` is
+    /// unset/empty: `/var/run/docker.sock`).
+    Unix { path: str },
+    /// A plain-TCP daemon at `address` (`host:port`).
+    Tcp { address: str },
+}
+
+/// Resolves `DOCKER_HOST` to an endpoint: `tcp://addr` → `Tcp`,
+/// `unix://path` → `Unix`, unset/empty → the default socket
+/// `/var/run/docker.sock`. An unrecognised scheme or a bare
+/// `tcp://`/`unix://` yields `.None`. This is the single source
+/// of truth shared by `is_available()`, the live tests, and the
+/// README quick start, so a rootless (`unix:///run/user/$UID/...`)
+/// or remote (`tcp://...`) daemon is never dialled at the wrong
+/// socket.
+pub fn resolve_docker_host() -> Option<DockerHostEndpoint> needs { std.sys.Env } {
+    parse_docker_host(std.sys.Env.var("DOCKER_HOST") ?? "")
+}
+
+/// Pure core of `resolve_docker_host` (also unit-tested directly).
+priv fn parse_docker_host(raw: str) -> Option<DockerHostEndpoint> {
+    if raw.starts_with("tcp://") {
+        let addr = raw[6u64..raw.len()].clone()
+        if addr.is_empty() {
+            .None
+        } else {
+            .Some(.Tcp { address: addr })
+        }
+    } else if raw.starts_with("unix://") {
+        let path = raw[7u64..raw.len()].clone()
+        if path.is_empty() {
+            .None
+        } else {
+            .Some(.Unix { path })
+        }
+    } else if raw.is_empty() {
+        .Some(.Unix { path: "/var/run/docker.sock" })
+    } else {
+        .None
     }
 }
 
 /// Whether a Docker daemon answers on this host, without ever
 /// spawning the `docker` CLI.
 ///
-/// Resolves `DOCKER_HOST`: `tcp://addr` dials TCP there,
-/// `unix://path` dials that socket (both need the matching
-/// `DockerTransport` provided by this function's own wiring —
-/// `UdsSys` for the Unix layer), and an unset/empty value defaults
-/// to `/var/run/docker.sock`. An unrecognised scheme is simply
-/// unavailable. The daemon must answer `GET /_ping` with `OK`.
+/// Resolves `DOCKER_HOST` via `resolve_docker_host` (`tcp://addr`
+/// dials TCP there, `unix://path` dials that socket — both need
+/// the matching `DockerTransport` provided by this function's own
+/// wiring, `UdsSys` for the Unix layer — and an unset/empty value
+/// defaults to `/var/run/docker.sock`). An unrecognised scheme is
+/// simply unavailable. The daemon must answer `GET /_ping` `OK`.
 pub fn is_available() -> bool needs { neotales.docker.UdsSys, std.sys.Net, std.sys.Env } {
-    let raw = std.sys.Env.var("DOCKER_HOST") ?? ""
-    if raw.starts_with("tcp://") {
-        let addr = raw[6u64..raw.len()].clone()
-        if addr.is_empty() {
-            return false
+    match resolve_docker_host() {
+        .Some(.Tcp { address }) => {
+            provide { neotales.docker.DockerTransport.Tcp(address) } {
+                ping_ok()
+            }
         }
-        provide { neotales.docker.DockerTransport.Tcp(addr) } {
-            ping_ok()
+        .Some(.Unix { path }) => {
+            provide { neotales.docker.DockerTransport.Unix(path) } {
+                ping_ok()
+            }
         }
-    } else if raw.starts_with("unix://") {
-        let path = raw[7u64..raw.len()].clone()
-        if path.is_empty() {
-            return false
-        }
-        provide { neotales.docker.DockerTransport.Unix(path) } {
-            ping_ok()
-        }
-    } else if raw.is_empty() {
-        provide { neotales.docker.DockerTransport.Unix("/var/run/docker.sock") } {
-            ping_ok()
-        }
-    } else {
-        false
+        .None => false,
     }
 }
 
