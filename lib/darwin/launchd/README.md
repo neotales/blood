@@ -8,8 +8,8 @@ deterministically on Linux, macOS, and Windows.
 
 | Platform | Behavior |
 | --- | --- |
-| macOS | `Launchd.Live` runs `/bin/launchctl` via `neotales.exec` (argv only, never a shell); plist files are written through `std.sys.Fs` |
-| Linux / Windows | `Launchd.Live` reports `LaunchdError.Unsupported` for every operation except `is_available()` (which is `false`) |
+| macOS | `Launchd.Live` runs `/bin/launchctl` via `neotales.exec` (argv only, never a shell, pinned minimal environment, 30 s timeout); plist files are written through `std.sys.Fs` |
+| Linux / Windows | `Launchd.Live` reports `LaunchdError.Unsupported` for every operation except `is_available()` (which is `false` unless `/bin/launchctl` is an executable regular file on a macOS target) |
 
 ## Install
 
@@ -49,8 +49,11 @@ provide { neotales.darwin.launchd.Launchd.Memory } { ... }
 element is the executable) — or build the config from a full argv
 with `LaunchdJobConfig.from_argv(label, argv)`. Optional fields are
 omitted from the plist when `None`. Chain the `move` `with_*`
-builders (`with_program`, `with_arguments`, `with_working_directory`,
-`with_env(key, value)`, `with_run_at_load`, `with_keep_alive`,
+builders (`with_program`, `with_program_path` (the distinct plist `Program`
+key), `with_arguments`, `with_working_directory`,
+`with_env(key, value)` (replaces an existing key),
+`with_run_at_load`, `with_keep_alive`,
+`with_keep_alive_conditions` (dict-form `KeepAlive`),
 `with_start_interval`, `with_calendar_interval`, `with_stdout_path`,
 `with_stderr_path`, `with_user`, `with_group`, `with_disabled`,
 `with_throttle_interval`, `with_process_type`) instead of setting
@@ -73,10 +76,16 @@ pub fn worker_config() -> neotales.darwin.launchd.LaunchdJobConfig {
 ### 2. Install, inspect, and remove a job
 
 `install_plist` writes `<label>.plist` under
-`/Library/LaunchDaemons` (System) or `/Library/LaunchAgents`
-(per-user domains) and bootstraps it, returning the written path.
-`remove_plist` boots the job out (when loaded) and removes the
-installed entry/file.
+`/Library/LaunchDaemons` (System) or, for per-user domains on the
+`Live` layer, under the owning user's
+`~/Library/LaunchAgents` (the `Memory` layer reports the shared
+`/Library/LaunchAgents` path from `plist_path_for` instead), and
+bootstraps it, returning the written path; if the bootstrap fails,
+the just-written plist is rolled back (a previous plist at the
+path is restored). `remove_plist` boots the job out (when loaded)
+and removes the installed plist file, failing with `NotFound`
+when no plist file is installed. Both refuse to replace a symlink
+standing at the target path (`PermissionDenied`).
 
 ```blood
 pub fn install_worker() -> str needs { neotales.darwin.launchd.Launchd } fails { neotales.darwin.launchd.LaunchdError } {
@@ -91,21 +100,17 @@ pub fn worker_status() -> neotales.darwin.launchd.LaunchdJobStatus needs { neota
 ### 3. Parse a plist back into a config
 
 `LaunchdJobConfig.from_plist` reads a `neotales.darwin.plist` value
-back into a validated config (`ProgramArguments[0]` becomes
-`program`). Unknown keys are ignored; wrongly-typed known keys fail
-with `InvalidInput`.
+back into a validated config, and `LaunchdJobConfig.from_xml` does
+the same directly from an XML document. Per `launchd.plist(5)`,
+`Program` alone, `ProgramArguments` alone (`[0]` becomes
+`program`), or both (with `Program` preserved distinctly as
+`program_path`) are all accepted, as is dict-form `KeepAlive`
+(`keep_alive_conditions`). Unknown keys are ignored;
+wrongly-typed known keys fail with `InvalidInput`.
 
 ```blood
 pub fn reload(xml: str) -> neotales.darwin.launchd.LaunchdJobConfig fails { neotales.darwin.launchd.LaunchdError } {
-    let value: Result<neotales.darwin.plist.PlistValue, neotales.darwin.launchd.LaunchdError> = try {
-        .Ok(neotales.darwin.plist.parse_xml(xml)?)
-    } catch {
-        e => .Err(.Plist(e)),
-    }
-    match value {
-        .Ok(v) => neotales.darwin.launchd.LaunchdJobConfig.from_plist(v)?,
-        .Err(e) => fail e,
-    }
+    neotales.darwin.launchd.LaunchdJobConfig.from_xml(xml)?
 }
 ```
 
@@ -127,9 +132,11 @@ such as `environment = { ... }` are ignored).
 ## Domains and labels
 
 `LaunchdDomain` is `System` (`system`), `Gui(uid)` (`gui/<uid>`),
-and `UserAgent` (the symbolic per-user agent target, `"useragent"`).
-`launchctl` accepts concrete `system` / `gui/<uid>` / `user/<uid>`
-targets, so pass `Gui(uid)` when a uid is known.
+and `User(uid)` (`user/<uid>`). `UserAgent` is the legacy symbolic
+per-user domain (`"useragent"`): it is not a target `launchctl`
+accepts, so the `Live` layer rejects it with `InvalidInput` —
+pass `Gui(uid)` or `User(uid)` with a concrete uid. (The `Memory`
+layer still accepts `UserAgent` as an opaque key.)
 
 Labels are validated everywhere (`validate_label`): non-empty, at
 most 256 bytes, `[A-Za-z0-9._-]` only, never starting with `-` or
@@ -144,26 +151,46 @@ name or a `launchctl` target, with `LaunchdError.InvalidLabel`.
 
 - `install_plist` upserts and bootstraps; a job with
   `RunAtLoad true` (or one later `kickstart`ed) reports running with
-  pid `4242`; other loaded jobs report pid `None` / state `"waiting"`.
+  a deterministic pid (the first started job gets `4242`, later
+  starts increment, and `kickstart` with `kill` re-allocates);
+  other loaded jobs report pid `None` / state `"waiting"`. A job
+  that is `Disabled` never runs, even with `RunAtLoad` set.
+  `disable` clears the pid (and `kickstart` then fails until the
+  job is re-enabled); `list` returns jobs in installation order,
+  preserved across removals.
 - `bootstrap(domain, path)` loads by the label derived from the
   plist file name, creating a placeholder job when none is installed;
   bootstrapping an already-loaded job fails with `CommandFailed`.
 - `kickstart` on a disabled job fails with `CommandFailed`;
   `bootout`/`status` on a job that is not loaded, and
   `remove_plist` on a job that is not installed, fail with
-  `NotFound` (as does `list` filtering by domain simply returning
-  only that domain's loaded jobs).
+  `NotFound`. `list` simply returns only that domain's loaded jobs.
 
 ## Errors
 
 Every failure is a `LaunchdError` (`Unsupported`, `NotFound`,
 `PermissionDenied`, `InvalidLabel`, `InvalidInput(str)`,
-`CommandFailed(str)`, `Io(str)`, `Plist(PlistError)`). Messages are
-fixed generic reasons — labels, paths, arguments, and captured
-output are never echoed (only an exit code) — so an error value is
-safe to log. `LaunchdError.describe()` renders a short message.
-`Live` classifies `launchctl` stderr containing permission phrases
-as `PermissionDenied` and not-found phrases as `NotFound`.
+`CommandFailed(str)`, `Timeout`, `LimitExceeded(str)`, `Io(str)`,
+`Plist(PlistError)`). Messages are fixed generic reasons — labels,
+paths, arguments, and captured output are never echoed (only an
+exit code) — so an error value is always safe to log.
+`LaunchdError.describe()` renders a short message. `Live` runs
+`launchctl` with a cleared environment (`PATH` pinned to the
+trusted directories, `LC_ALL=C`) and a 30 s timeout (`Timeout` on
+expiry, `LimitExceeded` when captured output passes the capture
+cap), and classifies only the first 4 KiB of `launchctl` **stderr**
+(stdout is never consulted): exact permission phrases at a
+diagnostic boundary become `PermissionDenied`, and exact
+not-found phrases (`could not find service`, `service not found`,
+`job not found`, `no such process`) become `NotFound`. Config
+validation likewise enforces the `MAX_LAUNCHD_PLIST_BYTES`
+(16 MiB) aggregate cap across every rendered string before any
+plist is allocated. Path-like fields, `UserName`/`GroupName`, and
+environment keys carrying control characters (including tabs), an
+environment key containing `=` or `/` or whitespace, an account
+name containing `/`, `:`, or whitespace, a leading `-` in any of
+them, or an empty executable/`argv[0]` are all rejected with
+`InvalidInput`.
 
 ## Testing
 
@@ -185,12 +212,13 @@ that the `Live` layer reports `Unsupported` off macOS.
 
 | Symbol | Kind | Notes |
 | --- | --- | --- |
-| `LaunchdError` | enum | `Unsupported`, `NotFound`, `PermissionDenied`, `InvalidLabel`, `InvalidInput`, `CommandFailed`, `Io`, `Plist`; `describe()` |
-| `LaunchdDomain` | enum | `System`, `UserAgent`, `Gui(u32)`; `as_target()`, `service_target()` |
-| `LaunchdJobConfig` | struct | `new(label, program)`, `from_argv(label, argv)`, chainable `with_*` builders, `effective_argv()`, `program_name()`, `environment()`, `to_plist()`, `to_xml()`, `from_plist()`; `LaunchdCalendarInterval.new()` + `with_minute/hour/day/weekday/month` |
-| `LaunchdCalendarInterval` / `ProcessType` | struct / enum | `StartCalendarInterval` entry; `ProcessType` plist names |
-| `LaunchdJob` / `LaunchdJobStatus` | struct | `list` rows; `label`, `pid`, `last_exit_status`, `running` (+ raw `state`) |
-| `validate_label` / `plist_path_for` | fn | Label rules; install path per domain |
+| `LaunchdError` | enum | `Unsupported`, `NotFound`, `PermissionDenied`, `InvalidLabel`, `InvalidInput`, `CommandFailed`, `Timeout`, `LimitExceeded`, `Io`, `Plist`; `describe()` |
+| `LaunchdDomain` | enum | `System`, `Gui(u32)`, `User(u32)`, legacy `UserAgent` (rejected by `Live`); `as_target()`, `service_target()` |
+| `LaunchdJobConfig` | struct | `new(label, program)`, `from_argv(label, argv)`, chainable `with_*` builders (incl. `with_program_path`, `with_keep_alive_conditions`), `effective_argv()`, `program_name()`, `environment()`, `to_plist()`, `to_xml()`, `from_plist()`, `from_xml()`; `LaunchdCalendarInterval.new()` + `with_minute/hour/day/weekday/month` |
+| `LaunchdCalendarInterval` / `ProcessType` / `KeepAliveValue` | struct / enums | `StartCalendarInterval` entry; `ProcessType` plist names; dict-form `KeepAlive` condition values |
+| `LaunchdJob` / `LaunchdJobStatus` | struct | `list` rows; `label`, `pid`, `last_exit_status`, `running` (+ raw `state`, `"unknown"` when unreported) |
+| `validate_label` / `is_valid_label` / `plist_path_for` / `plist_path_for_home` / `validate_plist_path` | fn | Label rules (fallible and bool); shared install path per domain; per-user `$HOME/Library/LaunchAgents` path; plist-path hygiene for `bootstrap` |
+| `MAX_LABEL_BYTES` / `MAX_LAUNCHD_PLIST_BYTES` | const | 256-byte label cap; 16 MiB aggregate config cap |
 | `parse_launchctl_list` / `parse_launchctl_domain_services` / `parse_launchctl_print` | fn | `launchctl` output parsers |
 | `Launchd` | service | `is_available`, `bootstrap`, `bootout`, `kickstart`, `enable`, `disable`, `list`, `status`, `install_plist`, `remove_plist`; free `needs { Launchd }` helpers mirror these |
 | `Launchd.Live` / `Launchd.Memory` | layers | Native `launchctl` (macOS) / deterministic in-memory |
