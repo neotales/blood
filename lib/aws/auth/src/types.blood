@@ -8,7 +8,15 @@ namespace neotales.aws.auth
 /// `[REDACTED]` unconditionally when present, so a description is
 /// always safe to log. The raw fields exist to sign requests —
 /// never interpolate them into strings you print or return in errors.
-@derive(Eq)
+///
+/// Note on secret storage: the fields are plain `str` for public-API
+/// compatibility with `neotales.aws.s3` and `neotales.vaults`, and
+/// `str` is not `std.crypto.Wipe`, so credential bytes cannot be
+/// zeroized in place when a value is dropped. Callers that hold
+/// credentials should minimize copies and drop them promptly; the
+/// signing path wipes its intermediate key buffers (see
+/// `signing_key`), and equality over the secret fields is
+/// constant-time (`std.crypto.ct_eq`, see the manual `std.Eq` impl).
 pub struct AwsCredentials {
     /// AWS access key id (`AKIA...` / `ASIA...`).
     pub access_key_id: str,
@@ -18,6 +26,33 @@ pub struct AwsCredentials {
     pub session_token: Option<str>,
     /// Optional expiration as Unix epoch seconds (UTC).
     pub expiration_epoch_s: Option<i64>,
+}
+
+/// Equality for credentials: the public fields compare normally,
+/// while `secret_access_key` and `session_token` compare with
+/// `std.crypto.ct_eq` so a mismatched secret does not leak its
+/// matching prefix through timing.
+impl std.Eq for AwsCredentials {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.access_key_id != b.access_key_id {
+            return false
+        }
+        if a.expiration_epoch_s != b.expiration_epoch_s {
+            return false
+        }
+        if !std.crypto.ct_eq(std.bytes.of_str(a.secret_access_key), std.bytes.of_str(b.secret_access_key)) {
+            return false
+        }
+        match a.session_token {
+            .Some(at) => {
+                match b.session_token {
+                    .Some(bt) => std.crypto.ct_eq(std.bytes.of_str(at), std.bytes.of_str(bt)),
+                    .None => false,
+                }
+            }
+            .None => b.session_token.is_none(),
+        }
+    }
 }
 
 /// Builds credentials from an access key id and secret, with no
@@ -50,7 +85,7 @@ pub fn AwsCredentials.with_expiration(move creds: AwsCredentials, expiration_epo
 /// The secret is never interpolated, present or not, so the result
 /// cannot leak it.
 pub fn AwsCredentials.describe(creds: AwsCredentials) -> str {
-    let token_text: str = match creds.session_token.clone() {
+    let token_text: str = match creds.session_token {
         .Some(_) => "[REDACTED]",
         .None => "None",
     }
@@ -79,9 +114,22 @@ pub fn AwsCredentials.is_expired(creds: AwsCredentials, now_epoch_s: i64) -> boo
 /// given an early-refresh window of `window_s` seconds before
 /// expiration: true when expired, or when expiration falls within
 /// the window. Credentials with no expiration never need refresh.
+/// A non-positive window means "refresh only once expired". The
+/// comparison is overflow-safe for extreme `now_epoch_s`/`window_s`
+/// values (no checked-arithmetic trap).
 pub fn AwsCredentials.needs_refresh(creds: AwsCredentials, now_epoch_s: i64, window_s: i64) -> bool {
     match creds.expiration_epoch_s {
-        .Some(at) => now_epoch_s + window_s >= at,
+        .Some(at) => {
+            if window_s <= 0i64 {
+                now_epoch_s >= at
+            } else if now_epoch_s >= at {
+                true
+            } else if now_epoch_s > 9223372036854775807i64 - window_s {
+                true
+            } else {
+                now_epoch_s + window_s >= at
+            }
+        }
         .None => false,
     }
 }
@@ -91,9 +139,12 @@ pub fn now_epoch_s() -> i64 needs { std.sys.Clock } {
     std.time.wall_ns() / 1000000000i64
 }
 
-/// Parses an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.fff][Z]`
-/// or with a `+HH:MM` / `-HH:MM` / `+HHMM` offset) into Unix epoch
-/// seconds. Returns `.None` on any malformed input.
+/// Parses an ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS[.fff]` plus a
+/// mandatory zone designator: `Z`, `+HH:MM`, `-HH:MM`, `+HHMM`,
+/// `-HHMM`, `+HH`, or `-HH`) into Unix epoch seconds. Returns
+/// `.None` on any malformed input, including naive timestamps with
+/// no zone, malformed offsets (`+02x00:garbage`, `+02:00Z`), and
+/// leap seconds (`:60`) outside a UTC month-end `23:59:60`.
 pub fn parse_iso8601_epoch_s(text: str) -> Option<i64> {
     let t = text.trim().clone()
     if t.len() < 20u64 {
@@ -108,13 +159,21 @@ pub fn parse_iso8601_epoch_s(text: str) -> Option<i64> {
     let hour = parse_fixed_digits(t, 11u64, 2u64)?
     let minute = parse_fixed_digits(t, 14u64, 2u64)?
     let second = parse_fixed_digits(t, 17u64, 2u64)?
-    if month < 1i64 || month > 12i64 || hour > 23i64 || minute > 59i64 || second > 60i64 {
+    if month < 1i64 || month > 12i64 || hour > 23i64 || minute > 59i64 {
+        return .None
+    }
+    // A leap second is only valid as `23:59:60` on the last day of a
+    // UTC month; anything else past `:59` is malformed.
+    if second > 60i64 {
+        return .None
+    }
+    if second == 60i64 && !(hour == 23i64 && minute == 59i64 && day == days_in_month(year, month)) {
         return .None
     }
     if day < 1i64 || day > days_in_month(year, month) {
         return .None
     }
-    // Optional fractional seconds, then the zone designator.
+    // Optional fractional seconds, then the mandatory zone designator.
     let at = 19u64
     if at < t.len() && t.byte(at) == 46u8 {
         at = at + 1u64
@@ -128,8 +187,9 @@ pub fn parse_iso8601_epoch_s(text: str) -> Option<i64> {
     }
     let offset_s: i64 = 0i64
     if at >= t.len() {
-        // No zone designator: treat as UTC (STS/IMDS always send Z).
-        offset_s = 0i64
+        // No zone designator: naive timestamps are rejected (callers
+        // must not silently assume UTC for an ambiguous instant).
+        return .None
     } else if t.byte(at) == 90u8 || t.byte(at) == 122u8 {
         if at + 1u64 != t.len() {
             return .None
@@ -137,24 +197,27 @@ pub fn parse_iso8601_epoch_s(text: str) -> Option<i64> {
         offset_s = 0i64
     } else if t.byte(at) == 43u8 || t.byte(at) == 45u8 {
         let sign: i64 = if t.byte(at) == 43u8 { 1i64 } else { -1i64 }
-        let rest: str = t[at + 1u64..].clone()
-        let parts = rest.split(":")
-        if parts.len() == 2u64 {
-            let hh = parse_fixed_digits(rest, 0u64, 2u64)?
-            let mm = parse_fixed_digits(rest, 3u64, 2u64)?
+        let rest_len = t.len() - (at + 1u64)
+        if rest_len == 5u64 {
+            // `+HH:MM` — exactly five bytes with the colon present.
+            if t.byte(at + 3u64) != 58u8 {
+                return .None
+            }
+            let hh = parse_fixed_digits(t, at + 1u64, 2u64)?
+            let mm = parse_fixed_digits(t, at + 4u64, 2u64)?
             if hh > 23i64 || mm > 59i64 {
                 return .None
             }
             offset_s = sign * (hh * 3600i64 + mm * 60i64)
-        } else if rest.len() == 4u64 {
-            let hh = parse_fixed_digits(rest, 0u64, 2u64)?
-            let mm = parse_fixed_digits(rest, 2u64, 2u64)?
+        } else if rest_len == 4u64 {
+            let hh = parse_fixed_digits(t, at + 1u64, 2u64)?
+            let mm = parse_fixed_digits(t, at + 3u64, 2u64)?
             if hh > 23i64 || mm > 59i64 {
                 return .None
             }
             offset_s = sign * (hh * 3600i64 + mm * 60i64)
-        } else if rest.len() == 2u64 {
-            let hh = parse_fixed_digits(rest, 0u64, 2u64)?
+        } else if rest_len == 2u64 {
+            let hh = parse_fixed_digits(t, at + 1u64, 2u64)?
             if hh > 23i64 {
                 return .None
             }

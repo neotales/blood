@@ -16,10 +16,13 @@ pub fn lower_ascii(s: str) -> str {
     std.text.from_utf8_lossy(buf.view_of().to_vec())
 }
 
-/// Whether `b` is an ASCII letter or digit (internal helper for
-/// header-name validation in the wire codec).
+/// Whether `b` is an RFC 9110 `tchar` (token) byte, valid in header
+/// names and methods: `!#$%&'*+-.^_`|~` plus letters and digits.
 priv fn http_is_token_byte(b: u8) -> bool {
-    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) ||
+        b == 33u8 || b == 35u8 || b == 36u8 || b == 37u8 || b == 38u8 || b == 39u8 ||
+        b == 42u8 || b == 43u8 || b == 45u8 || b == 46u8 || b == 94u8 || b == 95u8 ||
+        b == 96u8 || b == 124u8 || b == 126u8
 }
 
 /// The default EC2 IMDS endpoint.
@@ -33,6 +36,22 @@ pub const DEFAULT_ECS_ENDPOINT: str = "http://169.254.170.2"
 /// an unbounded response from a malicious or broken server.
 pub const MAX_HTTP_RESPONSE_BYTES: u64 = 33554432u64
 
+/// Maximum HTTP head (status line + headers) size accepted in a
+/// parsed response or request (64 KiB).
+pub const MAX_HTTP_HEAD_BYTES: u64 = 65536u64
+
+/// Maximum number of header lines accepted in one HTTP message.
+pub const MAX_HTTP_HEADERS: u64 = 128u64
+
+/// TCP connect timeout for credential-provider requests (3s): a
+/// missing IMDS endpoint on a non-EC2 host fails fast instead of
+/// waiting out the OS TCP SYN timeout.
+pub const HTTP_CONNECT_TIMEOUT_MS: u64 = 3000u64
+
+/// Total send/read deadline for one credential-provider HTTP
+/// exchange (20s), after which the request fails with `Io`.
+pub const HTTP_IO_TIMEOUT_MS: u64 = 20000u64
+
 /// A parsed AWS endpoint: scheme, host, port, and base path.
 pub struct AwsEndpoint {
     /// `http` or `https`.
@@ -42,16 +61,30 @@ pub struct AwsEndpoint {
     /// Port (explicit, or the scheme default 80/443).
     pub port: u64,
     /// Base path with no trailing slash (`""` for a bare origin);
-    /// may carry a `?query` when the endpoint URL has one.
+    /// may carry a `?query` when the endpoint URL has one. Trailing
+    /// slashes are stripped from the path part only, never from a
+    /// query value.
     pub base_path: str,
 }
 
 /// Parses `endpoint`, requiring an `http://` or `https://` scheme
-/// and a non-empty host. Fails with `InvalidConfig` on bad input;
-/// the endpoint text beyond its shape is never echoed.
+/// and a non-empty host. Rejects control characters and spaces,
+/// `#fragment`s, `@` userinfo, malformed IPv6 authorities (garbage
+/// after `]`), and non-digit ports (including a leading `+`).
+/// Fails with `InvalidConfig` on bad input; the endpoint text beyond
+/// its shape is never echoed.
 pub fn AwsEndpoint.parse(endpoint: str) -> AwsEndpoint fails { AwsAuthError } {
-    if http_contains_crlf(endpoint) {
-        fail AwsAuthError.InvalidConfig { message: "aws endpoint contains CR/LF" }
+    let raw = std.bytes.of_str(endpoint)
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b <= 32u8 || b == 127u8 {
+            fail AwsAuthError.InvalidConfig { message: "aws endpoint contains control characters or spaces" }
+        }
+        if b == 35u8 {
+            fail AwsAuthError.InvalidConfig { message: "aws endpoint must not contain a fragment" }
+        }
+        i = i + 1u64
     }
     let scheme: str = ""
     let rest: str = ""
@@ -67,17 +100,36 @@ pub fn AwsEndpoint.parse(endpoint: str) -> AwsEndpoint fails { AwsAuthError } {
     if rest.is_empty() {
         fail AwsAuthError.InvalidConfig { message: "aws endpoint has no host" }
     }
+    // The authority ends at the first `/` or `?`.
     let authority: str = rest.clone()
-    let base_path: str = ""
-    match find_byte_in_str_http(rest, 47u8) {
-        .Some(at) => {
-            authority = rest[0u64..at].clone()
-            base_path = strip_trailing_slashes_http(rest[at..].clone())
+    let base_raw: str = ""
+    let scan = std.bytes.of_str(rest)
+    let j = 0u64
+    while j < scan.len() {
+        if scan[j] == 47u8 || scan[j] == 63u8 {
+            authority = rest[0u64..j].clone()
+            base_raw = rest[j..].clone()
+            break
         }
-        .None => (),
+        j = j + 1u64
     }
     if authority.is_empty() {
         fail AwsAuthError.InvalidConfig { message: "aws endpoint has no host" }
+    }
+    if authority.contains("@") {
+        fail AwsAuthError.InvalidConfig { message: "aws endpoint must not contain userinfo" }
+    }
+    // Strip trailing slashes from the path part only; a trailing
+    // slash inside the query value is data, not a path separator.
+    let base_path: str = ""
+    match find_byte_in_str_http(base_raw, 63u8) {
+        .Some(atq) => {
+            let path_only: str = base_raw[0u64..atq].clone()
+            base_path = "${strip_trailing_slashes_http(path_only)}${base_raw[atq..]}"
+        }
+        .None => {
+            base_path = strip_trailing_slashes_http(base_raw)
+        }
     }
     let host: str = ""
     let port: u64 = if scheme == "https" { 443u64 } else { 80u64 }
@@ -86,16 +138,27 @@ pub fn AwsEndpoint.parse(endpoint: str) -> AwsEndpoint fails { AwsAuthError } {
             .Some(close_at) => {
                 host = authority[1u64..close_at].clone()
                 let tail: str = authority[close_at + 1u64..].clone()
-                if tail.starts_with(":") {
+                if tail.is_empty() {
+                    // Default port.
+                } else if tail.starts_with(":") {
                     port = parse_port_http(tail[1u64..].clone())?
+                } else {
+                    fail AwsAuthError.InvalidConfig { message: "aws endpoint has a malformed host" }
                 }
             }
             .None => fail AwsAuthError.InvalidConfig { message: "aws endpoint has a malformed host" },
         }
     } else {
+        if authority.contains("[") || authority.contains("]") {
+            fail AwsAuthError.InvalidConfig { message: "aws endpoint has a malformed host" }
+        }
         match find_last_byte_http(authority, 58u8) {
             .Some(at) => {
-                host = authority[0u64..at].clone()
+                let host_part: str = authority[0u64..at].clone()
+                if host_part.contains(":") {
+                    fail AwsAuthError.InvalidConfig { message: "aws endpoint has a malformed host" }
+                }
+                host = host_part
                 port = parse_port_http(authority[at + 1u64..].clone())?
             }
             .None => {
@@ -136,11 +199,12 @@ pub fn AwsEndpoint.address(e: AwsEndpoint) -> str {
 }
 
 /// Fails closed with `UnsupportedTls` when `endpoint` is HTTPS:
-/// Blood 0.0.19 has no TLS transport, and downgrading to plaintext
+/// this package ships no TLS transport (Blood's bundled TLS 1.3 is
+/// early pre-alpha and unaudited), and downgrading to plaintext
 /// would leak credentials. The message never carries credentials.
 pub fn require_plain_http(endpoint: AwsEndpoint) -> () fails { AwsAuthError } {
     if endpoint.is_https() {
-        fail AwsAuthError.UnsupportedTls { message: "endpoint uses https:// but blood has no TLS transport yet; refusing to downgrade to plaintext http" }
+        fail AwsAuthError.UnsupportedTls { message: "endpoint uses https:// but this package has no TLS transport; refusing to downgrade to plaintext http" }
     }
 }
 
@@ -149,8 +213,9 @@ pub fn require_plain_http(endpoint: AwsEndpoint) -> () fails { AwsAuthError } {
 /// `host` is the `Host` header value; when empty the encoder falls
 /// back to the dialled authority's host for `127.0.0.1`-style
 /// endpoints (set it explicitly in production paths). Caller
-/// headers are written verbatim on the wire; `describe()` and
-/// `redacted_headers()` never carry credential values.
+/// headers are written verbatim on the wire (after outbound
+/// validation); `describe()` and `redacted_headers()` never carry
+/// credential values.
 @derive(Eq)
 pub struct AwsHttpRequest {
     /// HTTP method (`GET`, `PUT`, `POST`, ...).
@@ -161,6 +226,8 @@ pub struct AwsHttpRequest {
     pub host: str = "",
     /// Ordered `(name, value)` headers, excluding `Host` and
     /// `Content-Length`, which the wire encoder supplies.
+    /// `Transfer-Encoding` and `Connection` headers are rejected by
+    /// outbound validation (the encoder owns framing).
     pub headers: Vec<(str, str)> = [],
     /// Raw request body bytes.
     pub body: Vec<u8> = [],
@@ -235,31 +302,59 @@ priv fn http_is_sensitive_header(name: str) -> bool {
         lower == "x-amz-signature" || lower == "ocp-apim-subscription-key"
 }
 
-/// Whether `text` contains a CR or LF byte (HTTP header/request-line
-/// injection guard: such bytes must never reach the wire verbatim).
-priv fn http_contains_crlf(text: str) -> bool {
-    let bytes = std.bytes.of_str(text)
+/// Fails with `Protocol` when `req` would produce a malformed or
+/// smuggling-capable HTTP/1.1 request: the method must be an RFC
+/// 9110 token, the path must start with `/` and carry no spaces,
+/// control bytes, DEL, or `#fragment`, the host must be printable
+/// ASCII with no delimiters, header names must be tokens, header
+/// values must carry no control bytes except HTAB, and caller
+/// `Transfer-Encoding`/`Connection` headers are rejected (the
+/// encoder owns framing). Checked before any dial/send so a
+/// poisoned request never reaches the wire; the offending text is
+/// never echoed into the message.
+priv fn http_validate_outbound(req: AwsHttpRequest) -> () fails { AwsAuthError } {
+    if !is_header_name(req.method) {
+        fail AwsAuthError.Protocol { message: "aws request method is not a valid token" }
+    }
+    if req.path.is_empty() || !req.path.starts_with("/") {
+        fail AwsAuthError.Protocol { message: "aws request path must start with /" }
+    }
+    let path_bytes = std.bytes.of_str(req.path)
     let i = 0u64
-    while i < bytes.len() {
-        if bytes[i] == 13u8 || bytes[i] == 10u8 {
-            return true
+    while i < path_bytes.len() {
+        let b = path_bytes[i]
+        if b <= 32u8 || b == 127u8 || b == 35u8 {
+            fail AwsAuthError.Protocol { message: "aws request path contains spaces, controls, or a fragment" }
         }
         i = i + 1u64
     }
-    false
-}
-
-/// Fails with `Protocol` when `req` would inject CR/LF through its
-/// method, path, host, or any header name/value. Checked before any
-/// dial/send so a poisoned request never reaches the wire; the
-/// offending text is never echoed into the message.
-priv fn http_validate_outbound(req: AwsHttpRequest) -> () fails { AwsAuthError } {
-    if http_contains_crlf(req.method) || http_contains_crlf(req.path) || http_contains_crlf(req.host) {
-        fail AwsAuthError.Protocol { message: "aws request has CR/LF in method, path, or host" }
+    if !req.host.is_empty() {
+        let host_bytes = std.bytes.of_str(req.host)
+        let j = 0u64
+        while j < host_bytes.len() {
+            let b = host_bytes[j]
+            if b <= 32u8 || b == 127u8 || b == 47u8 || b == 64u8 || b == 35u8 || b == 63u8 {
+                fail AwsAuthError.Protocol { message: "aws request host is malformed" }
+            }
+            j = j + 1u64
+        }
     }
     for header in req.headers.clone() {
-        if http_contains_crlf(header.0) || http_contains_crlf(header.1) {
-            fail AwsAuthError.Protocol { message: "aws request header has CR/LF" }
+        if !is_header_name(header.0) {
+            fail AwsAuthError.Protocol { message: "aws request header name is not a valid token" }
+        }
+        let lower = lower_ascii(header.0)
+        if lower == "transfer-encoding" || lower == "connection" {
+            fail AwsAuthError.Protocol { message: "aws request header conflicts with encoder framing" }
+        }
+        let value_bytes = std.bytes.of_str(header.1)
+        let k = 0u64
+        while k < value_bytes.len() {
+            let b = value_bytes[k]
+            if (b < 32u8 && b != 9u8) || b == 127u8 {
+                fail AwsAuthError.Protocol { message: "aws request header value contains controls" }
+            }
+            k = k + 1u64
         }
     }
     ()
@@ -279,16 +374,22 @@ pub fn AwsHttpRequest.redacted_headers(req: AwsHttpRequest) -> Vec<(str, str)> {
     out
 }
 
-/// A one-line, log-safe description: `METHOD path` (never a body or
-/// a credential header value).
+/// A one-line, log-safe description: `METHOD path` with any query
+/// string stripped (a query may carry credential parameters such
+/// as `X-Amz-Security-Token`); never a body or a credential header
+/// value.
 pub fn AwsHttpRequest.describe(req: AwsHttpRequest) -> str {
-    "${req.method} ${req.path}"
+    let shown: view str = match find_byte_in_str_http(req.path, 63u8) {
+        .Some(at) => req.path[0u64..at],
+        .None => req.path.clone(),
+    }
+    "${req.method} ${shown}"
 }
 
 /// Encodes the request as HTTP/1.1 wire bytes: request line, `Host`,
 /// caller headers (written verbatim — redaction is only for
-/// descriptions), `Content-Length` when a body is present,
-/// `Connection: close`, then the body.
+/// descriptions), `Content-Length` (always, including `0` for an
+/// empty `PUT`/`POST` body), `Connection: close`, then the body.
 pub fn AwsHttpRequest.to_bytes(req: AwsHttpRequest) -> Vec<u8> {
     let wire = std.bytes.Bytes.new()
     wire.push_str(req.to_wire_text())
@@ -299,20 +400,30 @@ pub fn AwsHttpRequest.to_bytes(req: AwsHttpRequest) -> Vec<u8> {
 }
 
 /// The request head (everything before the body) for `to_bytes`.
+/// Caller `Host`, `Content-Length`, `Transfer-Encoding`, and
+/// `Connection` headers are never emitted (the encoder owns them).
 pub fn AwsHttpRequest.to_wire_text(req: AwsHttpRequest) -> str {
     let host = if req.host.is_empty() { "127.0.0.1" } else { req.host.clone() }
-    let head = "${req.method} ${req.path} HTTP/1.1\r\nHost: ${host}\r\n"
+    let head = std.text.Builder.with_capacity(128u64 + req.headers.len() * 64u64)
+    head.push_str(req.method)
+    head.push_byte(32u8)
+    head.push_str(req.path)
+    head.push_str(" HTTP/1.1\r\nHost: ")
+    head.push_str(host)
+    head.push_str("\r\n")
     for header in req.headers.clone() {
-        if lower_ascii(header.0) != "host" && lower_ascii(header.0) != "content-length" {
-            head = "${head}${header.0}: ${header.1}\r\n"
+        let lower = lower_ascii(header.0)
+        if lower != "host" && lower != "content-length" && lower != "transfer-encoding" && lower != "connection" {
+            head.push_str(header.0)
+            head.push_str(": ")
+            head.push_str(header.1)
+            head.push_str("\r\n")
         }
     }
-    let head2 = if !req.body.is_empty() {
-        "${head}Content-Length: ${req.body.len()}\r\n"
-    } else {
-        head.clone()
-    }
-    "${head2}Connection: close\r\n\r\n"
+    head.push_str("Content-Length: ")
+    head.push_u64(req.body.len())
+    head.push_str("\r\nConnection: close\r\n\r\n")
+    head.finish()
 }
 
 /// An HTTP/1.1 response from an AWS or metadata endpoint.
@@ -417,26 +528,107 @@ pub fn http_default_reason(status: u64) -> str {
     }
 }
 
+/// Whether an `IoError` just means "try again" (would block or
+/// interrupted) on a non-blocking socket.
+priv fn tcp_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+/// Fails with `Io` once `deadline_ns` (a `std.perf.now_ns()`
+/// reading) has passed.
+priv fn tcp_check_deadline(deadline_ns: u64) -> () fails { AwsAuthError } {
+    if std.perf.now_ns() >= deadline_ns {
+        fail AwsAuthError.Io { message: "aws endpoint timed out" }
+    }
+}
+
 /// Dials `address` (`"127.0.0.1:2375"`-style), writes the request,
-/// reads until the peer closes, and parses one HTTP/1.1 response.
-/// I/O failures map to `Io` with fixed messages (never an echoed
-/// request line, header, or body).
+/// reads until the peer closes, and parses one HTTP/1.1 response,
+/// accepting at most `MAX_HTTP_RESPONSE_BYTES`. I/O failures map to
+/// `Io` with fixed messages (never an echoed request line, header,
+/// or body).
 pub fn tcp_round_trip(address: str, request: AwsHttpRequest) -> AwsHttpResponse needs { std.sys.Net } fails { AwsAuthError } {
+    tcp_round_trip_limited(address, request, MAX_HTTP_RESPONSE_BYTES)?
+}
+
+/// Like `tcp_round_trip`, but accepts at most `max_bytes` of
+/// response body (credential providers pass tighter per-endpoint
+/// caps). Connect is bounded by `HTTP_CONNECT_TIMEOUT_MS` and the
+/// whole exchange by `HTTP_IO_TIMEOUT_MS` via a non-blocking
+/// send/read loop on the monotonic clock, so a stalling peer fails
+/// with `Io` instead of hanging. The raw response buffer (which may
+/// carry credentials) is zeroized on every exit path.
+pub fn tcp_round_trip_limited(address: str, request: AwsHttpRequest, max_bytes: u64) -> AwsHttpResponse needs { std.sys.Net } fails { AwsAuthError } {
     http_validate_outbound(request)?
     let addr = try { std.sys.SocketAddr.parse(address)? } catch { std.Malformed { .. } => fail AwsAuthError.InvalidConfig { message: "invalid aws tcp address" } }
-    let fd = try { std.sys.Net.connect(addr, .None)? } catch { std.sys.IoError { .. } => fail AwsAuthError.Io { message: "could not connect to aws endpoint" } }
+    let deadline_ns = std.perf.now_ns() + HTTP_IO_TIMEOUT_MS * 1000000u64
+    let fd = try { std.sys.Net.connect(addr, std.sys.poll_timespec(.Some(HTTP_CONNECT_TIMEOUT_MS * 1000000u64)))? } catch { std.sys.IoError { .. } => fail AwsAuthError.Io { message: "could not connect to aws endpoint" } }
     defer std.sys.Net.close_quiet(move fd)
-    try { std.sys.Net.send(fd, request.to_bytes())? } catch { std.sys.IoError { .. } => fail AwsAuthError.Io { message: "could not send aws request" } }
+    let tx = std.bytes.Bytes.from_vec(request.to_bytes())
+    defer tx.zeroize()
+    let configured: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    match configured {
+        .Some(_) => fail AwsAuthError.Io { message: "could not configure aws tcp socket" },
+        .None => (),
+    }
+    let sent_at = 0u64
+    while sent_at < tx.len() {
+        tcp_check_deadline(deadline_ns)?
+        let step: Option<u64> = try { .Some(std.sys.Net.send_from(fd, tx, sent_at)?) } catch {
+            err => {
+                if tcp_retryable(err) {
+                    .None
+                } else {
+                    fail AwsAuthError.Io { message: "could not send aws request" }
+                }
+            }
+        }
+        match step {
+            .Some(n) => sent_at += n,
+            .None => (),
+        }
+    }
     let buf = std.bytes.Bytes.new()
+    defer buf.zeroize()
     loop (total: u64 = 0u64) {
-        let got = try { std.sys.Net.recv_upto(fd, mut buf, 65536u64)? } catch { std.sys.IoError { .. } => fail AwsAuthError.Io { message: "could not read aws response" } }
-        if got == 0u64 {
-            break total
+        tcp_check_deadline(deadline_ns)?
+        let want: u64 = if total >= max_bytes {
+            1u64
+        } else {
+            let left = max_bytes - total + 1u64
+            if left > 65536u64 { 65536u64 } else { left }
         }
-        if total + got > MAX_HTTP_RESPONSE_BYTES {
-            fail AwsAuthError.Protocol { message: "aws response exceeds maximum size" }
+        let step: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut buf, want)?) } catch {
+            err => {
+                if tcp_retryable(err) {
+                    .None
+                } else {
+                    fail AwsAuthError.Io { message: "could not read aws response" }
+                }
+            }
         }
-        continue(total + got)
+        match step {
+            .None => continue(total),
+            .Some(0u64) => break total,
+            .Some(got) => {
+                if total + got > max_bytes {
+                    fail AwsAuthError.Protocol { message: "aws response exceeds maximum size" }
+                }
+                if total + got > MAX_HTTP_HEAD_BYTES && find_head_end_http(buf.view_of()).is_none() {
+                    fail AwsAuthError.Protocol { message: "aws response head exceeds maximum size" }
+                }
+                continue(total + got)
+            }
+        }
     }
     parse_response(buf.view_of())?
 }
@@ -445,9 +637,17 @@ pub fn tcp_round_trip(address: str, request: AwsHttpRequest) -> AwsHttpResponse 
 /// closed with `UnsupportedTls` on an HTTPS endpoint (never
 /// silently downgrading to plaintext).
 pub fn http_exchange(endpoint: AwsEndpoint, request: AwsHttpRequest) -> AwsHttpResponse needs { std.sys.Net } fails { AwsAuthError } {
-    require_plain_http(endpoint.clone())?
+    require_plain_http(endpoint)?
     let req = request.clone().with_host(endpoint.host_header())
     tcp_round_trip(endpoint.address(), req)?
+}
+
+/// Like `http_exchange`, but accepts at most `max_bytes` of
+/// response body.
+pub fn http_exchange_with_limit(endpoint: AwsEndpoint, request: AwsHttpRequest, max_bytes: u64) -> AwsHttpResponse needs { std.sys.Net } fails { AwsAuthError } {
+    require_plain_http(endpoint)?
+    let req = request.clone().with_host(endpoint.host_header())
+    tcp_round_trip_limited(endpoint.address(), req, max_bytes)?
 }
 
 /// Runs one request against `url` (`http://host[:port]/path[?query]`)
@@ -464,8 +664,10 @@ pub fn http_request_url(url: str, request: AwsHttpRequest) -> AwsHttpResponse ne
 /// Parses one complete HTTP/1.1 response: status line, headers, and
 /// a body that is `Transfer-Encoding: chunked`, `Content-Length`
 /// bytes, or (connection-close framing) everything that remains.
-/// Fails with `Protocol` on malformed framing; header values are
-/// never echoed into the message.
+/// Status codes must be 100..=599 with ASCII digits only, the head
+/// is capped at `MAX_HTTP_HEAD_BYTES`/`MAX_HTTP_HEADERS`, and
+/// framing follows `decode_body_http`. Fails with `Protocol` on
+/// malformed framing; header values are never echoed.
 pub fn parse_response(bytes: [u8]) -> AwsHttpResponse fails { AwsAuthError } {
     let split = find_head_end_http(bytes)
     match split {
@@ -473,17 +675,23 @@ pub fn parse_response(bytes: [u8]) -> AwsHttpResponse fails { AwsAuthError } {
         .Some(at) => {
             let head_len = at.0
             let body_start = at.1
+            if head_len > MAX_HTTP_HEAD_BYTES {
+                fail AwsAuthError.Protocol { message: "aws response head exceeds maximum size" }
+            }
             let head_text = std.text.from_utf8_lossy(bytes[0u64..head_len].to_vec())
             let lines = head_text.lines()
             if lines.is_empty() {
                 fail AwsAuthError.Protocol { message: "aws response has empty head" }
+            }
+            if lines.len() > MAX_HTTP_HEADERS + 1u64 {
+                fail AwsAuthError.Protocol { message: "aws response has too many headers" }
             }
             let status_parts = lines[0u64].trim().split(" ")
             if status_parts.len() < 2u64 || !lines[0u64].trim().starts_with("HTTP/") {
                 fail AwsAuthError.Protocol { message: "aws response has bad status line" }
             }
             let status = parse_decimal_http(status_parts[1u64]) ?? 0u64
-            if status == 0u64 {
+            if status < 100u64 || status > 599u64 {
                 fail AwsAuthError.Protocol { message: "aws response has bad status code" }
             }
             let reason = if status_parts.len() > 2u64 { join_words_http(status_parts, 2u64) } else { "" }
@@ -502,9 +710,8 @@ pub fn parse_response(bytes: [u8]) -> AwsHttpResponse fails { AwsAuthError } {
                 }
                 i = i + 1u64
             }
-            let resp = AwsHttpResponse { status, reason: reason.clone(), headers: headers.clone(), body: [] }
-            let body = decode_body_http(resp, bytes[body_start..bytes.len()].to_vec())?
-            AwsHttpResponse { status, reason: reason.clone(), headers: headers.clone(), body }
+            let body = decode_body_http(headers, bytes[body_start..bytes.len()])?
+            AwsHttpResponse { status, reason: reason.clone(), headers, body }
         }
     }
 }
@@ -523,10 +730,16 @@ pub fn parse_request(bytes: [u8]) -> AwsHttpRequest fails { AwsAuthError } {
         .Some(at) => {
             let head_len = at.0
             let body_start = at.1
+            if head_len > MAX_HTTP_HEAD_BYTES {
+                fail AwsAuthError.Protocol { message: "aws request head exceeds maximum size" }
+            }
             let head_text = std.text.from_utf8_lossy(bytes[0u64..head_len].to_vec())
             let lines = head_text.lines()
             if lines.is_empty() {
                 fail AwsAuthError.Protocol { message: "aws request has empty head" }
+            }
+            if lines.len() > MAX_HTTP_HEADERS + 1u64 {
+                fail AwsAuthError.Protocol { message: "aws request has too many headers" }
             }
             let parts = lines[0u64].trim().split(" ")
             if parts.len() < 2u64 {
@@ -554,24 +767,28 @@ pub fn parse_request(bytes: [u8]) -> AwsHttpRequest fails { AwsAuthError } {
                 }
                 i = i + 1u64
             }
-            let req = AwsHttpRequest { method: method.clone(), path: path.clone(), host: host_value.clone(), headers: headers.clone(), body: [] }
-            let body = decode_body_http(req_response_view_http(req), bytes[body_start..bytes.len()].to_vec())?
-            AwsHttpRequest { method: method.clone(), path: path.clone(), host: host_value.clone(), headers, body }
+            let body = decode_body_http(headers, bytes[body_start..bytes.len()])?
+            AwsHttpRequest { method: method, path: path, host: host_value.clone(), headers, body }
         }
     }
 }
 
-/// A response-shaped view of a request's headers for body decoding.
-priv fn req_response_view_http(req: AwsHttpRequest) -> AwsHttpResponse {
-    AwsHttpResponse { status: 200u64, reason: "", headers: req.headers.clone(), body: [] }
-}
-
-/// Decodes a chunked transfer body.
+/// Decodes a chunked transfer body. Every chunk-size line, chunk
+/// data block, and the terminating zero chunk (plus its trailer
+/// section) must be CRLF-terminated. Fails with `Protocol` on any
+/// deviation or when the decoded body exceeds
+/// `MAX_HTTP_RESPONSE_BYTES`.
 pub fn decode_chunked(bytes: [u8]) -> Vec<u8> fails { AwsAuthError } {
     let out = std.bytes.Bytes.new()
     let at = 0u64
     while at < bytes.len() {
-        let line_end = find_crlf_http(bytes, at) ?? bytes.len()
+        let line_end = match find_crlf_http(bytes, at) {
+            .Some(end) => end,
+            .None => fail AwsAuthError.Protocol { message: "aws response has unterminated chunk size line" },
+        }
+        if line_end == at || bytes[line_end] != 13u8 {
+            fail AwsAuthError.Protocol { message: "aws response chunk size line is not CRLF terminated" }
+        }
         let size_text = std.text.from_utf8_lossy(bytes[at..line_end].to_vec())
         let size_part = size_text.split(";")[0u64].trim().clone()
         let size = match parse_hex_http(size_part) {
@@ -581,27 +798,60 @@ pub fn decode_chunked(bytes: [u8]) -> Vec<u8> fails { AwsAuthError } {
         if size_part.is_empty() || (size == 0u64 && !is_zero_hex_http(size_part)) {
             fail AwsAuthError.Protocol { message: "aws response has bad chunk size" }
         }
-        let data_start = skip_crlf_http(bytes, line_end)
+        let data_start = line_end + 2u64
         if size == 0u64 {
-            return out.into_vec()
+            // Trailer section: header lines (each CRLF-terminated)
+            // followed by an empty line, or the empty line at once.
+            let t = data_start
+            while t < bytes.len() {
+                if t + 1u64 < bytes.len() && bytes[t] == 13u8 && bytes[t + 1u64] == 10u8 {
+                    return out.into_vec()
+                }
+                match find_crlf_http(bytes, t) {
+                    .Some(end) => {
+                        if bytes[end] != 13u8 {
+                            fail AwsAuthError.Protocol { message: "aws response chunk trailer is not CRLF terminated" }
+                        }
+                        t = end + 2u64
+                    }
+                    .None => fail AwsAuthError.Protocol { message: "aws response has unterminated chunk trailer" },
+                }
+            }
+            fail AwsAuthError.Protocol { message: "aws response has unterminated chunked body" }
         }
         if data_start > bytes.len() || size > bytes.len() - data_start {
             fail AwsAuthError.Protocol { message: "aws response has truncated chunk" }
         }
-        out.push_bytes(bytes[data_start..data_start + size].to_vec())
-        at = skip_crlf_http(bytes, data_start + size)
+        let data_end = data_start + size
+        if data_end + 1u64 >= bytes.len() || bytes[data_end] != 13u8 || bytes[data_end + 1u64] != 10u8 {
+            fail AwsAuthError.Protocol { message: "aws response chunk data is not CRLF terminated" }
+        }
+        out.push_bytes(bytes[data_start..data_end].to_vec())
+        if out.len() > MAX_HTTP_RESPONSE_BYTES {
+            fail AwsAuthError.Protocol { message: "aws response exceeds maximum size" }
+        }
+        at = data_end + 2u64
     }
     fail AwsAuthError.Protocol { message: "aws response has unterminated chunked body" }
 }
 
 /// Decodes a body per `Transfer-Encoding`/`Content-Length` headers
-/// (connection-close framing returns everything that remains).
-priv fn decode_body_http(resp: AwsHttpResponse, rest: Vec<u8>) -> Vec<u8> fails { AwsAuthError } {
-    let transfer = lower_ascii(resp.header("Transfer-Encoding"))
+/// over the borrowed `rest` bytes (connection-close framing returns
+/// everything that remains). `Transfer-Encoding` is accepted only
+/// as a sole `chunked` token — compound or unknown codings (e.g.
+/// `gzip`, `x-not-chunked`) fail closed.
+priv fn decode_body_http(headers: Vec<(str, str)>, rest: [u8]) -> Vec<u8> fails { AwsAuthError } {
+    let transfer: str = ""
+    let transfer_count: u64 = 0u64
     let length_text: str = ""
     let has_length: bool = false
-    for header in resp.headers.clone() {
-        if lower_ascii(header.0) == "content-length" {
+    for header in headers.clone() {
+        let lower = lower_ascii(header.0)
+        if lower == "transfer-encoding" {
+            transfer_count += 1u64
+            transfer = header.1.trim().clone()
+        }
+        if lower == "content-length" {
             let value = header.1.trim().clone()
             has_length = true
             if length_text.is_empty() {
@@ -611,12 +861,15 @@ priv fn decode_body_http(resp: AwsHttpResponse, rest: Vec<u8>) -> Vec<u8> fails 
             }
         }
     }
-    let is_chunked = transfer.contains("chunked")
+    let is_chunked = transfer_count == 1u64 && lower_ascii(transfer) == "chunked"
+    if transfer_count > 0u64 && !is_chunked {
+        fail AwsAuthError.Protocol { message: "aws response has unsupported Transfer-Encoding" }
+    }
     if is_chunked && has_length {
         fail AwsAuthError.Protocol { message: "aws response has both Transfer-Encoding and Content-Length" }
     }
     if is_chunked {
-        return decode_chunked(rest.clone())?
+        return decode_chunked(rest)?
     }
     if has_length {
         let length = match parse_decimal_http(length_text) {
@@ -628,42 +881,69 @@ priv fn decode_body_http(resp: AwsHttpResponse, rest: Vec<u8>) -> Vec<u8> fails 
         }
         return rest[0u64..length].to_vec()
     }
-    rest.clone()
+    rest.to_vec()
 }
 
-/// Whether `bytes` hold a complete HTTP request head plus its
-/// `Content-Length` body (a mock server's read-loop stop check).
+/// Whether `bytes` hold a complete HTTP request head plus its body
+/// (a mock server's read-loop stop check): for `Content-Length`
+/// framing the declared length must be present and consistent, and
+/// for `Transfer-Encoding: chunked` the chunked body must decode.
 pub fn request_complete(bytes: [u8]) -> bool {
     match find_head_end_http(bytes) {
         .None => false,
         .Some(at) => {
+            if at.1 > bytes.len() {
+                return false
+            }
             let head_text = std.text.from_utf8_lossy(bytes[0u64..at.0].to_vec())
             let length: u64 = 0u64
+            let seen_length: bool = false
             let bad_length: bool = false
+            let chunked: bool = false
             for line in head_text.lines() {
                 let trimmed = line.trim()
                 match find_byte_in_str_http(trimmed, 58u8) {
                     .Some(at_colon) => {
                         let name = lower_ascii(trimmed[0u64..at_colon].trim().clone())
+                        let value = trimmed[at_colon + 1u64..trimmed.len()].trim().clone()
                         if name == "content-length" {
-                            match parse_decimal_http(trimmed[at_colon + 1u64..trimmed.len()].trim().clone()) {
-                                .Some(n) => length = n,
+                            match parse_decimal_http(value) {
+                                .Some(n) => {
+                                    if seen_length && length != n {
+                                        bad_length = true
+                                    }
+                                    length = n
+                                    seen_length = true
+                                }
                                 .None => bad_length = true,
                             }
+                        }
+                        if name == "transfer-encoding" && lower_ascii(value) == "chunked" {
+                            chunked = true
                         }
                     }
                     .None => (),
                 }
             }
-            if bad_length || at.1 > bytes.len() {
+            if bad_length {
                 return false
+            }
+            if chunked {
+                let done: bool = try {
+                    decode_chunked(bytes[at.1..bytes.len()])?
+                    true
+                } catch {
+                    AwsAuthError.Protocol { .. } | AwsAuthError.MissingCredentials { .. } | AwsAuthError.InvalidConfig { .. } | AwsAuthError.Http { .. } | AwsAuthError.Io { .. } | AwsAuthError.Signing { .. } | AwsAuthError.UnsupportedTls { .. } => false,
+                }
+                return done
             }
             length <= bytes.len() - at.1
         }
     }
 }
 
-/// Finds the head terminator; returns `(head_len, body_start)`.
+/// Finds the CRLF head terminator; returns `(head_len, body_start)`.
+/// A bare `\n\n` is not accepted (RFC 9112 requires `\r\n\r\n`).
 priv fn find_head_end_http(bytes: [u8]) -> Option<(u64, u64)> {
     let i = 0u64
     while i + 3u64 < bytes.len() {
@@ -671,13 +951,6 @@ priv fn find_head_end_http(bytes: [u8]) -> Option<(u64, u64)> {
             return .Some((i, i + 4u64))
         }
         i = i + 1u64
-    }
-    let j = 0u64
-    while j + 1u64 < bytes.len() {
-        if bytes[j] == 10u8 && bytes[j + 1u64] == 10u8 {
-            return .Some((j, j + 2u64))
-        }
-        j = j + 1u64
     }
     .None
 }
@@ -691,16 +964,6 @@ priv fn find_crlf_http(bytes: [u8], from: u64) -> Option<u64> {
         i = i + 1u64
     }
     .None
-}
-
-priv fn skip_crlf_http(bytes: [u8], at: u64) -> u64 {
-    if at + 1u64 < bytes.len() && bytes[at] == 13u8 && bytes[at + 1u64] == 10u8 {
-        return at + 2u64
-    }
-    if at < bytes.len() && bytes[at] == 10u8 {
-        return at + 1u64
-    }
-    at
 }
 
 priv fn find_byte_in_str_http(s: str, byte: u8) -> Option<u64> {
@@ -728,24 +991,38 @@ priv fn find_last_byte_http(s: str, byte: u8) -> Option<u64> {
 
 /// Joins `parts[from..]` with single spaces (the reason phrase).
 priv fn join_words_http(parts: Vec<str>, from: u64) -> str {
-    let out = ""
+    let out = std.text.Builder.with_capacity(32u64)
     let i = from
     while i < parts.len() {
         if i > from {
-            out = "${out} "
+            out.push_byte(32u8)
         }
-        out = "${out}${parts[i]}"
+        out.push_str(parts[i])
         i = i + 1u64
     }
-    out
+    out.finish()
 }
 
-/// Parses unsigned decimal text, or `.None` on any non-digit.
+/// Parses unsigned decimal text (ASCII digits only — a leading `+`
+/// is rejected), or `.None` on any non-digit or overflow.
 priv fn parse_decimal_http(text: str) -> Option<u64> {
     if text.is_empty() {
         return .None
     }
-    try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+    let value = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        if value > 1844674407370955161u64 {
+            return .None
+        }
+        value = value * 10u64 + (b - 48u8).to_u64()
+        i = i + 1u64
+    }
+    .Some(value)
 }
 
 /// Parses unsigned hexadecimal text (a chunk size), or `.None`.
@@ -799,10 +1076,12 @@ priv fn strip_trailing_slashes_http(s: str) -> str {
     }
 }
 
-/// Parses a decimal port, rejecting anything outside 1..=65535.
+/// Parses a decimal port (ASCII digits only), rejecting anything
+/// outside 1..=65535.
 priv fn parse_port_http(s: str) -> u64 fails { AwsAuthError } {
-    let n = try { std.num.parse_u64(s)? } catch {
-        std.Malformed { .. } | std.Overflow { .. } => fail AwsAuthError.InvalidConfig { message: "invalid port in aws endpoint" },
+    let n = match parse_decimal_http(s) {
+        .Some(v) => v,
+        .None => fail AwsAuthError.InvalidConfig { message: "invalid port in aws endpoint" },
     }
     if n == 0u64 || n > 65535u64 {
         fail AwsAuthError.InvalidConfig { message: "port out of range in aws endpoint" }
@@ -810,8 +1089,8 @@ priv fn parse_port_http(s: str) -> u64 fails { AwsAuthError } {
     n
 }
 
-/// Whether every byte of `name` is a valid HTTP header-name byte
-/// (exported for the mock-server tests' completeness checks).
+/// Whether every byte of `name` is a valid RFC 9110 header-name
+/// byte (`tchar`).
 pub fn is_header_name(name: str) -> bool {
     if name.is_empty() {
         return false
