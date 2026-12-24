@@ -88,8 +88,11 @@ non-empty `target datalayout` lines across shards agree.
   ```
 - **Working pattern:** Emit IR (`blood build --emit ir`), merge all shards into
   one bitcode module with `llvm-link` (`0000-*.ll` first), compile once with
-  `clang -c --target={arm64,x86_64}-apple-macosx15.0`, and link with
-  `zig cc -target {aarch64,x86_64}-macos`.
+  `clang -c --target={arm64,x86_64}-apple-macosx14.0`, and link with
+  `zig cc -target {aarch64,x86_64}-macos.14.0` using **Zig `>= 0.17.1`**
+  (Zig `0.14.1` produced Mach-O `x86_64` binaries that crashed with
+  `SIGSEGV addr=0x0` at runtime due to Mach-O TLV descriptor handling; Zig
+  `0.17.1` fixes this).
 - **Code signing:** Cross-linked `arm64` Mach-O binaries may have a linker
   ad-hoc signature while `x86_64` has none, and post-link `strip` invalidates
   Mach-O signatures. On Apple Silicon (`macos-15`), run
