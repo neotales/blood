@@ -24,7 +24,7 @@ pub fn AclStore.mock() -> AclStore {
 
 /// True when `path` has an entry in this store.
 pub fn AclStore.contains(store: AclStore, path: str) -> bool {
-    store.entries.lookup(path).is_some()
+    store.entries.get_view_str(path).is_some()
 }
 
 /// Number of entries in this store.
@@ -35,9 +35,7 @@ pub fn AclStore.len(store: AclStore) -> u64 {
 /// Stores `full_sddl` as the descriptor for `path`, replacing any
 /// previous entry. The text must parse as a security descriptor.
 pub fn AclStore.set(mut store: AclStore, path: str, full_sddl: str) -> () fails { AclError } {
-    if path.is_empty() {
-        fail .InvalidPath("empty path")
-    }
+    check_path(path)?
     let _parsed = SecurityDescriptor.from_sddl(full_sddl)?
     store.entries.insert(path.clone(), full_sddl.clone())
 }
@@ -46,8 +44,8 @@ pub fn AclStore.set(mut store: AclStore, path: str, full_sddl: str) -> () fails 
 ///
 /// Fails with `NotFound` when the store has no such path.
 pub fn AclStore.get_sddl(store: AclStore, path: str) -> SecurityDescriptor fails { AclError } {
-    match store.entries.lookup(path) {
-        .Some(text) => SecurityDescriptor.from_sddl(text)?,
+    match store.entries.get_view_str(path) {
+        .Some(text) => SecurityDescriptor.from_sddl(text.to_owned())?,
         .None => fail .NotFound("path not in store"),
     }
 }
@@ -101,7 +99,11 @@ pub fn AclStore.is_owner_only(store: AclStore, path: str, owner_sid: str) -> boo
 /// - `Acl.Memory(current_sid)` — a deterministic in-memory store
 ///   backed by an `AclStore`, reporting `current_sid` as the current
 ///   user and applying the same pure-Blood SDDL builders and privacy
-///   checks as the native wrappers, on any platform. One documented
+///   checks as the native wrappers, on any platform. `current_sid`
+///   is NOT validated at construction: an invalid value is reported
+///   verbatim by `current_user_sid()` and only fails with
+///   `InvalidSid` when an operation must use it (building an
+///   owner-only SDDL, or seeding an unknown path). One documented
 ///   divergence: setting a DACL for a path the store does not know
 ///   creates a remembered entry owned by `current_sid` (mirroring
 ///   `RegStore.Memory`, which creates key paths implicitly), so tests
@@ -135,9 +137,9 @@ pub service Acl {
 }
 
 /// The native layer: every operation forwards to the free functions
-/// over the `Native` FFI surface (`GetNamedSecurityInfoW` /
-/// `SetNamedSecurityInfoW` via `c/win_acl_win.c`, or the unsupported
-/// stub elsewhere).
+/// over the `Native` FFI surface (handle-based `CreateFileW` +
+/// `GetSecurityInfo`/`SetSecurityInfo` via `c/win_acl_win.c`, or the
+/// unsupported stub elsewhere).
 pub layer Acl.Live: Acl needs { Native } {
     fn current_user_sid() -> str fails { AclError } {
         neotales.win.acl.current_user_sid()?
@@ -159,15 +161,9 @@ pub layer Acl.Live: Acl needs { Native } {
     }
 }
 
-/// Clones the whole memory store out of the mutex.
-priv fn mem_snapshot(state: view std.sync.Shared<std.sync.Mutex<AclStore>>) -> AclStore {
-    std.sync.Shared.with_mutex(state, { mut v => v.clone() })
-}
-
 priv fn mem_get_sddl(state: view std.sync.Shared<std.sync.Mutex<AclStore>>, path: str) -> SecurityDescriptor fails { AclError } {
     check_path(path)?
-    let snap = mem_snapshot(state)
-    snap.get_sddl(path)?
+    std.sync.Shared.with_mutex(state, { v => v.get_sddl(path)? })
 }
 
 priv fn mem_set_dacl_sddl(state: view std.sync.Shared<std.sync.Mutex<AclStore>>, current_sid: str, path: str, sddl: str, protected: bool) -> () fails { AclError } {
@@ -177,24 +173,34 @@ priv fn mem_set_dacl_sddl(state: view std.sync.Shared<std.sync.Mutex<AclStore>>,
     }
     // Validate with the pure parser first, matching the native
     // wrapper's failure order (parse errors before missing paths).
+    // The lookup, seed, and update then happen inside ONE mutex
+    // lock, mutating the stored map in place: snapshotting the
+    // whole store, editing the clone, and writing it back lost
+    // concurrent updates to other paths (and cloned the entire
+    // map twice per write).
     let parsed = Dacl.from_sddl(sddl)?
-    let snap = mem_snapshot(state)
-    if !snap.contains(path) {
-        // Memory-only creation: remember a new entry owned by the
-        // configured current SID so tests can round-trip DACL sets
-        // without a seeding operation (see the `Acl` service docs).
-        if !is_valid_sid(current_sid) {
-            fail .InvalidSid("not a SID or well-known alias")
-        }
-        let replacement = Dacl { protected, aces: parsed.aces }
-        let seeded = "O:${current_sid}${replacement.to_sddl()}"
-        snap.set(path, seeded)?
+    std.sync.Shared.with_mutex(state, { mut v =>
+        mem_apply_dacl(mut v, current_sid, path, parsed.clone(), protected)?
+    })
+}
+
+/// Applies an already-parsed DACL to the store held by the caller.
+/// Unknown paths are seeded owned by `current_sid` (the documented
+/// Memory divergence); known paths keep their owner/group. The
+/// entry is written exactly once, directly into the map.
+priv fn mem_apply_dacl(mut store: AclStore, current_sid: str, path: str, move parsed: Dacl, protected: bool) -> () fails { AclError } {
+    let replacement = Dacl { protected, aces: parsed.aces }
+    if store.entries.get_view_str(path).is_some() {
+        let current = store.get_sddl(path)?
+        store.entries.insert(path.clone(), with_dacl(current, replacement))
+        return ()
     }
-    snap.set_dacl_sddl(path, sddl, protected)?
-    std.sync.Shared.with_mutex(state, { mut v => {
-        v = snap.clone()
-        ()
-    }})
+    if !is_valid_sid(current_sid) {
+        fail .InvalidSid("not a SID or well-known alias")
+    }
+    let seeded = "O:${current_sid}${replacement.to_sddl()}"
+    store.entries.insert(path.clone(), seeded)
+    ()
 }
 
 priv fn mem_set_owner_only(state: view std.sync.Shared<std.sync.Mutex<AclStore>>, current_sid: str, path: str) -> () fails { AclError } {
@@ -209,8 +215,12 @@ priv fn mem_set_owner_read_only(state: view std.sync.Shared<std.sync.Mutex<AclSt
 
 priv fn mem_is_owner_only(state: view std.sync.Shared<std.sync.Mutex<AclStore>>, current_sid: str, path: str) -> bool fails { AclError } {
     check_path(path)?
-    let snap = mem_snapshot(state)
-    let sd = snap.get_sddl(path)?
+    std.sync.Shared.with_mutex(state, { v => mem_is_private_in(v, current_sid, path)? })
+}
+
+/// The privacy check over a store the caller already holds locked.
+priv fn mem_is_private_in(store: AclStore, current_sid: str, path: str) -> bool fails { AclError } {
+    let sd = store.get_sddl(path)?
     if sd.dacl_sddl.is_empty() {
         return false
     }
