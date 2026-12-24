@@ -9,7 +9,7 @@
  *       -1 unknown user name    -2 unknown user id
  *       -3 unknown group name   -4 unknown group id
  *       -5 system error         -6 unsupported
- *       -7 output buffer too small / input too large
+ *       -7 output buffer too small
  *
  * Windows account ids are SID strings (for example "S-1-5-21-...-1001").
  * Usernames are formatted as "DOMAIN\name" when a domain is present.
@@ -38,7 +38,10 @@
 #ifndef ERROR_NONE_MAPPING
 #define ERROR_NONE_MAPPING 1332
 #endif
+#include <limits.h>
 #include <sddl.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <userenv.h>
@@ -53,11 +56,20 @@
 
 #define BLOOD_OS_USER_MAX_INPUT 4096
 #define BLOOD_OS_USER_SID_BUF 512
-#define BLOOD_OS_USER_NAME_BUF 1024
+/* Worst-case UTF-8 for DOMAIN\name (255+1+256 WCHARs) and NameDisplay
+ * can exceed 1024 bytes, so name buffers are sized at 4096. */
+#define BLOOD_OS_USER_NAME_BUF 4096
 #define BLOOD_OS_USER_PATH_BUF 4096
+#define BLOOD_OS_USER_MAX_TOKEN_BYTES 1048576
+#define BLOOD_OS_USER_MAX_GROUP_COUNT 65536
+#define BLOOD_OS_USER_MAX_ACCOUNT_CHARS 1024
+#define BLOOD_OS_USER_MAX_REG_BYTES 32768
 
 static int blood_os_user_input_ok(const unsigned char *s, size_t len) {
     size_t i;
+    if (s == NULL) {
+        return len == 0;
+    }
     if (len > BLOOD_OS_USER_MAX_INPUT) {
         return 0;
     }
@@ -70,7 +82,14 @@ static int blood_os_user_input_ok(const unsigned char *s, size_t len) {
 }
 
 static char *blood_os_user_dup_bytes(const unsigned char *s, size_t len) {
-    char *copy = (char *)malloc(len + 1);
+    char *copy;
+    if (s == NULL && len > 0) {
+        return NULL;
+    }
+    if (len == (size_t)-1) {
+        return NULL;
+    }
+    copy = (char *)malloc(len + 1);
     if (copy == NULL) {
         return NULL;
     }
@@ -81,13 +100,26 @@ static char *blood_os_user_dup_bytes(const unsigned char *s, size_t len) {
     return copy;
 }
 
+static int blood_os_user_pos_to_status(size_t pos) {
+    return pos > (size_t)INT_MAX ? BLOOD_OS_USER_TOO_SMALL : (int)pos;
+}
+
 static int blood_os_user_append_field(unsigned char *out, size_t out_len,
                                       size_t *pos, const char *field) {
-    size_t len = strlen(field);
-    if (*pos + len + 1 > out_len) {
+    size_t len;
+    size_t sep;
+    if (out == NULL || pos == NULL || field == NULL) {
         return 0;
     }
-    if (*pos > 0) {
+    len = strlen(field);
+    if (*pos > out_len) {
+        return 0;
+    }
+    sep = *pos > 0 ? 1 : 0;
+    if (sep > out_len - *pos || len > out_len - *pos - sep) {
+        return 0;
+    }
+    if (sep != 0) {
         out[*pos] = '\0';
         *pos += 1;
     }
@@ -104,15 +136,20 @@ static int blood_os_user_utf8_to_wide(const unsigned char *s, size_t len,
     if (!blood_os_user_input_ok(s, len)) {
         return 0;
     }
-    needed = MultiByteToWideChar(CP_UTF8, 0, (const char *)s, (int)len, NULL, 0);
-    if (needed <= 0) {
+    if (len > (size_t)INT_MAX) {
+        return 0;
+    }
+    needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)s,
+                                 (int)len, NULL, 0);
+    if (needed <= 0 || needed == INT_MAX) {
         return 0;
     }
     wide = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)(needed + 1));
     if (wide == NULL) {
         return 0;
     }
-    if (MultiByteToWideChar(CP_UTF8, 0, (const char *)s, (int)len, wide, needed) <= 0) {
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)s,
+                            (int)len, wide, needed) <= 0) {
         free(wide);
         return 0;
     }
@@ -124,14 +161,16 @@ static int blood_os_user_utf8_to_wide(const unsigned char *s, size_t len,
 /* Convert a NUL-terminated wide string to UTF-8 in a fixed buffer. */
 static int blood_os_user_wide_to_utf8(const wchar_t *s, char *buf, size_t buf_len) {
     int needed;
-    if (buf_len == 0) {
+    if (s == NULL || buf == NULL || buf_len == 0 || buf_len > (size_t)INT_MAX) {
         return 0;
     }
-    needed = WideCharToMultiByte(CP_UTF8, 0, s, -1, NULL, 0, NULL, NULL);
+    needed = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s, -1, NULL, 0,
+                                 NULL, NULL);
     if (needed <= 0 || (size_t)needed > buf_len) {
         return 0;
     }
-    if (WideCharToMultiByte(CP_UTF8, 0, s, -1, buf, (int)buf_len, NULL, NULL) <= 0) {
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s, -1, buf,
+                            (int)buf_len, NULL, NULL) <= 0) {
         return 0;
     }
     return 1;
@@ -140,6 +179,9 @@ static int blood_os_user_wide_to_utf8(const wchar_t *s, char *buf, size_t buf_le
 static int blood_os_user_sid_to_string(PSID sid, char *buf, size_t buf_len) {
     LPWSTR text = NULL;
     int ok;
+    if (sid == NULL || !IsValidSid(sid)) {
+        return 0;
+    }
     if (!ConvertSidToStringSidW(sid, &text)) {
         return 0;
     }
@@ -162,7 +204,7 @@ static int blood_os_user_format_account(PSID sid, SID_NAME_USE *type_out,
     DWORD err;
     int result = -1;
 
-    if (sid == NULL) {
+    if (sid == NULL || !IsValidSid(sid)) {
         return -1;
     }
     /* Sizing query: NULL buffers with zero counts. name_len comes
@@ -171,6 +213,10 @@ static int blood_os_user_format_account(PSID sid, SID_NAME_USE *type_out,
     err = GetLastError();
     if (err != ERROR_INSUFFICIENT_BUFFER) {
         return err == ERROR_NONE_MAPPING ? 0 : -1;
+    }
+    if (name_len > BLOOD_OS_USER_MAX_ACCOUNT_CHARS + 1 ||
+        domain_len > BLOOD_OS_USER_MAX_ACCOUNT_CHARS + 1) {
+        return -1;
     }
     if (name_len == 0) {
         name_len = 1;
@@ -183,12 +229,20 @@ static int blood_os_user_format_account(PSID sid, SID_NAME_USE *type_out,
     if (name == NULL || domain == NULL) {
         goto done;
     }
+    name[0] = L'\0';
+    domain[0] = L'\0';
     if (!LookupAccountSidW(NULL, sid, name, &name_len, domain, &domain_len, &use)) {
         err = GetLastError();
         result = err == ERROR_NONE_MAPPING ? 0 : -1;
         goto done;
     }
-    combined = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)(name_len + domain_len + 2));
+    {
+        size_t total_chars = (size_t)name_len + (size_t)domain_len + 2;
+        if (total_chars > SIZE_MAX / sizeof(wchar_t)) {
+            goto done;
+        }
+        combined = (wchar_t *)malloc(sizeof(wchar_t) * total_chars);
+    }
     if (combined == NULL) {
         goto done;
     }
@@ -217,30 +271,70 @@ done:
     return result;
 }
 
+/* Fetch token information with validated sizing: `needed` is reset to
+ * 0 before every sizing call, the call must fail with
+ * ERROR_INSUFFICIENT_BUFFER, and the required size must be non-zero and
+ * within the 1 MiB token cap. Retries a few times if the token grows
+ * between the sizing and fetch calls. On success *info_out is malloc'd
+ * (caller frees) and *info_len_out is the byte count returned by the
+ * fetch call (the allocated size when the API reports none). */
+static int blood_os_user_get_token_info(HANDLE token,
+                                        TOKEN_INFORMATION_CLASS info_class,
+                                        unsigned char **info_out,
+                                        DWORD *info_len_out) {
+    int attempt;
+    *info_out = NULL;
+    *info_len_out = 0;
+    for (attempt = 0; attempt < 3; attempt++) {
+        DWORD needed = 0;
+        DWORD err;
+        unsigned char *info;
+        DWORD actual = 0;
+        GetTokenInformation(token, info_class, NULL, 0, &needed);
+        err = GetLastError();
+        if (needed == 0 || needed > BLOOD_OS_USER_MAX_TOKEN_BYTES ||
+            err != ERROR_INSUFFICIENT_BUFFER) {
+            return 0;
+        }
+        info = (unsigned char *)malloc(needed);
+        if (info == NULL) {
+            return 0;
+        }
+        if (GetTokenInformation(token, info_class, info, needed, &actual)) {
+            *info_out = info;
+            *info_len_out = actual != 0 && actual <= needed ? actual : needed;
+            return 1;
+        }
+        err = GetLastError();
+        free(info);
+        if (err != ERROR_INSUFFICIENT_BUFFER) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
 static int blood_os_user_token_sid_string(HANDLE token, TOKEN_INFORMATION_CLASS info_class,
                                           char *buf, size_t buf_len) {
-    DWORD needed = 0;
     unsigned char *info = NULL;
+    DWORD info_len = 0;
     PSID sid = NULL;
     int ok = 0;
 
-    GetTokenInformation(token, info_class, NULL, 0, &needed);
-    if (needed == 0) {
+    if (!blood_os_user_get_token_info(token, info_class, &info, &info_len)) {
         return 0;
     }
-    info = (unsigned char *)malloc(needed);
-    if (info == NULL) {
-        return 0;
-    }
-    if (GetTokenInformation(token, info_class, info, needed, &needed)) {
-        if (info_class == TokenUser) {
+    if (info_class == TokenUser) {
+        if (info_len >= sizeof(TOKEN_USER)) {
             sid = ((TOKEN_USER *)info)->User.Sid;
-        } else if (info_class == TokenPrimaryGroup) {
+        }
+    } else if (info_class == TokenPrimaryGroup) {
+        if (info_len >= sizeof(TOKEN_PRIMARY_GROUP)) {
             sid = ((TOKEN_PRIMARY_GROUP *)info)->PrimaryGroup;
         }
-        if (sid != NULL) {
-            ok = blood_os_user_sid_to_string(sid, buf, buf_len);
-        }
+    }
+    if (sid != NULL && IsValidSid(sid)) {
+        ok = blood_os_user_sid_to_string(sid, buf, buf_len);
     }
     free(info);
     return ok;
@@ -252,7 +346,7 @@ static int blood_os_user_home_from_token(HANDLE token, char *buf, size_t buf_len
     int ok = 0;
 
     GetUserProfileDirectoryW(token, NULL, &len);
-    if (len == 0) {
+    if (len == 0 || len > BLOOD_OS_USER_PATH_BUF) {
         return 0;
     }
     wide = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)len);
@@ -293,21 +387,30 @@ static int blood_os_user_home_from_registry(const char *uid_str, char *buf, size
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &key) != ERROR_SUCCESS) {
         goto done;
     }
-    if (RegGetValueW(key, NULL, L"ProfileImagePath", RRF_RT_REG_EXPAND_SZ, NULL, NULL,
+    /* RRF_NOEXPAND is required: RegGetValueW with RRF_RT_REG_EXPAND_SZ
+     * alone fails unconditionally with ERROR_INVALID_PARAMETER. The raw
+     * value is read unexpanded, size-capped before allocation, then
+     * expanded below against the current process environment (so a
+     * literal %USERPROFILE% in another user's profile resolves against
+     * the current user; ProfileImagePath values are normally literal
+     * paths). */
+    if (RegGetValueW(key, NULL, L"ProfileImagePath",
+                     RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, NULL, NULL,
                      &size) != ERROR_SUCCESS ||
-        size == 0) {
+        size == 0 || size > BLOOD_OS_USER_MAX_REG_BYTES) {
         goto done;
     }
     raw = (wchar_t *)malloc(size);
     if (raw == NULL) {
         goto done;
     }
-    if (RegGetValueW(key, NULL, L"ProfileImagePath", RRF_RT_REG_EXPAND_SZ, NULL, raw,
+    if (RegGetValueW(key, NULL, L"ProfileImagePath",
+                     RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, NULL, raw,
                      &size) != ERROR_SUCCESS) {
         goto done;
     }
     expanded_len = ExpandEnvironmentStringsW(raw, NULL, 0);
-    if (expanded_len == 0) {
+    if (expanded_len == 0 || expanded_len > BLOOD_OS_USER_PATH_BUF) {
         goto done;
     }
     expanded = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)expanded_len);
@@ -359,13 +462,20 @@ static int blood_os_user_write_user_account(unsigned char *out, size_t out_len,
                                            sizeof(current_uid)) &&
             strcmp(current_uid, uid_str) == 0) {
             wchar_t display[BLOOD_OS_USER_NAME_BUF];
-            DWORD display_len = BLOOD_OS_USER_NAME_BUF;
+            char display_buf[BLOOD_OS_USER_NAME_BUF];
+            DWORD display_len = (DWORD)(sizeof(display) / sizeof(display[0]));
             blood_os_user_token_sid_string(token, TokenPrimaryGroup, gid_buf,
                                            sizeof(gid_buf));
             blood_os_user_home_from_token(token, home_buf, sizeof(home_buf));
+            /* An empty NameDisplay must not overwrite the account-name
+             * fallback recorded in name_buf. */
             if (GetUserNameExW(NameDisplay, display, &display_len) &&
-                blood_os_user_wide_to_utf8(display, name_buf, sizeof(name_buf))) {
-                /* display name recorded */
+                display[0] != L'\0' &&
+                blood_os_user_wide_to_utf8(display, display_buf,
+                                           sizeof(display_buf)) &&
+                display_buf[0] != '\0') {
+                blood_os_user_copy_trunc(name_buf, sizeof(name_buf),
+                                         display_buf);
             }
         }
         CloseHandle(token);
@@ -389,7 +499,7 @@ static int blood_os_user_write_user_account(unsigned char *out, size_t out_len,
     if (!blood_os_user_append_field(out, out_len, &pos, home_buf)) {
         return BLOOD_OS_USER_TOO_SMALL;
     }
-    return (int)pos;
+    return blood_os_user_pos_to_status(pos);
 }
 
 static int blood_os_user_is_group_type(SID_NAME_USE use) {
@@ -399,7 +509,7 @@ static int blood_os_user_is_group_type(SID_NAME_USE use) {
 int blood_os_user_current(unsigned char *out, size_t out_len) {
     HANDLE token = NULL;
     unsigned char *info = NULL;
-    DWORD needed = 0;
+    DWORD info_len = 0;
     PSID sid;
     char uid_buf[BLOOD_OS_USER_SID_BUF];
     char username_buf[BLOOD_OS_USER_NAME_BUF];
@@ -409,22 +519,18 @@ int blood_os_user_current(unsigned char *out, size_t out_len) {
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
         return BLOOD_OS_USER_SYSTEM_ERROR;
     }
-    GetTokenInformation(token, TokenUser, NULL, 0, &needed);
-    if (needed == 0) {
-        CloseHandle(token);
-        return BLOOD_OS_USER_SYSTEM_ERROR;
-    }
-    info = (unsigned char *)malloc(needed);
-    if (info == NULL) {
-        CloseHandle(token);
-        return BLOOD_OS_USER_SYSTEM_ERROR;
-    }
-    if (!GetTokenInformation(token, TokenUser, info, needed, &needed)) {
+    if (!blood_os_user_get_token_info(token, TokenUser, &info, &info_len) ||
+        info_len < sizeof(TOKEN_USER)) {
         free(info);
         CloseHandle(token);
         return BLOOD_OS_USER_SYSTEM_ERROR;
     }
     sid = ((TOKEN_USER *)info)->User.Sid;
+    if (sid == NULL || !IsValidSid(sid)) {
+        free(info);
+        CloseHandle(token);
+        return BLOOD_OS_USER_SYSTEM_ERROR;
+    }
     if (!blood_os_user_sid_to_string(sid, uid_buf, sizeof(uid_buf))) {
         free(info);
         CloseHandle(token);
@@ -497,6 +603,12 @@ static int blood_os_user_lookup_by_name(const unsigned char *name, size_t name_l
         free(wide);
         return err == ERROR_NONE_MAPPING ? unknown : BLOOD_OS_USER_SYSTEM_ERROR;
     }
+    if (!IsValidSid(sid)) {
+        free(sid);
+        free(domain);
+        free(wide);
+        return BLOOD_OS_USER_SYSTEM_ERROR;
+    }
     free(domain);
     free(wide);
 
@@ -524,7 +636,7 @@ static int blood_os_user_lookup_by_name(const unsigned char *name, size_t name_l
             !blood_os_user_append_field(out, out_len, &pos, account_buf)) {
             rc = BLOOD_OS_USER_TOO_SMALL;
         } else {
-            rc = (int)pos;
+            rc = blood_os_user_pos_to_status(pos);
         }
     } else {
         rc = blood_os_user_write_user_account(out, out_len, uid_buf, account_buf);
@@ -555,6 +667,10 @@ static int blood_os_user_lookup_by_sid(const unsigned char *sid_text, size_t sid
         return unknown;
     }
     free(wide);
+    if (sid == NULL || !IsValidSid(sid)) {
+        LocalFree(sid);
+        return unknown;
+    }
 
     formatted = blood_os_user_format_account(sid, &use, account_buf,
                                              sizeof(account_buf));
@@ -580,7 +696,7 @@ static int blood_os_user_lookup_by_sid(const unsigned char *sid_text, size_t sid
             !blood_os_user_append_field(out, out_len, &pos, account_buf)) {
             rc = BLOOD_OS_USER_TOO_SMALL;
         } else {
-            rc = (int)pos;
+            rc = blood_os_user_pos_to_status(pos);
         }
     } else {
         rc = blood_os_user_write_user_account(out, out_len, uid_buf, account_buf);
@@ -609,16 +725,18 @@ int blood_os_user_lookup_group_id(const unsigned char *gid, size_t gid_len,
     return blood_os_user_lookup_by_sid(gid, gid_len, 1, out, out_len);
 }
 
+/* Strict full-name comparison (DOMAIN\name when the current account is
+ * domain-qualified). A bare name must not match a domain-qualified
+ * current name here: `alice` and `CORP\alice` are not provably the same
+ * account, and treating them as such in group_ids would leak the
+ * current user's token groups to a caller naming a different
+ * account. Bare-name matching remains available to lookup itself via
+ * LookupAccountNameW. */
 static int blood_os_user_name_matches(const wchar_t *input, const wchar_t *current) {
-    const wchar_t *backslash;
-    if (_wcsicmp(input, current) == 0) {
-        return 1;
+    if (input == NULL || current == NULL) {
+        return 0;
     }
-    backslash = wcsrchr(current, L'\\');
-    if (backslash != NULL && _wcsicmp(input, backslash + 1) == 0) {
-        return 1;
-    }
-    return 0;
+    return _wcsicmp(input, current) == 0;
 }
 
 int blood_os_user_group_ids(const unsigned char *username, size_t username_len,
@@ -634,7 +752,7 @@ int blood_os_user_group_ids(const unsigned char *username, size_t username_len,
     char primary_gid[BLOOD_OS_USER_SID_BUF];
     int is_current = 0;
     unsigned char *info = NULL;
-    DWORD needed = 0;
+    DWORD info_len = 0;
     char **list = NULL;
     DWORD list_count = 0;
     size_t pos = 0;
@@ -662,8 +780,58 @@ int blood_os_user_group_ids(const unsigned char *username, size_t username_len,
         free(gid_copy);
         return BLOOD_OS_USER_SYSTEM_ERROR;
     }
-    if (!blood_os_user_token_sid_string(token, TokenUser, current_uid,
-                                        sizeof(current_uid)) ||
+    /* Read the token user once (validated sizing) and derive both the
+     * current uid string and, when needed, the formatted current name
+     * from its SID. TokenPrimaryGroup is deliberately not queried until
+     * the caller is known to be the current user. */
+    if (!blood_os_user_get_token_info(token, TokenUser, &info, &info_len) ||
+        info_len < sizeof(TOKEN_USER)) {
+        free(info);
+        CloseHandle(token);
+        free(username_copy);
+        free(uid_copy);
+        free(gid_copy);
+        return BLOOD_OS_USER_SYSTEM_ERROR;
+    }
+    {
+        PSID current_sid = ((TOKEN_USER *)info)->User.Sid;
+        if (current_sid == NULL || !IsValidSid(current_sid) ||
+            !blood_os_user_sid_to_string(current_sid, current_uid,
+                                         sizeof(current_uid))) {
+            free(info);
+            CloseHandle(token);
+            free(username_copy);
+            free(uid_copy);
+            free(gid_copy);
+            return BLOOD_OS_USER_SYSTEM_ERROR;
+        }
+        /* Identity decision: an explicitly supplied uid is authoritative
+         * and must match exactly — a bare or full username match can
+         * never promote a different uid to the current user (that would
+         * return the current user's privileged token groups for another
+         * account). Only with no uid at all do we fall back to a strict
+         * full formatted-name comparison. */
+        if (uid_len > 0) {
+            is_current = strcmp(uid_copy, current_uid) == 0;
+        } else if (blood_os_user_format_account(current_sid, NULL, current_name,
+                                                sizeof(current_name)) == 1) {
+            wchar_t *input_wide = NULL;
+            wchar_t *current_wide = NULL;
+            if (blood_os_user_utf8_to_wide(username, username_len, &input_wide) &&
+                blood_os_user_utf8_to_wide((const unsigned char *)current_name,
+                                           strlen(current_name),
+                                           &current_wide) &&
+                blood_os_user_name_matches(input_wide, current_wide)) {
+                is_current = 1;
+            }
+            free(input_wide);
+            free(current_wide);
+        }
+    }
+    free(info);
+    info = NULL;
+    info_len = 0;
+    if (is_current &&
         !blood_os_user_token_sid_string(token, TokenPrimaryGroup, primary_gid,
                                         sizeof(primary_gid))) {
         CloseHandle(token);
@@ -672,32 +840,6 @@ int blood_os_user_group_ids(const unsigned char *username, size_t username_len,
         free(gid_copy);
         return BLOOD_OS_USER_SYSTEM_ERROR;
     }
-    /* The formatted current account name, used only for the fallback
-       username comparison below. The token's own SID was already read. */
-    {
-        GetTokenInformation(token, TokenUser, NULL, 0, &needed);
-        info = (unsigned char *)malloc(needed);
-        if (info != NULL &&
-            GetTokenInformation(token, TokenUser, info, needed, &needed) &&
-            blood_os_user_format_account(((TOKEN_USER *)info)->User.Sid, NULL,
-                                         current_name, sizeof(current_name)) == 1) {
-            wchar_t *input_wide = NULL;
-            wchar_t *current_wide = NULL;
-            if (blood_os_user_utf8_to_wide(username, username_len, &input_wide) &&
-                blood_os_user_utf8_to_wide((const unsigned char *)current_name,
-                                           strlen(current_name), &current_wide) &&
-                blood_os_user_name_matches(input_wide, current_wide)) {
-                is_current = 1;
-            }
-            free(input_wide);
-            free(current_wide);
-        }
-        free(info);
-        info = NULL;
-    }
-    if (uid_len > 0 && strcmp(uid_copy, current_uid) == 0) {
-        is_current = 1;
-    }
 
     if (!is_current) {
         CloseHandle(token);
@@ -705,7 +847,7 @@ int blood_os_user_group_ids(const unsigned char *username, size_t username_len,
             if (!blood_os_user_append_field(out, out_len, &pos, gid_copy)) {
                 rc = BLOOD_OS_USER_TOO_SMALL;
             } else {
-                rc = (int)pos;
+                rc = blood_os_user_pos_to_status(pos);
             }
         } else {
             rc = BLOOD_OS_USER_UNSUPPORTED;
@@ -716,10 +858,7 @@ int blood_os_user_group_ids(const unsigned char *username, size_t username_len,
         return rc;
     }
 
-    GetTokenInformation(token, TokenGroups, NULL, 0, &needed);
-    info = (unsigned char *)malloc(needed);
-    if (info == NULL ||
-        !GetTokenInformation(token, TokenGroups, info, needed, &needed)) {
+    if (!blood_os_user_get_token_info(token, TokenGroups, &info, &info_len)) {
         free(info);
         CloseHandle(token);
         free(username_copy);
@@ -734,7 +873,24 @@ int blood_os_user_group_ids(const unsigned char *username, size_t username_len,
 
     {
         TOKEN_GROUPS *groups = (TOKEN_GROUPS *)info;
-        DWORD capacity = groups->GroupCount + 1;
+        DWORD capacity;
+        /* Bounds validation before trusting GroupCount: header must fit,
+         * count is capped, and the Groups slice must lie within the
+         * fetched byte count (no DWORD wrap, no over-read). */
+        if (info_len < (DWORD)sizeof(DWORD) ||
+            info_len < (DWORD)offsetof(TOKEN_GROUPS, Groups) ||
+            groups->GroupCount > BLOOD_OS_USER_MAX_GROUP_COUNT ||
+            (size_t)groups->GroupCount >
+                ((size_t)info_len - offsetof(TOKEN_GROUPS, Groups)) /
+                    sizeof(SID_AND_ATTRIBUTES)) {
+            free(info);
+            return BLOOD_OS_USER_SYSTEM_ERROR;
+        }
+        capacity = groups->GroupCount + 1;
+        if ((size_t)capacity > SIZE_MAX / sizeof(char *)) {
+            free(info);
+            return BLOOD_OS_USER_SYSTEM_ERROR;
+        }
         list = (char **)malloc(sizeof(char *) * (size_t)capacity);
         if (list == NULL) {
             free(info);
@@ -753,9 +909,12 @@ int blood_os_user_group_ids(const unsigned char *username, size_t username_len,
             char sid_buf[BLOOD_OS_USER_SID_BUF];
             DWORD j;
             int duplicate = 0;
-            if (!blood_os_user_sid_to_string(groups->Groups[i].Sid, sid_buf,
+            if (groups->Groups[i].Sid == NULL ||
+                !IsValidSid(groups->Groups[i].Sid) ||
+                !blood_os_user_sid_to_string(groups->Groups[i].Sid, sid_buf,
                                              sizeof(sid_buf))) {
-                continue;
+                rc = BLOOD_OS_USER_SYSTEM_ERROR;
+                goto write_list;
             }
             for (j = 0; j < list_count; j++) {
                 if (strcmp(list[j], sid_buf) == 0) {
@@ -787,7 +946,7 @@ write_list:
             }
         }
         if (rc != BLOOD_OS_USER_TOO_SMALL) {
-            rc = (int)pos;
+            rc = blood_os_user_pos_to_status(pos);
         }
     }
     for (i = 0; i < list_count; i++) {
