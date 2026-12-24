@@ -1,12 +1,15 @@
 namespace neotales.win.scheduler
 
-/// Mockable task scheduler: create, delete, query, run, enable/disable,
-/// and list scheduled tasks, abstracted over `schtasks.exe`.
+/// Mockable task scheduler: create, delete, query, run, stop,
+/// enable/disable, and list scheduled tasks, abstracted over
+/// `schtasks.exe`.
 ///
 /// Provide a layer at the root:
 ///
-/// - `TaskScheduler.Live` — the native scheduler. Needs
-///   `std.sys.Process` wired alongside it:
+/// - `TaskScheduler.Live` — the native scheduler. Needs the host
+///   services wired alongside it (the builders resolve
+///   `%SystemRoot%\System32\schtasks.exe` and `create` stages its XML
+///   file in a private temp directory):
 ///   `provide { std.sys.Host, neotales.win.scheduler.TaskScheduler.Live }`.
 ///   On Linux/macOS `is_supported()` is `false` and every other
 ///   operation fails with `SchedulerError.UnsupportedPlatform` before
@@ -15,35 +18,47 @@ namespace neotales.win.scheduler
 ///   the same validation and error shapes. Use it in tests and on any
 ///   platform; it never runs `schtasks.exe`.
 ///
-/// Semantics mirror the native commands: `create` overwrites an
-/// existing task of the same name (`schtasks /Create /F`), task names
-/// match ASCII case-insensitively ignoring one leading `\`, and
-/// missing tasks fail with `NotFound`. The memory layer reports
-/// `next_run` as the trigger's start datetime (`""` for on-logon /
-/// on-boot triggers, whose next run is not knowable in advance),
-/// `status` as `"Ready"` or `"Disabled"` from the enabled flag, and
-/// `last_run`/`last_result` from its run log (`""` / `0` until `run`).
+/// Semantics mirror the native commands: `create(spec, force)`
+/// overwrites an existing task of the same name only when `force` is
+/// true (`schtasks /Create /F`) and otherwise fails with
+/// `AlreadyExists`; task names match ASCII case-insensitively
+/// ignoring one leading `\` (so `list()` output round-trips into
+/// every other operation); missing tasks fail with `NotFound`. The
+/// memory layer reports `next_run` as the trigger's start datetime
+/// (`""` for on-logon / on-boot triggers, whose next run is not
+/// knowable in advance), `status` as `"Ready"` or `"Disabled"` from
+/// the enabled flag, and `last_run`/`last_result` from its run log
+/// (`""` / `0` until `run`); `stop` succeeds as a no-op for an
+/// existing memory task (nothing is actually running there).
 pub service TaskScheduler {
     /// Whether a Windows Task Scheduler is usable in this session.
     /// Always `true` for the `Memory` layer; compile-time target check
     /// on `Live`.
     fn is_supported() -> bool
-    /// Creates (or overwrites) the task `spec` names.
-    fn create(spec: TaskSpec) fails { SchedulerError }
+    /// Creates the task `spec` names. With `force: true` an existing
+    /// task of the same name is overwritten (`schtasks /Create /F`);
+    /// with `force: false` it fails with `AlreadyExists` instead.
+    fn create(spec: TaskSpec, force: bool) fails { SchedulerError }
     /// Deletes the task, failing with `NotFound` when none exists.
     fn delete(name: str) fails { SchedulerError }
     /// Reads one task's reported info, failing with `NotFound` when
     /// none exists.
     fn query(name: str) -> TaskInfo fails { SchedulerError }
     /// Runs the task now, failing with `NotFound` when none exists and
-    /// with `InvalidSpec` (memory) / `CommandFailed` (native) when
-    /// the task is disabled.
+    /// with `InvalidSpec` when the task is disabled (native
+    /// `schtasks /Run` failure is classified `CommandFailed` — see
+    /// the README parity note).
     fn run(name: str) fails { SchedulerError }
+    /// Stops a running instance of the task (`schtasks /End`),
+    /// failing with `NotFound` when none exists.
+    fn stop(name: str) fails { SchedulerError }
     /// Enables or disables the task, failing with `NotFound` when
     /// none exists.
     fn set_enabled(name: str, enabled: bool) fails { SchedulerError }
-    /// Lists tasks under `folder` (`""` or `"\\"` for the whole tree,
-    /// a leading `\` optional), in creation order on `Memory`.
+    /// Lists tasks under `folder` (`""` for the whole tree, `"\\"`
+    /// for top-level tasks only, otherwise recursively under that
+    /// folder; a leading `\` is optional), in creation order on
+    /// `Memory`.
     fn list(folder: str) -> Vec<TaskInfo> fails { SchedulerError }
 }
 
@@ -63,13 +78,14 @@ priv fn check_supported() -> () fails { SchedulerError } {
 
 /// Runs a built `schtasks.exe` command and returns its captured
 /// output. A spawn failure (no `schtasks.exe`) becomes
-/// `CommandFailed` with a fixed reason; a non-zero exit is data for
-/// `check_output` to classify.
+/// `CommandFailed` with a fixed reason, a timeout becomes `Timeout`;
+/// a non-zero exit is data for `check_output` to classify.
 priv fn run_schtasks(move cmd: neotales.exec.Command) -> neotales.exec.Output needs { std.sys.Process } fails { SchedulerError } {
     let result: Result<neotales.exec.Output, SchedulerError> = try {
         .Ok(cmd.output()?)
     } catch {
         neotales.exec.ExecError.NotFound { .. } => .Err(.CommandFailed("schtasks.exe not found")),
+        neotales.exec.ExecError.Timeout { .. } => .Err(.Timeout),
         _ => .Err(.CommandFailed("schtasks.exe failed")),
     }
     match result {
@@ -78,37 +94,258 @@ priv fn run_schtasks(move cmd: neotales.exec.Command) -> neotales.exec.Output ne
     }
 }
 
-/// Classifies a finished `schtasks.exe` run: success passes, a
-/// cannot-find message is `NotFound`, an access-denied message is
-/// `AccessDenied`, and anything else is `CommandFailed` with the exit
-/// code. Captured output text is inspected but never echoed into the
-/// error value.
-priv fn check_output(out: neotales.exec.Output) -> () fails { SchedulerError } {
+/// The first `CAP` bytes of `bytes`, lossy-decoded and ASCII-folded —
+/// the bounded snippet error classification inspects, so a huge
+/// capture is never copied or folded whole just for substring checks.
+priv fn bounded_folded(bytes: Vec<u8>) -> str {
+    let cap: u64 = 4096u64
+    if bytes.len() > cap {
+        fold_ascii(std.text.from_utf8_lossy(bytes.view_range(0u64, cap)))
+    } else {
+        fold_ascii(std.text.from_utf8_lossy(bytes))
+    }
+}
+
+/// Classifies a finished `schtasks.exe` run.
+///
+/// Only a bounded snippet (first 4 KiB of each stream, ASCII-folded)
+/// is inspected, and captured text is never echoed into the error.
+/// Classification is English-locale only (a non-English Windows
+/// localizes these messages and failures collapse to
+/// `CommandFailed` with the exit code):
+///
+/// - `is_create && !force` + "already exists" → `AlreadyExists`;
+/// - "access den…" → `AccessDenied`;
+/// - non-create + cannot-find → `NotFound` (on `/Create`, a
+///   cannot-find message is about the staged XML file, not the task,
+///   so it stays `CommandFailed` and is never misread as a missing
+///   task);
+/// - anything else → `CommandFailed` with the exit code.
+priv fn classify_output(out: neotales.exec.Output, is_create: bool, force: bool) -> () fails { SchedulerError } {
     if out.is_ok() {
         return ()
     }
-    let text = "${out.text()} ${out.error_text()}"
-    let lowered = fold_ascii(text)
-    if lowered.contains("cannot find") || lowered.contains("does not exist") || lowered.contains("no such") {
-        fail .NotFound
+    let lowered = "${bounded_folded(out.stderr)} ${bounded_folded(out.stdout)}"
+    if is_create && !force && lowered.contains("already exists") {
+        fail .AlreadyExists
     }
     if lowered.contains("access den") || lowered.contains("access is denied") {
         fail .AccessDenied
     }
+    if !is_create && (lowered.contains("cannot find") || lowered.contains("does not exist") || lowered.contains("no such") || lowered.contains("could not find")) {
+        fail .NotFound
+    }
     fail .CommandFailed("schtasks.exe exited with code ${out.code}")
 }
 
-/// The deterministic in-memory layer: same validation and error shapes
-/// as `Live`, stored in a mutex-guarded list.
-pub layer TaskScheduler.Live: TaskScheduler needs { std.sys.Process } {
+/// Classifies a finished non-create `schtasks.exe` run (see
+/// `classify_output`).
+priv fn check_output(out: neotales.exec.Output) -> () fails { SchedulerError } {
+    classify_output(out, false, true)?
+}
+
+/// Classifies a finished `schtasks /Create` run (see
+/// `classify_output`): "already exists" is `AlreadyExists` only when
+/// the caller did not force.
+priv fn check_create_output(out: neotales.exec.Output, force: bool) -> () fails { SchedulerError } {
+    classify_output(out, true, force)?
+}
+
+/// Whether `s` is an absolute Windows path (rooted `\…`/`/…` or a
+/// drive root `C:\…`) free of quotes and name controls — the shape a
+/// trusted staging-base environment value must have.
+priv fn is_absolute_windows_path(s: str) -> bool {
+    if s.is_empty() || s.contains("\"") || has_name_control(s) {
+        return false
+    }
+    if s.starts_with("\\") || s.starts_with("/") {
+        return true
+    }
+    s.len() >= 3u64 && is_ascii_letter(s.byte(0u64)) && s.byte(1u64) == 58u8 && (s.byte(2u64) == 92u8 || s.byte(2u64) == 47u8)
+}
+
+/// Joins a directory and a file name with one separator, in the
+/// style the directory already uses (`\` if it contains a backslash,
+/// else `/`).
+priv fn join_path(dir: str, name: str) -> str {
+    let last = dir.byte(dir.len() - 1u64)
+    if last == 92u8 || last == 47u8 {
+        "${dir}${name}"
+    } else if dir.contains("\\") {
+        "${dir}\\${name}"
+    } else if dir.contains("/") {
+        "${dir}/${name}"
+    } else {
+        "${dir}/${name}"
+    }
+}
+
+/// The private staging base for `Live.create` XML files: the first
+/// absolute value among `%LOCALAPPDATA%\neotales-win-scheduler`
+/// (preferred: per-user, not world-writable), `%TEMP%`, `%TMP%`,
+/// `%SystemRoot%\Temp`, else `C:\Windows\Temp`. Values are only
+/// shape-checked (absolute, quote/control-free); the per-call nonce
+/// subdirectory created under the base is `0700` and the XML file
+/// inside it `0600`, and the whole tree is removed when the call
+/// returns.
+priv fn staging_base_dir() -> str needs { std.sys.Env } {
+    let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    if is_absolute_windows_path(local) {
+        return join_path(local, "neotales-win-scheduler")
+    }
+    let temp = std.sys.Env.var("TEMP") ?? ""
+    if is_absolute_windows_path(temp) {
+        return temp
+    }
+    let tmp = std.sys.Env.var("TMP") ?? ""
+    if is_absolute_windows_path(tmp) {
+        return tmp
+    }
+    let root = std.sys.Env.var("SystemRoot") ?? ""
+    if is_absolute_windows_path(root) {
+        return join_path(root, "Temp")
+    }
+    "C:\\Windows\\Temp"
+}
+
+/// Writes `bytes` to a fresh `0600` file at `file` (exclusively
+/// created, written in place, closed on every path). Returns whether
+/// the file was fully written.
+priv fn write_staged_file(file: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, std.sys.IoKind> = try {
+        .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), std.sys.OpenHow.CreateNew, 384u32)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind),
+    }
+    let fd = match opened {
+        .Ok(fd) => fd,
+        .Err(_) => return false,
+    }
+    let wrote: Result<(), std.sys.IoKind> = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind),
+    }
+    match wrote {
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move fd)
+            false
+        },
+        .Ok(()) => {
+            let closed: Result<(), std.sys.IoKind> = try {
+                std.sys.Fs.close(move fd)?
+                .Ok(())
+            } catch {
+                std.sys.IoError { kind, .. } => .Err(kind),
+            }
+            closed.is_ok()
+        },
+    }
+}
+
+/// Removes a staged-XML directory tree, ignoring every failure (the
+/// no-leak cleanup for `Live.create`; safe to `defer`).
+priv fn cleanup_staged_xml(dir: str) -> () needs { std.sys.Fs } {
+    let ignored: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.remove_tree(dir)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    let _ = ignored
+    ()
+}
+
+/// Stages `bytes` (UTF-16LE-with-BOM task XML) in a fresh private
+/// directory under `staging_base_dir()` and returns `(dir, file)`.
+/// The directory is created atomically (`0700`, retrying on name
+/// collisions with the next attempt number) and the file inside it
+/// exclusively (`0600`). On any failure after the directory exists
+/// it is removed again, so a failed stage never leaks. Register
+/// `cleanup_staged_xml(move dir)` with `defer` immediately after a
+/// successful stage. Failures carry only a fixed reason — staged
+/// paths (which embed the user profile) never appear in errors.
+priv fn stage_task_xml(bytes: Vec<u8>) -> (str, str) needs { std.sys.Env, std.sys.Fs } fails { SchedulerError } {
+    let base = staging_base_dir()
+    let made_base: Result<(), SchedulerError> = try {
+        std.sys.Fs.make_dir_all(base)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(.CommandFailed("could not stage task XML")),
+    }
+    match made_base {
+        .Ok(()) => {},
+        .Err(e) => fail e,
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(base)
+    let attempt = 0u64
+    while attempt < 1024u64 {
+        let dir = join_path(base, "blood-win-scheduler-${pid}-${nonce}-${attempt}")
+        let made: Option<std.sys.IoKind> = try {
+            std.sys.Fs.create_dir_mode(dir, 448u32)?
+            .None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some(kind)
+        }
+        match made {
+            .None => {
+                let file = join_path(dir, "task.xml")
+                let written = write_staged_file(file, bytes)
+                if written {
+                    return (dir, file)
+                }
+                cleanup_staged_xml(dir)
+                fail .CommandFailed("could not stage task XML")
+            },
+            .Some(std.sys.IoKind.Exists) => {
+                attempt = attempt + 1u64
+            },
+            .Some(_) => {
+                fail .CommandFailed("could not stage task XML")
+            },
+        }
+    }
+    fail .CommandFailed("could not stage task XML")
+}
+
+/// Whether `name` lives under `folder` after normalization (one
+/// leading `\` ignored on both, ASCII case folded): `""` folder
+/// matches everything, `"\\"` matches top-level tasks only, any
+/// other folder matches recursively beneath it. Shared by both
+/// layers so `list` semantics never diverge.
+priv fn task_in_folder(name: str, folder: str) -> bool {
+    if folder.is_empty() {
+        return true
+    }
+    let task = fold_ascii(strip_leading_slash(name))
+    if folder == "\\" {
+        return !task.contains("\\")
+    }
+    let scope = fold_ascii(strip_leading_slash(folder))
+    task.starts_with("${scope}\\")
+}
+
+/// The native layer: `schtasks.exe` verbs via `neotales.exec`, with
+/// `create` staging its UTF-16LE-BOM XML in a private temp file
+/// (`schtasks /Create /XML` takes a path, never inline XML) that is
+/// removed on every exit. Every command resolves
+/// `%SystemRoot%\System32\schtasks.exe` ahead of PATH and runs under
+/// a 30-second timeout (see the builders). Off Windows every
+/// operation except `is_supported` fails with `UnsupportedPlatform`
+/// before any command is built or file staged.
+pub layer TaskScheduler.Live: TaskScheduler needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     fn is_supported() -> bool {
         neotales.win.scheduler.is_supported()
     }
-    fn create(spec: TaskSpec) fails { SchedulerError } {
+    fn create(spec: TaskSpec, force: bool) fails { SchedulerError } {
         check_supported()?
-        let cmd = create_command(spec)?
+        let bytes = spec.to_xml_utf16le_bom()?
+        let (dir, file) = stage_task_xml(bytes)?
+        defer cleanup_staged_xml(dir)
+        let cmd = create_from_xml_file_command(spec.name, file, force)?
         let out = run_schtasks(move cmd)?
-        check_output(out)?
+        check_create_output(out, force)?
     }
     fn delete(name: str) fails { SchedulerError } {
         check_supported()?
@@ -136,6 +373,12 @@ pub layer TaskScheduler.Live: TaskScheduler needs { std.sys.Process } {
         let out = run_schtasks(move cmd)?
         check_output(out)?
     }
+    fn stop(name: str) fails { SchedulerError } {
+        check_supported()?
+        let cmd = stop_command(name)?
+        let out = run_schtasks(move cmd)?
+        check_output(out)?
+    }
     fn set_enabled(name: str, enabled: bool) fails { SchedulerError } {
         check_supported()?
         let cmd = if enabled { enable_command(name)? } else { disable_command(name)? }
@@ -144,10 +387,22 @@ pub layer TaskScheduler.Live: TaskScheduler needs { std.sys.Process } {
     }
     fn list(folder: str) -> Vec<TaskInfo> fails { SchedulerError } {
         check_supported()?
-        let cmd = list_command(folder)?
+        validate_folder_name(folder)?
+        // A folder-scoped `schtasks /Query /TN <folder>` is
+        // non-recursive natively, so query the whole tree and filter
+        // recursively here — the same predicate the memory layer
+        // uses, keeping `""`/`"\\"`/folder semantics identical.
+        let cmd = list_command("")?
         let out = run_schtasks(move cmd)?
         check_output(out)?
-        parse_query_csv(out.text())?
+        let all = parse_query_csv(out.text())?
+        let filtered: Vec<TaskInfo> = []
+        for info in all {
+            if task_in_folder(info.name, folder) {
+                filtered.push(info.clone())
+            }
+        }
+        filtered
     }
 }
 
@@ -159,11 +414,13 @@ priv struct MemTask {
     priv run_count: u64 = 0u64,
 }
 
-/// The memory layer's reported info for one entry.
+/// The memory layer's reported info for one entry. Called only while
+/// the mutex is held, on the borrowed entry.
 priv fn mem_info(entry: MemTask) -> TaskInfo {
     let status = if entry.spec.enabled { "Ready" } else { "Disabled" }
     let next_run = match entry.spec.trigger.clone() {
         .Daily { start_time, .. } => start_time.clone(),
+        .Weekly { start_time, .. } => start_time.clone(),
         .Interval { start_time, .. } => start_time.clone(),
         .OnLogon => "",
         .OnBoot => "",
@@ -178,12 +435,8 @@ priv fn mem_info(entry: MemTask) -> TaskInfo {
     }
 }
 
-/// Clones every stored task out of the mutex.
-priv fn mem_snapshot(state: view std.sync.Shared<std.sync.Mutex<Vec<MemTask>>>) -> Vec<MemTask> {
-    std.sync.Shared.with_mutex(state, { mut v => v.clone() })
-}
-
-/// Finds the index of the task named `name`, or `None`.
+/// Finds the index of the task named `name`, or `None`. Called only
+/// while the mutex is held, on the borrowed list.
 priv fn mem_find(entries: Vec<MemTask>, name: str) -> Option<u64> {
     let i = 0u64
     while i < entries.len() {
@@ -195,119 +448,159 @@ priv fn mem_find(entries: Vec<MemTask>, name: str) -> Option<u64> {
     .None
 }
 
-/// Whether the normalized `name` lives under the normalized `folder`
-/// (`""` folder: everything; root folder: top-level tasks only).
-priv fn mem_in_folder(name: str, folder: str) -> bool {
-    let task = fold_ascii(strip_leading_slash(name))
-    let scope = fold_ascii(strip_leading_slash(folder))
-    if folder == "\\" {
-        return !task.contains("\\")
-    }
-    if scope.is_empty() {
-        return true
-    }
-    task.starts_with("${scope}\\")
-}
+// Every memory operation below finds, checks, and mutates (or
+// projects) inside a single `with_mutex` critical section: no
+// snapshot is cloned out and no stale index/state is acted on after
+// unlocking, so concurrent calls cannot run a just-disabled task,
+// delete/run/toggle the wrong task after a concurrent delete, or
+// trap on a shrunk list. Failures are returned as `Option` values
+// from the closure and re-failed afterward (the `win.service`
+// pattern).
 
-priv fn mem_create(state: view std.sync.Shared<std.sync.Mutex<Vec<MemTask>>>, spec: TaskSpec) -> () fails { SchedulerError } {
+priv fn mem_create(state: view std.sync.Shared<std.sync.Mutex<Vec<MemTask>>>, spec: TaskSpec, force: bool) -> () fails { SchedulerError } {
     validate_spec(spec)?
     let stored = spec.clone()
-    std.sync.Shared.with_mutex(state, { mut v => {
-        let existing = mem_find(v, stored.name)
-        match existing {
+    let err: Option<SchedulerError> = std.sync.Shared.with_mutex(state, { mut v => {
+        match mem_find(v, stored.name) {
             .Some(i) => {
-                let runs = v[i].run_count
-                let last = v[i].last_run.clone()
-                v[i] = MemTask { spec: stored.clone(), last_run: last, run_count: runs }
+                if force {
+                    let runs = v[i].run_count
+                    let last = v[i].last_run.clone()
+                    v[i] = MemTask { spec: stored.clone(), last_run: last, run_count: runs }
+                    .None
+                } else {
+                    .Some(.AlreadyExists)
+                }
             },
             .None => {
                 v.push(MemTask { spec: stored.clone(), last_run: "", run_count: 0u64 })
+                .None
             },
         }
-        ()
     }})
+    match err {
+        .Some(e) => fail e,
+        .None => (),
+    }
 }
 
 priv fn mem_delete(state: view std.sync.Shared<std.sync.Mutex<Vec<MemTask>>>, name: str) -> () fails { SchedulerError } {
     validate_task_name(name)?
-    let all = mem_snapshot(state)
-    let idx = match mem_find(all, name) {
-        .Some(i) => i,
-        .None => fail .NotFound,
-    }
-    std.sync.Shared.with_mutex(state, { mut v => {
-        let last = v.len() - 1u64
-        v.swap(idx, last)
-        v.truncate(last)
-        ()
+    let err: Option<SchedulerError> = std.sync.Shared.with_mutex(state, { mut v => {
+        match mem_find(v, name) {
+            .None => .Some(.NotFound),
+            .Some(idx) => {
+                // `remove` shifts later entries up, preserving
+                // creation order in `list()` (unlike swap-remove).
+                let gone: Option<MemTask> = try { .Some(v.remove(idx)?) } catch { std.NotFound { .. } => .None }
+                match gone {
+                    .Some(_) => .None,
+                    .None => .Some(.NotFound),
+                }
+            },
+        }
     }})
+    match err {
+        .Some(e) => fail e,
+        .None => (),
+    }
 }
 
 priv fn mem_query(state: view std.sync.Shared<std.sync.Mutex<Vec<MemTask>>>, name: str) -> TaskInfo fails { SchedulerError } {
     validate_task_name(name)?
-    let all = mem_snapshot(state)
-    let idx = match mem_find(all, name) {
-        .Some(i) => i,
+    let found: Option<TaskInfo> = std.sync.Shared.with_mutex(state, { mut v => {
+        match mem_find(v, name) {
+            .None => .None,
+            .Some(idx) => .Some(mem_info(v[idx])),
+        }
+    }})
+    match found {
+        .Some(info) => info,
         .None => fail .NotFound,
     }
-    mem_info(all[idx].clone())
 }
 
 priv fn mem_run(state: view std.sync.Shared<std.sync.Mutex<Vec<MemTask>>>, name: str) -> () fails { SchedulerError } {
     validate_task_name(name)?
-    let all = mem_snapshot(state)
-    let idx = match mem_find(all, name) {
-        .Some(i) => i,
-        .None => fail .NotFound,
-    }
-    if !all[idx].spec.enabled {
-        fail .InvalidSpec
-    }
-    std.sync.Shared.with_mutex(state, { mut v => {
-        v[idx].run_count += 1u64
-        v[idx].last_run = "run ${v[idx].run_count}"
-        ()
+    let err: Option<SchedulerError> = std.sync.Shared.with_mutex(state, { mut v => {
+        match mem_find(v, name) {
+            .None => .Some(.NotFound),
+            .Some(idx) => {
+                if !v[idx].spec.enabled {
+                    .Some(.InvalidSpec)
+                } else {
+                    v[idx].run_count = v[idx].run_count.wrapping_add(1u64)
+                    v[idx].last_run = "run ${v[idx].run_count}"
+                    .None
+                }
+            },
+        }
     }})
+    match err {
+        .Some(e) => fail e,
+        .None => (),
+    }
+}
+
+priv fn mem_stop(state: view std.sync.Shared<std.sync.Mutex<Vec<MemTask>>>, name: str) -> () fails { SchedulerError } {
+    validate_task_name(name)?
+    let err: Option<SchedulerError> = std.sync.Shared.with_mutex(state, { mut v => {
+        match mem_find(v, name) {
+            .None => .Some(.NotFound),
+            .Some(_) => .None,
+        }
+    }})
+    match err {
+        .Some(e) => fail e,
+        .None => (),
+    }
 }
 
 priv fn mem_set_enabled(state: view std.sync.Shared<std.sync.Mutex<Vec<MemTask>>>, name: str, enabled: bool) -> () fails { SchedulerError } {
     validate_task_name(name)?
-    let all = mem_snapshot(state)
-    let idx = match mem_find(all, name) {
-        .Some(i) => i,
-        .None => fail .NotFound,
-    }
-    std.sync.Shared.with_mutex(state, { mut v => {
-        v[idx].spec.enabled = enabled
-        ()
+    let err: Option<SchedulerError> = std.sync.Shared.with_mutex(state, { mut v => {
+        match mem_find(v, name) {
+            .None => .Some(.NotFound),
+            .Some(idx) => {
+                v[idx].spec.enabled = enabled
+                .None
+            },
+        }
     }})
+    match err {
+        .Some(e) => fail e,
+        .None => (),
+    }
 }
 
 priv fn mem_list(state: view std.sync.Shared<std.sync.Mutex<Vec<MemTask>>>, folder: str) -> Vec<TaskInfo> fails { SchedulerError } {
-    if has_control(folder) || folder.contains("\"") {
-        fail .InvalidTaskName
-    }
-    let all = mem_snapshot(state)
-    let out: Vec<TaskInfo> = []
-    for entry in all {
-        if mem_in_folder(entry.spec.name, folder) {
-            out.push(mem_info(entry))
+    validate_folder_name(folder)?
+    std.sync.Shared.with_mutex(state, { mut v => {
+        let out: Vec<TaskInfo> = []
+        let i = 0u64
+        while i < v.len() {
+            if task_in_folder(v[i].spec.name.clone(), folder) {
+                out.push(mem_info(v[i]))
+            }
+            i = i + 1u64
         }
-    }
-    out
+        out
+    }})
 }
 
 /// The deterministic in-memory layer: tasks live in a mutex-guarded
-/// list, `create` upserts by (case-insensitive) name, `run` records a
-/// synthetic `last_run` of `"run <n>"` and refuses disabled tasks with
-/// `InvalidSpec`. Never spawns a process.
+/// list, `create` upserts by (case-insensitive) name when forced
+/// (and fails `AlreadyExists` otherwise), `run` records a synthetic
+/// `last_run` of `"run <n>"` and refuses disabled tasks with
+/// `InvalidSpec`, `stop` is a no-op success for an existing task.
+/// Never spawns a process.
 pub layer TaskScheduler.Memory: TaskScheduler {
     let state: std.sync.Shared<std.sync.Mutex<Vec<MemTask>>> = std.sync.Shared.new_mutex(Vec.new<MemTask>())
     fn is_supported() -> bool {
         true
     }
-    fn create(spec: TaskSpec) fails { SchedulerError } {
-        mem_create(state, spec)?
+    fn create(spec: TaskSpec, force: bool) fails { SchedulerError } {
+        mem_create(state, spec, force)?
     }
     fn delete(name: str) fails { SchedulerError } {
         mem_delete(state, name)?
@@ -317,6 +610,9 @@ pub layer TaskScheduler.Memory: TaskScheduler {
     }
     fn run(name: str) fails { SchedulerError } {
         mem_run(state, name)?
+    }
+    fn stop(name: str) fails { SchedulerError } {
+        mem_stop(state, name)?
     }
     fn set_enabled(name: str, enabled: bool) fails { SchedulerError } {
         mem_set_enabled(state, name, enabled)?
