@@ -54,9 +54,20 @@ already-redacted PII (masked emails, truncated IP subnets).
   prefixes means all categories.
 - `DedupeConfig`: per-rule burst suppression for events with a `dedupe_key`,
   backed by a bounded `std.SecureMap` (TTL window, max entries, max key
-  bytes; over-long keys are stored as a bounded prefix plus a SHA-256
-  fingerprint). Defaults: 60 s / 4096 entries / 256-byte keys.
-  `DedupeConfig.disabled()` turns it off.
+  bytes; over-long keys are stored as a bounded prefix plus the first
+  8 bytes of their SHA-256 fingerprint — 16 hex chars, 64 bits).
+  Defaults: 60 s / 4096 entries / 256-byte keys.
+  `DedupeConfig.disabled()` turns it off. An entry is recorded only
+  after a delivery succeeds (or ends `Uncertain`, where a recipient
+  may already have received it) — a total failure never suppresses
+  the next attempt — and recording is per severity, so a `Critical`
+  escalation is never suppressed by an earlier `Warn` delivery of
+  the same key. `DedupeConfig.validate()` checks the entry/key
+  bounds even when the window is `0`.
+- `AlertRouter.new()` is effect-free with purely derived dedupe/PRNG
+  seeds (predictable across processes). Where dedupe keys are
+  attacker-controlled, use `AlertRouter.new_seeded()`, which draws
+  the SipHash key and jitter seed from OS entropy (`std.sys.Random`).
 - Bounded FIFO queue: `try_enqueue` fails `QueueFull` at capacity, `flush`
   drains in order, `shutdown` closes and drains. `dispatch_now` after
   shutdown fails `Closed`.
@@ -76,7 +87,7 @@ already-redacted PII (masked emails, truncated IP subnets).
 |---|---|---|
 | `LogSink` | `std.Log` | Provide a `log` layer (or `std.Log.Null`) at the root |
 | `MemorySink` | shared in-memory store | Tests/inspection; `shared()` probe handle |
-| `Webhook` | JSON POST | Optional HMAC-SHA256: `X-Signature-256` + replay-bound `X-Signature-256-Timestamped` (`X-Webhook-Timestamp`, `X-Webhook-Id`) |
+| `Webhook` | JSON POST | Optional HMAC-SHA256: `X-Signature-256` + replay-bound `X-Signature-256-Timestamped` (`X-Webhook-Timestamp`, `X-Webhook-Id`); signing refuses empty secrets, verification refuses empty secrets/`delivery_id`s with dot/whitespace/controls, future skew clamped to `min(max_age, 60)`; the timestamp bound is event occurrence time, so size receiver `max_age` for queueing delay |
 | `Slack` | Incoming webhook | Escaped Block Kit JSON |
 | `Discord` | Webhook | Severity-colored Embeds, ISO-8601 timestamps |
 | `Teams` | Workflows webhook | Adaptive Card 1.4 |
@@ -122,8 +133,19 @@ resending a duplicate.
 **DNS-rebinding caveat:** URL validation inspects the literal host. A public
 hostname that resolves to a private address is only stopped by the
 `http.Client` transport's own dial-time checks (the pinned `http` package
-resolves at dial time and applies its private-IP policy there). Pin/resolve
+resolves at dial time and applies its private-IP policy there; a dial-time
+refusal is classified `SsrfBlocked`, not retried as transient). Pin/resolve
 defensively in your transport layer if you accept untrusted hostnames.
+
+**Policy forwarding caveat:** `TransportSecurityPolicy.allow_http` /
+`allow_private_ips` loosen *this package's* URL validation only. They are
+**not** passed to `http.Client.Live` (which is also IPv4-only): a sink
+configured to allow private IPs still needs a transport layer that permits
+them (for example a matching `http.Client.Reactor` / `ClientFetch`
+provision), or the transport will refuse the dial regardless. Conversely,
+the default fail-closed policy here does not harden a custom transport —
+provide one with its own SSRF/dial-time checks if you accept untrusted
+hostnames.
 
 ## Configuration JSON
 

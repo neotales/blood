@@ -25,7 +25,7 @@ src/sinks/gotify.blood        GotifySink (X-Gotify-Key, /message)
 src/sinks/ntfy.blood          NtfySink (RFC-2047 title, Bearer/Basic)
 src/sinks/sms.blood           TwilioSmsSink, GenericSmsSink, form_encode
 src/sinks/email.blood         EmailMessage, EmailTransport service, EmailSink
-src/notifications_tests.blood zero-socket conformance tests (32)
+src/notifications_tests.blood zero-socket conformance tests (45)
 ```
 
 ## Key signatures
@@ -37,6 +37,9 @@ AlertEvent.at(id, sev, category, title, summary, timestamp_unix) -> AlertEvent  
 SinkRule.new(move sink).with_min_severity(s).with_category_prefix(p)             // dot-prefix match
 AlertRouter.new().with_rule(move rule).with_dedupe(cfg).with_queue_capacity(n)
     .with_retry(max_retries, base_ms, max_ms).with_retry_after_cap(secs)
+AlertRouter.new_seeded() needs { std.sys.Random } fails { std.sys.IoError, std.os.Errno }
+    // OS-entropy SipHash key + jitter seed; AlertRouter.new() is the
+    // effect-free pure counterpart (validates via validate()/dispatch_now)
 router.dispatch_now(ev, now_unix) -> DispatchReport fails { NotificationError }
     needs { http.Client, std.Log, EmailTransport }
 router.try_enqueue(ev) / router.flush(now_unix) / router.shutdown(now_unix)
@@ -60,6 +63,21 @@ send_alert(ev) needs { AlertSink }                                  // single-si
   `EmailTransport` layer return `retry_on_timeout: false`. The router turns
   such timeouts into `Uncertain`. Same rule for multi-recipient SMS.
 - **Redirects are refused, not followed.** 3xx ⇒ `RedirectBlocked`.
+- **Policy relaxation is local.** `allow_http`/`allow_private_ips`
+  loosen only this package's `validate_url`; they are not forwarded
+  to `http.Client.Live` (IPv4-only). Callers needing private-IP
+  dials must provide a matching `http.Client.Reactor`/`ClientFetch`.
+  Dial-time private-address refusals map to `SsrfBlocked`.
+- **Dedupe records after delivery.** Entries are written only on
+  success/`Uncertain` (never on total failure) and keyed per
+  severity, so failures never suppress retries and higher-severity
+  escalations bypass lower-severity entries. Router arithmetic
+  saturates — invalid caps fail `InvalidConfig` in
+  `validate()`/`dispatch_now`/`AlertsConfig.build()`, never trap.
+- **Never latch a seed.** No `latch_process_seed` with a hardcoded
+  literal (it poisons the runtime root) and no hardcoded PRNG seed:
+  pure paths derive from `next_unique_id`; `new_seeded()` uses OS
+  entropy. `DedupeConfig.validate()` checks bounds unconditionally.
 - **Linear values:** `AlertRouter`, `MemorySink`, `MemoryEmailTransport` are
   linear (shared stores). Consume with `close(move x)` or
   `defer X.close(move x)` immediately after creation in tests/scopes —
