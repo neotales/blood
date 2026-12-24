@@ -20,9 +20,9 @@ This package lives at `lib/uuid` in the `neotales/blood` workspace:
 
 ```blood
 Package {
-    name: "neotales.uuid"
+    name: "my.app"
     deps: [
-        Dep { name: "neotales.crypto" }
+        Dep { name: "neotales.uuid" }
     ]
 }
 ```
@@ -77,13 +77,10 @@ assert v3.to_hyphenated() == "6fa459ea-ee8a-3ca4-894e-db77e160355e"
 assert v5.version() == 5u8 && v3.version() == 3u8
 ```
 
-> **Digest source note:** `neotales.crypto` currently exposes no
-> SHA-1 or MD5 entry point; its own hashing is built on
-> `std.crypto` (see its README). `v5` therefore calls
-> `std.crypto.sha1` and `v3` calls `std.crypto.md5` directly — MD5
-> *is* available, just not through a `neotales.crypto` wrapper. The
-> `neotales.crypto` dependency is declared in `package.blood` per
-> the package spec.
+> **Digest source note:** `v5` streams through `std.crypto.Sha1`
+> and `v3` calls `std.crypto.md5` directly; `neotales.crypto`
+> exposes no SHA-1 or MD5 entry point of its own, so this package
+> declares no dependency on it.
 
 ### 3. Random UUIDs (version 4)
 
@@ -128,9 +125,20 @@ let later = neotales.uuid.Uuid.v7_from_parts(1001u64, [0u8; 10])?
 assert earlier < later
 ```
 
-Generation order is *not* guaranteed within a single millisecond:
-no monotonic counter is maintained, so two `v7()` calls in the
-same millisecond sort by their random bits.
+Generation order *is* maintained within a single millisecond
+(RFC 9562 §6.2 Method 1): `v7()` derives `rand_a` and the high
+bits of `rand_b` from the process-atomic monotonic sequence
+(`std.sync.next_unique_id`), so two calls in the same millisecond
+sort in call order. For a strict guarantee across arbitrary
+backward wall-clock jumps, keep a `V7Generator` (an atomic packed
+timestamp-plus-counter state) and call `next` on it:
+
+```blood
+let gen = neotales.uuid.V7Generator.new() // needs { std.sys.Clock, std.sys.Random } at the caller
+let first = gen.next()?
+let second = gen.next()?
+assert first < second
+```
 
 ```blood
 provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
@@ -159,28 +167,40 @@ counts.insert(neotales.uuid.Uuid.nil(), 1u64)
 assert counts.get(neotales.uuid.Uuid.nil())? == 1u64
 ```
 
+`Map`/`Set` hash keys without a seed, so UUIDs supplied by an
+untrusted party should key a `std.SecureMap<Uuid, V>` instead.
+
 ## API overview
 
 - **Value** — `Uuid` wraps `[u8; 16]`, derives `Copy`, `Eq`, `Ord`,
-  `Hash`, and `std.Show`; byte order is the sort order (version 7
-  values sort by timestamp, then random bits).
+  and `Hash`; `std.Show` is implemented manually and prints the
+  canonical lowercase hyphenated text (so `"${u}" == u.to_string()`),
+  `std.Default` is the nil UUID, and `std.Json` encodes/decodes the
+  quoted canonical string (a missing member is an error, never a
+  silent nil). Byte order is the sort order (version 7 values sort
+  by timestamp, then `rand_a`/`rand_b`).
 - **Constants** — `Uuid.nil()`, `Uuid.max()`, `NAMESPACE_DNS`,
   `NAMESPACE_URL`, `NAMESPACE_OID`, `NAMESPACE_X500`,
   `V7_MAX_UNIX_MS` (`2^48 - 1`).
 - **Constructors** — `from_bytes([u8])` and `from_array([u8; 16])`
   (verbatim octets), `parse(str)` (hyphenated, simple, braced, and
   `urn:uuid:` forms), `v4()` / `v4_from_bytes([u8])`,
-  `v7()` / `v7_from_parts(u64, [u8])`, `v3(namespace, name)`,
+  `v7()` / `v7_from_parts(u64, [u8])`, `V7Generator.new()` /
+  `V7Generator.next()` (strict RFC 9562 §6.2 Method 1 monotonicity
+  with caller-owned atomic state), `v3(namespace, name)`,
   `v5(namespace, name)`. All but `from_array`, `v3`, and `v5` fail
   with `UuidError`; `v4` needs `{ std.sys.Random }` and `v7` needs
   `{ std.sys.Clock, std.sys.Random }`.
 - **Formatting** — `to_string()` / `to_hyphenated()` (lowercase
   canonical), `to_upper()`, `to_simple()` (32 hex), `to_urn()`,
-  `to_braced()`, `to_bytes()` (`Vec<u8>`), `as_bytes()` (`[u8; 16]`).
-- **Inspection** — `version()` (octet-6 high nibble), `variant()`
+  `to_braced()`, `to_bytes()` (`Vec<u8>`; prefer the allocation-free
+  `as_bytes()` (`[u8; 16]`) on hot paths).
+- **Inspection** — `version()` (raw octet-6 high nibble),
+  `rfc_version()` (`Option<UuidVersion>`, `.Some` only for the
+  `Rfc4122` variant), `variant()`
   (`UuidVariant.Ncs` / `.Rfc4122` / `.Microsoft` / `.Future`),
   `is_nil()`, `is_max()`, `timestamp_ms()` (`Option<u64>`, only for
-  version 7).
+  version 7 with the `Rfc4122` variant).
 - **Errors** — `UuidError.InvalidLength`, `.InvalidHex`,
   `.InvalidFormat`, `.InvalidTimestamp`, `.RandomFailed`, each
   with a secret-free `describe()`. Parse failures never echo the
@@ -190,11 +210,15 @@ assert counts.get(neotales.uuid.Uuid.nil())? == 1u64
 
 - `src/uuid.blood` — the whole implementation.
 - `src/uuid_tests.blood` — known-answer tests: the RFC 9562
-  Appendix A version 4 and version 7 examples, RFC 4122 §4.3
-  name-based vectors for versions 3 and 5 (DNS/URL/OID/X500
-  namespaces), parse/format round-trips and rejection cases,
-  version/variant boundaries, version 7 timestamp extraction and
-  sort order, and `Map`/`Set` key behaviour.
+  Appendix A.3 version 4 and A.6 version 7 examples, Appendix
+  A.2 (version 3) and A.4 (version 5) `www.example.com` vectors,
+  RFC 4122 §4.3 name-based vectors for versions 3 and 5
+  (DNS/URL/OID/X500 namespaces, empty names), parse/format
+  round-trips and rejection cases (including multi-byte UTF-8 at
+  matching byte lengths), version/variant boundaries, version 7
+  timestamp extraction and monotonic sort order, `RandomFailed` /
+  `InvalidTimestamp` error paths, `std.Show` / `std.Json` /
+  `std.Default` behaviour, and `Map`/`Set` key behaviour.
 
 ## Test
 
