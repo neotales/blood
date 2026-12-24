@@ -164,16 +164,32 @@ Every failure is a `SecretError` (`UnsupportedPlatform`,
 `LibraryUnavailable`, `DaemonUnavailable`, `NotFound`, `AccessDenied`,
 `InvalidAttribute`, `Locked`, `SystemError(i32)`). Errors never
 contain secret bytes, attribute values, or labels — `SystemError`
-carries only the numeric code — so an error value is safe to log.
-`SecretError.describe()` renders a short, secret-free message.
+carries only the numeric code (a positive magnitude; local protocol
+failures saturate to `SystemError(2147483647)`) — so an error value is
+safe to log. `SecretError.describe()` renders a short, secret-free
+message, and `std.Show` for `SecretError` tracks it exactly.
+`SecretItem` has a redacted `std.Show` (metadata plus
+`<redacted len=N>`, never secret bytes), so items and errors can be
+printed or interpolated safely; `Attribute`, `Schema`, and
+`SecretItemMeta` derive `std.Show` over their metadata fields.
 
-Validation happens before any native call on every layer: an empty
-schema name, an empty or duplicate attribute key, a key the schema
-does not declare, any NUL in a name/key/value/label, or — for
-`store`/`lookup`/`clear` — an empty attribute list (which would
-address every item) all fail with `InvalidAttribute`. `search` is the
-one operation where an empty attribute list is meaningful: it matches
-every item under the schema.
+Validation happens before any native call on every layer (and is
+re-checked in the C shim): an empty schema name, an empty or duplicate
+schema attribute name, an empty or duplicate attribute key, a key the
+schema does not declare (a schema declaring no attribute names
+declares no keys, so every attribute fails), any NUL in a
+name/key/value/label, or — for `store`/`lookup`/`clear` — an empty
+attribute list (which would address every item) all fail with
+`InvalidAttribute`. `search` is the one operation where an empty
+attribute list is meaningful: it matches every item under the schema.
+
+On the native layer, `lookup`/`clear`/`search` also verify each item's
+`xdg:schema` attribute byte-exactly against the requested schema and
+fail closed (item not found / not surfaced) on a missing or mismatched
+value, so a foreign-schema item sharing the same attributes can never
+be read, deleted, or listed by accident. The internal `xdg:schema`
+attribute itself is not returned in search metadata, keeping `Live`
+search results shaped exactly like `Memory` ones.
 
 Interop note: text secrets written by `set_text` are stored as binary
 secret values holding UTF-8 bytes. They round-trip through this
@@ -196,11 +212,17 @@ needs something like:
 dbus-run-session -- gnome-keyring-daemon --start --components=secrets
 ```
 
-A locked collection surfaces as `SecretError.Locked`. Search never
-prompts to unlock (headless-safe); lookups and stores against a locked
-collection may prompt through the daemon in an interactive session, or
-fail `Locked`/`AccessDenied` where prompting is impossible. For
-service code that must run headless without a bus, provision
+A locked collection surfaces as `SecretError.Locked` on lookup, store,
+and clear. Search never prompts to unlock (headless-safe) and, because
+it requests every collection (`SECRET_SEARCH_ALL`), it returns locked
+items' metadata without failing — a locked item simply appears in
+search results like any other, and reading its secret is what fails.
+Lookups and stores against a locked collection may prompt through the
+daemon in an interactive session, or fail `Locked`/`AccessDenied`
+where prompting is impossible. Native calls are bounded by a
+5-second `GCancellable` deadline: a daemon that does not answer in
+time surfaces as `DaemonUnavailable` instead of hanging. For service
+code that must run headless without a bus, provision
 `SecretStore.Memory` or another backend instead of `Live`.
 
 ## Testing
@@ -212,9 +234,14 @@ blood lint
 ```
 
 The suite exercises `SecretStore.Memory` end to end (store/lookup,
-binary secrets, overwrite, search attribute filters and schema
-isolation, clear, not-found, empty/invalid-attribute rejection, wipe,
-and provide-scope isolation) and asserts that the native surface and
+binary secrets, overwrite including collection changes, search
+attribute filters and schema isolation, clear, not-found,
+empty/invalid-attribute rejection including empty/duplicate schema
+attribute names and schemas declaring no names, wipe, redacted
+`std.Show`, provide-scope isolation) and covers the packed-buffer
+parsers directly (`error_of` sentinel/saturation mapping, `u32le` at
+`u64::MAX`, `take_field` bounds, exact-total lookup/search buffers),
+then asserts that the native surface and
 the `Live` layer probe safely on every platform: `UnsupportedPlatform`
 off Linux, and clean unavailability errors (never a crash, never a
 write) on Linux sessions without a library or daemon. Tests
@@ -228,11 +255,11 @@ user keyrings and headless CI.
 | `SecretError` | enum | `UnsupportedPlatform`, `LibraryUnavailable`, `DaemonUnavailable`, `NotFound`, `AccessDenied`, `InvalidAttribute`, `Locked`, `SystemError(i32)`; `describe()` is secret-free |
 | `Attribute` | struct | `key`, `value`; `Attribute.new(key, value)` |
 | `Schema` | struct | `name`, `attribute_names`; `Schema.new(name, attribute_names)`, `Schema.generic(name)` (`service` + `username`) |
-| `SecretItem` | struct | `collection`, `label`, `attributes`, `secret: Vec<u8>`; `secret_text()`, `wipe()`, `meta()` |
+| `SecretItem` | struct | `collection`, `label`, `attributes`, `secret: Vec<u8>`; `secret_text()`, `wipe()`, `meta()`; redacted `std.Show` (never prints secret bytes) |
 | `SecretItemMeta` | struct | Secret-free metadata returned by `search` / `list` |
 | `SecretStore` | service | `is_available`, `store`, `lookup`, `clear`, `search` |
 | `SecretStore.Live` | layer | Native store; needs `Sys` provided alongside |
-| `SecretStore.Memory` | layer | Deterministic in-memory store (tests only) |
+| `SecretStore.Memory` | layer | Deterministic in-memory store (tests and development only) |
 | `set` / `set_text` / `get` / `get_text` / `delete` / `list` | helpers | Generic-schema conveniences over the provided store |
 | `is_available` / `store` / `lookup` / `clear` / `search` | native fns | Direct `Sys` surface behind `Live` |
 | `Sys` | extern service | The `blood_libsecret_*` C entry points; provide at an authorized root |

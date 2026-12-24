@@ -27,9 +27,25 @@ pub shareable extern service Sys {
 /// Largest output buffer a single lookup/search retry may grow to.
 priv const MAX_PACKED_BYTES: u64 = 16777216u64
 
+/// First lookup/search attempt size. The common case (small secret,
+/// short list) fits without a retry; larger payloads retry once at the
+/// size the shim reports.
+priv const INITIAL_PACKED_BYTES: u64 = 4096u64
+
+/// `SystemError` code for local packed-buffer/protocol failures, and
+/// the saturation value for a raw code whose positive magnitude does
+/// not fit `i32` (`i32.MIN`, where negation would trap). Always
+/// positive: `SystemError` carries a positive magnitude (see
+/// `types.blood`).
+priv const PROTOCOL_ERROR_CODE: i32 = 2147483647i32
+
 /// Maps a native status code to a `SecretError`. Status `8` is handled
 /// by the retry loops in `lookup` / `search` and status `9` by `clear`;
-/// any other unlisted positive code surfaces as `SystemError(code)`.
+/// neither ever masquerades as `SystemError(8)` / `SystemError(9)` —
+/// both surface as the protocol `SystemError`. Any other unlisted
+/// positive code surfaces as `SystemError(code)`; a negative raw code
+/// surfaces as its positive magnitude, saturating at `i32.MIN` (whose
+/// negation would trap under `@overflow(trap)`).
 priv fn error_of(rc: i32) -> SecretError {
     match rc {
         1i32 => .UnsupportedPlatform,
@@ -39,14 +55,24 @@ priv fn error_of(rc: i32) -> SecretError {
         5i32 => .AccessDenied,
         6i32 => .InvalidAttribute,
         7i32 => .Locked,
-        _ => if rc < 0i32 { .SystemError(-rc) } else { .SystemError(rc) },
+        8i32 | 9i32 => .SystemError(PROTOCOL_ERROR_CODE),
+        _ => if rc < 0i32 {
+            if rc == -2147483647i32 - 1i32 {
+                .SystemError(PROTOCOL_ERROR_CODE)
+            } else {
+                .SystemError(-rc)
+            }
+        } else {
+            .SystemError(rc)
+        },
     }
 }
 
 /// Reads a little-endian `u32` at `at`, or `0` when out of range (the
 /// packed-buffer parsers bounds-check against the declared total first).
+/// Written as `b.len() - at >= 4` so a huge `at` cannot overflow.
 priv fn u32le(b: [u8], at: u64) -> u64 {
-    if at + 4u64 <= b.len() {
+    if at <= b.len() && b.len() - at >= 4u64 {
         b[at].to_u64() | (b[at + 1u64].to_u64() << 8u64) | (b[at + 2u64].to_u64() << 16u64) | (b[at + 3u64].to_u64() << 24u64)
     } else {
         0u64
@@ -54,11 +80,17 @@ priv fn u32le(b: [u8], at: u64) -> u64 {
 }
 
 /// Takes one length-prefixed field from a packed buffer, advancing `at`.
+/// Bounds are checked against the declared `total` (which must itself
+/// fit the buffer) before any read, using subtraction form so no
+/// addition can overflow under `@overflow(trap)`.
 priv fn take_field(b: [u8], mut at: u64, total: u64) -> Vec<u8> fails { SecretError } {
+    if total > b.len() || at > total || total - at < 4u64 {
+        fail .SystemError(PROTOCOL_ERROR_CODE)
+    }
     let len = u32le(b, at)
     at += 4u64
-    if at + len > total {
-        fail .SystemError(-1i32)
+    if len > total - at {
+        fail .SystemError(PROTOCOL_ERROR_CODE)
     }
     let out = b[at..at + len].to_vec()
     at += len
@@ -134,10 +166,11 @@ priv fn validate_schema(schema: Schema) -> () fails { SecretError } {
 }
 
 /// Validates attributes against `schema`: keys non-empty and NUL-free,
-/// values NUL-free, no duplicate keys, and — when the schema declares
-/// names — every key declared by it. Empty attribute lists are
-/// rejected unless `allow_empty` (search, which treats "no filter" as
-/// "every item under this schema").
+/// values NUL-free, no duplicate keys, and every key declared by the
+/// schema (a schema declaring no names declares no keys, so every
+/// attribute is undeclared). Empty attribute lists are rejected unless
+/// `allow_empty` (search, which treats "no filter" as "every item
+/// under this schema").
 priv fn validate_attributes(schema: Schema, attributes: Vec<Attribute>, allow_empty: bool) -> () fails { SecretError } {
     if attributes.is_empty() && !allow_empty {
         fail .InvalidAttribute
@@ -155,16 +188,14 @@ priv fn validate_attributes(schema: Schema, attributes: Vec<Attribute>, allow_em
             }
             j += 1u64
         }
-        if !schema.attribute_names.is_empty() {
-            let declared = false
-            for name in schema.attribute_names {
-                if name == attr.key {
-                    declared = true
-                }
+        let declared = false
+        for name in schema.attribute_names {
+            if name == attr.key {
+                declared = true
             }
-            if !declared {
-                fail .InvalidAttribute
-            }
+        }
+        if !declared {
+            fail .InvalidAttribute
         }
         i += 1u64
     }
@@ -180,24 +211,28 @@ priv fn validate_collection_label(collection: str, label: str) -> () fails { Sec
 }
 
 /// Parses a packed `lookup` result (see `c/libsecret_linux.c`):
-/// `u32 total | u32 secret_len | secret bytes`.
+/// `u32 total | u32 secret_len | secret bytes`. The secret must
+/// consume the declared total exactly (bytes past `total` are the
+/// caller's zero padding and are ignored).
 priv fn secret_from_packed(b: [u8]) -> Vec<u8> fails { SecretError } {
     let total = u32le(b, 0u64)
     if total < 8u64 || total > b.len() {
-        fail .SystemError(-1i32)
+        fail .SystemError(PROTOCOL_ERROR_CODE)
     }
     let len = u32le(b, 4u64)
-    if 8u64 + len > total {
-        fail .SystemError(-1i32)
+    if len != total - 8u64 {
+        fail .SystemError(PROTOCOL_ERROR_CODE)
     }
     b[8u64..8u64 + len].to_vec()
 }
 
 /// Parses a packed `search` result into metadata rows (never secrets).
+/// The rows must consume the declared total exactly; declared trailing
+/// bytes are a protocol failure.
 priv fn metas_from_packed(b: [u8]) -> Vec<SecretItemMeta> fails { SecretError } {
     let total = u32le(b, 0u64)
     if total < 8u64 || total > b.len() {
-        fail .SystemError(-1i32)
+        fail .SystemError(PROTOCOL_ERROR_CODE)
     }
     let count = u32le(b, 4u64)
     let at = 8u64
@@ -206,6 +241,9 @@ priv fn metas_from_packed(b: [u8]) -> Vec<SecretItemMeta> fails { SecretError } 
     while i < count {
         let collection = text_of(take_field(b, mut at, total)?)
         let label = text_of(take_field(b, mut at, total)?)
+        if at > total || total - at < 4u64 {
+            fail .SystemError(PROTOCOL_ERROR_CODE)
+        }
         let acount = u32le(b, at)
         at += 4u64
         let attributes: Vec<Attribute> = []
@@ -218,6 +256,9 @@ priv fn metas_from_packed(b: [u8]) -> Vec<SecretItemMeta> fails { SecretError } 
         }
         out.push(SecretItemMeta { collection, label, attributes })
         i += 1u64
+    }
+    if at != total {
+        fail .SystemError(PROTOCOL_ERROR_CODE)
     }
     out
 }
@@ -244,6 +285,9 @@ pub fn store(collection: str, schema: Schema, label: str, attributes: Vec<Attrib
     validate_attributes(schema, attributes, false)?
     validate_collection_label(collection, label)?
     let packed: Vec<u8> = []
+    // The packed buffer holds a plaintext copy of the secret: zero it
+    // on every exit (success or failure) before it is freed.
+    defer std.mem.volatile_zero(mut packed)
     push_schema(mut packed, schema)
     push_text_field(mut packed, if collection.is_empty() { "default" } else { collection })
     push_text_field(mut packed, label)
@@ -264,11 +308,14 @@ pub fn lookup(schema: Schema, attributes: Vec<Attribute>) -> Vec<u8> needs { Sys
     let packed: Vec<u8> = []
     push_schema(mut packed, schema)
     push_attrs(mut packed, attributes)
-    let cap: u64 = 65536u64
+    let cap: u64 = INITIAL_PACKED_BYTES
     let attempts = 0u64
     while attempts < 8u64 {
         attempts += 1u64
         let out: Vec<u8> = Vec.zeroed_u8(cap)
+        // The packed buffer holds the plaintext secret: zero it on
+        // every exit from this attempt (success copy, retry, failure).
+        defer std.mem.volatile_zero(mut out)
         let rc = Sys.blood_libsecret_lookup(packed, mut out)
         if rc == 0i32 {
             return secret_from_packed(out)?
@@ -276,14 +323,14 @@ pub fn lookup(schema: Schema, attributes: Vec<Attribute>) -> Vec<u8> needs { Sys
         if rc == 8i32 {
             let need = u32le(out, 0u64)
             if need == 0u64 || need > MAX_PACKED_BYTES {
-                fail .SystemError(-1i32)
+                fail .SystemError(PROTOCOL_ERROR_CODE)
             }
             cap = need + 16u64
             continue
         }
         fail error_of(rc)
     }
-    fail .SystemError(-1i32)
+    fail .SystemError(PROTOCOL_ERROR_CODE)
 }
 
 /// Clears (deletes) every item matching `schema` and every given
@@ -316,11 +363,12 @@ pub fn search(schema: Schema, attributes: Vec<Attribute>) -> Vec<SecretItemMeta>
     let packed: Vec<u8> = []
     push_schema(mut packed, schema)
     push_attrs(mut packed, attributes)
-    let cap: u64 = 65536u64
+    let cap: u64 = INITIAL_PACKED_BYTES
     let attempts = 0u64
     while attempts < 10u64 {
         attempts += 1u64
         let out: Vec<u8> = Vec.zeroed_u8(cap)
+        defer std.mem.volatile_zero(mut out)
         let rc = Sys.blood_libsecret_search(packed, mut out)
         if rc == 0i32 {
             return metas_from_packed(out)?
@@ -328,12 +376,12 @@ pub fn search(schema: Schema, attributes: Vec<Attribute>) -> Vec<SecretItemMeta>
         if rc == 8i32 {
             let need = u32le(out, 0u64)
             if need == 0u64 || need > MAX_PACKED_BYTES {
-                fail .SystemError(-1i32)
+                fail .SystemError(PROTOCOL_ERROR_CODE)
             }
             cap = need + 16u64
             continue
         }
         fail error_of(rc)
     }
-    fail .SystemError(-1i32)
+    fail .SystemError(PROTOCOL_ERROR_CODE)
 }
