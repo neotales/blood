@@ -22,7 +22,8 @@ pub fn S3Credentials.describe(source: S3Credentials) -> str {
 }
 
 /// Client configuration: AWS region, endpoint, addressing style,
-/// credential source, and timeout budget.
+/// credential source, timeout budget, and the SSRF policy for
+/// non-public endpoint addresses.
 ///
 /// The endpoint defaults to `https://s3.<aws_region>.amazonaws.com`
 /// when `.None`. Note the transport limitation: `https://` endpoints
@@ -33,32 +34,47 @@ pub struct S3Config {
     /// AWS region the client signs for (`us-east-1`, `eu-west-1`, ...).
     pub aws_region: str,
     /// Endpoint base URL; `.None` selects the AWS default host.
+    /// Must not embed userinfo, a query, or a fragment (validated at
+    /// use; see `validate_endpoint_url`).
     pub endpoint: Option<str>,
     /// Virtual-hosted style when false (default), path style when true.
     pub force_path_style: bool,
     /// Credential source.
     pub credentials: S3Credentials,
-    /// Timeout budget in milliseconds (default 30000). Retained in
-    /// the config for callers; the plain-TCP transport currently
-    /// connects without a deadline and relies on socket EOF.
+    /// Timeout budget in milliseconds (default 30000; `0` also means
+    /// 30000 at dial time — never unbounded). Bounds the whole
+    /// exchange: connect, send, and read share one deadline.
     pub timeout_ms: u64,
+    /// SSRF opt-in: when false (default), endpoints resolving to
+    /// link-local addresses (incl. the cloud metadata address
+    /// `169.254.169.254` / `fe80::/10`) are refused even when
+    /// explicitly configured, and endpoints resolving to any other
+    /// non-public address (loopback, RFC1918, unique-local, ...)
+    /// are refused unless the endpoint was explicitly configured
+    /// (a custom `endpoint`, the usual emulator setup). Set true
+    /// only for endpoints you fully trust.
+    pub allow_private_ips: bool = false,
 }
 
 /// Creates a config for `aws_region` with static `credentials`:
 /// default endpoint, virtual-hosted style, 30000 ms timeout.
 pub fn S3Config.new(aws_region: str, credentials: neotales.aws.auth.AwsCredentials) -> S3Config {
-    S3Config { aws_region: aws_region.clone(), endpoint: .None, force_path_style: false, credentials: .Static(credentials.clone()), timeout_ms: 30000u64 }
+    S3Config { aws_region: aws_region.clone(), endpoint: .None, force_path_style: false, credentials: .Static(credentials.clone()), timeout_ms: 30000u64, allow_private_ips: false }
 }
 
 /// Creates a config for `aws_region` resolving credentials through
 /// the default credential chain: default endpoint, virtual-hosted
 /// style, 30000 ms timeout.
 pub fn S3Config.new_with_chain(aws_region: str, move chain: neotales.aws.auth.DefaultAwsCredentialChain) -> S3Config {
-    S3Config { aws_region: aws_region.clone(), endpoint: .None, force_path_style: false, credentials: .Chain(move chain), timeout_ms: 30000u64 }
+    S3Config { aws_region: aws_region.clone(), endpoint: .None, force_path_style: false, credentials: .Chain(move chain), timeout_ms: 30000u64, allow_private_ips: false }
 }
 
 /// Returns the config using `endpoint` (`scheme://host[:port][/base]`)
-/// instead of the AWS default host.
+/// instead of the AWS default host. The endpoint is validated at
+/// use (see `validate_endpoint_url`); configuring one explicitly
+/// also marks it trusted for loopback/RFC1918 addresses (local
+/// emulators), but never for link-local/metadata addresses unless
+/// `with_allow_private_ips(true)` is set.
 pub fn S3Config.with_endpoint(move cfg: S3Config, endpoint: str) -> S3Config {
     cfg.endpoint = .Some(endpoint.clone())
     cfg
@@ -69,6 +85,13 @@ pub fn S3Config.with_endpoint(move cfg: S3Config, endpoint: str) -> S3Config {
 /// `127.0.0.1` emulators and IP endpoints.
 pub fn S3Config.with_force_path_style(move cfg: S3Config, on: bool) -> S3Config {
     cfg.force_path_style = on
+    cfg
+}
+
+/// Returns the config with the SSRF policy for non-public endpoint
+/// addresses set (see `allow_private_ips`).
+pub fn S3Config.with_allow_private_ips(move cfg: S3Config, allow: bool) -> S3Config {
+    cfg.allow_private_ips = allow
     cfg
 }
 
@@ -85,9 +108,9 @@ priv fn release_replaced_credentials(move old: S3Credentials) {
 /// chain credential source releases that chain first.
 pub fn S3Config.with_credentials(move cfg: S3Config, credentials: neotales.aws.auth.AwsCredentials) -> S3Config {
     match move cfg {
-        S3Config { aws_region, endpoint, force_path_style, credentials: old, timeout_ms } => {
+        S3Config { aws_region, endpoint, force_path_style, credentials: old, timeout_ms, allow_private_ips } => {
             release_replaced_credentials(move old)
-            S3Config { aws_region: aws_region.clone(), endpoint: endpoint.clone(), force_path_style, credentials: .Static(credentials.clone()), timeout_ms }
+            S3Config { aws_region, endpoint, force_path_style, credentials: .Static(credentials.clone()), timeout_ms, allow_private_ips }
         }
     }
 }
@@ -97,14 +120,15 @@ pub fn S3Config.with_credentials(move cfg: S3Config, credentials: neotales.aws.a
 /// `chain` is consumed.
 pub fn S3Config.with_credential_chain(move cfg: S3Config, move chain: neotales.aws.auth.DefaultAwsCredentialChain) -> S3Config {
     match move cfg {
-        S3Config { aws_region, endpoint, force_path_style, credentials: old, timeout_ms } => {
+        S3Config { aws_region, endpoint, force_path_style, credentials: old, timeout_ms, allow_private_ips } => {
             release_replaced_credentials(move old)
-            S3Config { aws_region: aws_region.clone(), endpoint: endpoint.clone(), force_path_style, credentials: .Chain(move chain), timeout_ms }
+            S3Config { aws_region, endpoint, force_path_style, credentials: .Chain(move chain), timeout_ms, allow_private_ips }
         }
     }
 }
 
-/// Returns the config with timeout budget `timeout_ms`.
+/// Returns the config with timeout budget `timeout_ms` (`0` means
+/// the 30000 ms default at dial time).
 pub fn S3Config.with_timeout_ms(move cfg: S3Config, timeout_ms: u64) -> S3Config {
     cfg.timeout_ms = timeout_ms
     cfg
@@ -121,20 +145,157 @@ pub fn S3Config.close(move cfg: S3Config) {
     }
 }
 
+/// Validates an AWS region name before it is interpolated into a
+/// host name or used as a signing region: 1–64 characters of
+/// lowercase ASCII letters, digits, and hyphens, with no leading or
+/// trailing hyphen. Anything else (`/`, `@`, `#`, `?`, `:`, `.`,
+/// uppercase, whitespace, control bytes, `..`) fails with
+/// `InvalidArgument` — such values would otherwise redirect the
+/// default endpoint host (host/path injection) or corrupt the
+/// credential scope.
+pub fn validate_aws_region(aws_region: str) -> () fails { S3Error } {
+    let bytes = std.bytes.of_str(aws_region)
+    let len = bytes.len()
+    if len < 1u64 || len > 64u64 {
+        fail S3Error.InvalidArgument { message: "aws region must be 1 to 64 characters long" }
+    }
+    let i = 0u64
+    while i < len {
+        let b = bytes[i]
+        if !(config_is_lower_letter(b) || config_is_digit(b) || b == 45u8) {
+            fail S3Error.InvalidArgument { message: "aws region may only contain lowercase letters, digits, and hyphens" }
+        }
+        i = i + 1u64
+    }
+    if bytes[0u64] == 45u8 || bytes[len - 1u64] == 45u8 {
+        fail S3Error.InvalidArgument { message: "aws region must not start or end with a hyphen" }
+    }
+    ()
+}
+
+/// Alias for `validate_aws_region`.
+pub fn validate_region(aws_region: str) -> () fails { S3Error } {
+    validate_aws_region(aws_region)?
+}
+
+/// Validates a configured S3 endpoint URL before parsing/signing:
+/// rejects control bytes, spaces, `?` query and `#` fragment, and
+/// userinfo (`@` in the authority — credentials must never ride in
+/// an endpoint URL, and `describe()` must never print them). This
+/// is intentionally stricter than `AwsEndpoint.parse` (which keeps
+/// `?query` in the base path for presigned-URL handling in
+/// `neotales.aws.auth`); configured endpoints never carry a query.
+pub fn validate_endpoint_url(endpoint: str) -> () fails { S3Error } {
+    let bytes = std.bytes.of_str(endpoint)
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 32u8 || b == 127u8 || b == 63u8 || b == 35u8 {
+            fail S3Error.InvalidArgument { message: "s3 endpoint must not contain whitespace, control bytes, a query, or a fragment" }
+        }
+        i = i + 1u64
+    }
+    match find_substr_range(endpoint, "://") {
+        .Some(at) => {
+            let auth_start = at + 3u64
+            let auth_end = auth_start
+            while auth_end < bytes.len() && bytes[auth_end] != 47u8 {
+                if bytes[auth_end] == 64u8 {
+                    fail S3Error.InvalidArgument { message: "s3 endpoint must not contain userinfo credentials" }
+                }
+                auth_end = auth_end + 1u64
+            }
+            ()
+        }
+        .None => fail S3Error.InvalidArgument { message: "s3 endpoint must start with http:// or https://" },
+    }
+}
+
+/// First byte index of `needle` in `haystack`, if any.
+priv fn find_substr_range(haystack: str, needle: str) -> Option<u64> {
+    let hay = std.bytes.of_str(haystack)
+    let ned = std.bytes.of_str(needle)
+    if ned.is_empty() || ned.len() > hay.len() {
+        return .None
+    }
+    let i = 0u64
+    while i + ned.len() <= hay.len() {
+        let j = 0u64
+        let matched = true
+        while j < ned.len() {
+            if hay[i + j] != ned[j] {
+                matched = false
+            }
+            j = j + 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// A log-safe form of an endpoint URL: any userinfo in the
+/// authority is replaced with `[REDACTED]`, and any query or
+/// fragment is dropped. Use for descriptions and diagnostics.
+pub fn redact_endpoint_url(endpoint: str) -> str {
+    let bytes = std.bytes.of_str(endpoint)
+    let cut = endpoint_cut_index(bytes)
+    let head = endpoint[0u64..cut].clone()
+    match find_substr_range(head, "://") {
+        .Some(at) => {
+            let auth_start = at + 3u64
+            let i = auth_start
+            while i < head.len() {
+                let b = head.byte(i)
+                if b == 47u8 {
+                    break
+                }
+                if b == 64u8 {
+                    return "${head[0u64..auth_start]}[REDACTED]@${head[i + 1u64..]}"
+                }
+                i = i + 1u64
+            }
+            head
+        }
+        .None => head,
+    }
+}
+
+/// The first `?` or `#` byte index in `bytes`, or the length.
+priv fn endpoint_cut_index(bytes: [u8]) -> u64 {
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 63u8 || bytes[i] == 35u8 {
+            return i
+        }
+        i = i + 1u64
+    }
+    bytes.len()
+}
+
 /// The effective endpoint URL: the configured endpoint, or
-/// `https://s3.<aws_region>.amazonaws.com` when none is set.
+/// `https://s3.<aws_region>.amazonaws.com` when none is set. (When
+/// the region is invalid this only *builds* the string; every use
+/// path validates first — see `effective_endpoint`.)
 pub fn S3Config.endpoint_url(cfg: S3Config) -> str {
-    match cfg.endpoint.clone() {
+    match cfg.endpoint {
         .Some(url) => url.clone(),
         .None => "https://s3.${cfg.aws_region}.amazonaws.com",
     }
 }
 
 /// Parses the effective endpoint (see `endpoint_url`) into host,
-/// port, and base path. Fails with `InvalidArgument` on a malformed
-/// endpoint (the endpoint text is not echoed beyond its validity).
+/// port, and base path, after validating the region and the
+/// endpoint URL (`validate_aws_region` / `validate_endpoint_url`).
+/// Fails with `InvalidArgument` on a malformed endpoint (the
+/// endpoint text is not echoed beyond its validity).
 pub fn S3Config.effective_endpoint(cfg: S3Config) -> neotales.aws.auth.AwsEndpoint fails { S3Error } {
-    let parsed: Result<neotales.aws.auth.AwsEndpoint, neotales.aws.auth.AwsAuthError> = try { .Ok(neotales.aws.auth.AwsEndpoint.parse(cfg.endpoint_url())?) } catch { e => .Err(e.clone()) }
+    validate_aws_region(cfg.aws_region)?
+    let url = cfg.endpoint_url()
+    validate_endpoint_url(url)?
+    let parsed: Result<neotales.aws.auth.AwsEndpoint, neotales.aws.auth.AwsAuthError> = try { .Ok(neotales.aws.auth.AwsEndpoint.parse(url)?) } catch { e => .Err(e.clone()) }
     match parsed {
         .Ok(endpoint) => endpoint,
         .Err(err) => fail S3Error.from_auth(err),
@@ -147,11 +308,12 @@ pub fn S3Config.is_https(cfg: S3Config) -> bool fails { S3Error } {
     cfg.effective_endpoint()?.is_https()
 }
 
-/// A log-safe description of the config. Credentials and tokens are
-/// always redacted (see `AwsCredentials.describe`).
+/// A log-safe description of the config. Credentials, tokens, and
+/// any endpoint userinfo/query are always redacted (see
+/// `AwsCredentials.describe` and `redact_endpoint_url`).
 pub fn S3Config.describe(cfg: S3Config) -> str {
-    let endpoint = cfg.endpoint_url()
-    "S3Config { aws_region: ${cfg.aws_region}, endpoint: ${endpoint}, force_path_style: ${cfg.force_path_style}, credentials: ${cfg.credentials.describe()}, timeout_ms: ${cfg.timeout_ms} }"
+    let endpoint = redact_endpoint_url(cfg.endpoint_url())
+    "S3Config { aws_region: ${cfg.aws_region}, endpoint: ${endpoint}, force_path_style: ${cfg.force_path_style}, credentials: ${cfg.credentials.describe()}, timeout_ms: ${cfg.timeout_ms}, allow_private_ips: ${cfg.allow_private_ips} }"
 }
 
 /// Whether `b` is a lowercase ASCII letter.
@@ -170,11 +332,30 @@ priv fn config_is_bucket_byte(b: u8) -> bool {
     config_is_lower_letter(b) || config_is_digit(b) || b == 45u8 || b == 46u8
 }
 
+/// Whether `b` is a lowercase letter or digit (bucket label edges).
+priv fn config_is_label_edge(b: u8) -> bool {
+    config_is_lower_letter(b) || config_is_digit(b)
+}
+
+/// AWS-reserved bucket-name prefixes (punycode and service-owned
+/// namespaces a customer bucket may not claim).
+priv fn config_bucket_reserved_prefix(bucket: str) -> bool {
+    bucket.starts_with("xn--") || bucket.starts_with("sthree-") || bucket.starts_with("amzn-s3-demo-")
+}
+
+/// AWS-reserved bucket-name suffixes (alias/object-lambda/table
+/// namespaces).
+priv fn config_bucket_reserved_suffix(bucket: str) -> bool {
+    bucket.ends_with("-s3alias") || bucket.ends_with("--ol-s3") || bucket.ends_with(".mrap") || bucket.ends_with("--x-s3") || bucket.ends_with("--table-s3")
+}
+
 /// Validates an S3 bucket name: 3–63 characters of lowercase ASCII
-/// letters, digits, hyphens, and dots; starts and ends with a letter
-/// or digit; contains no `..`; is not an IPv4 literal. Fails with
-/// `InvalidArgument` (the name itself is a public identifier, but
-/// messages stay generic so they are safe anywhere).
+/// letters, digits, hyphens, and dots; every dot-separated label
+/// starts and ends with a letter or digit (so `abc.-def` and
+/// `abc-.def` fail); no `..`; no AWS-reserved prefix/suffix (see
+/// `config_bucket_reserved_prefix`); not an IPv4 literal. Fails
+/// with `InvalidArgument` (the name itself is a public identifier,
+/// but messages stay generic so they are safe anywhere).
 pub fn validate_bucket_name(bucket: str) -> () fails { S3Error } {
     let bytes = std.bytes.of_str(bucket)
     let len = bytes.len()
@@ -188,13 +369,16 @@ pub fn validate_bucket_name(bucket: str) -> () fails { S3Error } {
         }
         i = i + 1u64
     }
-    let first = bytes[0u64]
-    let last = bytes[len - 1u64]
-    if !(config_is_lower_letter(first) || config_is_digit(first)) || !(config_is_lower_letter(last) || config_is_digit(last)) {
-        fail S3Error.InvalidArgument { message: "bucket name must start and end with a letter or digit" }
-    }
     if bucket.contains("..") {
         fail S3Error.InvalidArgument { message: "bucket name must not contain consecutive dots" }
+    }
+    for label in bucket.split(".") {
+        if label.is_empty() || !config_is_label_edge(label.byte(0u64)) || !config_is_label_edge(label.byte(label.len() - 1u64)) {
+            fail S3Error.InvalidArgument { message: "bucket name labels must start and end with a letter or digit" }
+        }
+    }
+    if config_bucket_reserved_prefix(bucket) || config_bucket_reserved_suffix(bucket) {
+        fail S3Error.InvalidArgument { message: "bucket name uses an AWS-reserved prefix or suffix" }
     }
     if is_ipv4_literal(bucket) {
         fail S3Error.InvalidArgument { message: "bucket name must not be an IPv4 address" }
@@ -211,7 +395,7 @@ priv fn is_ipv4_literal(text: str) -> bool {
     }
     let i = 0u64
     while i < parts.len() {
-        let part = parts[i].clone()
+        let part = parts[i]
         if part.is_empty() || part.len() > 3u64 {
             return false
         }
@@ -233,14 +417,27 @@ priv fn is_ipv4_literal(text: str) -> bool {
     true
 }
 
-/// Validates an S3 object key: non-empty and at most 1024 UTF-8
-/// bytes. Fails with `InvalidArgument`.
+/// Validates an S3 object key: non-empty, at most 1024 UTF-8 bytes,
+/// and free of NUL and control bytes (including CR/LF and DEL) —
+/// such bytes are XML-illegal and would corrupt request documents
+/// and headers. `..` segments remain allowed (S3 keys are opaque);
+/// note some non-S3 proxies normalize them, so avoid `..` keys
+/// behind path-normalizing proxies. Fails with `InvalidArgument`.
 pub fn validate_object_key(key: str) -> () fails { S3Error } {
     if key.is_empty() {
         fail S3Error.InvalidArgument { message: "object key must not be empty" }
     }
-    if std.bytes.of_str(key).len() > 1024u64 {
+    let bytes = std.bytes.of_str(key)
+    if bytes.len() > 1024u64 {
         fail S3Error.InvalidArgument { message: "object key must not exceed 1024 bytes" }
+    }
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 32u8 || b == 127u8 {
+            fail S3Error.InvalidArgument { message: "object key must not contain control bytes" }
+        }
+        i = i + 1u64
     }
     ()
 }
@@ -265,15 +462,33 @@ pub struct RequestTarget {
     pub wire_path: str,
 }
 
+/// Brackets an IPv6-literal host for use in a `Host` header value.
+priv fn config_host_part(host: str) -> str {
+    if host.contains(":") {
+        "[${host}]"
+    } else {
+        host.clone()
+    }
+}
+
 /// The `Host` header host with `bucket` prepended (virtual-hosted
-/// style), preserving any non-default port.
+/// style), preserving any non-default port. IPv6-literal hosts are
+/// bracketed (`my-bucket.[::1]:4566`, never `my-bucket.::1:4566`);
+/// note `build_target_from` still prefers path style for IP
+/// endpoints (see there).
 priv fn virtual_host_header(endpoint: neotales.aws.auth.AwsEndpoint, bucket: str) -> str {
     let default_port: u64 = if endpoint.is_https() { 443u64 } else { 80u64 }
+    let host_part = config_host_part(endpoint.host)
     if endpoint.port == default_port {
-        "${bucket}.${endpoint.host}"
+        "${bucket}.${host_part}"
     } else {
-        "${bucket}.${endpoint.host}:${endpoint.port}"
+        "${bucket}.${host_part}:${endpoint.port}"
     }
+}
+
+/// Whether `host` is an IP literal (dotted IPv4 or any IPv6 form).
+priv fn is_ip_literal_host(host: str) -> bool {
+    is_ipv4_literal(host) || host.contains(":")
 }
 
 /// Builds the request target for `bucket`/`key` under `cfg`.
@@ -281,43 +496,53 @@ priv fn virtual_host_header(endpoint: neotales.aws.auth.AwsEndpoint, bucket: str
 /// Addressing follows `force_path_style`: virtual-hosted puts the
 /// bucket in the host (`<scheme>://<bucket>.<host>[:port]<base>/<key>`),
 /// path style puts it in the path
-/// (`<scheme>://<host>[:port]<base>/<bucket>/<key>`). A `.None`
-/// bucket is a service-level request (`ListBuckets`, path `/` under
-/// any base path); a `.None` key is a bucket-level request. The
-/// endpoint base path, when present, precedes bucket and key in
-/// both styles. Virtual-hosting applies only when a bucket is given
-/// and path style is not forced.
+/// (`<scheme>://<host>[:port]<base>/<bucket>/<key>`). Virtual-hosted
+/// style is forced off (path style used instead) when the endpoint
+/// host is an IP literal or the bucket name contains a dot (dotted
+/// buckets break wildcard TLS certificates on AWS and IP literals
+/// cannot form a valid virtual host). A `.None` bucket is a
+/// service-level request (`ListBuckets`, path `/` under any base
+/// path); a `.None` key is a bucket-level request. The endpoint
+/// base path, when present, precedes bucket and key in both styles.
 pub fn build_target(cfg: S3Config, bucket: Option<str>, key: Option<str>) -> RequestTarget fails { S3Error } {
-    build_target_from(cfg.endpoint.clone(), cfg.aws_region.clone(), cfg.force_path_style, bucket.clone(), key.clone())?
+    build_target_from(cfg.endpoint, cfg.aws_region, cfg.force_path_style, bucket, key)?
 }
 
 /// Builds the request target for `bucket`/`key` from raw config
 /// parts (see `build_target` for the addressing rules). This form
 /// needs no `S3Config` copy, which matters when the config holds a
-/// credential chain (a linear, non-cloneable value).
+/// credential chain (a linear, non-cloneable value). Validates the
+/// region and endpoint URL first (see `validate_aws_region` /
+/// `validate_endpoint_url`).
 pub fn build_target_from(endpoint: Option<str>, aws_region: str, force_path_style: bool, bucket: Option<str>, key: Option<str>) -> RequestTarget fails { S3Error } {
-    let endpoint_url: str = match endpoint.clone() {
+    validate_aws_region(aws_region)?
+    let endpoint_url: str = match endpoint {
         .Some(url) => url.clone(),
         .None => "https://s3.${aws_region}.amazonaws.com",
     }
-    let parsed: Result<neotales.aws.auth.AwsEndpoint, neotales.aws.auth.AwsAuthError> = try { .Ok(neotales.aws.auth.AwsEndpoint.parse(endpoint_url.clone())?) } catch { e => .Err(e.clone()) }
-    let endpoint = match parsed {
-        .Ok(done) => done.clone(),
-        .Err(err) => fail S3Error.from_auth(err.clone()),
+    validate_endpoint_url(endpoint_url)?
+    let parsed: Result<neotales.aws.auth.AwsEndpoint, neotales.aws.auth.AwsAuthError> = try { .Ok(neotales.aws.auth.AwsEndpoint.parse(endpoint_url)?) } catch { e => .Err(e.clone()) }
+    let parsed_endpoint = match parsed {
+        .Ok(done) => done,
+        .Err(err) => fail S3Error.from_auth(err),
     }
-    let base = endpoint.base_path.clone()
-    let virtual_hosted = !force_path_style && bucket.is_some()
-    let host_header: str = match bucket.clone() {
+    let base = parsed_endpoint.base_path.clone()
+    let bucket_dotted: bool = match bucket {
+        .Some(name) => name.contains("."),
+        .None => false,
+    }
+    let virtual_hosted = !force_path_style && bucket.is_some() && !is_ip_literal_host(parsed_endpoint.host) && !bucket_dotted
+    let host_header: str = match bucket {
         .Some(name) => {
             if virtual_hosted {
-                virtual_host_header(endpoint.clone(), name.clone())
+                virtual_host_header(parsed_endpoint, name)
             } else {
-                endpoint.host_header()
+                parsed_endpoint.host_header()
             }
         }
-        .None => endpoint.host_header(),
+        .None => parsed_endpoint.host_header(),
     }
-    let raw_path: str = match bucket.clone() {
+    let raw_path: str = match bucket {
         .None => {
             if base.is_empty() { "/" } else { "${base}/" }
         }
@@ -327,7 +552,7 @@ pub fn build_target_from(endpoint: Option<str>, aws_region: str, force_path_styl
             } else {
                 "${base}/${name}"
             }
-            match key.clone() {
+            match key {
                 .Some(k) => {
                     if first.is_empty() { "/${k}" } else { "${first}/${k}" }
                 }
@@ -337,8 +562,8 @@ pub fn build_target_from(endpoint: Option<str>, aws_region: str, force_path_styl
             }
         }
     }
-    let wire_path = neotales.aws.auth.percent_encode(raw_path.clone(), true)
-    RequestTarget { endpoint, host_header, raw_path, wire_path }
+    let wire_path = neotales.aws.auth.percent_encode(raw_path, true)
+    RequestTarget { endpoint: parsed_endpoint, host_header, raw_path, wire_path }
 }
 
 /// The percent-encoded object path segment for `key` (RFC 3986,

@@ -1,19 +1,46 @@
 namespace neotales.aws.s3
 
 // Sans-I/O S3 XML codec: builds request bodies and parses response
-// documents. Parsing tolerates an XML declaration, default
-// namespaces (`xmlns="..."`), prefixed names (`<s3:Key>`),
-// attributes, self-closing tags (`<Prefix/>`), and XML entity /
-// numeric character references in text. Field extraction is by
-// local name, in document order.
+// documents in a single bounded pass. Comments, processing
+// instructions, and the XML declaration are skipped everywhere;
+// `<![CDATA[...]]>` content is treated as text; `<!DOCTYPE` (any
+// other `<!...` declaration) is rejected outright; unclosed tags
+// and attribute quotes, mismatched closing tags, content outside
+// the root element, multiple roots, surrogates and XML-illegal
+// control characters (raw or via numeric references) all fail with
+// `Protocol`. Element text is preserved exactly (never trimmed) —
+// trimming happens only where a field is numeric or boolean.
+// DTD entities are never expanded, so classic XXE / billion-laughs
+// do not apply; unknown named references pass through verbatim.
+
+// ---------------------------------------------------------------------
+// Limits
+// ---------------------------------------------------------------------
+
+/// Maximum S3 XML document size accepted by the parser (matches the
+/// 32 MiB HTTP response cap).
+pub const MAX_XML_BYTES: u64 = 33554432u64
+
+/// Maximum element nesting depth accepted by the parser.
+pub const MAX_XML_DEPTH: u64 = 64u64
+
+/// Maximum number of markup events (tags, comments, PIs, CDATA
+/// sections) accepted by the parser.
+pub const MAX_XML_EVENTS: u64 = 100000u64
+
+/// Maximum number of child elements accepted under one element.
+pub const MAX_XML_CHILDREN: u64 = 10000u64
 
 // ---------------------------------------------------------------------
 // Escaping
 // ---------------------------------------------------------------------
 
 /// Escapes `text` for XML element content: `&`, `<`, `>`, `"`, `'`
-/// become entity references. Non-ASCII bytes pass through unchanged
-/// (the document is UTF-8).
+/// become entity references. XML-illegal control bytes
+/// (`0x00..0x08`, `0x0B`, `0x0C`, `0x0E..0x1F`, `0x7F`) are dropped
+/// rather than emitted (callers validate keys first, so this is
+/// defense in depth). Non-ASCII bytes pass through unchanged (the
+/// document is UTF-8).
 pub fn xml_escape(text: str) -> str {
     let src = std.bytes.of_str(text)
     let out = std.bytes.Bytes.new()
@@ -30,6 +57,8 @@ pub fn xml_escape(text: str) -> str {
             out.push_str("&quot;")
         } else if b == 39u8 {
             out.push_str("&apos;")
+        } else if (b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8) || b == 127u8 {
+            ()
         } else {
             out.push_byte(b)
         }
@@ -38,10 +67,20 @@ pub fn xml_escape(text: str) -> str {
     std.text.from_utf8_lossy(out.into_vec())
 }
 
+/// Whether `cp` is a legal XML 1.0 character: tab/LF/CR,
+/// `0x20..0xD7FF`, `0xE000..0xFFFD`, `0x10000..0x10FFFF`. This
+/// excludes NUL and C0 controls, UTF-16 surrogates, and the
+/// `0xFFFE`/`0xFFFF` noncharacters.
+priv fn xml_is_legal_codepoint(cp: u64) -> bool {
+    cp == 9u64 || cp == 10u64 || cp == 13u64 || (cp >= 32u64 && cp <= 55295u64) || (cp >= 57344u64 && cp <= 65533u64) || (cp >= 65536u64 && cp <= 1114111u64)
+}
+
 /// Replaces XML entity and numeric character references in `text`
 /// (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#DDD;`,
 /// `&#xHH;`) with the characters they denote. Unknown or malformed
-/// references pass through verbatim.
+/// references — including numeric references to surrogates or
+/// XML-illegal controls — pass through verbatim (the document
+/// parser is stricter: see `xml_decode_segment_text`).
 pub fn xml_unescape(text: str) -> str {
     let src = std.bytes.of_str(text)
     let out = std.bytes.Bytes.new()
@@ -51,7 +90,7 @@ pub fn xml_unescape(text: str) -> str {
         if b == 38u8 {
             match parse_reference(src, i) {
                 .Some(decoded) => {
-                    out.push_bytes(decoded.0.clone())
+                    out.push_bytes(decoded.0)
                     i = decoded.1
                 }
                 .None => {
@@ -70,16 +109,18 @@ pub fn xml_unescape(text: str) -> str {
 /// Parses the reference starting at `at` (an `&`) in `src`:
 /// returns the decoded UTF-8 bytes and the index just past the
 /// terminating `;`, or `.None` when the text at `at` is not a
-/// recognized reference.
+/// recognized (or is an illegal) reference. References longer than
+/// 32 bytes are not recognized (zero-padded numeric references fit
+/// comfortably inside that bound).
 priv fn parse_reference(src: [u8], at: u64) -> Option<(Vec<u8>, u64)> {
     let semi: u64 = at + 1u64
-    while semi < src.len() && src[semi] != 59u8 && semi - at <= 12u64 {
+    while semi < src.len() && src[semi] != 59u8 && semi - at <= 32u64 {
         semi = semi + 1u64
     }
     if semi >= src.len() || src[semi] != 59u8 {
         return .None
     }
-    let body = std.text.from_utf8_lossy(src[at + 1u64..semi].to_vec())
+    let body = std.text.from_utf8_lossy(src[at + 1u64..semi])
     if body == "amp" {
         return .Some((std.bytes.of_str("&"), semi + 1u64))
     }
@@ -97,15 +138,15 @@ priv fn parse_reference(src: [u8], at: u64) -> Option<(Vec<u8>, u64)> {
     }
     if body.starts_with("#") {
         let codepoint: Option<u64> = if body.len() > 2u64 && (body.byte(1u64) == 120u8 || body.byte(1u64) == 88u8) {
-            parse_hex_reference(body[2u64..].clone())
+            parse_hex_reference(body[2u64..])
         } else if body.len() > 1u64 {
-            parse_decimal_reference(body[1u64..].clone())
+            parse_decimal_reference(body[1u64..])
         } else {
             .None
         }
         match codepoint {
             .Some(cp) => {
-                if cp == 0u64 || cp > 1114111u64 {
+                if !xml_is_legal_codepoint(cp) {
                     return .None
                 }
                 return .Some((encode_codepoint(cp), semi + 1u64))
@@ -116,7 +157,9 @@ priv fn parse_reference(src: [u8], at: u64) -> Option<(Vec<u8>, u64)> {
     .None
 }
 
-/// Encodes a Unicode codepoint as UTF-8 bytes.
+/// Encodes a Unicode codepoint as UTF-8 bytes. Callers guarantee
+/// `cp` is a legal XML character (see `xml_is_legal_codepoint`),
+/// which excludes surrogates, so the encoding is always valid.
 priv fn encode_codepoint(cp: u64) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     if cp < 128u64 {
@@ -137,7 +180,9 @@ priv fn encode_codepoint(cp: u64) -> Vec<u8> {
     out.into_vec()
 }
 
-/// Parses decimal digits, or `.None` on any non-digit/empty input.
+/// Parses decimal digits, or `.None` on any non-digit/empty input
+/// or when the value exceeds the Unicode range (checked before the
+/// multiply, so arbitrarily long digit runs cannot overflow).
 priv fn parse_decimal_reference(text: str) -> Option<u64> {
     if text.is_empty() {
         return .None
@@ -145,6 +190,9 @@ priv fn parse_decimal_reference(text: str) -> Option<u64> {
     let value: u64 = 0u64
     let i = 0u64
     while i < text.len() {
+        if value > 1114111u64 {
+            return .None
+        }
         let b = text.byte(i)
         if b < 48u8 || b > 57u8 {
             return .None
@@ -155,7 +203,8 @@ priv fn parse_decimal_reference(text: str) -> Option<u64> {
     .Some(value)
 }
 
-/// Parses hexadecimal digits, or `.None` on any non-hex/empty input.
+/// Parses hexadecimal digits, or `.None` on any non-hex/empty input
+/// or an out-of-range value (overflow-safe like the decimal form).
 priv fn parse_hex_reference(text: str) -> Option<u64> {
     if text.is_empty() {
         return .None
@@ -163,6 +212,9 @@ priv fn parse_hex_reference(text: str) -> Option<u64> {
     let value: u64 = 0u64
     let i = 0u64
     while i < text.len() {
+        if value > 1114111u64 {
+            return .None
+        }
         let b = text.byte(i)
         let digit: u64 = if b >= 48u8 && b <= 57u8 {
             (b - 48u8).to_u64()
@@ -180,17 +232,72 @@ priv fn parse_hex_reference(text: str) -> Option<u64> {
 }
 
 // ---------------------------------------------------------------------
-// Element scanning
+// Element scanning (single bounded pass)
 // ---------------------------------------------------------------------
 
-/// One scanned start tag: local name, whether it is self-closing,
-/// and the byte range of its header (`<` through `>` inclusive
-/// boundaries as `start`/`end_past`).
+/// One scanned tag: local name, whether it is a closing tag,
+/// whether it is self-closing, and the index just past its `>`.
 priv struct XmlTag {
     priv local: str,
     priv closing: bool,
     priv self_closing: bool,
     priv end_past: u64,
+}
+
+/// An element still being built (on the parser stack): its own
+/// text segments accumulate in `text`; child elements collect in
+/// `children`.
+priv struct XmlBuilder {
+    priv local: str,
+    priv text: std.bytes.Bytes,
+    priv children: Vec<XmlElement>,
+}
+
+/// One parsed element: local name, decoded own-text (CDATA
+/// included, comments/PIs excluded, never trimmed), and child
+/// elements in document order.
+priv struct XmlElement {
+    priv local: str,
+    priv text: str,
+    priv children: Vec<XmlElement>,
+}
+
+/// Fails with `Protocol` (fixed text, never echoing the document).
+priv fn xml_protocol_fail(move message: str) -> () fails { S3Error } {
+    fail S3Error.Protocol { message }
+}
+
+/// Whether `bytes` at `at` starts with the literal `lit`.
+priv fn xml_starts_with_at(bytes: [u8], at: u64, lit: str) -> bool {
+    let needle = std.bytes.of_str(lit)
+    if at + needle.len() > bytes.len() {
+        return false
+    }
+    let j = 0u64
+    while j < needle.len() {
+        if bytes[at + j] != needle[j] {
+            return false
+        }
+        j = j + 1u64
+    }
+    true
+}
+
+/// The first index at or after `from` where `needle` occurs in
+/// `bytes`, if any.
+priv fn xml_find_bytes(bytes: [u8], from: u64, needle: str) -> Option<u64> {
+    let ned = std.bytes.of_str(needle)
+    if ned.is_empty() {
+        return .Some(from)
+    }
+    let i = from
+    while i + ned.len() <= bytes.len() {
+        if xml_starts_with_at(bytes, i, needle) {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
 }
 
 /// The local part of a possibly-prefixed tag name (`s3:Key` → `Key`).
@@ -209,11 +316,12 @@ priv fn xml_local_name(name: str) -> str {
     }
 }
 
-/// Reads the tag starting at `at` (which must hold `<`) in `xml`:
-/// returns the tag, or `.None` when the `<` does not open a tag
-/// (text, declaration, comment, DOCTYPE — all skipped by the
-/// caller, which advances past the `<`).
-priv fn xml_read_tag(xml: str, bytes: [u8], at: u64) -> Option<XmlTag> {
+/// Reads the tag starting at `at` (which must hold `<`) in `xml`.
+/// Strict and single-pass: an unclosed quote, an unclosed tag, a
+/// `<` inside a tag, or a malformed closing tag fails immediately
+/// with `Protocol` (never rescanned). Attribute values are
+/// skipped (quotes honored); nothing about them is retained.
+priv fn xml_read_tag(xml: str, bytes: [u8], at: u64) -> XmlTag fails { S3Error } {
     let n = bytes.len()
     let i = at + 1u64
     let closing: bool = i < n && bytes[i] == 47u8
@@ -221,24 +329,32 @@ priv fn xml_read_tag(xml: str, bytes: [u8], at: u64) -> Option<XmlTag> {
         i = i + 1u64
     }
     if i >= n {
-        return .None
+        xml_protocol_fail("s3 xml response has an unclosed tag")?
     }
     let first = bytes[i]
-    let is_name_start = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || first == 95u8
+    let is_name_start = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || first == 95u8 || first >= 128u8
     if !is_name_start {
-        return .None
+        xml_protocol_fail("s3 xml response has a malformed tag")?
     }
     let name_start = i
     while i < n {
         let b = bytes[i]
-        let is_name_byte = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8 || b == 58u8
+        let is_name_byte = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8 || b == 58u8 || b >= 128u8
         if !is_name_byte {
             break
         }
         i = i + 1u64
     }
     let raw_name: str = xml[name_start..i].clone()
-    // Skip attributes up to `>`, honoring quoted attribute values.
+    if closing {
+        while i < n && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 10u8 || bytes[i] == 13u8) {
+            i = i + 1u64
+        }
+        if i >= n || bytes[i] != 62u8 {
+            xml_protocol_fail("s3 xml response has a malformed closing tag")?
+        }
+        return XmlTag { local: xml_local_name(raw_name), closing: true, self_closing: false, end_past: i + 1u64 }
+    }
     let quote: u8 = 0u8
     let self_closing: bool = false
     while i < n {
@@ -249,6 +365,8 @@ priv fn xml_read_tag(xml: str, bytes: [u8], at: u64) -> Option<XmlTag> {
             }
         } else if b == 34u8 || b == 39u8 {
             quote = b
+        } else if b == 60u8 {
+            xml_protocol_fail("s3 xml response has an unclosed tag")?
         } else if b == 47u8 && i + 1u64 < n && bytes[i + 1u64] == 62u8 {
             self_closing = true
             i = i + 1u64
@@ -259,126 +377,388 @@ priv fn xml_read_tag(xml: str, bytes: [u8], at: u64) -> Option<XmlTag> {
         i = i + 1u64
     }
     if i >= n {
-        return .None
+        xml_protocol_fail("s3 xml response has an unclosed tag")?
     }
-    .Some(XmlTag { local: xml_local_name(raw_name), closing, self_closing, end_past: i + 1u64 })
+    XmlTag { local: xml_local_name(raw_name), closing: false, self_closing, end_past: i + 1u64 }
 }
 
-/// Returns the raw inner XML of every top-level element named
-/// `tag` (local-name match) in `xml`, in document order.
-/// Self-closing elements yield `""`. Nested same-name elements are
-/// depth-counted so their close tags do not end the parent early.
-priv fn xml_elements(xml: str, tag: str) -> Vec<str> {
-    let bytes = std.bytes.of_str(xml)
-    let out: Vec<str> = []
+/// Decodes one regular text segment (already free of raw illegal
+/// controls — the document pre-scan guarantees that): the five
+/// named entities and numeric references are resolved; an unknown
+/// named reference passes through verbatim; a numeric reference
+/// with malformed digits, an unterminated reference, or a
+/// reference to a surrogate / XML-illegal control fails with
+/// `Protocol` (stricter than the lenient `xml_unescape`).
+priv fn xml_decode_segment_text(segment: str) -> str fails { S3Error } {
+    let src = std.bytes.of_str(segment)
+    let out = std.bytes.Bytes.new()
     let i = 0u64
-    while i < bytes.len() {
-        if bytes[i] != 60u8 {
+    while i < src.len() {
+        let b = src[i]
+        if b != 38u8 {
+            out.push_byte(b)
             i = i + 1u64
             continue
         }
-        match xml_read_tag(xml, bytes, i) {
-            .None => i = i + 1u64,
-            .Some(found) => {
-                if found.closing || found.local != tag {
-                    i = found.end_past
-                    continue
-                }
-                if found.self_closing {
-                    out.push("")
-                    i = found.end_past
-                    continue
-                }
-                let inner_start = found.end_past
-                let depth: u64 = 1u64
-                let j = inner_start
-                let inner_end: Option<u64> = .None
-                let after: u64 = bytes.len()
-                while j < bytes.len() {
-                    if bytes[j] != 60u8 {
-                        j = j + 1u64
-                        continue
+        let semi: u64 = i + 1u64
+        while semi < src.len() && src[semi] != 59u8 && semi - i <= 32u64 {
+            semi = semi + 1u64
+        }
+        if semi >= src.len() || src[semi] != 59u8 {
+            xml_protocol_fail("s3 xml response has an unterminated reference")?
+        }
+        let body = std.text.from_utf8_lossy(src[i + 1u64..semi])
+        if body == "amp" {
+            out.push_byte(38u8)
+            i = semi + 1u64
+        } else if body == "lt" {
+            out.push_byte(60u8)
+            i = semi + 1u64
+        } else if body == "gt" {
+            out.push_byte(62u8)
+            i = semi + 1u64
+        } else if body == "quot" {
+            out.push_byte(34u8)
+            i = semi + 1u64
+        } else if body == "apos" {
+            out.push_byte(39u8)
+            i = semi + 1u64
+        } else if body.starts_with("#") {
+            let codepoint: Option<u64> = if body.len() > 2u64 && (body.byte(1u64) == 120u8 || body.byte(1u64) == 88u8) {
+                parse_hex_reference(body[2u64..])
+            } else if body.len() > 1u64 {
+                parse_decimal_reference(body[1u64..])
+            } else {
+                .None
+            }
+            match codepoint {
+                .Some(cp) => {
+                    if !xml_is_legal_codepoint(cp) {
+                        xml_protocol_fail("s3 xml response has an illegal character reference")?
                     }
-                    match xml_read_tag(xml, bytes, j) {
-                        .None => j = j + 1u64,
-                        .Some(inner) => {
-                            if inner.local == tag && !inner.self_closing {
-                                if inner.closing {
-                                    depth = depth - 1u64
-                                    if depth == 0u64 {
-                                        inner_end = .Some(j)
-                                        after = inner.end_past
-                                        break
-                                    }
-                                } else {
-                                    depth = depth + 1u64
-                                }
-                            }
-                            j = inner.end_past
-                        }
-                    }
+                    out.push_bytes(encode_codepoint(cp))
+                    i = semi + 1u64
                 }
-                match inner_end {
-                    .Some(end_at) => {
-                        out.push(xml[inner_start..end_at].clone())
-                        i = after
-                    }
-                    .None => {
-                        out.push(xml[inner_start..].clone())
-                        i = bytes.len()
+                .None => xml_protocol_fail("s3 xml response has a malformed character reference")?,
+            }
+        } else {
+            out.push_byte(38u8)
+            i = i + 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+/// Parses `xml` into its root element in one bounded pass (see the
+/// limits at the top of this file). Comments/PIs/declaration are
+/// skipped, CDATA becomes text, `<!DOCTYPE`-style declarations are
+/// rejected, and any structural defect fails with `Protocol`.
+priv fn xml_parse_document(xml: str) -> XmlElement fails { S3Error } {
+    let bytes = std.bytes.of_str(xml)
+    if bytes.len() > MAX_XML_BYTES {
+        xml_protocol_fail("s3 xml response exceeds maximum size")?
+    }
+    let scan = 0u64
+    while scan < bytes.len() {
+        let b = bytes[scan]
+        if (b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8) || b == 127u8 {
+            xml_protocol_fail("s3 xml response has an illegal control character")?
+        }
+        scan = scan + 1u64
+    }
+    let stack: Vec<XmlBuilder> = []
+    let root: Option<XmlElement> = .None
+    let events: u64 = 0u64
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] != 60u8 {
+            let j = i
+            while j < bytes.len() && bytes[j] != 60u8 {
+                j = j + 1u64
+            }
+            let segment = std.text.from_utf8_lossy(bytes[i..j])
+            let decoded = xml_decode_segment_text(segment)?
+            let top_opt: Option<XmlBuilder> = try { .Some(stack.pop()?) } catch { std.NotFound { .. } => .None }
+            match move top_opt {
+                .Some(builder) => {
+                    builder.text.push_str(decoded)
+                    stack.push(builder)
+                }
+                .None => {
+                    if !decoded.trim().is_empty() {
+                        xml_protocol_fail("s3 xml response has content outside its root element")?
                     }
                 }
             }
+            i = j
+            continue
         }
+        events = events + 1u64
+        if events > MAX_XML_EVENTS {
+            xml_protocol_fail("s3 xml response exceeds maximum complexity")?
+        }
+        if xml_starts_with_at(bytes, i, "<!--") {
+            match xml_find_bytes(bytes, i + 4u64, "-->") {
+                .Some(end) => i = end + 3u64,
+                .None => xml_protocol_fail("s3 xml response has an unclosed comment")?,
+            }
+            continue
+        }
+        if xml_starts_with_at(bytes, i, "<![CDATA[") {
+            match xml_find_bytes(bytes, i + 9u64, "]]>") {
+                .Some(end) => {
+                    let raw = std.text.from_utf8_lossy(bytes[i + 9u64..end])
+                    let top_opt: Option<XmlBuilder> = try { .Some(stack.pop()?) } catch { std.NotFound { .. } => .None }
+                    match move top_opt {
+                        .Some(builder) => {
+                            builder.text.push_str(raw)
+                            stack.push(builder)
+                        }
+                        .None => xml_protocol_fail("s3 xml response has content outside its root element")?,
+                    }
+                    i = end + 3u64
+                }
+                .None => xml_protocol_fail("s3 xml response has an unclosed CDATA section")?,
+            }
+            continue
+        }
+        if xml_starts_with_at(bytes, i, "<?") {
+            match xml_find_bytes(bytes, i + 2u64, "?>") {
+                .Some(end) => i = end + 2u64,
+                .None => xml_protocol_fail("s3 xml response has an unclosed processing instruction")?,
+            }
+            continue
+        }
+        if xml_starts_with_at(bytes, i, "<!") {
+            xml_protocol_fail("s3 xml response must not contain a DOCTYPE or declaration")?
+        }
+        let tag = xml_read_tag(xml, bytes, i)?
+        if tag.closing {
+            let builder_opt: Option<XmlBuilder> = try { .Some(stack.pop()?) } catch { std.NotFound { .. } => .None }
+            match move builder_opt {
+                .None => xml_protocol_fail("s3 xml response has a closing tag without an opener")?,
+                .Some(builder) => {
+                    if builder.local != tag.local {
+                        xml_protocol_fail("s3 xml response has mismatched tags")?
+                    }
+                    let elem = XmlElement { local: builder.local, text: std.text.from_utf8_lossy(builder.text.into_vec()), children: builder.children }
+                    if stack.is_empty() {
+                        if root.is_some() {
+                            xml_protocol_fail("s3 xml response has multiple root elements")?
+                        }
+                        root = .Some(elem)
+                    } else {
+                        let parent_opt: Option<XmlBuilder> = try { .Some(stack.pop()?) } catch { std.NotFound { .. } => .None }
+                        match move parent_opt {
+                            .Some(parent) => {
+                                match move parent {
+                                    XmlBuilder { local: parent_local, text: parent_text, children: parent_children } => {
+                                        if parent_children.len() >= MAX_XML_CHILDREN {
+                                            xml_protocol_fail("s3 xml response exceeds maximum children per element")?
+                                        }
+                                        parent_children.push(elem)
+                                        stack.push(XmlBuilder { local: parent_local, text: parent_text, children: parent_children })
+                                    }
+                                }
+                            }
+                            .None => xml_protocol_fail("s3 xml response has mismatched tags")?,
+                        }
+                    }
+                    i = tag.end_past
+                }
+            }
+            continue
+        }
+        if tag.self_closing {
+            let elem = XmlElement { local: tag.local, text: "", children: [] }
+            if stack.is_empty() {
+                if root.is_some() {
+                    xml_protocol_fail("s3 xml response has multiple root elements")?
+                }
+                root = .Some(elem)
+            } else {
+                let parent_opt: Option<XmlBuilder> = try { .Some(stack.pop()?) } catch { std.NotFound { .. } => .None }
+                match move parent_opt {
+                    .Some(parent) => {
+                        match move parent {
+                            XmlBuilder { local: parent_local, text: parent_text, children: parent_children } => {
+                                if parent_children.len() >= MAX_XML_CHILDREN {
+                                    xml_protocol_fail("s3 xml response exceeds maximum children per element")?
+                                }
+                                parent_children.push(elem)
+                                stack.push(XmlBuilder { local: parent_local, text: parent_text, children: parent_children })
+                            }
+                        }
+                    }
+                    .None => xml_protocol_fail("s3 xml response has mismatched tags")?,
+                }
+            }
+            i = tag.end_past
+            continue
+        }
+        if stack.len() + 1u64 > MAX_XML_DEPTH {
+            xml_protocol_fail("s3 xml response exceeds maximum depth")?
+        }
+        stack.push(XmlBuilder { local: tag.local, text: std.bytes.Bytes.new(), children: [] })
+        i = tag.end_past
+    }
+    if !stack.is_empty() {
+        xml_protocol_fail("s3 xml response has an unclosed element")?
+    }
+    match root {
+        .Some(done) => done,
+        .None => fail S3Error.Protocol { message: "s3 xml response is empty" },
+    }
+}
+
+/// Fails with `Protocol` unless `root` is named `name`; returns the
+/// root unchanged otherwise.
+priv fn xml_expect_root(move root: XmlElement, name: str) -> XmlElement fails { S3Error } {
+    if root.local != name {
+        fail S3Error.Protocol { message: "s3 xml response is missing its ${name} element" }
+    }
+    root
+}
+
+/// The decoded own-text of the first direct child of `el` named
+/// `tag`, preserved exactly (never trimmed), or `""` when absent.
+priv fn xml_child_text(el: XmlElement, tag: str) -> str {
+    let i = 0u64
+    while i < el.children.len() {
+        let child = el.children[i]
+        if child.local == tag {
+            return child.text.clone()
+        }
+        i = i + 1u64
+    }
+    ""
+}
+
+/// Like `xml_child_text`, as an option (`.None` only when the
+/// child element is absent; a present-but-empty element yields
+/// `.Some("")`).
+priv fn xml_child_text_opt(el: XmlElement, tag: str) -> Option<str> {
+    let i = 0u64
+    while i < el.children.len() {
+        let child = el.children[i]
+        if child.local == tag {
+            return .Some(child.text.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Collects every descendant of `el` named `tag` (pre-order,
+/// document order; `el` itself excluded) into `out`.
+priv fn xml_collect_named(el: XmlElement, tag: str, move out: Vec<XmlElement>) -> Vec<XmlElement> {
+    let i = 0u64
+    while i < el.children.len() {
+        let child = el.children[i]
+        if child.local == tag {
+            out.push(child.clone())
+        }
+        out = xml_collect_named(child, tag, move out)
+        i = i + 1u64
     }
     out
 }
 
-/// Whether `xml` contains any element named `tag`.
+/// Every descendant element named `tag` under `el`, in document
+/// order (used for repeated blocks such as `Contents`, `Bucket`,
+/// `Deleted`).
+priv fn xml_descendants(el: XmlElement, tag: str) -> Vec<XmlElement> {
+    xml_collect_named(el, tag, [])
+}
+
+/// The first element named `tag` at or below `el` (pre-order), if
+/// any.
+priv fn xml_find_first(el: XmlElement, tag: str) -> Option<XmlElement> {
+    if el.local == tag {
+        return .Some(el.clone())
+    }
+    let i = 0u64
+    while i < el.children.len() {
+        let child = el.children[i]
+        match xml_find_first(child, tag) {
+            .Some(found) => return .Some(found),
+            .None => (),
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Whether `xml` parses and contains an element named `tag`
+/// anywhere (compatibility helper; malformed documents yield
+/// false rather than failing).
 priv fn xml_has_element(xml: str, tag: str) -> bool {
-    !xml_elements(xml, tag).is_empty()
-}
-
-/// The unescaped, trimmed text of the first element named `tag` in
-/// `xml`, or `""` when absent (a self-closing element also yields
-/// `""`).
-priv fn xml_first_text(xml: str, tag: str) -> str {
-    let found = xml_elements(xml, tag)
-    if found.is_empty() {
-        ""
-    } else {
-        xml_unescape(found[0u64].clone()).trim().clone()
-    }
-}
-
-/// The unescaped, trimmed text of the first element named `tag` in
-/// `xml`, as an option (`.None` only when the element is absent;
-/// a present-but-empty element yields `.Some("")`).
-priv fn xml_first_text_opt(xml: str, tag: str) -> Option<str> {
-    let found = xml_elements(xml, tag)
-    if found.is_empty() {
-        .None
-    } else {
-        .Some(xml_unescape(found[0u64].clone()).trim().clone())
-    }
-}
-
-/// Parses unsigned decimal text; empty/malformed text yields 0.
-priv fn xml_parse_u64(text: str) -> u64 {
-    let parsed: Option<u64> = try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+    let parsed: Result<XmlElement, S3Error> = try { .Ok(xml_parse_document(xml)?) } catch { e => .Err(e.clone()) }
     match parsed {
-        .Some(value) => value,
+        .Ok(root) => xml_find_first(root, tag).is_some(),
+        .Err(_) => false,
+    }
+}
+
+/// The decoded (untrimmed) text of the first element named `tag`
+/// anywhere in `xml`, or `""` when absent or malformed
+/// (compatibility helper — prefer the tree helpers above).
+priv fn xml_first_text(xml: str, tag: str) -> str {
+    let parsed: Result<XmlElement, S3Error> = try { .Ok(xml_parse_document(xml)?) } catch { e => .Err(e.clone()) }
+    match parsed {
+        .Ok(root) => match xml_find_first(root, tag) {
+            .Some(found) => found.text.clone(),
+            .None => "",
+        },
+        .Err(_) => "",
+    }
+}
+
+/// Like `xml_first_text`, as an option (`.None` when the element
+/// is absent or the document is malformed).
+priv fn xml_first_text_opt(xml: str, tag: str) -> Option<str> {
+    let parsed: Result<XmlElement, S3Error> = try { .Ok(xml_parse_document(xml)?) } catch { e => .Err(e.clone()) }
+    match parsed {
+        .Ok(root) => match xml_find_first(root, tag) {
+            .Some(found) => .Some(found.text.clone()),
+            .None => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Parses unsigned decimal text (trimmed first); empty or
+/// malformed text (including a leading `+`) fails with `Protocol`
+/// instead of silently becoming 0.
+priv fn xml_parse_u64(text: str) -> u64 fails { S3Error } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        xml_protocol_fail("s3 xml response has a malformed numeric field")?
+    }
+    let value: u64 = 0u64
+    let i = 0u64
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 48u8 || b > 57u8 {
+            xml_protocol_fail("s3 xml response has a malformed numeric field")?
+        }
+        let digit = (b - 48u8).to_u64()
+        if value > (18446744073709551615u64 - digit) / 10u64 {
+            xml_protocol_fail("s3 xml response has an overflowing numeric field")?
+        }
+        value = value * 10u64 + digit
+        i = i + 1u64
+    }
+    value
+}
+
+/// The unsigned-decimal direct child `tag` of `el`: `0` when the
+/// child is absent, `Protocol` when present but malformed.
+priv fn xml_child_u64(el: XmlElement, tag: str) -> u64 fails { S3Error } {
+    match xml_child_text_opt(el, tag) {
+        .Some(text) => xml_parse_u64(text)?,
         .None => 0u64,
     }
-}
-
-/// Fails with `Protocol` unless `xml` contains a `root` element.
-/// The message names the expected shape only, never the document.
-priv fn xml_require_root(xml: str, root: str) -> () fails { S3Error } {
-    if !xml_has_element(xml, root) {
-        fail S3Error.Protocol { message: "s3 xml response is missing its ${root} element" }
-    }
-    ()
 }
 
 // ---------------------------------------------------------------------
@@ -387,105 +767,122 @@ priv fn xml_require_root(xml: str, root: str) -> () fails { S3Error } {
 
 /// Parses a `ListAllMyBucketsResult` document into bucket infos.
 pub fn parse_list_buckets(xml: str) -> Vec<BucketInfo> fails { S3Error } {
-    xml_require_root(xml, "ListAllMyBucketsResult")?
+    let root = xml_expect_root(move xml_parse_document(xml)?, "ListAllMyBucketsResult")?
     let out: Vec<BucketInfo> = []
-    for block in xml_elements(xml, "Bucket").clone() {
-        out.push(BucketInfo.new(xml_first_text(block.clone(), "Name"), xml_first_text(block.clone(), "CreationDate")))
+    for block in xml_descendants(root, "Bucket") {
+        out.push(BucketInfo.new(xml_child_text(block, "Name"), xml_child_text(block, "CreationDate")))
     }
     out
 }
 
 /// Parses a `ListBucketResult` document (ListObjectsV2) into a page.
+/// Keys, prefixes, and continuation tokens are preserved exactly
+/// (leading/trailing spaces included).
 pub fn parse_list_objects_v2(xml: str) -> ListObjectsV2Result fails { S3Error } {
-    xml_require_root(xml, "ListBucketResult")?
+    let root = xml_expect_root(move xml_parse_document(xml)?, "ListBucketResult")?
     let contents: Vec<ObjectSummary> = []
-    for block in xml_elements(xml, "Contents").clone() {
-        let storage = xml_first_text(block.clone(), "StorageClass")
+    for block in xml_descendants(root, "Contents") {
+        let storage = xml_child_text(block, "StorageClass")
+        let storage_class: str = if storage.trim().is_empty() { "STANDARD" } else { storage }
         contents.push(ObjectSummary.new(
-            xml_first_text(block.clone(), "Key"),
-            xml_first_text(block.clone(), "LastModified"),
-            strip_etag_quotes(xml_first_text(block.clone(), "ETag")),
-            xml_parse_u64(xml_first_text(block.clone(), "Size")),
-            if storage.is_empty() { "STANDARD" } else { storage.clone() },
+            xml_child_text(block, "Key"),
+            xml_child_text(block, "LastModified"),
+            strip_etag_quotes(xml_child_text(block, "ETag")),
+            xml_child_u64(block, "Size")?,
+            storage_class,
         ))
     }
     let common_prefixes: Vec<str> = []
-    for block in xml_elements(xml, "CommonPrefixes").clone() {
-        common_prefixes.push(xml_first_text(block.clone(), "Prefix"))
+    for block in xml_descendants(root, "CommonPrefixes") {
+        common_prefixes.push(xml_child_text(block, "Prefix"))
     }
     ListObjectsV2Result.new(
-        xml_first_text(xml, "Name"),
+        xml_child_text(root, "Name"),
         contents,
         common_prefixes,
-        xml_first_text(xml, "IsTruncated") == "true",
-        xml_first_text_opt(xml, "NextContinuationToken"),
-        xml_parse_u64(xml_first_text(xml, "KeyCount")),
+        xml_child_text(root, "IsTruncated").trim() == "true",
+        xml_child_text_opt(root, "NextContinuationToken"),
+        xml_child_u64(root, "KeyCount")?,
     )
 }
 
 /// Parses an `InitiateMultipartUploadResult` document.
 pub fn parse_initiate_multipart_upload(xml: str) -> CreateMultipartUploadResult fails { S3Error } {
-    xml_require_root(xml, "InitiateMultipartUploadResult")?
-    let upload_id = xml_first_text(xml, "UploadId")
-    if upload_id.is_empty() {
+    let root = xml_expect_root(move xml_parse_document(xml)?, "InitiateMultipartUploadResult")?
+    let upload_id = xml_child_text(root, "UploadId")
+    if upload_id.trim().is_empty() {
         fail S3Error.Protocol { message: "s3 xml response is missing its UploadId element" }
     }
-    CreateMultipartUploadResult.new(xml_first_text(xml, "Bucket"), xml_first_text(xml, "Key"), upload_id)
+    CreateMultipartUploadResult.new(xml_child_text(root, "Bucket"), xml_child_text(root, "Key"), upload_id.trim().clone())
 }
 
 /// Parses a `CompleteMultipartUploadResult` document.
 pub fn parse_complete_multipart_upload(xml: str) -> CompleteMultipartUploadResult fails { S3Error } {
-    xml_require_root(xml, "CompleteMultipartUploadResult")?
-    CompleteMultipartUploadResult.new(
-        xml_first_text(xml, "Location"),
-        xml_first_text(xml, "Bucket"),
-        xml_first_text(xml, "Key"),
-        strip_etag_quotes(xml_first_text(xml, "ETag")),
-    )
+    let root = xml_expect_root(move xml_parse_document(xml)?, "CompleteMultipartUploadResult")?
+    let version_id: Option<str> = match xml_child_text_opt(root, "VersionId") {
+        .Some(v) => {
+            if v.trim().is_empty() { .None } else { .Some(v) }
+        }
+        .None => .None,
+    }
+    CompleteMultipartUploadResult {
+        location: xml_child_text(root, "Location"),
+        bucket: xml_child_text(root, "Bucket"),
+        key: xml_child_text(root, "Key"),
+        etag: strip_etag_quotes(xml_child_text(root, "ETag")),
+        version_id,
+    }
 }
 
 /// Parses a `CopyObjectResult` document.
 pub fn parse_copy_object(xml: str) -> CopyObjectResult fails { S3Error } {
-    xml_require_root(xml, "CopyObjectResult")?
+    let root = xml_expect_root(move xml_parse_document(xml)?, "CopyObjectResult")?
     CopyObjectResult.new(
-        strip_etag_quotes(xml_first_text(xml, "ETag")),
-        xml_first_text(xml, "LastModified"),
+        strip_etag_quotes(xml_child_text(root, "ETag")),
+        xml_child_text(root, "LastModified"),
     )
 }
 
-/// Parses a `DeleteResult` document (batch delete outcome).
+/// Parses a `DeleteResult` document (batch delete outcome). The
+/// `code`/`message` strings it returns are raw server text: the
+/// client redacts them of the request's secrets before returning
+/// them (see `S3Client.delete_objects`).
 pub fn parse_delete_objects(xml: str) -> DeleteObjectsResult fails { S3Error } {
-    xml_require_root(xml, "DeleteResult")?
+    let root = xml_expect_root(move xml_parse_document(xml)?, "DeleteResult")?
     let deleted: Vec<DeletedObject> = []
-    for block in xml_elements(xml, "Deleted").clone() {
-        let version: str = xml_first_text(block.clone(), "VersionId")
-        deleted.push(DeletedObject.new(
-            xml_first_text(block.clone(), "Key"),
-            if version.is_empty() { .None } else { .Some(version.clone()) },
-        ))
+    for block in xml_descendants(root, "Deleted") {
+        let version: Option<str> = match xml_child_text_opt(block, "VersionId") {
+            .Some(v) => {
+                if v.trim().is_empty() { .None } else { .Some(v) }
+            }
+            .None => .None,
+        }
+        deleted.push(DeletedObject.new(xml_child_text(block, "Key"), version))
     }
     let errors: Vec<DeleteObjectError> = []
-    for block in xml_elements(xml, "Error").clone() {
+    for block in xml_descendants(root, "Error") {
         errors.push(DeleteObjectError.new(
-            xml_first_text(block.clone(), "Key"),
-            xml_first_text(block.clone(), "Code"),
-            xml_first_text(block.clone(), "Message"),
+            xml_child_text(block, "Key"),
+            xml_child_text(block, "Code"),
+            xml_child_text(block, "Message"),
         ))
     }
     DeleteObjectsResult.new(deleted, errors)
 }
 
 /// Parses an S3 `<Error><Code>…</Code><Message>…</Message></Error>`
-/// document into `(code, message)`; `.None` when the document holds
-/// no `Error` element. Never fails: callers use it on error paths
-/// where a malformed body must not mask the HTTP status.
+/// document into `(code, message)`; `.None` when the document
+/// holds no `Error` element or is malformed. Never fails: callers
+/// use it on error paths where a malformed body must not mask the
+/// HTTP status. Text is preserved exactly (not trimmed).
 pub fn parse_s3_error(xml: str) -> Option<(str, str)> {
-    let blocks = xml_elements(xml, "Error")
-    if blocks.is_empty() {
-        .None
-    } else {
-        let block = blocks[0u64].clone()
-        .Some((xml_first_text(block.clone(), "Code"), xml_first_text(block.clone(), "Message")))
+    let parsed: Result<XmlElement, S3Error> = try { .Ok(xml_parse_document(xml)?) } catch { e => .Err(e.clone()) }
+    match parsed {
+        .Ok(root) => match xml_find_first(root, "Error") {
+            .Some(block) => .Some((xml_child_text(block, "Code"), xml_child_text(block, "Message"))),
+            .None => .None,
+        },
+        .Err(_) => .None,
     }
 }
 
@@ -500,16 +897,18 @@ pub const S3_XMLNS: str = "http://s3.amazonaws.com/doc/2006-03-01/"
 /// to `aws_region`. Callers omit the body entirely for `us-east-1`
 /// (the client does); this builder always produces the document.
 pub fn build_create_bucket_config(aws_region: str) -> str {
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CreateBucketConfiguration xmlns=\"${S3_XMLNS}\"><LocationConstraint>${xml_escape(aws_region.clone())}</LocationConstraint></CreateBucketConfiguration>"
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CreateBucketConfiguration xmlns=\"${S3_XMLNS}\"><LocationConstraint>${xml_escape(aws_region)}</LocationConstraint></CreateBucketConfiguration>"
 }
 
 /// Builds a `Delete` document deleting every key in `keys`.
 pub fn build_delete_objects(keys: Vec<str>) -> str {
-    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Delete xmlns=\"${S3_XMLNS}\">"
-    for key in keys.clone() {
-        out = "${out}<Object><Key>${xml_escape(key.clone())}</Key></Object>"
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Delete xmlns=\"${S3_XMLNS}\">")
+    for key in keys {
+        out.push_str("<Object><Key>${xml_escape(key)}</Key></Object>")
     }
-    "${out}</Delete>"
+    out.push_str("</Delete>")
+    std.text.from_utf8_lossy(out.into_vec())
 }
 
 /// Builds a `CompleteMultipartUpload` document for `parts`, sorted
@@ -518,9 +917,11 @@ pub fn build_delete_objects(keys: Vec<str>) -> str {
 pub fn build_complete_multipart_upload(parts: Vec<CompletedPart>) -> str {
     let sorted: Vec<CompletedPart> = parts.clone()
     sorted.sort_by({ (a: CompletedPart, b: CompletedPart) -> std.Ordering => a.part_number.cmp(b.part_number) })
-    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CompleteMultipartUpload xmlns=\"${S3_XMLNS}\">"
-    for part in sorted.clone() {
-        out = "${out}<Part><PartNumber>${part.part_number}</PartNumber><ETag>${xml_escape(strip_etag_quotes(part.etag.clone()))}</ETag></Part>"
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?><CompleteMultipartUpload xmlns=\"${S3_XMLNS}\">")
+    for part in sorted {
+        out.push_str("<Part><PartNumber>${part.part_number}</PartNumber><ETag>${xml_escape(strip_etag_quotes(part.etag))}</ETag></Part>")
     }
-    "${out}</CompleteMultipartUpload>"
+    out.push_str("</CompleteMultipartUpload>")
+    std.text.from_utf8_lossy(out.into_vec())
 }
