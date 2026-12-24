@@ -69,6 +69,24 @@ rule, or a bogus `problem_policy` fails the load with
   at `cookie.secret` and `csrf.secret`. A secret at any other
   recognised key fails with `SecretViolation`; secrets at
   unrecognised keys are ignored by the loader.
+- **Alias precedence** — when several spellings of one canonical
+  key are present (`host.allowlist` vs `host.allowed`,
+  `rate.enabled` vs `rate_limit.enabled`, an indexed list vs a
+  scalar string), the value from the later layer wins (by
+  `neotales.config` provenance); within one layer the canonical
+  spelling wins. List aliases replace — never concatenate with —
+  earlier spellings. A non-empty map or nested list under a
+  recognised key (e.g. `compression.level = {"bad": 99}` or
+  `host.allowlist = [["a.com"]]`) fails loudly instead of being
+  silently dropped after flattening. List elements containing
+  commas or control bytes, and header/cookie string keys
+  (`security.csp`, `session.cookie_name`, …) containing CR/LF or
+  other control bytes, are likewise rejected. `problem_policy`
+  is trimmed and lower-cased before decoding, so `" include "`
+  really means `IncludeDetails`. Unsigned integers are digits
+  only (a leading `+` is rejected); `session.max_age_secs = 0`
+  and `cors.max_age_secs = 0` decode to `None` in
+  `neotales.web.WebConfig`.
 - **Errors** never carry a configuration value: `ConfigWebError`
   (`Load` / `Parse` / `Missing` / `InvalidValue` / `SecretViolation`)
   holds key names and fixed labels only, and
@@ -86,19 +104,19 @@ comma-separated string.
 | Config key | `WebConfig` target | Notes |
 | --- | --- | --- |
 | `bind_addr` | — (`LoadedWebConfig.bind_addr`) | `host`, `host:port`, or `:port`; port validated 1–65535 |
-| `host.allowlist` (alias `host`) | `host_allowlist` | list of hosts |
+| `host` (aliases `host.allowlist`, `host.allow_list`, `host.allowed`, `host.allowed_hosts`) | `host_allowlist` | list of hosts |
 | `body_limit` | `body_limit` | unsigned bytes |
 | `session.enabled`, `session.cookie_name`, `session.max_age_secs` | `session.*` | |
-| `csrf.enabled`, `csrf.cookie_name`, `csrf.secret`, `csrf.form_field`, `csrf.check_origin` | `csrf.*` | `csrf.secret` may be a `Secret` |
+| `csrf.enabled`, `csrf.cookie_name`, `csrf.secret`, `csrf.form_field`, `csrf.check_origin`, `csrf.canonical_origin`, `csrf.header_names` | `csrf.*` | `csrf.secret` may be a `Secret`; `csrf.canonical_origin` is a `scheme://host[:port]` origin (empty = unset) enabling exact scheme+host+port CSRF origin checks; `csrf.header_names` is a list of header names |
 | `cookie.secret` | `cookie_secret` | may be a `Secret` |
 | `compression.enabled`, `compression.min_bytes`, `compression.level` | `compression.*` | level must be 0–9 |
-| `proxy.trusted` (alias `proxy.trusted_proxies`) | `proxy.trusted` | each entry must parse as an `IpRule` |
-| `cors.allowed_origins` (aliases `cors.origins`, `cors.allow_origins`) | `cors.allow_origins` | |
+| `proxy.trusted` (aliases `proxy.trusted_proxies`, `proxy.trusted_proxy`) | `proxy.trusted` | each entry must parse as an `IpRule` (strict IPv6 shapes for `:`-bearing entries) |
+| `cors.origins` (aliases `cors.allowed_origins`, `cors.allow_origins`, `cors.allowed_origin`) | `cors.allow_origins` | |
 | `cors.credentials` (alias `cors.allow_credentials`), `cors.max_age_secs` | `cors.*` | |
 | `security.hsts`, `security.hsts_max_age_secs`, `security.csp`, `security.csp_nonce`, `security.frame_options`, `security.referrer_policy` | `security.*` | |
 | `rate.enabled`, `rate.per_second`, `rate.burst`, `rate.max_keys`, `rate.key_header` (`rate_limit.*` accepted) | `rate_limit.*` | |
 | `problem_policy` | `problem_policy` | `"redact"` or `"include"` only |
-| `inertia.version`, `inertia.root_title`, `inertia.root_id` | — (`LoadedWebConfig.inertia`) | `InertiaConfig` has no `WebConfig` field |
+| `inertia.version`, `inertia.root_title`, `inertia.root_id` | — (`LoadedWebConfig.inertia`) | `InertiaConfig` has no `WebConfig` field; `root_id` defaults to `"app"` when unset |
 
 Unknown keys are ignored by the loader (they still appear, redacted
 where applicable, in the snapshot below).
@@ -110,10 +128,18 @@ each value as a string, with **two** independent redactions:
 
 1. every `neotales.config` `Secret` value renders as `"***"`;
 2. every value whose key matches a deny-pattern — lower-cased path
-   containing `secret`, `password`, `token`, `key`, `dsn`, or
-   `private` (`is_sensitive_key`) — renders as `"***"`, even when it
-   was loaded as a plain string (the `vaelkeep` guarantee: a plain
-   JSON `"db.password": "hunter2"` can never leak).
+   containing `secret`, `password`, `passwd`, `passphrase`, `pwd`,
+   `token`, `key`, `dsn`, `private`, `database_url`,
+   `connection_string`, `connectionstring`, `conn_str`,
+   `credential`, `authorization`, `bearer`, `auth_header`, `hmac`,
+   `pepper`, or a service URL key such as `db.url` / `redis.url`
+   (`is_sensitive_key`) — renders as `"***"`, even when it was
+   loaded as a plain string (the `vaelkeep` guarantee: a plain
+   JSON `"db.password": "hunter2"` can never leak); and
+3. every value that itself looks secret-bearing
+   (`value_looks_secret`), whatever its key: PEM private-key
+   blocks, URLs with embedded `user:password@` credentials, and
+   `Bearer`/`Basic` authorization values.
 
 Matching is substring and fail-closed: `rate.key_header` is redacted
 too (it is a header *name*, but the pattern cannot know that).
@@ -121,8 +147,12 @@ too (it is a header *name*, but the pattern cannot know that).
 as `application/json` (`Cache-Control: no-store`) and **re-applies**
 pattern redaction at render time, so even a hand-built
 `NonSecretSnapshot.new(entries)` cannot emit a deny-pattern value.
-Entries accessors: `entries()`, `get(key)`, `has(key)`, `keys()`,
-`to_json()`, `describe()`.
+Entries accessors: `entries()`, `get(key)`, `has(key)`, `len()`,
+`keys()`, `to_json()`, `describe()` (keys are escaped in
+`describe()` when they contain control bytes, quotes, backslashes,
+or `=`, so they cannot forge log lines). Duplicate keys passed to
+`NonSecretSnapshot.new` are deduplicated last-wins, matching
+`WebConfig.from_pairs`.
 
 ## `AppConfig` service wiring
 
@@ -147,7 +177,12 @@ Layers:
 - `AppConfig.Static(web_cfg)` — zero-IO test layer over a fixed
   `WebConfig`; `get` accepts canonical pair keys (`"cookie.secret"`,
   `"web.cookie.secret"`). `AppConfig.StaticLoaded(loaded)` also
-  carries bind/Inertia extras.
+  carries bind/Inertia extras. Note the key-spelling asymmetry:
+  `FromConfig` reads the config tree (aliases and indexed list
+  keys such as `host.allowlist.0`, `rate_limit.enabled` work),
+  while `Static`/`StaticLoaded` only accept the canonical pair
+  keys emitted by `raw_entries_of` (`host.0`, `rate.enabled`,
+  `csrf.canonical_origin`, `inertia.root_id`, …).
 
 ## Diagnostics route
 
@@ -166,8 +201,10 @@ fn handle_ctx(mut ctx: neotales.web.Ctx) -> http.Response {
 `mount_config_routes(router, prefix)` registers
 `GET <prefix>/snapshot` at route id 0 (prefer the `_at` form with an
 explicit base); `handle_config_snapshot(ctx)` serves it from the
-provided `AppConfig`. The route uses the API mask (no session/CSRF
-cookies minted for a diagnostics read). **The handler performs no
+provided `AppConfig`. The route uses the API mask with CORS
+disabled (no session/CSRF cookies minted for a diagnostics read,
+and no cross-origin read of the snapshot even under a broad app
+CORS policy). **The handler performs no
 authentication** — mount it behind your admin guard or a
 loopback-only bind.
 

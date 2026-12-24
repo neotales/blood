@@ -13,10 +13,18 @@ copy-pasteable contract. Only edit inside `lib/config/web/`
 - **Pre-alpha unaudited.** Never present as production-ready.
 - **No secret ever leaks.** `ConfigWebError` carries key names and
   fixed labels only — never a value. `to_web_error()` uses fixed
-  messages; `describe()` never interpolates a config value.
+  messages; `describe()` never interpolates a config value (keys
+  are JSON-escaped when they contain control bytes, quotes,
+  backslashes, or `=`).
   `NonSecretSnapshot` redacts `Secret` values *and* deny-pattern
-  keys (`secret/password/token/key/dsn/private`, substring,
-  case-insensitive) to `"***"` — including plain-string secrets.
+  keys (`secret`, `password`, `passwd`, `passphrase`, `pwd`,
+  `token`, `key`, `dsn`, `private`, `database_url`,
+  `connection_string`, `connectionstring`, `conn_str`,
+  `credential`, `authorization`, `bearer`, `auth_header`, `hmac`,
+  `pepper`, service `*.url` keys; substring, case-insensitive)
+  to `"***"` — including plain-string secrets — plus value-based
+  secrets (`value_looks_secret`: PEM private keys, URLs with
+  embedded `user:password@`, `Bearer`/`Basic` values).
   `snapshot_response` re-applies pattern redaction at render time.
 - **Secrets accepted only at `cookie.secret` / `csrf.secret`.** A
   `Secret` at any other recognised key is `SecretViolation`.
@@ -24,7 +32,13 @@ copy-pasteable contract. Only edit inside `lib/config/web/`
   before `WebConfig.from_pairs` (which itself falls back silently):
   bad booleans/integers, compression `level > 9`, unparseable
   trusted-proxy rules, bogus `problem_policy`, malformed
-  `bind_addr` all fail the load.
+  `bind_addr`, non-empty maps/nested lists under recognised keys,
+  comma/control bytes in list elements and header/cookie keys,
+  and invalid `csrf.canonical_origin` all fail the load.
+- **Alias precedence.** Multiple spellings of one canonical key
+  resolve by layer provenance (later layer wins; within a layer
+  the canonical spelling wins) — list aliases replace, never
+  concatenate.
 - **Diagnostics route has no auth.** `handle_config_snapshot`
   performs no authentication (no auth dep by design). Mount behind
   the app's admin guard / loopback bind; say so in app docs.
@@ -55,7 +69,7 @@ require_web_config(cfg, prefix) -> LoadedWebConfig               // + Missing wh
 WebConfigBridge.new(prefix) / .default()                         // default prefix "web."
 bridge.load(cfg) / .load_full(cfg) / .require(cfg) / .snapshot(cfg)
 LoadedWebConfig { web, bind_addr = "", inertia = InertiaConfig {} }
-snapshot_response(snapshot: NonSecretSnapshot) -> http.Response  // brief's "WebResponse" is http.Response here
+snapshot_response(snapshot: NonSecretSnapshot) -> http.Response  // Cache-Control: no-store
 NonSecretSnapshot.from_config(cfg) / .new(entries) / .from_pairs(entries)
 AppConfig.web_config() needs { AppConfig } fails { ConfigWebError }
 mount_config_routes_at(mut router, prefix, base_id) -> (WebRouter, ConfigRouteIds)
@@ -63,11 +77,14 @@ handle_config_snapshot(mut ctx) -> http.Response needs { AppConfig }
 ```
 
 Recognised keys (relative to prefix): `bind_addr`, `host`
-(`host.allowlist`), `body_limit`, `session.*`, `csrf.*`,
-`cookie.secret`, `compression.*`, `proxy.trusted`,
-`cors.origins` (`cors.allowed_origins`), `cors.*`, `security.*`,
-`rate.*` (`rate_limit.*`), `problem_policy`,
-`inertia.version|root_title|root_id`. Full table: README.
+(`host.allowlist|allow_list|allowed|allowed_hosts`), `body_limit`,
+`session.*`, `csrf.*` (incl. `canonical_origin`, `header_names`),
+`cookie.secret`, `compression.*`, `proxy.trusted`
+(`trusted_proxies|trusted_proxy`), `cors.origins`
+(`allowed_origins|allow_origins|allowed_origin`), `cors.*`,
+`security.*`, `rate.*` (`rate_limit.*`), `problem_policy`,
+`inertia.version|root_title|root_id` (`root_id` defaults to
+`"app"`). Full table: README.
 
 ## Wiring template
 
@@ -127,5 +144,5 @@ blood test lib/config/web/
 blood lint lib/config/web/   # expect: ok: 0 lint findings
 ```
 
-Commit on the current task branch (never
-`main`/`master`; default branch is `dev` upstream).
+Commit on a task branch (never `main`/`master`; default branch
+is `dev` upstream).
