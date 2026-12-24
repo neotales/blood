@@ -1,19 +1,100 @@
 namespace neotales.docker.compose
 
 /// Validates the invariants every consumer of a `ComposeProject`
-/// relies on: every service declares a non-empty `image`, and service
-/// names are unique. Parsing enforces these for a single document;
-/// `merge_projects` re-checks them on the merged result.
+/// relies on: service names are non-empty and unique, every service
+/// declares a non-empty `image`, environment/label keys are unique
+/// and well-formed, `env_file` paths carry no NUL/control characters,
+/// literal ports are in range with a known protocol, volume targets
+/// are present and well-formed, dependencies name a service, and
+/// restart attempt counts are never negative. Unresolved short-form
+/// ports (non-empty `raw` containing `$`) are exempt from the numeric
+/// checks until `resolve` re-parses them. Parsing enforces these for
+/// a single document; `merge_projects`, `resolve`, `startup_order`,
+/// and `plan` re-check them on their results/inputs.
 pub fn validate_project(project: ComposeProject) -> () fails { ComposeError } {
-    let seen: Vec<str> = []
-    for spec in project.services.clone() {
+    let seen = compose_fresh_set()
+    for spec in project.services {
+        if spec.name.is_empty() {
+            fail ComposeError.Invalid { message: "service name is empty" }
+        }
         if spec.image.is_empty() {
             fail ComposeError.Invalid { message: "service ${spec.name} requires an image".clone() }
         }
-        if seen.contains(spec.name.clone()) {
+        if seen.contains_str(spec.name.clone()) {
             fail ComposeError.Invalid { message: "duplicate service ${spec.name}".clone() }
         }
-        seen.push(spec.name.clone())
+        seen.insert(spec.name.clone(), true)
+        let env_seen = compose_fresh_set()
+        for pair in spec.environment {
+            validate_map_key(pair.0, "environment")?
+            if env_seen.contains_str(pair.0.clone()) {
+                fail ComposeError.Invalid { message: "service ${spec.name} has a duplicate environment key" }
+            }
+            env_seen.insert(pair.0.clone(), true)
+        }
+        let label_seen = compose_fresh_set()
+        for pair in spec.labels {
+            validate_map_key(pair.0, "label")?
+            if label_seen.contains_str(pair.0.clone()) {
+                fail ComposeError.Invalid { message: "service ${spec.name} has a duplicate label key" }
+            }
+            label_seen.insert(pair.0.clone(), true)
+        }
+        for path in spec.env_file {
+            if path.is_empty() {
+                fail ComposeError.Invalid { message: "service ${spec.name} has an empty env_file path" }
+            }
+            validate_path_text(path, "env_file path")?
+        }
+        for port in spec.ports {
+            if port.raw.is_empty() {
+                if port.target == 0u64 || port.target > 65535u64 {
+                    fail ComposeError.Invalid { message: "service ${spec.name} has a port out of range" }
+                }
+                match port.published {
+                    .Some(p) => {
+                        if p == 0u64 || p > 65535u64 {
+                            fail ComposeError.Invalid { message: "service ${spec.name} has a port out of range" }
+                        }
+                    }
+                    .None => ()
+                }
+                if !port.protocol.contains("$") && port.protocol != "tcp" && port.protocol != "udp" && port.protocol != "sctp" {
+                    fail ComposeError.Invalid { message: "service ${spec.name} has an unknown port protocol" }
+                }
+            }
+        }
+        for mount in spec.volumes {
+            if mount.target.is_empty() {
+                fail ComposeError.Invalid { message: "service ${spec.name} has a volume mount with an empty target" }
+            }
+            validate_path_text(mount.source, "volume source")?
+            validate_path_text(mount.target, "volume target")?
+            if mount.kind != "" && mount.kind != "bind" && mount.kind != "volume" && mount.kind != "tmpfs" {
+                fail ComposeError.Invalid { message: "service ${spec.name} has an unknown volume mount type" }
+            }
+            if is_runtime_socket_path(mount.source) {
+                fail ComposeError.Invalid { message: "service ${spec.name} bind mount source is a container runtime socket" }
+            }
+        }
+        for dep in spec.depends_on {
+            if dep.service.is_empty() {
+                fail ComposeError.Invalid { message: "service ${spec.name} has a dependency with an empty service name" }
+            }
+        }
+        match spec.restart {
+            .Some(policy) => {
+                match policy.max_attempts {
+                    .Some(n) => {
+                        if n < 0i64 {
+                            fail ComposeError.Invalid { message: "service ${spec.name} has a negative restart attempt count" }
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            .None => ()
+        }
     }
     ()
 }
@@ -77,8 +158,12 @@ pub fn merge_yaml_documents(base_text: str, overlay_text: str) -> ComposeProject
 /// a partial JSON document, then merges with `merge_projects`.
 pub fn merge_json_documents(base_text: str, overlay_text: str) -> ComposeProject fails { ComposeError } {
     let base = parse_json(base_text)?
+    if overlay_text.len() > MAX_COMPOSE_SOURCE_BYTES {
+        fail ComposeError.Parse { message: "JSON source exceeds size limit" }
+    }
     let parsed = try { std.json.Value.parse(overlay_text)? } catch { std.json.Bad { .. } => fail ComposeError.Parse { message: "invalid JSON document" } }
-    let overlay = normalize_project_partial(yaml_from_json(parsed))?
+    let nodes_left = MAX_YAML_NODES
+    let overlay = normalize_project_partial(yaml_from_json_limited(parsed, 0u64, mut nodes_left)?)?
     merge_projects(base, overlay)?
 }
 
@@ -185,13 +270,25 @@ priv fn union_strs(current: Vec<str>, overlay: Vec<str>) -> Vec<str> {
     out
 }
 
+priv fn ports_same_key(a: PortMapping, b: PortMapping) -> bool {
+    // An unexpanded spec (its raw spelling contains `$`) has no
+    // numeric identity yet — every such port reads target 0 — so two
+    // of them collide only when their raw spellings are identical.
+    // Numeric ports key on (target, protocol), so an overlay can
+    // republish the same container port.
+    if a.raw.contains("$") || b.raw.contains("$") {
+        return !a.raw.is_empty() && a.raw == b.raw
+    }
+    a.target == b.target && a.protocol == b.protocol
+}
+
 priv fn upsert_ports(current: Vec<PortMapping>, overlay: Vec<PortMapping>) -> Vec<PortMapping> {
     let out = current.clone()
     for port in overlay {
         let i = 0u64
         let hit = false
         while i < out.len() {
-            if out[i].target == port.target && out[i].protocol == port.protocol {
+            if ports_same_key(out[i].clone(), port) {
                 out[i] = port.clone()
                 hit = true
                 break
@@ -298,78 +395,158 @@ priv fn merge_volumes_top(base: Vec<VolumeSpec>, overlay: Vec<VolumeSpec>) -> Ve
 
 // --- env_file ---------------------------------------------------------------
 
+/// Maximum accepted `env_file` content size in bytes (1 MiB).
+pub const MAX_ENV_FILE_BYTES: u64 = 1048576
+
 /// Parses dotenv `content` into ordered `(key, value)` entries.
 ///
-/// Blank lines and `#` comments are skipped, a leading `export ` is
-/// optional, single-quoted values are literal, double-quoted values
-/// decode `\"`, `\\`, `\n`, and `\t`, and an unquoted trailing
-/// ` # comment` is stripped. A bare `KEY` (no `=`) is a pass-through
-/// entry (`.None` value), matching `environment` list spelling. A
-/// line whose key is empty or contains whitespace fails `Invalid`.
+/// One leading UTF-8 BOM is stripped. Blank lines and `#` comments
+/// (including tab-indented ones) are skipped, a leading `export `
+/// or `export\t` is optional, single-quoted values are literal,
+/// double-quoted values decode `\"`, `\\`, `\n`, and `\t`, and a
+/// trailing comment after a quoted or unquoted value is stripped.
+/// A bare `KEY` (no `=`) is a pass-through entry (`.None` value),
+/// matching `environment` list spelling. Keys must match
+/// `[A-Za-z_][A-Za-z0-9_]*`; a repeated key keeps its first position
+/// with the last value. Content over `MAX_ENV_FILE_BYTES` fails.
 pub fn parse_env_file(content: str) -> Vec<(str, Option<str>)> fails { ComposeError } {
+    if content.len() > MAX_ENV_FILE_BYTES {
+        fail ComposeError.Invalid { message: "env_file content exceeds size limit" }
+    }
+    let bytes: [u8] = content
+    let text = if content.len() >= 3u64 && bytes[0u64] == 239u8 && bytes[1u64] == 187u8 && bytes[2u64] == 191u8 {
+        content[3u64..content.len()].clone()
+    } else {
+        content.clone()
+    }
     let out: Vec<(str, Option<str>)> = []
-    for raw in content.lines() {
+    for raw in text.lines() {
         let line = raw.trim().clone()
         if line.is_empty() || line.starts_with("#") {
             continue
         }
-        let body = if line.starts_with("export ") { line[7u64..line.len()].trim().clone() } else { line.clone() }
+        let line_bytes: [u8] = line
+        let body = if line.starts_with("export") && line.len() > 6u64 && (line_bytes[6u64] == 32u8 || line_bytes[6u64] == 9u8) {
+            line[6u64..line.len()].trim().clone()
+        } else {
+            line.clone()
+        }
         let entry = split_env_entry(body)
-        if entry.0.is_empty() || entry.0.contains(" ") || entry.0.contains("\t") {
+        if !valid_env_file_key(entry.0) {
             fail ComposeError.Invalid { message: "env_file entry has an invalid key" }
         }
         let value: Option<str> = match entry.1.clone() {
             .Some(text) => .Some(unquote_env_value(text)?),
             .None => .None,
         }
-        out.push((entry.0.clone(), value))
+        out = upsert_env(out, [(entry.0.clone(), value)])
     }
     out
+}
+
+/// True when `key` matches `[A-Za-z_][A-Za-z0-9_]*`.
+priv fn valid_env_file_key(key: str) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    let bytes: [u8] = key
+    let first = bytes[0u64]
+    let first_ok = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || first == 95u8
+    if !first_ok {
+        return false
+    }
+    let i = 1u64
+    while i < key.len() {
+        let b = bytes[i]
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Fails when the text after a closing quote is neither empty nor a
+/// `#`/`\t#` comment.
+priv fn check_env_trailing(text: str, at: u64) -> () fails { ComposeError } {
+    let rest = text[at..text.len()].trim().clone()
+    if !rest.is_empty() && !rest.starts_with("#") {
+        fail ComposeError.Invalid { message: "env_file value has unexpected trailing content" }
+    }
+    ()
 }
 
 priv fn unquote_env_value(text: str) -> str fails { ComposeError } {
     let trimmed = text.trim().clone()
     if trimmed.starts_with("\"") {
-        if trimmed.len() < 2u64 || !trimmed.ends_with("\"") {
-            fail ComposeError.Invalid { message: "env_file value has an unterminated quote" }
-        }
-        let inner = trimmed[1u64..trimmed.len() - 1u64].clone()
-        let out = ""
-        let i = 0u64
-        while i < inner.len() {
-            let b = inner.byte(i)
-            if b == 92u8 && i + 1u64 < inner.len() {
-                let esc = inner.byte(i + 1u64)
-                if esc == 110u8 {
-                    out.push("\n")
-                } else if esc == 116u8 {
-                    out.push("\t")
-                } else {
-                    let piece: view str = inner[i + 1u64..i + 2u64]
-                    out.push(piece)
+        let bytes: [u8] = trimmed
+        let buf = std.bytes.Bytes.new()
+        let i = 1u64
+        let run_start = 1u64
+        while i < trimmed.len() {
+            let b = bytes[i]
+            if b == 34u8 {
+                if i > run_start {
+                    buf.push_str_range(trimmed, run_start, i - run_start)
                 }
-                i = i + 2u64
-            } else {
-                let end = inner.floor_char_boundary(i + 1u64)
-                let stop = if end > i { end } else { i + 1u64 }
-                let piece: view str = inner[i..stop]
-                out.push(piece)
-                i = stop
+                check_env_trailing(trimmed, i + 1u64)?
+                return buf.into_str_lossy()
             }
+            if b == 92u8 {
+                if i > run_start {
+                    buf.push_str_range(trimmed, run_start, i - run_start)
+                }
+                if i + 1u64 >= trimmed.len() {
+                    fail ComposeError.Invalid { message: "env_file value has an unterminated quote" }
+                }
+                let esc = bytes[i + 1u64]
+                if esc == 110u8 {
+                    buf.push_str("\n")
+                    i = i + 2u64
+                } else if esc == 116u8 {
+                    buf.push_str("\t")
+                    i = i + 2u64
+                } else if esc == 114u8 {
+                    buf.push_str("\r")
+                    i = i + 2u64
+                } else {
+                    // Copy the escaped scalar whole, whatever its width.
+                    let width = utf8_scalar_width(esc)
+                    let end = if i + 1u64 + width > trimmed.len() { trimmed.len() } else { i + 1u64 + width }
+                    buf.push_str_range(trimmed, i + 1u64, end - (i + 1u64))
+                    i = end
+                }
+                run_start = i
+                continue
+            }
+            i = i + 1u64
         }
-        return out
+        fail ComposeError.Invalid { message: "env_file value has an unterminated quote" }
     }
     if trimmed.starts_with("'") {
-        if trimmed.len() < 2u64 || !trimmed.ends_with("'") {
+        let bytes: [u8] = trimmed
+        let close = trimmed.len()
+        let i = 1u64
+        while i < trimmed.len() {
+            if bytes[i] == 39u8 {
+                close = i
+                break
+            }
+            i = i + 1u64
+        }
+        if close == trimmed.len() {
             fail ComposeError.Invalid { message: "env_file value has an unterminated quote" }
         }
-        return trimmed[1u64..trimmed.len() - 1u64].clone()
+        check_env_trailing(trimmed, close + 1u64)?
+        return trimmed[1u64..close].clone()
     }
-    // Unquoted: a space-tied `#` starts a trailing comment.
+    // Unquoted: a whitespace-tied `#` starts a trailing comment.
+    let bytes: [u8] = trimmed
     let plain = trimmed.clone()
     let i = 0u64
     while i + 1u64 < plain.len() {
-        if plain.byte(i) == 32u8 && plain.byte(i + 1u64) == 35u8 {
+        if (bytes[i] == 32u8 || bytes[i] == 9u8) && bytes[i + 1u64] == 35u8 {
             return plain[0u64..i].trim_end().clone()
         }
         i = i + 1u64
@@ -390,14 +567,21 @@ pub fn apply_env_files(project: ComposeProject, files: Vec<(str, str)>) -> Compo
     let services: Vec<ServiceSpec> = []
     for spec in project.services.clone() {
         let merged: Vec<(str, Option<str>)> = []
-        for path in spec.env_file.clone() {
+        let idx = 0u64
+        while idx < spec.env_file.len() {
+            let path = spec.env_file[idx].clone()
+            validate_path_text(path, "env_file path")?
             let content = file_content(files, path)
             match content {
                 .Some(text) => {
                     merged = upsert_env(merged, parse_env_file(text)?)
                 }
-                .None => fail ComposeError.Invalid { message: "env_file contents not supplied for ${path}".clone() },
+                // The path is caller data that may have been
+                // interpolated from a secret-bearing environment, so
+                // the diagnostic names only the index and service.
+                .None => fail ComposeError.Invalid { message: "env_file[${idx}] contents not supplied for service ${spec.name}".clone() },
             }
+            idx = idx + 1u64
         }
         merged = upsert_env(merged, spec.environment)
         let updated = ServiceSpec {
@@ -447,9 +631,113 @@ priv fn file_content(files: Vec<(str, str)>, path: str) -> Option<str> {
 /// Resolves `project` against `env`, then merges `files` env-file
 /// contents under each service's `environment` (`apply_env_files`).
 /// Resolving first means `env_file` paths may themselves contain
-/// `${...}` tokens, and file keys are the resolved paths.
+/// `${...}` tokens, and file keys are the resolved paths; the file
+/// *contents* themselves are not interpolated.
+///
+/// Pass-through `environment` entries keep their precedence over
+/// file contents without being clobbered by it: a pass-through is
+/// filled from `env` when the map holds the key, otherwise it keeps
+/// the value the env files supplied (or an explicit empty string
+/// when neither source provides one). Bare pass-through keys inside
+/// an env file are filled the same way.
 pub fn resolve_with_env_files(project: ComposeProject, env: neotales.os.env.Environment, files: Vec<(str, str)>) -> ComposeProject fails { ComposeError } {
-    apply_env_files(resolve(project, env)?, files)?
+    let budget = MAX_INTERPOLATED_BYTES
+    let stage = resolve_internal(project, env, mut budget, true)?
+    let services: Vec<ServiceSpec> = []
+    for spec in stage.services.clone() {
+        let merged: Vec<(str, Option<str>)> = []
+        let idx = 0u64
+        while idx < spec.env_file.len() {
+            let path = spec.env_file[idx].clone()
+            validate_path_text(path, "env_file path")?
+            match file_content(files, path) {
+                .Some(text) => merged = upsert_env(merged, parse_env_file(text)?),
+                .None => fail ComposeError.Invalid { message: "env_file[${idx}] contents not supplied for service ${spec.name}".clone() },
+            }
+            idx = idx + 1u64
+        }
+        for entry in spec.environment.clone() {
+            match entry.1.clone() {
+                .Some(value) => merged = upsert_env(merged, [(entry.0.clone(), .Some(value.clone()))]),
+                .None => {
+                    match env.get(entry.0) {
+                        .Some(from_env) => {
+                            charge_budget(mut budget, from_env.len())?
+                            merged = upsert_env(merged, [(entry.0.clone(), .Some(from_env.clone()))])
+                        }
+                        .None => {
+                            // Keep a file-supplied value; only invent
+                            // the explicit empty when no file named it.
+                            match merged_value(merged, entry.0) {
+                                .Some(.Some(_)) => (),
+                                _ => merged = upsert_env(merged, [(entry.0.clone(), .Some(""))]),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Fill bare pass-through keys that came from the files.
+        let filled: Vec<(str, Option<str>)> = []
+        for entry in merged.clone() {
+            match entry.1.clone() {
+                .Some(value) => filled.push((entry.0.clone(), .Some(value.clone()))),
+                .None => {
+                    match env.get(entry.0) {
+                        .Some(from_env) => {
+                            charge_budget(mut budget, from_env.len())?
+                            filled.push((entry.0.clone(), .Some(from_env.clone())))
+                        }
+                        .None => filled.push((entry.0.clone(), .Some(""))),
+                    }
+                }
+            }
+        }
+        let updated = ServiceSpec {
+            name: spec.name.clone(),
+            image: spec.image.clone(),
+            command: spec.command.clone(),
+            entrypoint: spec.entrypoint.clone(),
+            environment: filled,
+            env_file: spec.env_file.clone(),
+            ports: spec.ports.clone(),
+            volumes: spec.volumes.clone(),
+            depends_on: spec.depends_on.clone(),
+            networks: spec.networks.clone(),
+            labels: spec.labels.clone(),
+            container_name: spec.container_name.clone(),
+            working_dir: spec.working_dir.clone(),
+            user: spec.user.clone(),
+            hostname: spec.hostname.clone(),
+            tty: spec.tty,
+            stdin_open: spec.stdin_open,
+            privileged: spec.privileged,
+            profiles: spec.profiles.clone(),
+            expose: spec.expose.clone(),
+            healthcheck: spec.healthcheck.clone(),
+            restart: spec.restart.clone(),
+        }
+        services.push(updated)
+    }
+    let result = ComposeProject {
+        name: stage.name.clone(),
+        version: stage.version.clone(),
+        services,
+        networks: stage.networks.clone(),
+        volumes: stage.volumes.clone(),
+    }
+    validate_project(result)?
+    result
+}
+
+/// Returns the merged value for `key`, if present.
+priv fn merged_value(entries: Vec<(str, Option<str>)>, key: str) -> Option<Option<str>> {
+    for entry in entries {
+        if entry.0 == key {
+            return .Some(entry.1.clone())
+        }
+    }
+    .None
 }
 
 // --- profiles ---------------------------------------------------------------
@@ -523,12 +811,40 @@ pub fn select_profiles(project: ComposeProject, active: Vec<str>) -> ComposeProj
             services.push(spec.clone())
         }
     }
+    // Prune top-level declarations no kept service references.
+    let networks: Vec<NetworkSpec> = []
+    for net in project.networks.clone() {
+        let used = false
+        let net_name = net.name.clone()
+        for spec in services.clone() {
+            if spec.networks.contains(net_name) {
+                used = true
+            }
+        }
+        if used {
+            networks.push(net.clone())
+        }
+    }
+    let volumes: Vec<VolumeSpec> = []
+    for vol in project.volumes.clone() {
+        let used = false
+        for spec in services.clone() {
+            for mount in spec.volumes.clone() {
+                if mount.kind == "volume" && mount.source == vol.name {
+                    used = true
+                }
+            }
+        }
+        if used {
+            volumes.push(vol.clone())
+        }
+    }
     ComposeProject {
         name: project.name.clone(),
         version: project.version.clone(),
         services,
-        networks: project.networks.clone(),
-        volumes: project.volumes.clone(),
+        networks,
+        volumes,
     }
 }
 

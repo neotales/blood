@@ -1,27 +1,280 @@
 namespace neotales.docker.compose
 
-/// Expands one template against the explicit `env` map only.
-///
-/// This never reads the process environment: `env` is the caller's
-/// `neotales.os.env.Environment`, and a name it does not hold expands
-/// per the template's own default (or to empty text). Failures map to
-/// a value-free `Interpolation` error.
-priv fn interp(text: str, env: neotales.os.env.Environment) -> str fails { ComposeError } {
-    try { neotales.os.env.expand(text, env)? } catch { _ => fail ComposeError.Interpolation { message: "environment interpolation failed" } }
+/// Maximum cumulative interpolated output in bytes (16 MiB) across
+/// every scalar one `resolve` pass expands, literals and pass-through
+/// values included. The budget is charged as each piece is appended,
+/// so a refused expansion is never materialized whole.
+pub const MAX_INTERPOLATED_BYTES: u64 = 16777216
+
+/// Maximum nesting depth of `${...}` expressions in one template.
+pub const MAX_INTERPOLATION_DEPTH: u64 = 32
+
+/// Charges `amount` bytes against the cumulative interpolation budget.
+priv fn charge_budget(mut budget: u64, amount: u64) -> () fails { ComposeError } {
+    if amount > budget {
+        fail ComposeError.Interpolation { message: "interpolated output exceeds size limit" }
+    }
+    budget = budget - amount
+    ()
 }
 
-priv fn interp_list(items: Vec<str>, env: neotales.os.env.Environment) -> Vec<str> fails { ComposeError } {
+/// True for an ASCII variable-name start byte (`[A-Za-z_]`).
+priv fn interp_name_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+/// True for a variable-name continuation byte (`[A-Za-z0-9_]`).
+priv fn interp_name_continue(b: u8) -> bool {
+    interp_name_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+/// Expands one Compose template against the explicit `env` map only.
+///
+/// Supported syntax is exactly Compose's: `$VAR`, `${VAR}`, `$$` (a
+/// literal dollar), and the braced operators `:-`/`-` (default),
+/// `:?`/`?` (required; fails `MissingVariable`), and `:+`/`+`
+/// (alternate). Backslash is an ordinary literal character (so
+/// `C:\dir\$FOO` keeps its backslash and still expands `$FOO`),
+/// assignment operators (`:=`, `=`) are rejected, `$(...)` command
+/// substitution is rejected, and Go-template `{{`/`}}` markers
+/// outside balanced `${...}` spans are rejected. Every appended
+/// piece is charged against the shared cumulative `budget`. This
+/// never reads the process environment.
+priv fn interp(text: str, env: neotales.os.env.Environment, mut budget: u64) -> str fails { ComposeError } {
+    interp_range(text, 0u64, text.len(), env, mut budget, 0u64)?
+}
+
+priv fn interp_range(t: str, lo: u64, hi: u64, env: neotales.os.env.Environment, mut budget: u64, depth: u64) -> str fails { ComposeError } {
+    let bytes: [u8] = t
+    let buf = std.bytes.Bytes.new()
+    let i = lo
+    while i < hi {
+        let b = bytes[i]
+        if b == 36u8 {
+            if i + 1u64 < hi && bytes[i + 1u64] == 36u8 {
+                charge_budget(mut budget, 1u64)?
+                buf.push_str("$")
+                i = i + 2u64
+                continue
+            }
+            if i + 1u64 < hi && bytes[i + 1u64] == 40u8 {
+                fail ComposeError.Interpolation { message: "command substitution is not supported in Compose interpolation" }
+            }
+            if i + 1u64 < hi && bytes[i + 1u64] == 123u8 {
+                let (piece, next) = expand_braced(t, i, hi, env, mut budget, depth)?
+                buf.push_str(piece)
+                i = next
+                continue
+            }
+            if i + 1u64 < hi && interp_name_start(bytes[i + 1u64]) {
+                let j = i + 1u64
+                while j < hi && interp_name_continue(bytes[j]) {
+                    j = j + 1u64
+                }
+                let name = t[i + 1u64..j].clone()
+                let value = env.get(name) ?? ""
+                charge_budget(mut budget, value.len())?
+                buf.push_str(value)
+                i = j
+                continue
+            }
+            // A lone `$` (end of text, or before a digit/punctuation)
+            // is literal text.
+            charge_budget(mut budget, 1u64)?
+            buf.push_str("$")
+            i = i + 1u64
+            continue
+        }
+        if b == 123u8 && i + 1u64 < hi && bytes[i + 1u64] == 123u8 {
+            fail ComposeError.Interpolation { message: "Go-template syntax must be rendered before Compose interpolation" }
+        }
+        if b == 125u8 && i + 1u64 < hi && bytes[i + 1u64] == 125u8 {
+            fail ComposeError.Interpolation { message: "Go-template syntax must be rendered before Compose interpolation" }
+        }
+        // Literal run up to the next `$` or template marker. The run
+        // is copied whole; slicing stops only at ASCII delimiters,
+        // which can never split a multi-byte scalar.
+        let run_start = i
+        while i < hi {
+            let c = bytes[i]
+            if c == 36u8 {
+                break
+            }
+            if c == 123u8 && i + 1u64 < hi && bytes[i + 1u64] == 123u8 {
+                break
+            }
+            if c == 125u8 && i + 1u64 < hi && bytes[i + 1u64] == 125u8 {
+                break
+            }
+            i = i + 1u64
+        }
+        charge_budget(mut budget, i - run_start)?
+        buf.push_str_range(t, run_start, i - run_start)
+    }
+    buf.into_str_lossy()
+}
+
+/// Expands the braced reference starting at `i` (`${...}`), returning
+/// its text and the index just past the closing `}`. The returned
+/// piece has already been charged against `budget` by the branch
+/// that produced it.
+priv fn expand_braced(t: str, i: u64, hi: u64, env: neotales.os.env.Environment, mut budget: u64, depth: u64) -> (str, u64) fails { ComposeError } {
+    if depth >= MAX_INTERPOLATION_DEPTH {
+        fail ComposeError.Interpolation { message: "interpolation depth limit exceeded" }
+    }
+    let bytes: [u8] = t
+    let name_lo = i + 2u64
+    if name_lo >= hi || !interp_name_start(bytes[name_lo]) {
+        fail ComposeError.Interpolation { message: "invalid interpolation syntax" }
+    }
+    let j = name_lo + 1u64
+    while j < hi && interp_name_continue(bytes[j]) {
+        j = j + 1u64
+    }
+    if j >= hi {
+        fail ComposeError.Interpolation { message: "unterminated interpolation" }
+    }
+    let name = t[name_lo..j].clone()
+    if bytes[j] == 125u8 {
+        let value = env.get(name) ?? ""
+        charge_budget(mut budget, value.len())?
+        return (value.clone(), j + 1u64)
+    }
+    // Operator kinds: 0 default, 1 required, 2 alternate.
+    let op_kind = 0u64
+    let colon = false
+    let op_len = 1u64
+    let b = bytes[j]
+    if b == 58u8 {
+        colon = true
+        if j + 1u64 >= hi {
+            fail ComposeError.Interpolation { message: "unterminated interpolation" }
+        }
+        let nb = bytes[j + 1u64]
+        if nb == 45u8 {
+            op_kind = 0u64
+            op_len = 2u64
+        } else if nb == 63u8 {
+            op_kind = 1u64
+            op_len = 2u64
+        } else if nb == 43u8 {
+            op_kind = 2u64
+            op_len = 2u64
+        } else if nb == 61u8 {
+            fail ComposeError.Interpolation { message: "assignment operators are not supported in Compose interpolation" }
+        } else {
+            fail ComposeError.Interpolation { message: "invalid interpolation operator" }
+        }
+    } else if b == 45u8 {
+        op_kind = 0u64
+    } else if b == 63u8 {
+        op_kind = 1u64
+    } else if b == 43u8 {
+        op_kind = 2u64
+    } else if b == 61u8 {
+        fail ComposeError.Interpolation { message: "assignment operators are not supported in Compose interpolation" }
+    } else {
+        fail ComposeError.Interpolation { message: "invalid interpolation operator" }
+    }
+    let operand_lo = j + op_len
+    let operand_end = find_operand_end(t, operand_lo, hi, depth)?
+    let next = operand_end + 1u64
+    let (value, is_set) = match env.get(name) {
+        .Some(v) => (v.clone(), true),
+        .None => ("", false),
+    }
+    let is_nonempty = is_set && !value.is_empty()
+    let triggered = if colon { !is_nonempty } else { !is_set }
+    if op_kind == 0u64 {
+        if triggered {
+            let piece = interp_range(t, operand_lo, operand_end, env, mut budget, depth + 1u64)?
+            return (piece.clone(), next)
+        }
+        charge_budget(mut budget, value.len())?
+        return (value.clone(), next)
+    }
+    if op_kind == 2u64 {
+        if !triggered {
+            let piece = interp_range(t, operand_lo, operand_end, env, mut budget, depth + 1u64)?
+            return (piece.clone(), next)
+        }
+        return ("", next)
+    }
+    // Required (`:?`/`?`): a triggered requirement names the missing
+    // variable; the template's message operand is never echoed.
+    if triggered {
+        fail ComposeError.MissingVariable { name: name.clone() }
+    }
+    charge_budget(mut budget, value.len())?
+    (value.clone(), next)
+}
+
+/// Finds the `}` closing the operand that starts at `start`,
+/// accounting for nested `${...}` and bare `{...}` spans. Fails on
+/// `$(` anywhere in the operand and on unterminated input.
+priv fn find_operand_end(t: str, start: u64, hi: u64, depth: u64) -> u64 fails { ComposeError } {
+    let bytes: [u8] = t
+    let braces = 0u64
+    let k = start
+    while k < hi {
+        let b = bytes[k]
+        if b == 36u8 && k + 1u64 < hi {
+            let nb = bytes[k + 1u64]
+            if nb == 36u8 {
+                k = k + 2u64
+                continue
+            }
+            if nb == 40u8 {
+                fail ComposeError.Interpolation { message: "command substitution is not supported in Compose interpolation" }
+            }
+            if nb == 123u8 {
+                braces = braces + 1u64
+                if depth + braces > MAX_INTERPOLATION_DEPTH {
+                    fail ComposeError.Interpolation { message: "interpolation depth limit exceeded" }
+                }
+                k = k + 2u64
+                continue
+            }
+            k = k + 1u64
+            continue
+        }
+        if b == 123u8 {
+            braces = braces + 1u64
+            if depth + braces > MAX_INTERPOLATION_DEPTH {
+                fail ComposeError.Interpolation { message: "interpolation depth limit exceeded" }
+            }
+            k = k + 1u64
+            continue
+        }
+        if b == 125u8 {
+            if braces == 0u64 {
+                return k
+            }
+            braces = braces - 1u64
+            k = k + 1u64
+            continue
+        }
+        k = k + 1u64
+    }
+    fail ComposeError.Interpolation { message: "unterminated interpolation" }
+}
+
+priv fn interp_list(items: Vec<str>, env: neotales.os.env.Environment, mut budget: u64) -> Vec<str> fails { ComposeError } {
     let out: Vec<str> = []
     for item in items {
-        out.push(interp(item, env)?)
+        out.push(interp(item, env, mut budget)?)
     }
     out
 }
 
-priv fn interp_pairs(pairs: Vec<(str, str)>, env: neotales.os.env.Environment) -> Vec<(str, str)> fails { ComposeError } {
+/// Interpolates label *values* only. A mapping key is data, not a
+/// template: interpolating it would let a template value choose
+/// which variable a service reads (environment/label key injection),
+/// so keys pass through verbatim everywhere this helper is used.
+priv fn interp_values(pairs: Vec<(str, str)>, env: neotales.os.env.Environment, mut budget: u64) -> Vec<(str, str)> fails { ComposeError } {
     let out: Vec<(str, str)> = []
     for pair in pairs {
-        out.push((interp(pair.0, env)?, interp(pair.1, env)?))
+        out.push((pair.0.clone(), interp(pair.1, env, mut budget)?))
     }
     out
 }
@@ -31,37 +284,18 @@ priv fn interp_pairs(pairs: Vec<(str, str)>, env: neotales.os.env.Environment) -
 /// values) are filled from `env`, defaulting to an explicit empty
 /// string. The input project is unchanged, and the host process
 /// environment is never consulted.
+///
+/// Mapping keys are data, not templates, and are never interpolated:
+/// service names, top-level network/volume names, environment and
+/// label keys, `depends_on` service names, and mount kinds pass
+/// through verbatim. The resolved project is validated, so an image
+/// (or port, mount, or key) that expands to an invalid value fails
+/// `Invalid` here rather than reaching the planner.
 pub fn resolve(project: ComposeProject, env: neotales.os.env.Environment) -> ComposeProject fails { ComposeError } {
-    let services: Vec<ServiceSpec> = []
-    for spec in project.services.clone() {
-        services.push(resolve_service(spec, env)?)
-    }
-    let networks: Vec<NetworkSpec> = []
-    for net in project.networks.clone() {
-        networks.push(NetworkSpec {
-            name: interp(net.name, env)?,
-            driver: interp(net.driver, env)?,
-            internal: net.internal,
-            external: net.external,
-            labels: interp_pairs(net.labels, env)?,
-        })
-    }
-    let volumes: Vec<VolumeSpec> = []
-    for vol in project.volumes.clone() {
-        volumes.push(VolumeSpec {
-            name: interp(vol.name, env)?,
-            driver: interp(vol.driver, env)?,
-            external: vol.external,
-            labels: interp_pairs(vol.labels, env)?,
-        })
-    }
-    ComposeProject {
-        name: interp(project.name, env)?,
-        version: project.version.clone(),
-        services,
-        networks,
-        volumes,
-    }
+    let budget = MAX_INTERPOLATED_BYTES
+    let result = resolve_internal(project, env, mut budget, false)?
+    validate_project(result)?
+    result
 }
 
 /// Resolves `project` against an explicit ordered `(key, value)` map,
@@ -75,83 +309,160 @@ pub fn resolve_with_pairs(project: ComposeProject, pairs: Vec<(str, str)>) -> Co
     resolve(project, env)?
 }
 
-priv fn resolve_service(spec: ServiceSpec, env: neotales.os.env.Environment) -> ServiceSpec fails { ComposeError } {
+/// The shared resolution pass. With `keep_pass_through`, environment
+/// pass-through entries stay `.None` (for `resolve_with_env_files`,
+/// which fills them after env-file contents are merged underneath);
+/// otherwise they are filled from `env` now.
+priv fn resolve_internal(project: ComposeProject, env: neotales.os.env.Environment, mut budget: u64, keep_pass_through: bool) -> ComposeProject fails { ComposeError } {
+    let services: Vec<ServiceSpec> = []
+    for spec in project.services.clone() {
+        services.push(resolve_service(spec, env, mut budget, keep_pass_through)?)
+    }
+    let networks: Vec<NetworkSpec> = []
+    for net in project.networks.clone() {
+        networks.push(NetworkSpec {
+            name: net.name.clone(),
+            driver: interp(net.driver, env, mut budget)?,
+            internal: net.internal,
+            external: net.external,
+            labels: interp_values(net.labels, env, mut budget)?,
+        })
+    }
+    let volumes: Vec<VolumeSpec> = []
+    for vol in project.volumes.clone() {
+        volumes.push(VolumeSpec {
+            name: vol.name.clone(),
+            driver: interp(vol.driver, env, mut budget)?,
+            external: vol.external,
+            labels: interp_values(vol.labels, env, mut budget)?,
+        })
+    }
+    ComposeProject {
+        name: interp(project.name, env, mut budget)?,
+        version: project.version.clone(),
+        services,
+        networks,
+        volumes,
+    }
+}
+
+priv fn resolve_service(spec: ServiceSpec, env: neotales.os.env.Environment, mut budget: u64, keep_pass_through: bool) -> ServiceSpec fails { ComposeError } {
     let environment: Vec<(str, Option<str>)> = []
     for pair in spec.environment.clone() {
-        let key = interp(pair.0, env)?
+        // Keys are never interpolated (see `resolve` docs).
         let value: Option<str> = match pair.1.clone() {
-            .Some(text) => .Some(interp(text, env)?),
-            .None => .Some(env.get(key) ?? ""),
+            .Some(text) => .Some(interp(text, env, mut budget)?),
+            .None => {
+                if keep_pass_through {
+                    .None
+                } else {
+                    let filled = env.get(pair.0) ?? ""
+                    charge_budget(mut budget, filled.len())?
+                    .Some(filled.clone())
+                }
+            }
         }
-        environment.push((key, value))
+        environment.push((pair.0.clone(), value))
     }
     let ports: Vec<PortMapping> = []
     for port in spec.ports.clone() {
         if !port.raw.is_empty() {
-            ports.push(parse_port_spec(interp(port.raw, env)?)?)
+            // Re-parse strictly: a spec still carrying `$` after
+            // expansion (e.g. from `$$80`) fails instead of deferring
+            // forever.
+            ports.push(parse_port_spec_final(interp(port.raw, env, mut budget)?)?)
         } else {
+            let protocol = interp(port.protocol, env, mut budget)?
+            if protocol != "tcp" && protocol != "udp" && protocol != "sctp" {
+                fail ComposeError.Invalid { message: "unknown port protocol" }
+            }
+            let host_ip = interp(port.host_ip, env, mut budget)?
+            validate_path_text(host_ip, "port host address")?
             ports.push(PortMapping {
                 target: port.target,
                 published: port.published,
-                protocol: interp(port.protocol, env)?,
-                host_ip: interp(port.host_ip, env)?,
+                protocol,
+                host_ip,
                 raw: "",
             })
         }
     }
     let volumes: Vec<VolumeMount> = []
     for mount in spec.volumes.clone() {
+        let source = interp(mount.source, env, mut budget)?
+        let target = interp(mount.target, env, mut budget)?
+        validate_path_text(source, "volume source")?
+        validate_path_text(target, "volume target")?
+        // Kind is data, never interpolated. A short-form mount whose
+        // source was templated is re-classified from its expanded
+        // source (`${HOST}:/data` with HOST=/opt/host is a bind);
+        // an explicit `tmpfs` kind never changes.
+        let kind = if mount.kind == "tmpfs" {
+            "tmpfs"
+        } else if mount.source.contains("$") {
+            infer_volume_kind(source)
+        } else {
+            mount.kind.clone()
+        }
         volumes.push(VolumeMount {
-            source: interp(mount.source, env)?,
-            target: interp(mount.target, env)?,
+            source: source.clone(),
+            target: target.clone(),
             read_only: mount.read_only,
-            kind: interp(mount.kind, env)?,
+            kind,
         })
     }
     let depends_on: Vec<DependsOn> = []
     for dep in spec.depends_on.clone() {
+        // Dependency names are mapping keys: never interpolated.
         depends_on.push(DependsOn {
-            service: interp(dep.service, env)?,
-            condition: interp(dep.condition, env)?,
+            service: dep.service.clone(),
+            condition: interp(dep.condition, env, mut budget)?,
             required: dep.required,
         })
     }
     let healthcheck: Option<Healthcheck> = match spec.healthcheck.clone() {
         .Some(check) => Option.Some(Healthcheck {
-            argv: interp_list(check.argv, env)?,
-            interval: interp(check.interval, env)?,
-            timeout: interp(check.timeout, env)?,
+            argv: interp_list(check.argv, env, mut budget)?,
+            interval: interp(check.interval, env, mut budget)?,
+            timeout: interp(check.timeout, env, mut budget)?,
             retries: check.retries,
-            start_period: interp(check.start_period, env)?,
+            start_period: interp(check.start_period, env, mut budget)?,
             disable: check.disable,
         }),
         .None => .None,
     }
     let restart: Option<RestartPolicy> = match spec.restart.clone() {
-        .Some(policy) => Option.Some(RestartPolicy { name: interp(policy.name, env)?, max_attempts: policy.max_attempts }),
+        .Some(policy) => {
+            let name = interp(policy.name, env, mut budget)?
+            if name != "no" && name != "always" && name != "unless-stopped" && name != "on-failure" {
+                fail ComposeError.Invalid { message: "unknown restart policy" }
+            }
+            Option.Some(RestartPolicy { name, max_attempts: policy.max_attempts })
+        }
         .None => .None,
     }
     ServiceSpec {
-        name: interp(spec.name, env)?,
-        image: interp(spec.image, env)?,
-        command: interp_list(spec.command, env)?,
-        entrypoint: interp_list(spec.entrypoint, env)?,
+        // Service names are mapping keys: never interpolated.
+        name: spec.name.clone(),
+        image: interp(spec.image, env, mut budget)?,
+        command: interp_list(spec.command, env, mut budget)?,
+        entrypoint: interp_list(spec.entrypoint, env, mut budget)?,
         environment,
-        env_file: interp_list(spec.env_file, env)?,
+        env_file: interp_list(spec.env_file, env, mut budget)?,
         ports,
         volumes,
         depends_on,
-        networks: interp_list(spec.networks, env)?,
-        labels: interp_pairs(spec.labels, env)?,
-        container_name: interp(spec.container_name, env)?,
-        working_dir: interp(spec.working_dir, env)?,
-        user: interp(spec.user, env)?,
-        hostname: interp(spec.hostname, env)?,
+        networks: interp_list(spec.networks, env, mut budget)?,
+        labels: interp_values(spec.labels, env, mut budget)?,
+        container_name: interp(spec.container_name, env, mut budget)?,
+        working_dir: interp(spec.working_dir, env, mut budget)?,
+        user: interp(spec.user, env, mut budget)?,
+        hostname: interp(spec.hostname, env, mut budget)?,
         tty: spec.tty,
         stdin_open: spec.stdin_open,
         privileged: spec.privileged,
-        profiles: interp_list(spec.profiles, env)?,
-        expose: interp_list(spec.expose, env)?,
+        profiles: interp_list(spec.profiles, env, mut budget)?,
+        expose: interp_list(spec.expose, env, mut budget)?,
         healthcheck,
         restart,
     }
@@ -159,64 +470,87 @@ priv fn resolve_service(spec: ServiceSpec, env: neotales.os.env.Environment) -> 
 
 /// Returns service names in `depends_on` startup order: every
 /// dependency before the services that need it, declaration order as
-/// the tie-break.
+/// the tie-break (Kahn's algorithm over a `std.SecureMap` name index,
+/// O(V + E)).
 ///
-/// Fails with `UnknownService` when a dependency is not declared and
-/// with `Cycle` (naming the services still blocked) when the graph
-/// cannot be ordered.
+/// A dependency with `required: false` that names an undeclared
+/// service is ignored; a required undeclared dependency fails with
+/// `UnknownService`, and a cycle fails with `Cycle` (naming the
+/// services still blocked, in declaration order). The project is
+/// validated first, so duplicate names or missing images fail
+/// `Invalid` instead of producing a bogus order.
 pub fn startup_order(project: ComposeProject) -> Vec<str> fails { ComposeError } {
-    for spec in project.services.clone() {
-        for dep in spec.depends_on.clone() {
-            if project.service(dep.service).is_none() {
-                fail ComposeError.UnknownService { name: dep.service.clone() }
-            }
-        }
+    validate_project(project)?
+    let services = project.services.clone()
+    let count = services.len()
+    let index = compose_fresh_index()
+    let names: Vec<str> = []
+    let i = 0u64
+    while i < count {
+        index.insert(services[i].name.clone(), i)
+        names.push(services[i].name.clone())
+        i = i + 1u64
     }
-    let placed: Vec<str> = []
-    let remaining = project.service_names()
-    while !remaining.is_empty() {
-        let progressed = false
-        let i = 0u64
-        while i < remaining.len() {
-            let name = remaining[i].clone()
-            let ready = is_ready(project, name, placed)
-            if ready {
-                placed.push(name.clone())
-                remaining = without_name(remaining, name)
-                progressed = true
-            } else {
-                i = i + 1u64
-            }
-        }
-        if !progressed {
-            fail ComposeError.Cycle { services: remaining.clone() }
-        }
+    let indegree: Vec<u64> = []
+    let dependents: Vec<Vec<u64>> = []
+    let d = 0u64
+    while d < count {
+        indegree.push(0u64)
+        dependents.push([])
+        d = d + 1u64
     }
-    placed
-}
-
-priv fn is_ready(project: ComposeProject, name: str, placed: Vec<str>) -> bool {
-    match project.service(name) {
-        .Some(spec) => {
-            for dep in spec.depends_on.clone() {
-                if !placed.contains(dep.service.clone()) {
-                    return false
+    let s = 0u64
+    while s < count {
+        for dep in services[s].depends_on.clone() {
+            match index.get_cloned_str(dep.service.clone()) {
+                .Some(dep_at) => {
+                    dependents[dep_at].push(s)
+                    indegree[s] = indegree[s] + 1u64
+                }
+                .None => {
+                    if dep.required {
+                        fail ComposeError.UnknownService { name: dep.service.clone() }
+                    }
                 }
             }
-            true
         }
-        .None => false,
+        s = s + 1u64
     }
-}
-
-priv fn without_name(names: Vec<str>, name: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for item in names {
-        if item != name {
-            out.push(item.clone())
+    // Ready queue in declaration order, drained FIFO by cursor (never
+    // by removing from the front).
+    let queue: Vec<u64> = []
+    let q = 0u64
+    while q < count {
+        if indegree[q] == 0u64 {
+            queue.push(q)
+        }
+        q = q + 1u64
+    }
+    let placed: Vec<str> = []
+    let head = 0u64
+    while head < queue.len() {
+        let node = queue[head]
+        placed.push(names[node].clone())
+        head = head + 1u64
+        for follower in dependents[node].clone() {
+            indegree[follower] = indegree[follower] - 1u64
+            if indegree[follower] == 0u64 {
+                queue.push(follower)
+            }
         }
     }
-    out
+    if placed.len() != count {
+        let blocked: Vec<str> = []
+        let b = 0u64
+        while b < count {
+            if indegree[b] > 0u64 {
+                blocked.push(names[b].clone())
+            }
+            b = b + 1u64
+        }
+        fail ComposeError.Cycle { services: blocked }
+    }
+    placed
 }
 
 /// Returns the `depends_on` startup order of this project.
@@ -224,28 +558,46 @@ pub fn ComposeProject.startup_order(project: ComposeProject) -> Vec<str> fails {
     neotales.docker.compose.startup_order(project)?
 }
 
-/// Builds the startup plan for `project` (see `ComposePlan`).
+/// Builds the startup plan for `project` (see `ComposePlan`). The
+/// project is validated first.
 pub fn plan(project: ComposeProject) -> ComposePlan fails { ComposeError } {
+    validate_project(project)?
     let order = startup_order(project)?
+    let index = compose_fresh_index()
+    let i = 0u64
+    while i < project.services.len() {
+        index.insert(project.services[i].name.clone(), i)
+        i = i + 1u64
+    }
     let services: Vec<ServiceSpec> = []
     for name in order.clone() {
-        match project.service(name) {
-            .Some(spec) => services.push(spec.clone()),
+        match index.get_cloned_str(name.clone()) {
+            .Some(at) => services.push(project.services[at].clone()),
             .None => fail ComposeError.UnknownService { name: name.clone() },
         }
     }
     let networks: Vec<NetworkSpec> = project.networks.clone()
+    let net_seen = compose_fresh_set()
+    for net in networks.clone() {
+        net_seen.insert(net.name.clone(), true)
+    }
     for spec in project.services.clone() {
         for net_name in spec.networks.clone() {
-            if !has_network(networks, net_name) {
+            if !net_seen.contains_str(net_name.clone()) {
+                net_seen.insert(net_name.clone(), true)
                 networks.push(NetworkSpec { name: net_name.clone(), driver: "", internal: false, external: false, labels: [] })
             }
         }
     }
     let volumes: Vec<VolumeSpec> = project.volumes.clone()
+    let vol_seen = compose_fresh_set()
+    for vol in volumes.clone() {
+        vol_seen.insert(vol.name.clone(), true)
+    }
     for spec in project.services.clone() {
         for mount in spec.volumes.clone() {
-            if mount.kind == "volume" && !mount.source.is_empty() && !has_volume(volumes, mount.source) {
+            if mount.kind == "volume" && !mount.source.is_empty() && !vol_seen.contains_str(mount.source.clone()) {
+                vol_seen.insert(mount.source.clone(), true)
                 volumes.push(VolumeSpec { name: mount.source.clone(), driver: "", external: false, labels: [] })
             }
         }
@@ -257,24 +609,6 @@ pub fn plan(project: ComposeProject) -> ComposePlan fails { ComposeError } {
         networks,
         volumes,
     }
-}
-
-priv fn has_network(networks: Vec<NetworkSpec>, name: str) -> bool {
-    for net in networks {
-        if net.name == name {
-            return true
-        }
-    }
-    false
-}
-
-priv fn has_volume(volumes: Vec<VolumeSpec>, name: str) -> bool {
-    for vol in volumes {
-        if vol.name == name {
-            return true
-        }
-    }
-    false
 }
 
 /// Builds the startup plan for this project (see `ComposePlan`).

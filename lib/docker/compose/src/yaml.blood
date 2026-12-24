@@ -1,5 +1,16 @@
 namespace neotales.docker.compose
 
+/// Maximum accepted Compose source size in bytes (4 MiB), applied to
+/// YAML and JSON documents alike.
+pub const MAX_COMPOSE_SOURCE_BYTES: u64 = 4194304
+
+/// Maximum number of YAML/JSON nodes (scalars, collections, and pairs)
+/// accepted in one document.
+pub const MAX_YAML_NODES: u64 = 1000000
+
+/// Maximum nesting depth of block and flow collections in one document.
+pub const MAX_YAML_DEPTH: u64 = 256
+
 /// A node of the simplified YAML/JSON tree the normalizer consumes.
 ///
 /// JSON documents convert into this tree unchanged, so both paths share
@@ -20,35 +31,98 @@ pub enum YamlValue {
     Map { pairs: Vec<(str, YamlValue)> },
 }
 
-/// One preprocessed source line: indent width plus comment-stripped,
-/// trimmed content.
-@derive(Eq)
-pub struct YamlLine {
-    pub indent: u64 = 0,
-    pub text: str = "",
+/// One source line kept by the lexer: structural lines carry their
+/// comment-stripped trimmed `text` and space-indent width, while blank
+/// and comment-only lines are marked `blank` (skipped structurally)
+/// but keep their `raw` text so block scalars can consume them
+/// verbatim.
+priv struct YamlLine {
+    priv indent: u64 = 0,
+    priv text: str = "",
+    priv raw: str = "",
+    priv blank: bool = false,
+}
+
+/// Returns a SipHash key for a pure (effect-free) `std.SecureMap`
+/// index, derived from a fresh unique id (the sibling-package
+/// pattern). It never latches a hardcoded process seed.
+@overflow(wrap)
+priv fn compose_sip_key() -> std.crypto.SipKey {
+    let unique = std.sync.next_unique_id()
+    let seed = unique * 11400714819323198485u64 + 7046029288634856823u64
+    let k0 = seed ^ (unique * 11400714819323198485u64)
+    let k1 = (seed ^ (unique + 7046029288634856823u64)) * 2685821657736338717u64
+    let bytes: [u8; 16] = [0u8; 16]
+    let i = 0u64
+    while i < 8u64 {
+        bytes[i] = ((k0 >> (i * 8u64)) & 255u64).to_u8()
+        bytes[i + 8u64] = ((k1 >> (i * 8u64)) & 255u64).to_u8()
+        i = i + 1u64
+    }
+    std.crypto.SipKey.from_bytes(bytes)
+}
+
+/// Creates an empty name-to-slot index. `std.SecureMap` (keyed SipHash)
+/// is used instead of unseeded maps so untrusted keys cannot mount a
+/// hash-flooding attack; declaration order stays in the parallel Vec.
+priv fn compose_fresh_index() -> std.SecureMap<str, u64> {
+    std.SecureMap.with_key(compose_sip_key())
+}
+
+/// Creates an empty name set backed by the same keyed index.
+priv fn compose_fresh_set() -> std.SecureMap<str, bool> {
+    std.SecureMap.with_key(compose_sip_key())
+}
+
+/// Charges one node against the remaining node budget.
+priv fn charge_node(mut nodes_left: u64) -> () fails { ComposeError } {
+    if nodes_left == 0u64 {
+        fail ComposeError.Parse { message: "YAML node limit exceeded" }
+    }
+    nodes_left = nodes_left - 1u64
+    ()
+}
+
+/// Fails when `depth` exceeds the nesting limit.
+priv fn check_depth(depth: u64) -> () fails { ComposeError } {
+    if depth > MAX_YAML_DEPTH {
+        fail ComposeError.Parse { message: "YAML nesting depth limit exceeded" }
+    }
+    ()
 }
 
 /// Parses the supported YAML subset into a `YamlValue` tree.
 ///
 /// Supported: block mappings and sequences by indentation, flow
 /// sequences/mappings (`[a, b]`, `{k: v}`), plain/single-quoted/
-/// double-quoted scalars, `#` comments, document markers, and literal
-/// (`|`) / folded (`>`) block scalars. Anchors, tags, multi-line plain
-/// scalars, and merge keys are not expanded.
+/// double-quoted scalars, `#` comments, one leading document marker,
+/// and literal (`|`) / folded (`>`) block scalars with chomping and
+/// indentation indicators. Anchors, aliases, tags, merge keys,
+/// multi-document streams, duplicate keys, and tab indentation are
+/// rejected rather than expanded or silently merged. Source size,
+/// node count, and nesting depth are bounded (see `MAX_COMPOSE_SOURCE_BYTES`,
+/// `MAX_YAML_NODES`, `MAX_YAML_DEPTH`).
 pub fn parse_yaml_value(text: str) -> YamlValue fails { ComposeError } {
-    let lines = yaml_lines(text)
-    if lines.is_empty() {
-        return YamlValue.Null
+    if text.len() > MAX_COMPOSE_SOURCE_BYTES {
+        fail ComposeError.Parse { message: "YAML source exceeds size limit" }
     }
+    let lines = yaml_lines(text)?
     let pos = 0u64
-    let value = parse_block(lines, mut pos, lines[0u64].indent)?
-    if pos != lines.len() {
+    let nodes_left = MAX_YAML_NODES
+    let value = parse_block(lines, mut pos, 0u64, 0u64, mut nodes_left)?
+    let end = skip_blank(lines, pos)
+    if end != lines.len() {
         fail ComposeError.Parse { message: "inconsistent indentation in YAML" }
     }
     value
 }
 
 /// Converts a parsed `std.json.Value` into the shared tree.
+///
+/// This compatibility entry point converts without bounds or duplicate
+/// detection; the document parsers (`parse_json`, `merge_json_documents`)
+/// use the checked conversion, which enforces depth/node limits and
+/// rejects duplicate object keys.
 pub fn yaml_from_json(v: std.json.Value) -> YamlValue {
     match v.clone() {
         .Null => YamlValue.Null,
@@ -77,46 +151,111 @@ pub fn yaml_from_json(v: std.json.Value) -> YamlValue {
     }
 }
 
+/// Converts a parsed `std.json.Value` into the shared tree with depth
+/// and node limits and duplicate-key rejection.
+priv fn yaml_from_json_limited(v: std.json.Value, depth: u64, mut nodes_left: u64) -> YamlValue fails { ComposeError } {
+    check_depth(depth)?
+    charge_node(mut nodes_left)?
+    match v.clone() {
+        .Null => YamlValue.Null,
+        .Bool { value } => YamlValue.Bool { value },
+        .Number { value } => YamlValue.Number { text: value.text.clone() },
+        .Str { value } => YamlValue.Str { value: value.clone() },
+        .List { items } => {
+            let out: Vec<YamlValue> = []
+            let i = 0u64
+            while i < items.len() {
+                out.push(yaml_from_json_limited(items[i].clone(), depth + 1u64, mut nodes_left)?)
+                i = i + 1u64
+            }
+            YamlValue.List { items: out }
+        }
+        .Object { keys, values } => {
+            let pairs: Vec<(str, YamlValue)> = []
+            let seen = compose_fresh_set()
+            let i = 0u64
+            while i < keys.len() {
+                if seen.contains_str(keys[i]) {
+                    fail ComposeError.Parse { message: "duplicate key in JSON document" }
+                }
+                seen.insert(keys[i].clone(), true)
+                let child = if i < values.len() { yaml_from_json_limited(values[i].clone(), depth + 1u64, mut nodes_left)? } else { YamlValue.Null }
+                pairs.push((keys[i].clone(), child))
+                i = i + 1u64
+            }
+            YamlValue.Map { pairs }
+        }
+    }
+}
+
 // --- Line preprocessing -----------------------------------------------------
 
-priv fn yaml_lines(text: str) -> Vec<YamlLine> {
+priv fn yaml_lines(text: str) -> Vec<YamlLine> fails { ComposeError } {
     let out: Vec<YamlLine> = []
-    for raw in text.lines() {
-        let trimmed_end = raw.trim_end().clone()
-        let trimmed = trimmed_end.trim().clone()
-        if trimmed.is_empty() || trimmed.starts_with("#") || trimmed == "---" || trimmed == "..." {
+    let seen_content = false
+    let seen_doc_start = false
+    let seen_doc_end = false
+    for raw_line in text.lines() {
+        let raw_owned = raw_line.clone()
+        let raw_text = if raw_owned.ends_with("\r") { raw_owned[0u64..raw_owned.len() - 1u64].clone() } else { raw_owned.clone() }
+        let trimmed = raw_text.trim().clone()
+        if trimmed.is_empty() {
+            out.push(YamlLine { indent: 0u64, text: "", raw: raw_text.clone(), blank: true })
             continue
         }
-        let indent = leading_spaces(trimmed_end)
-        let content = strip_comment(trimmed_end[indent..trimmed_end.len()].trim().clone())
+        if trimmed == "---" {
+            if seen_content || seen_doc_start || seen_doc_end {
+                fail ComposeError.Parse { message: "multiple YAML documents are not supported" }
+            }
+            seen_doc_start = true
+            continue
+        }
+        if trimmed == "..." {
+            seen_doc_end = true
+            continue
+        }
+        if seen_doc_end {
+            fail ComposeError.Parse { message: "content after YAML document end marker" }
+        }
+        let indent = leading_spaces(raw_text)
+        if trimmed.starts_with("#") {
+            out.push(YamlLine { indent, text: "", raw: raw_text.clone(), blank: true })
+            continue
+        }
+        // Tabs may not indent a structural line (YAML 1.2). The byte
+        // prefix before the content is exactly `indent` spaces, so the
+        // byte at `indent` is the first content byte.
+        let bytes: [u8] = raw_text
+        if indent < raw_text.len() && bytes[indent] == 9u8 {
+            fail ComposeError.Parse { message: "tab indentation is not allowed in YAML" }
+        }
+        seen_content = true
+        let content = strip_comment(raw_text[indent..raw_text.len()].clone()).trim().clone()
         if content.is_empty() {
+            out.push(YamlLine { indent, text: "", raw: raw_text.clone(), blank: true })
             continue
         }
-        out.push(YamlLine { indent, text: content.clone() })
+        out.push(YamlLine { indent, text: content.clone(), raw: raw_text.clone(), blank: false })
     }
     out
 }
 
 priv fn leading_spaces(s: str) -> u64 {
+    let bytes: [u8] = s
     let i = 0u64
-    while i < s.len() && (s.byte(i) == 32u8 || s.byte(i) == 9u8) {
-        if s.byte(i) == 9u8 {
-            i = i + 2u64
-        } else {
-            i = i + 1u64
-        }
+    while i < s.len() && bytes[i] == 32u8 {
+        i = i + 1u64
     }
-    // A tab counted as two columns above, but slicing uses byte
-    // offsets; only spaces are expected in Compose files, so clamp.
-    if i > s.len() { s.len() } else { i }
+    i
 }
 
 priv fn strip_comment(s: str) -> str {
+    let bytes: [u8] = s
     let i = 0u64
     let in_single = false
     let in_double = false
     while i < s.len() {
-        let b = s.byte(i)
+        let b = bytes[i]
         if in_double {
             if b == 92u8 && i + 1u64 < s.len() {
                 i = i + 2u64
@@ -127,18 +266,31 @@ priv fn strip_comment(s: str) -> str {
             }
         } else if in_single {
             if b == 39u8 {
+                if i + 1u64 < s.len() && bytes[i + 1u64] == 39u8 {
+                    i = i + 2u64
+                    continue
+                }
                 in_single = false
             }
         } else if b == 34u8 {
             in_double = true
         } else if b == 39u8 {
             in_single = true
-        } else if b == 35u8 && (i == 0u64 || s.byte(i - 1u64) == 32u8) {
+        } else if b == 35u8 && (i == 0u64 || bytes[i - 1u64] == 32u8 || bytes[i - 1u64] == 9u8) {
             return s[0u64..i].trim_end().clone()
         }
         i = i + 1u64
     }
     s.clone()
+}
+
+/// Advances `pos` past blank/comment-only lines.
+priv fn skip_blank(lines: Vec<YamlLine>, pos: u64) -> u64 {
+    let next = pos
+    while next < lines.len() && lines[next].blank {
+        next = next + 1u64
+    }
+    next
 }
 
 // --- Block parser -----------------------------------------------------------
@@ -147,150 +299,293 @@ priv fn is_list_item(text: str) -> bool {
     text == "-" || text.starts_with("- ")
 }
 
-priv fn parse_block(lines: Vec<YamlLine>, mut pos: u64, min_indent: u64) -> YamlValue fails { ComposeError } {
+priv fn parse_block(lines: Vec<YamlLine>, mut pos: u64, min_indent: u64, depth: u64, mut nodes_left: u64) -> YamlValue fails { ComposeError } {
+    check_depth(depth)?
+    pos = skip_blank(lines, pos)
     if pos >= lines.len() {
         return YamlValue.Null
     }
-    let first = lines[pos].clone()
-    if first.indent < min_indent {
+    let first_indent = lines[pos].indent
+    let first_text = lines[pos].text.clone()
+    if first_indent < min_indent {
         return YamlValue.Null
     }
-    if is_list_item(first.text) {
-        return parse_list(lines, mut pos, first.indent)?
+    if is_list_item(first_text) {
+        return parse_list(lines, mut pos, first_indent, depth, mut nodes_left)?
     }
-    parse_map(lines, mut pos, first.indent)?
+    parse_map(lines, mut pos, first_indent, depth, mut nodes_left)?
 }
 
-priv fn parse_map(lines: Vec<YamlLine>, mut pos: u64, indent: u64) -> YamlValue fails { ComposeError } {
+priv fn parse_map(lines: Vec<YamlLine>, mut pos: u64, indent: u64, depth: u64, mut nodes_left: u64) -> YamlValue fails { ComposeError } {
+    charge_node(mut nodes_left)?
     let pairs: Vec<(str, YamlValue)> = []
-    while pos < lines.len() {
-        let line = lines[pos].clone()
-        if line.indent != indent || is_list_item(line.text) {
+    while true {
+        pos = skip_blank(lines, pos)
+        if pos >= lines.len() {
+            break
+        }
+        let line_indent = lines[pos].indent
+        let line_text = lines[pos].text.clone()
+        if line_indent != indent || is_list_item(line_text) {
             break
         }
         pos = pos + 1u64
-        let pair = parse_map_entry(lines, mut pos, indent, line.text)?
-        upsert_pair(mut pairs, pair.0, pair.1)
+        let pair = parse_map_entry(lines, mut pos, indent, line_text, depth, mut nodes_left)?
+        upsert_pair(mut pairs, pair.0, pair.1)?
     }
+    let _ = pos
     YamlValue.Map { pairs }
 }
 
-priv fn parse_list(lines: Vec<YamlLine>, mut pos: u64, indent: u64) -> YamlValue fails { ComposeError } {
+priv fn parse_list(lines: Vec<YamlLine>, mut pos: u64, indent: u64, depth: u64, mut nodes_left: u64) -> YamlValue fails { ComposeError } {
+    charge_node(mut nodes_left)?
     let items: Vec<YamlValue> = []
-    while pos < lines.len() {
-        let line = lines[pos].clone()
-        if line.indent != indent || !is_list_item(line.text) {
+    while true {
+        pos = skip_blank(lines, pos)
+        if pos >= lines.len() {
+            break
+        }
+        let line_indent = lines[pos].indent
+        let line_text = lines[pos].text.clone()
+        if line_indent != indent || !is_list_item(line_text) {
             break
         }
         // Content column: dash plus the spaces that follow it.
         let content_col = {
             let c: u64 = indent + 1u64
-            while c < line.text.len() + indent && c - indent < line.text.len() && line.text.byte(c - indent) == 32u8 {
+            let bytes: [u8] = line_text
+            while c - indent < line_text.len() && bytes[c - indent] == 32u8 {
                 c = c + 1u64
             }
             c
         }
-        let content = if line.text.len() > content_col - indent { line.text[content_col - indent..line.text.len()].trim().clone() } else { "" }
+        let content = if line_text.len() > content_col - indent { line_text[content_col - indent..line_text.len()].trim().clone() } else { "" }
         if content.is_empty() {
             pos = pos + 1u64
-            if pos < lines.len() && lines[pos].indent > indent {
-                let nested = parse_block(lines, mut pos, lines[pos].indent)?
+            let peek = skip_blank(lines, pos)
+            if peek < lines.len() && lines[peek].indent > indent {
+                pos = peek
+                let nested = parse_block(lines, mut pos, lines[pos].indent, depth + 1u64, mut nodes_left)?
                 items.push(nested)
             } else {
+                pos = peek
                 items.push(YamlValue.Null)
             }
+        } else if content.starts_with("|") || content.starts_with(">") {
+            pos = pos + 1u64
+            let body = collect_block_scalar(lines, mut pos, indent, content)?
+            items.push(YamlValue.Str { value: body })
         } else if find_key_colon(content).is_some() {
             pos = pos + 1u64
-            let first = parse_map_entry(lines, mut pos, content_col, content)?
+            let first = parse_map_entry(lines, mut pos, content_col, content, depth, mut nodes_left)?
             let pairs: Vec<(str, YamlValue)> = [(first.0.clone(), first.1.clone())]
-            while pos < lines.len() {
-                let follower = lines[pos].clone()
-                if follower.indent != content_col || is_list_item(follower.text) {
+            while true {
+                let follower = skip_blank(lines, pos)
+                if follower >= lines.len() {
+                    pos = follower
                     break
                 }
-                pos = pos + 1u64
-                let pair = parse_map_entry(lines, mut pos, content_col, follower.text)?
-                upsert_pair(mut pairs, pair.0, pair.1)
+                let f_indent = lines[follower].indent
+                let f_text = lines[follower].text.clone()
+                if f_indent != content_col || is_list_item(f_text) {
+                    break
+                }
+                pos = follower + 1u64
+                let pair = parse_map_entry(lines, mut pos, content_col, f_text, depth, mut nodes_left)?
+                upsert_pair(mut pairs, pair.0, pair.1)?
             }
             items.push(YamlValue.Map { pairs })
         } else {
             pos = pos + 1u64
-            let value = parse_inline(content)?
+            let value = parse_inline_limited(content, depth + 1u64, mut nodes_left)?
             items.push(value)
-            // Skip deeper-indented continuation lines of a plain
-            // scalar rather than failing the whole document.
-            while pos < lines.len() && lines[pos].indent > indent {
-                pos = pos + 1u64
+            // A deeper-indented line after a scalar list item is not a
+            // continuation this subset supports; fail rather than
+            // silently discarding it.
+            let peek = skip_blank(lines, pos)
+            if peek < lines.len() && lines[peek].indent > indent {
+                fail ComposeError.Parse { message: "unexpected indentation after scalar list item" }
             }
+            pos = peek
         }
     }
+    let _ = pos
     YamlValue.List { items }
 }
 
 /// Parses one `key: value` entry. `pos` points at the line after the
 /// entry line and advances past any nested block the value owns.
-priv fn parse_map_entry(lines: Vec<YamlLine>, mut pos: u64, indent: u64, text: str) -> (str, YamlValue) fails { ComposeError } {
+priv fn parse_map_entry(lines: Vec<YamlLine>, mut pos: u64, indent: u64, text: str, depth: u64, mut nodes_left: u64) -> (str, YamlValue) fails { ComposeError } {
     let colon = match find_key_colon(text) {
         .Some(at) => at,
         .None => fail ComposeError.Parse { message: "expected key: value in YAML mapping" },
     }
     let key = parse_key(text[0u64..colon].trim().clone())?
+    if key == "<<" {
+        fail ComposeError.Parse { message: "YAML merge keys are not supported" }
+    }
     let rest = text[colon + 1u64..text.len()].trim().clone()
     if rest.starts_with("|") || rest.starts_with(">") {
-        let folded = rest.starts_with(">")
-        let collected: Vec<str> = []
-        while pos < lines.len() && lines[pos].indent > indent {
-            collected.push(lines[pos].text.clone())
-            pos = pos + 1u64
-        }
-        let joined = join_lines(collected, if folded { " " } else { "\n" })
-        let body = if folded { joined } else { "${joined}\n" }
+        let body = collect_block_scalar(lines, mut pos, indent, rest)?
         return (key.clone(), YamlValue.Str { value: body })
     }
     if !rest.is_empty() {
-        let value = parse_inline(rest)?
+        let value = parse_inline_limited(rest, depth + 1u64, mut nodes_left)?
         return (key.clone(), value)
     }
-    if pos < lines.len() && lines[pos].indent > indent {
-        let value = parse_block(lines, mut pos, lines[pos].indent)?
+    let peek = skip_blank(lines, pos)
+    if peek < lines.len() && lines[peek].indent > indent {
+        pos = peek
+        let value = parse_block(lines, mut pos, lines[pos].indent, depth + 1u64, mut nodes_left)?
         return (key.clone(), value)
     }
-    if pos < lines.len() && lines[pos].indent == indent && is_list_item(lines[pos].text.clone()) {
-        let value = parse_list(lines, mut pos, indent)?
+    if peek < lines.len() && lines[peek].indent == indent && is_list_item(lines[peek].text.clone()) {
+        pos = peek
+        let value = parse_list(lines, mut pos, indent, depth + 1u64, mut nodes_left)?
         return (key.clone(), value)
     }
+    pos = peek
     (key.clone(), YamlValue.Null)
 }
 
-priv fn upsert_pair(mut pairs: Vec<(str, YamlValue)>, key: str, value: YamlValue) {
+/// Collects a literal (`|`) or folded (`>`) block scalar starting at
+/// `pos` (the line after the header). `parent_indent` is the indent of
+/// the owning key (or list dash). Blank lines inside the block are
+/// content; `#` lines are content too when indented into the block.
+/// Chomping (`-` strip, default clip, `+` keep) and an explicit
+/// indentation indicator digit are honoured.
+priv fn collect_block_scalar(lines: Vec<YamlLine>, mut pos: u64, parent_indent: u64, header: str) -> str fails { ComposeError } {
+    let folded = header.starts_with(">")
+    let hbytes: [u8] = header
+    let chomping = 0u64
+    let explicit = 0u64
+    let hi = 1u64
+    while hi < header.len() {
+        let b = hbytes[hi]
+        if b == 43u8 {
+            if chomping != 0u64 {
+                fail ComposeError.Parse { message: "invalid block scalar header" }
+            }
+            chomping = 2u64
+        } else if b == 45u8 {
+            if chomping != 0u64 {
+                fail ComposeError.Parse { message: "invalid block scalar header" }
+            }
+            chomping = 1u64
+        } else if b >= 49u8 && b <= 57u8 {
+            if explicit != 0u64 {
+                fail ComposeError.Parse { message: "invalid block scalar header" }
+            }
+            explicit = (b - 48u8).to_u64()
+        } else if b == 32u8 || b == 9u8 {
+            // Only trailing whitespace may follow the indicators.
+            let rest = header[hi..header.len()].trim().clone()
+            if !rest.is_empty() {
+                fail ComposeError.Parse { message: "invalid block scalar header" }
+            }
+            hi = header.len()
+            break
+        } else {
+            fail ComposeError.Parse { message: "invalid block scalar header" }
+        }
+        hi = hi + 1u64
+    }
+    let collected: Vec<str> = []
+    let block_indent = if explicit > 0u64 { parent_indent + explicit } else { 0u64 }
+    let have_indent = explicit > 0u64
+    let trailing_blanks = 0u64
+    while pos < lines.len() {
+        let raw = lines[pos].raw.clone()
+        if raw.trim().is_empty() {
+            trailing_blanks = trailing_blanks + 1u64
+            pos = pos + 1u64
+            continue
+        }
+        let line_indent = lines[pos].indent
+        if !have_indent {
+            if line_indent <= parent_indent {
+                break
+            }
+            block_indent = line_indent
+            have_indent = true
+        }
+        if line_indent < block_indent {
+            break
+        }
+        while trailing_blanks > 0u64 {
+            collected.push("")
+            trailing_blanks = trailing_blanks - 1u64
+        }
+        let content = if raw.len() > block_indent { raw[block_indent..raw.len()].clone() } else { "" }
+        collected.push(content.clone())
+        pos = pos + 1u64
+    }
+    let buf = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < collected.len() {
+        if i > 0u64 {
+            let cur = collected[i].clone()
+            let prev = collected[i - 1u64].clone()
+            if folded && cur.is_empty() {
+                // The break before a blank line is kept; the break
+                // after it (appended when the next line arrives) is
+                // folded away, so n blank lines yield n line feeds.
+                buf.push_str("\n")
+            } else if folded && prev.is_empty() {
+                // Break already emitted with the blank line above.
+            } else if folded && !cur.starts_with(" ") && !cur.starts_with("\t") && !prev.starts_with(" ") && !prev.starts_with("\t") {
+                buf.push_str(" ")
+            } else {
+                buf.push_str("\n")
+            }
+        }
+        buf.push_str(collected[i].clone())
+        i = i + 1u64
+    }
+    if !collected.is_empty() {
+        if chomping == 0u64 {
+            buf.push_str("\n")
+        } else if chomping == 2u64 {
+            buf.push_str("\n")
+            let t = 0u64
+            while t < trailing_blanks {
+                buf.push_str("\n")
+                t = t + 1u64
+            }
+        }
+    } else if chomping == 2u64 {
+        let t = 0u64
+        while t < trailing_blanks {
+            buf.push_str("\n")
+            t = t + 1u64
+        }
+    }
+    buf.into_str_lossy()
+}
+
+priv fn upsert_pair(mut pairs: Vec<(str, YamlValue)>, key: str, value: YamlValue) -> () fails { ComposeError } {
     let i = 0u64
     while i < pairs.len() {
         if pairs[i].0 == key {
-            pairs[i].1 = value.clone()
-            return
+            fail ComposeError.Parse { message: "duplicate key in YAML mapping" }
         }
         i = i + 1u64
     }
     pairs.push((key.clone(), value.clone()))
-}
-
-priv fn join_lines(parts: Vec<str>, sep: str) -> str {
-    let out = ""
-    let first = true
-    for part in parts {
-        if !first {
-            out = "${out}${sep}"
-        }
-        first = false
-        out = "${out}${part}"
-    }
-    out
+    ()
 }
 
 // --- Inline values ----------------------------------------------------------
 
 /// Parses one inline scalar/flow value.
 pub fn parse_inline(text: str) -> YamlValue fails { ComposeError } {
+    let nodes_left = MAX_YAML_NODES
+    parse_inline_limited(text, 0u64, mut nodes_left)?
+}
+
+priv fn parse_inline_limited(text: str, depth: u64, mut nodes_left: u64) -> YamlValue fails { ComposeError } {
+    check_depth(depth)?
+    charge_node(mut nodes_left)?
     let t = text.trim().clone()
     if t.is_empty() {
         return YamlValue.Null
@@ -303,7 +598,7 @@ pub fn parse_inline(text: str) -> YamlValue fails { ComposeError } {
         let items: Vec<YamlValue> = []
         for part in split_top_level(inner) {
             if !part.trim().is_empty() {
-                items.push(parse_inline(part)?)
+                items.push(parse_inline_limited(part, depth + 1u64, mut nodes_left)?)
             }
         }
         return YamlValue.List { items }
@@ -324,8 +619,11 @@ pub fn parse_inline(text: str) -> YamlValue fails { ComposeError } {
                 .None => fail ComposeError.Parse { message: "flow mapping entry without colon" },
             }
             let key = parse_key(entry[0u64..colon].trim().clone())?
-            let value = parse_inline(entry[colon + 1u64..entry.len()].trim().clone())?
-            upsert_pair(mut pairs, key, value)
+            if key == "<<" {
+                fail ComposeError.Parse { message: "YAML merge keys are not supported" }
+            }
+            let value = parse_inline_limited(entry[colon + 1u64..entry.len()].trim().clone(), depth + 1u64, mut nodes_left)?
+            upsert_pair(mut pairs, key, value)?
         }
         return YamlValue.Map { pairs }
     }
@@ -335,16 +633,16 @@ pub fn parse_inline(text: str) -> YamlValue fails { ComposeError } {
     if t.starts_with("'") {
         return YamlValue.Str { value: decode_single_quoted(t)? }
     }
-    // Strip a leading anchor token (`&name value` -> `value`); the
-    // anchor itself is not resolved (see parse_yaml_value docs).
-    let plain = if t.starts_with("&") {
-        match find_char_str(t, " ") {
-            .Some(at) => t[at + 1u64..t.len()].trim().clone(),
-            .None => t.clone(),
-        }
-    } else {
-        t.clone()
+    if t.starts_with("*") {
+        fail ComposeError.Parse { message: "YAML aliases are not supported" }
     }
+    if t.starts_with("&") {
+        fail ComposeError.Parse { message: "YAML anchors are not supported" }
+    }
+    if t.starts_with("!") {
+        fail ComposeError.Parse { message: "YAML tags are not supported" }
+    }
+    let plain = t.clone()
     if plain == "true" || plain == "True" || plain == "TRUE" {
         return YamlValue.Bool { value: true }
     }
@@ -368,17 +666,27 @@ priv fn parse_key(text: str) -> str fails { ComposeError } {
     if t.starts_with("'") {
         return decode_single_quoted(t)?
     }
+    if t.starts_with("*") {
+        fail ComposeError.Parse { message: "YAML aliases are not supported" }
+    }
+    if t.starts_with("&") {
+        fail ComposeError.Parse { message: "YAML anchors are not supported" }
+    }
+    if t.starts_with("!") {
+        fail ComposeError.Parse { message: "YAML tags are not supported" }
+    }
     t
 }
 
 /// Finds a mapping colon: a `:` outside quotes at end of text or
 /// followed by a space. This keeps `8080:80` and URLs as scalars.
 priv fn find_key_colon(s: str) -> Option<u64> {
+    let bytes: [u8] = s
     let i = 0u64
     let in_single = false
     let in_double = false
     while i < s.len() {
-        let b = s.byte(i)
+        let b = bytes[i]
         if in_double {
             if b == 92u8 {
                 i = i + 2u64
@@ -396,7 +704,7 @@ priv fn find_key_colon(s: str) -> Option<u64> {
         } else if b == 39u8 {
             in_single = true
         } else if b == 58u8 {
-            if i + 1u64 >= s.len() || s.byte(i + 1u64) == 32u8 {
+            if i + 1u64 >= s.len() || bytes[i + 1u64] == 32u8 {
                 return .Some(i)
             }
         }
@@ -407,12 +715,13 @@ priv fn find_key_colon(s: str) -> Option<u64> {
 
 /// Finds the first colon outside quotes/brackets in a flow entry.
 priv fn find_flow_colon(s: str) -> Option<u64> {
+    let bytes: [u8] = s
     let i = 0u64
     let depth = 0i64
     let in_single = false
     let in_double = false
     while i < s.len() {
-        let b = s.byte(i)
+        let b = bytes[i]
         if in_double {
             if b == 92u8 {
                 i = i + 2u64
@@ -443,6 +752,7 @@ priv fn find_flow_colon(s: str) -> Option<u64> {
 
 /// Splits on top-level commas, respecting quotes and nested flow.
 priv fn split_top_level(s: str) -> Vec<str> {
+    let bytes: [u8] = s
     let parts: Vec<str> = []
     let start = 0u64
     let i = 0u64
@@ -450,7 +760,7 @@ priv fn split_top_level(s: str) -> Vec<str> {
     let in_single = false
     let in_double = false
     while i < s.len() {
-        let b = s.byte(i)
+        let b = bytes[i]
         if in_double {
             if b == 92u8 {
                 i = i + 2u64
@@ -461,7 +771,7 @@ priv fn split_top_level(s: str) -> Vec<str> {
             }
         } else if in_single {
             if b == 39u8 {
-                if i + 1u64 < s.len() && s.byte(i + 1u64) == 39u8 {
+                if i + 1u64 < s.len() && bytes[i + 1u64] == 39u8 {
                     i = i + 2u64
                     continue
                 }
@@ -485,75 +795,136 @@ priv fn split_top_level(s: str) -> Vec<str> {
     parts
 }
 
+/// Width in bytes of the UTF-8 scalar starting with lead byte `b`
+/// (1 for ASCII and for stray continuation bytes).
+priv fn utf8_scalar_width(b: u8) -> u64 {
+    if b < 128u8 {
+        1u64
+    } else if b >= 240u8 {
+        4u64
+    } else if b >= 224u8 {
+        3u64
+    } else if b >= 192u8 {
+        2u64
+    } else {
+        1u64
+    }
+}
+
+/// Decodes a double-quoted scalar. Runs between escapes are copied
+/// into one `Bytes` buffer whole (never byte-by-byte string
+/// concatenation, and never sliced mid-code-point), escapes advance
+/// by a full scalar, and non-whitespace after the closing quote is
+/// rejected.
 priv fn decode_double_quoted(t: str) -> str fails { ComposeError } {
-    let out = ""
+    let bytes: [u8] = t
+    let buf = std.bytes.Bytes.new()
     let i = 1u64
+    let run_start = 1u64
     while i < t.len() {
-        let b = t.byte(i)
+        let b = bytes[i]
         if b == 34u8 {
-            return out
+            if i > run_start {
+                buf.push_str_range(t, run_start, i - run_start)
+            }
+            let rest = t[i + 1u64..t.len()].trim().clone()
+            if !rest.is_empty() {
+                fail ComposeError.Parse { message: "unexpected content after quoted scalar" }
+            }
+            return buf.into_str_lossy()
         }
-        if b == 92u8 && i + 1u64 < t.len() {
-            let esc = t.byte(i + 1u64)
-            out = when_escape(out, esc)
-            i = i + 2u64
+        if b == 92u8 {
+            if i > run_start {
+                buf.push_str_range(t, run_start, i - run_start)
+            }
+            if i + 1u64 >= t.len() {
+                fail ComposeError.Parse { message: "unterminated double-quoted scalar" }
+            }
+            let esc = bytes[i + 1u64]
+            let (consumed, text) = decode_escape(t, i + 1u64, esc)
+            buf.push_str(text)
+            i = i + 1u64 + consumed
+            run_start = i
             continue
         }
-        // Copy one full character.
-        let end = t.floor_char_boundary(i + 1u64)
-        let stop = if end > i { end } else { i + 1u64 }
-        let piece: view str = t[i..stop]
-        out = "${out}${piece}"
-        i = stop
+        i = i + 1u64
     }
     fail ComposeError.Parse { message: "unterminated double-quoted scalar" }
 }
 
-priv fn when_escape(out: str, esc: u8) -> str {
+/// Decodes the escape whose character starts at `at` (byte `esc`),
+/// returning the replacement text and the number of source bytes the
+/// escaped scalar occupies. Unknown escapes keep the escaped scalar
+/// literally, whole.
+priv fn decode_escape(t: str, at: u64, esc: u8) -> (u64, str) {
     if esc == 110u8 {
-        "${out}\n"
+        (1u64, "\n")
     } else if esc == 116u8 {
-        "${out}\t"
+        (1u64, "\t")
     } else if esc == 114u8 {
-        "${out}\r"
+        (1u64, "\r")
     } else if esc == 34u8 {
-        "${out}\""
+        (1u64, "\"")
     } else if esc == 92u8 {
-        "${out}\\"
+        (1u64, "\\")
     } else if esc == 47u8 {
-        "${out}/"
+        (1u64, "/")
+    } else if esc == 48u8 {
+        (1u64, "\0")
+    } else if esc == 98u8 {
+        (1u64, "\u{8}")
+    } else if esc == 102u8 {
+        (1u64, "\u{c}")
+    } else if esc == 118u8 {
+        (1u64, "\u{b}")
     } else {
-        // Unknown escape: keep the escaped character literally.
-        let buf = std.bytes.Bytes.new()
-        buf.push_byte(esc)
-        "${out}${std.text.from_utf8_lossy(buf.view_of().to_vec())}"
+        let width = utf8_scalar_width(esc)
+        let end = if at + width > t.len() { t.len() } else { at + width }
+        (end - at, t[at..end].clone())
     }
 }
 
+/// Decodes a single-quoted scalar (`''` is an escaped quote). Runs
+/// are copied whole into one `Bytes` buffer, and non-whitespace
+/// after the closing quote is rejected.
 priv fn decode_single_quoted(t: str) -> str fails { ComposeError } {
-    let out = ""
+    let bytes: [u8] = t
+    let buf = std.bytes.Bytes.new()
     let i = 1u64
+    let run_start = 1u64
     while i < t.len() {
-        let b = t.byte(i)
-        if b == 39u8 {
-            if i + 1u64 < t.len() && t.byte(i + 1u64) == 39u8 {
-                out = "${out}'"
+        if bytes[i] == 39u8 {
+            if i + 1u64 < t.len() && bytes[i + 1u64] == 39u8 {
+                if i > run_start {
+                    buf.push_str_range(t, run_start, i - run_start)
+                }
+                buf.push_str("'")
                 i = i + 2u64
+                run_start = i
                 continue
             }
-            return out
+            if i > run_start {
+                buf.push_str_range(t, run_start, i - run_start)
+            }
+            let rest = t[i + 1u64..t.len()].trim().clone()
+            if !rest.is_empty() {
+                fail ComposeError.Parse { message: "unexpected content after quoted scalar" }
+            }
+            return buf.into_str_lossy()
         }
-        let end = t.floor_char_boundary(i + 1u64)
-        let stop = if end > i { end } else { i + 1u64 }
-        let piece: view str = t[i..stop]
-        out = "${out}${piece}"
-        i = stop
+        i = i + 1u64
     }
     fail ComposeError.Parse { message: "unterminated single-quoted scalar" }
 }
 
 priv fn is_number_text(t: str) -> bool {
     if t.is_empty() {
+        return false
+    }
+    // YAML 1.2 core spellings of the non-finite values are strings in
+    // this subset, as are the `str::parse::<f64>` acceptances `NaN`
+    // and `inf` that Rust's parser would otherwise swallow.
+    if t == "NaN" || t == "nan" || t == "NAN" || t == ".nan" || t == ".NaN" || t == ".NAN" || t == "inf" || t == "Inf" || t == "INF" || t == ".inf" || t == ".Inf" || t == ".INF" || t == "+inf" || t == "+Inf" || t == "+INF" || t == "+.inf" || t == "-inf" || t == "-Inf" || t == "-INF" || t == "-.inf" {
         return false
     }
     match try { Option.Some(std.num.parse_u64(t)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None } {
