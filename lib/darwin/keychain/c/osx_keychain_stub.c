@@ -9,7 +9,8 @@
  *   0 ok, 1 unsupported, 2 not found, 3 duplicate item, 4 auth failed,
  *   5 interaction not allowed, 6 invalid input, 7 output buffer too small
  *   (the first four bytes of the output buffer then hold the required
- *   size), and negative values are the raw OSStatus for SystemError.
+ *   size), 8 protocol/decode failure, and negative values are the raw
+ *   OSStatus for SystemError.
  */
 #include <stddef.h>
 #include <stdint.h>
