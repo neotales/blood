@@ -15,7 +15,7 @@ This package lives at `lib/ospm/core` in the `neotales/blood`
 workspace:
 
 ```sh
-blood pkg add github:neotales/blood@v0.1.0 --path lib/ospm/core
+blood pkg add github:neotales/blood --path lib/ospm/core
 ```
 
 Examples below are from a consuming package, so names carry the
@@ -26,9 +26,16 @@ Examples below are from a consuming package, so names carry the
 **Validated identifiers.** `PackageName.new` rejects empty and
 over-256-byte names, a leading `-` (so a name can never be re-read as
 a CLI flag downstream), whitespace/NUL/control bytes, shell
-metacharacters, and malformed shapes. `VersionSpec.new` rejects empty
-specs, a leading `-`, and whitespace/control/bidi characters, but
-keeps manager syntax (`>=1.2,<2`, `^3.0`, `1.0+build`) verbatim.
+metacharacters, and malformed shapes (including `@scope` prefixes
+that are not exactly `@scope/pkg`, scopes starting with `.`/`-`,
+segments starting with `.`/`-`/`:` or ending with `:` — which also
+forbids `:` adjacent to `/`). `VersionSpec.new` rejects empty and
+over-128-byte specs, a leading `-`, and whitespace/control/bidi and
+format characters (including BOM U+FEFF and zero-width
+U+200B..U+200D), but keeps manager syntax (`>=1.2,<2`, `^3.0`,
+`1.0+build`) verbatim. Windows `.cmd` metacharacters are not
+rejected by `VersionSpec` itself; Windows backends must reject them
+before building a command line.
 
 ```blood
 pub fn curl_ref() -> neotales.ospm.core.PackageRef fails { neotales.ospm.core.OspmError } {
@@ -67,10 +74,12 @@ assert neotales.ospm.core.ManagerKind.FreeBsdPkg.as_str() == "freebsd-pkg"
 assert neotales.ospm.core.ManagerKind.all().len() == 33u64
 ```
 
-**Sanitized, redacted stderr.** ANSI sequences, C0/C1 controls, and
-bidi overrides are stripped (tab and newline survive); URL userinfo
-credentials in any scheme are redacted; output is truncated on a
-UTF-8 boundary with a marker.
+**Sanitized, redacted stderr.** ANSI sequences (including 8-bit C1
+introducers U+009B/U+009D/U+0090/U+0098/U+009E/U+009F, terminated by
+U+009C where applicable), C0/C1 controls, and bidi/format characters
+(tab and newline survive) are stripped; URL userinfo credentials in
+any scheme — including a nested `scheme://` inside an authority —
+are redacted; output is truncated on a UTF-8 boundary with a marker.
 
 ```blood
 let clean = neotales.ospm.core.sanitize_stderr(
@@ -84,10 +93,13 @@ let truncated = neotales.ospm.core.sanitize_stderr(std.text.repeat("a", 100u64),
 // truncated == "aaaaa\n...[truncated]" (20 bytes: 5 kept + 15-byte marker)
 ```
 
-**Errors never leak.** `OspmError.command_failed` sanitizes the
-captured detail at construction, and `message()` sanitizes again, so
-even a directly built `CommandFailed` cannot leak credentials or
-terminal escapes into a log line.
+**Errors never leak.** `OspmError.command_failed` sanitizes both the
+program name (capped, one-line, `"unknown"` if nothing printable
+remains) and the captured detail at construction, and `message()`
+sanitizes and flattens both to a single line again, so even a
+directly built `CommandFailed` cannot leak credentials or terminal
+escapes — or forge extra log lines with embedded newlines — into a
+log line.
 
 ```blood
 let err = neotales.ospm.core.OspmError.command_failed(
@@ -100,9 +112,14 @@ the IANA special-purpose ranges (the brief's list plus TEST-NETs,
 benchmarking, documentation, NAT64, Teredo, and 6to4 from the Rust
 reference). `is_blocked_hostname` adds localhost/`*.local`/`*.internal`
 names and IP literals — including loose `inet_aton` forms such as
-`127.1`, `2130706433`, and `0x7f000001`. `validate_https_url` requires
-`https://`, rejects URL credentials (→ `InvalidUrl`), and rejects
-blocked hosts (→ `BlockedHost`).
+`127.1`, `2130706433`, and `0x7f000001`, IPv6 zone IDs
+(`fe80::1%eth0`), and either reading of a leading-zero octet
+(`010.0.0.1`). `validate_https_url` requires `https://` (checked
+byte-wise, never by slicing), rejects URL credentials
+(→ `InvalidUrl`), non-ASCII hosts, port `0`, leading/trailing-`-`
+DNS labels, over-long labels/names/URLs, ambiguous leading-zero
+IPv4 octets, and `::` compressing zero groups, and rejects blocked
+hosts (→ `BlockedHost`).
 
 ```blood
 assert neotales.ospm.core.is_non_global_ipv4([127u8, 0u8, 0u8, 1u8])
@@ -135,24 +152,32 @@ pub fn fetch_url_ok(url: str) -> bool {
   `CommandFailed { program: str, code: i32, detail: str }`,
   `ChecksumMismatch`, `IoError`, `ParseError`.
 - `OspmError.message(err)` / `describe(err)`: one-line redacted
-  description; the `CommandFailed` detail is sanitized at render time.
+  description; the `CommandFailed` program and detail are sanitized
+  and flattened to one line at render time.
 - `OspmError.command_failed(program, code, detail)`: constructor that
-  sanitizes `detail` on the way in.
+  sanitizes `program` (one-line, capped at 256 bytes) and `detail`
+  on the way in.
 - `MAX_ERROR_STDERR_BYTES` = 65536.
 
 ### Validated types (`types.blood`)
 
 - `PackageName` (private inner string): `new`/`is_valid` (fails
-  `InvalidPackageName`), `as_str`, `value`, `into_string`.
+  `InvalidPackageName`), `as_str`, `as_str_view` (zero-copy borrow),
+  `value`, `into_string`.
   Rules: 1–256 bytes; leading `-` rejected; `.`/`..` rejected; bytes
   limited to ASCII alphanumerics and `. + - _ : @ /`; at most one `:`,
-  never leading/trailing; `/`-segments non-empty and not `.`/`..`;
-  `@` only as a `@scope/pkg` prefix.
+  never leading/trailing or adjacent to `/`; `/`-segments
+  non-empty, not `.`/`..`, and (after the first) not starting with
+  `.`/`-`/`:` or ending with `:`; `@` only as an exact `@scope/pkg`
+  prefix whose scope does not start with `.`/`-`.
 - `VersionSpec` (private inner string): `new`/`is_valid` (fails
-  `InvalidVersion`), `as_str`, `value`, `into_string`.
-  Rules: non-empty; no leading `-`; no whitespace (including Unicode
-  spaces/NEL/NBSP), NUL, C0/C1 controls, or bidi controls.
-- `MAX_PACKAGE_NAME_LEN` = 256.
+  `InvalidVersion`), `as_str`, `as_str_view` (zero-copy borrow),
+  `value`, `into_string`.
+  Rules: 1–128 bytes; no leading `-`; no whitespace (including Unicode
+  spaces/NEL/NBSP), NUL, C0/C1 controls, or bidi/format characters
+  (including U+FEFF and U+200B..U+200D).
+- `MAX_PACKAGE_NAME_LEN` = 256, `MAX_VERSION_SPEC_LEN` = 128,
+  `MAX_HTTPS_URL_LEN` = 8192.
 - `PackageRef { name, version }`: `new`, `with_version`,
   `with_version_str` (fails `InvalidVersion`), `from_strs` (fails
   `InvalidPackageName`/`InvalidVersion` as applicable).
@@ -172,12 +197,17 @@ pub fn fetch_url_ok(url: str) -> bool {
 
 - `sanitize_stderr(raw, max_bytes) -> str` and
   `sanitize_stderr_default(raw)` (64 KiB cap). Strips ANSI CSI/OSC/
-  DCS/string/charset/single-char escapes, C0 controls except tab and
-  newline, DEL, C1 controls, and bidi marks/overrides; redacts
-  `scheme://userinfo@` to `scheme://[REDACTED]@` for every scheme;
+  DCS/string/charset/single-char escapes (including the 8-bit C1
+  introducers, which enter the same states, and U+009C as string
+  terminator), C0 controls except tab and newline, DEL, C1 controls,
+  and bidi/format characters (including U+FEFF and zero-width
+  characters); redacts `scheme://userinfo@` to
+  `scheme://[REDACTED]@` for every scheme, including nested `://`,
+  with Unicode whitespace (e.g. NBSP) terminating an authority;
   truncates on a UTF-8 boundary to `max_bytes` with a
   `\n...[truncated]` marker when content is dropped (a cap smaller
-  than the marker yields a clean marker-less prefix).
+  than the marker yields a clean marker-less prefix). Clean inputs
+  that already fit short-circuit to a single copy.
 - `is_non_global_ipv4(ip: [u8; 4]) -> bool`: `0.0.0.0/8`,
   `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`,
   `172.16.0.0/12`, `192.0.0.0/24`, `192.0.2.0/24`, `192.88.99.0/24`,
@@ -190,13 +220,22 @@ pub fn fetch_url_ok(url: str) -> bool {
   `fe80::/10`, `ff00::/8`.
 - `is_blocked_hostname(host) -> bool`: localhost names
   (case-folded, trailing dots and brackets stripped), `*.local`,
-  `*.internal`, and IP literals (strict, `::`-compressed/mapped IPv6,
-  and loose IPv4 forms) in non-global ranges. Literal-only: no DNS.
-- `is_localhost_hostname(host) -> bool`: the Rust reference's exact
-  localhost predicate.
+  `*.internal`, and IP literals (strict, `::`-compressed/mapped IPv6
+  including `%zone` suffixes, and loose IPv4 forms in either the
+  octal or decimal reading of leading-zero octets) in non-global
+  ranges. Literal-only: no DNS.
+- `is_localhost_hostname(host) -> bool`: localhost/`*.localhost`
+  after stripping trailing dots and one bracket layer. This is
+  slightly stricter than the Rust reference, which rejects
+  `[localhost.]`; here it is `true`.
 - `validate_https_url(url) -> str fails { OspmError }`: returns the
-  URL unchanged when it is a credential-free `https://` URL with a
-  valid optional `:port` and a public host; fails `InvalidUrl` for
+  URL unchanged when it is a credential-free `https://` URL (scheme
+  compared byte-wise, so multi-byte scalars near byte 8 fail cleanly
+  instead of trapping) with a valid optional `:port` (1–65535), an
+  ASCII public host (labels 1–63 bytes, name ≤ 253 bytes, no
+  leading/trailing `-` per label, no ambiguous leading-zero IPv4
+  octets, `::` compressing at least one group), and a total length
+  of at most `MAX_HTTPS_URL_LEN` bytes; fails `InvalidUrl` for
   shape/credential problems and `BlockedHost` for blocked hosts.
   Note the scope boundary: a public *name* that merely resolves to a
   private address is not caught here — backends must resolve and
