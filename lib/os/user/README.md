@@ -28,6 +28,12 @@ Blood project with:
 blood pkg add github:neotales/blood@v0.1.0 --path lib/os/user
 ```
 
+Because the native layer is FFI, the dependency entry must allow it:
+
+```blood
+Dep { name: "neotales.os.user", allow_ffi: true }
+```
+
 All symbols live in the `neotales.os.user` namespace. The examples below are
 written as a consumer in another namespace would write them.
 
@@ -61,7 +67,7 @@ Platform differences:
 | `User.uid` / `User.gid` | decimal strings (`"1000"`) | SID strings (`"S-1-5-21-...-1001"`) |
 | `User.username` | login name (`"ada"`) | `DOMAIN\name` when a domain is present |
 | `User.name` | gecos display name up to the first comma (`""` when unset) | display name for the current user, else the account name |
-| `User.home_dir` | passwd home directory | profile directory (`GetUserProfileDirectoryW` for the current user; the `ProfileList` registry value otherwise, best effort) |
+| `User.home_dir` | passwd home directory | profile directory (`GetUserProfileDirectoryW` for the current user; the `ProfileList` registry value otherwise, best effort — read unexpanded with `RRF_NOEXPAND` and size-capped, then expanded against the current process environment, so a literal `%USERPROFILE%` for another user resolves against the current user) |
 | `User.gid` | primary gid | primary group SID for the current user; **empty** for other accounts |
 | `Group.gid` | decimal string | SID string |
 | `Group.name` | group name | `DOMAIN\name` when a domain is present |
@@ -129,11 +135,15 @@ test "groups" {
 }
 ```
 
-`group_ids` includes the primary group. On Windows it is exact for
-the current user (the token's groups plus the primary group); for any
-other user it returns just the primary gid carried by the `User`
-record, and fails with `Unsupported` when that gid is empty — there
-is no portable way to read another user's token. See
+`group_ids` includes the primary group, without duplicates. On
+Windows it is exact for the current user (the token's groups plus the
+primary group); for any other user it returns just the primary gid
+carried by the `User` record, and fails with `Unsupported` when that
+gid is empty — there is no portable way to read another user's token.
+Identity is decided strictly: when `user.uid` is present it must equal
+the current user's SID exactly (a matching username alone never
+promotes a different uid to the current user); only with no uid does a
+strict full-name (`DOMAIN\name`) comparison apply. See
 [`UserDb.Mock`](#testing-with-userdbmock) for exact memberships in
 tests.
 
@@ -146,12 +156,7 @@ that never echoes names or ids.
 ```blood
 pub fn describe_lookup(name: str) -> str needs { neotales.os.user.UserDb } {
     try { neotales.os.user.lookup(name)?; "found" } catch {
-        neotales.os.user.UserError.UnknownUser(_) => "unknown user",
-        neotales.os.user.UserError.UnknownUserId(_) => "unknown user id",
-        neotales.os.user.UserError.UnknownGroup(_) => "unknown group",
-        neotales.os.user.UserError.UnknownGroupId(_) => "unknown group id",
-        neotales.os.user.UserError.SystemError(message) => message,
-        neotales.os.user.UserError.Unsupported => "unsupported",
+        err => err.describe()
     }
 }
 
@@ -183,9 +188,13 @@ with `neotales.os.user.UserError`.
 - `lookup_group_id(gid) -> Group` — by group id (decimal gid on
   Unix, SID string on Windows). Fails with `UnknownGroupId`.
 - `group_ids(user) -> Vec<str>` — the user's group ids including the
-  primary group (see the Windows rules in §3). Fails with
-  `UnknownUser` on the Unix path when `user.username` names no
-  account.
+  primary group, without duplicates (see the Windows rules in §3).
+  On Unix the username is verified against the account database first,
+  so it fails with `UnknownUser` when `user.username` names no account
+  (even when `user.gid` is a valid decimal); a verified user whose
+  `gid` is empty or unparseable falls back to the passwd primary gid.
+  On Windows a non-current user is not verified: the result is the
+  `gid` carried by `user`, or `Unsupported` when it is empty.
 
 Wire the live database explicitly in tests and other roots:
 
@@ -207,7 +216,9 @@ never touches the host operating system, so downstream tests are
 deterministic on Linux, macOS, and Windows alike. `MockDb.new(cur)`
 starts with `cur` as both the current user and the only known
 account; chain `with_user`, `with_group`, and `with_group_ids` to add
-accounts, groups, and recorded memberships (keyed by user id). Lookup
+accounts, groups, and recorded memberships (keyed by user id;
+recording memberships again for the same id replaces the earlier
+record, and returned memberships are deduplicated). Lookup
 rules mirror the live layer: usernames and group names match
 exactly; ids match exactly or as equal decimal numbers (`"01001"`
 finds uid `"1001"`, as the Unix lookup does); absent memberships fall
