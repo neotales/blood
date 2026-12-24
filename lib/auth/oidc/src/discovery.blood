@@ -55,8 +55,27 @@ pub fn trim_trailing_slashes(url: str) -> str {
 }
 
 /// Discovery URL for `issuer` + `kind` (issuer trailing slashes removed).
+/// For `OpenId` the well-known suffix is appended to the issuer path
+/// (OIDC Discovery 1.0); for RFC 8414 and RFC 9728 it is *inserted*
+/// between host and path (`https://host/.well-known/…/tenant1`).
 pub fn discovery_url(issuer: str, kind: DiscoveryKind) -> str {
-    "${trim_trailing_slashes(issuer)}${kind.path()}"
+    let base = trim_trailing_slashes(issuer)
+    if kind == .OpenId {
+        return "${base}${kind.path()}"
+    }
+    // Insert kind.path() between origin and issuer path.
+    let scheme_at = try { base.find("://")? } catch { std.NotFound { .. } => return "${base}${kind.path()}" }
+    let auth_start = scheme_at + 3u64
+    let i = auth_start
+    while i < base.len() {
+        if base.byte(i) == 47u8 {
+            let origin = base[0u64..i]
+            let path = base[i..base.len()]
+            return "${origin}${kind.path()}${path}"
+        }
+        i = i + 1u64
+    }
+    "${base}${kind.path()}"
 }
 
 /// Maximum response body bytes the fetcher will buffer (256 KiB).
@@ -163,13 +182,14 @@ priv fn text_before_byte(s: str, want: u8) -> str {
 }
 
 /// Host part of an authority: strips userinfo and port, and brackets
-/// around IPv6 literals (including a `%zone` suffix).
+/// around IPv6 literals. Brackets are resolved *before* any `%` handling
+/// so a zone-id literal (`[::1%25eth0]`) keeps its full bracketed form
+/// for the caller's `%` rejection instead of truncating to `[::1`.
 priv fn authority_host(authority: str) -> str {
-    let hostport = match last_byte_of(authority.clone(), 64u8) {
+    let hostport = match last_byte_of(authority, 64u8) {
         .Some(v) => authority[v + 1u64..authority.len()].clone(),
         .None => authority.clone(),
     }
-    let hostport = text_before_byte(hostport.clone(), 37u8)
     if hostport.starts_with("[") {
         let i = 1u64
         while i < hostport.len() {
@@ -180,25 +200,117 @@ priv fn authority_host(authority: str) -> str {
         }
         return hostport.clone()
     }
-    text_before_byte(hostport.clone(), 58u8)
+    text_before_byte(hostport, 58u8)
+}
+
+/// Strips trailing `.` (FQDN root) characters.
+priv fn strip_trailing_dots(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 46u8 {
+        end = end - 1u64
+    }
+    s[0u64..end].clone()
+}
+
+/// ASCII digit?
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// Whether `label` looks like a hex IPv4 label (`0x…`).
+priv fn is_hex_label(label: str) -> bool {
+    label.len() > 2u64 && label.byte(0u64) == 48u8 && (label.byte(1u64) == 120u8 || label.byte(1u64) == 88u8)
+}
+
+/// Whether `label` is all ASCII digits (non-empty).
+priv fn is_numeric_label(label: str) -> bool {
+    if label.is_empty() {
+        return false
+    }
+    let i = 0u64
+    while i < label.len() {
+        if !is_digit_byte(label.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Whether `host` (already trailing-dot-stripped, lowercased) is a
+/// non-canonical IPv4 literal attempt: a numeric/hex final label that
+/// is not a canonical dotted quad (`2130706433`, `127.1`, `0x7f000001`,
+/// `0177.0.0.1` with a leading-zero octet, …). Canonical quads are
+/// answered by `http.parse_ip`; anything else numeric-shaped fails.
+priv fn is_noncanonical_ipv4_literal(host: str) -> bool {
+    let labels: Vec<str> = []
+    for part in host.split(".") {
+        labels.push(part.clone())
+    }
+    if labels.len() == 0u64 {
+        return false
+    }
+    let last = labels[labels.len() - 1u64]
+    if is_hex_label(last) {
+        return true
+    }
+    // A hex label anywhere in the host is an IPv4-literal attempt.
+    for label in labels.view_of() {
+        if is_hex_label(label) {
+            return true
+        }
+    }
+    if !is_numeric_label(last) {
+        return false
+    }
+    // Numeric final label: only a canonical dotted quad is allowed.
+    if http.parse_ip(host).is_some() {
+        // Reject leading-zero octets (octal confusion, e.g. 0177.0.0.1).
+        for label in labels.view_of() {
+            if label.len() > 1u64 && label.byte(0u64) == 48u8 {
+                return true
+            }
+        }
+        return false
+    }
+    true
+}
+
+/// Whether `url` carries a control byte, space, DEL, or backslash.
+priv fn url_has_forbidden_byte(url: str) -> bool {
+    let i = 0u64
+    while i < url.len() {
+        let b = url.byte(i)
+        if b < 32u8 || b == 127u8 || b == 32u8 || b == 92u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
 }
 
 /// Validates `url` against `policy`. The URL itself is never echoed in
-/// a failure (it may embed credentials). Refuses empty input, embedded
-/// userinfo, non-HTTPS schemes (unless `allow_http`), empty hosts, and
-/// — unless `allow_private_ips` — `localhost` names and IP literals
-/// classified private/non-global by `http.parse_ip`/`http.is_private`.
+/// a failure (it may embed credentials). Refuses empty input, control
+/// bytes/backslashes/spaces, embedded userinfo, non-HTTPS schemes
+/// (unless `allow_http`), empty hosts, zone-id/percent hosts, and
+/// non-canonical IPv4 literals; and — unless `allow_private_ips` —
+/// `localhost` names (including trailing-dot and `*.localhost.`)
+/// and IP literals classified private/non-global by
+/// `http.parse_ip`/`http.is_private`. URL *syntax* is delegated to
+/// `http.parse_url` (rejects userinfo, bad ports, bad hosts).
 pub fn validate_url(url: str, policy: SsrfPolicy) -> () fails { OidcError } {
     let trimmed = url.trim()
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || url_has_forbidden_byte(trimmed) {
         fail .Ssrf
     }
-    let parts = match split_url(trimmed.clone()) {
+    // Syntax gate: userinfo, invalid ports/hosts, control bytes.
+    try { http.parse_url(trimmed)? } catch { http.BadUrl { .. } => fail .Ssrf }
+    let parts = match split_url(trimmed) {
         .Some(p) => p,
         .None => fail .Ssrf,
     }
-    let scheme = lower_ascii(parts.0.clone())
-    let authority = parts.1.clone()
+    let scheme = lower_ascii(parts.0)
+    let authority = parts.1
     if authority.contains("@") {
         fail .Ssrf
     }
@@ -208,44 +320,99 @@ pub fn validate_url(url: str, policy: SsrfPolicy) -> () fails { OidcError } {
         fail .Ssrf
     }
     let host = authority_host(authority)
-    if host.is_empty() {
+    if host.is_empty() || host.contains("%") {
+        fail .Ssrf
+    }
+    let canon = strip_trailing_dots(lower_ascii(host))
+    if canon.is_empty() {
+        fail .Ssrf
+    }
+    if is_noncanonical_ipv4_literal(canon) {
         fail .Ssrf
     }
     if !policy.allow_private_ips {
-        let lower = lower_ascii(host.clone())
-        if lower == "localhost" || lower.ends_with(".localhost") {
+        if canon == "localhost" || canon.ends_with(".localhost") {
             fail .Ssrf
         }
-        if http.parse_ip(lower.clone()) is .Some(_) && http.is_private(lower.clone()) {
+        if http.parse_ip(canon).is_some() && http.is_private(canon) {
+            fail .Ssrf
+        }
+        if http.is_private(canon) {
             fail .Ssrf
         }
     }
     ()
 }
 
-/// Parses `max-age=<n>` out of a `Cache-Control` header value.
-pub fn cache_control_max_age(header: str) -> Option<u64> {
-    let at = try { header.find("max-age=")? } catch { std.NotFound { .. } => return .None }
-    let i = at + 8u64
-    let n: u64 = 0u64
-    let seen_digit = false
-    while i < header.len() {
-        let b = header.byte(i)
-        if b >= 48u8 && b <= 57u8 {
-            let digit = (b - 48u8).to_u64()
-            if n <= 1844674407370955161u64 {
-                n = n * 10u64 + digit
-            }
-            seen_digit = true
-            i = i + 1u64
-        } else {
-            break
+/// Whether a `Cache-Control` header value forbids caching
+/// (`no-store` / `no-cache` directive, case-insensitive, matched on
+/// directive boundaries).
+pub fn cache_control_forbids_caching(header: str) -> bool {
+    for raw in header.split(",") {
+        let token = lower_ascii(raw.trim())
+        if token == "no-store" || token == "no-cache" {
+            return true
         }
     }
-    if seen_digit {
-        .Some(n)
-    } else {
-        .None
+    false
+}
+
+/// Parses `max-age=<n>` out of a `Cache-Control` header value.
+/// Case-insensitive and matched on directive boundaries, so
+/// `Max-Age=60` matches but `s-maxage=3600` / `x-max-age=3600` do
+/// not. Overflowing values saturate to `u64::MAX` (never trap).
+pub fn cache_control_max_age(header: str) -> Option<u64> {
+    for raw in header.split(",") {
+        let token = lower_ascii(raw.trim())
+        if token.starts_with("max-age=") {
+            let n: u64 = 0u64
+            let seen_digit = false
+            let idx = 8u64
+            while idx < token.len() {
+                let b = token.byte(idx)
+                if b >= 48u8 && b <= 57u8 {
+                    let digit = (b - 48u8).to_u64()
+                    if n > (18446744073709551615u64 - digit) / 10u64 {
+                        n = 18446744073709551615u64
+                    } else {
+                        n = n * 10u64 + digit
+                    }
+                    seen_digit = true
+                    idx = idx + 1u64
+                } else {
+                    break
+                }
+            }
+            if seen_digit {
+                return .Some(n)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Maps an `http.Client` transport failure onto `OidcError`: SSRF-class
+/// refusals (insecure scheme, downgrade, redirect, invalid URL, and
+/// the transport's private-address `Connect` detail) become `.Ssrf`;
+/// everything else becomes `fallback`. Error details are never echoed.
+pub fn map_client_error(e: http.ClientError, fallback: OidcError) -> OidcError {
+    match e {
+        http.ClientError.Request { kind: http.RequestError.Insecure, .. } => .Ssrf,
+        http.ClientError.Request { kind: http.RequestError.Downgrade { .. }, .. } => .Ssrf,
+        http.ClientError.Request { kind: http.RequestError.BadRedirect { .. }, .. } => .Ssrf,
+        http.ClientError.Request { kind: http.RequestError.TooManyRedirects { .. }, .. } => .Ssrf,
+        http.ClientError.Request { kind: http.RequestError.InvalidUrl { .. }, .. } => .Ssrf,
+        http.ClientError.Request { kind: http.RequestError.Connect { detail }, .. } => {
+            // Upstream maps FetchError.PrivateAddress onto Connect with
+            // this detail prefix (no dedicated variant exists yet).
+            if detail.starts_with("private address") {
+                .Ssrf
+            } else {
+                fallback
+            }
+        },
+        _ => fallback,
     }
 }
 
@@ -335,7 +502,7 @@ pub fn DiscoveryMetadata.empty() -> DiscoveryMetadata {
 /// Vaelspire-style endpoint layout and the algorithms this package
 /// signs with (`ES384` default, `EdDSA`, `ES256`).
 pub fn DiscoveryMetadata.standard(issuer: str) -> DiscoveryMetadata {
-    let base = trim_trailing_slashes(issuer.clone())
+    let base = trim_trailing_slashes(issuer)
     DiscoveryMetadata {
         issuer: base.clone(),
         authorization_endpoint: "${base}/oauth2/authorize",
@@ -361,24 +528,24 @@ pub fn DiscoveryMetadata.standard(issuer: str) -> DiscoveryMetadata {
 /// Serializes `m` as an openid-configuration JSON document. Empty
 /// endpoints and empty arrays are omitted.
 pub fn DiscoveryMetadata.to_json(m: DiscoveryMetadata) -> str {
-    let out = "{\"issuer\":${json_quote(m.issuer.clone())}"
-    out = "${out}${endpoint_field("authorization_endpoint", m.authorization_endpoint.clone())}"
-    out = "${out}${endpoint_field("token_endpoint", m.token_endpoint.clone())}"
-    out = "${out}${endpoint_field("userinfo_endpoint", m.userinfo_endpoint.clone())}"
-    out = "${out}${endpoint_field("jwks_uri", m.jwks_uri.clone())}"
-    out = "${out}${endpoint_field("introspection_endpoint", m.introspection_endpoint.clone())}"
-    out = "${out}${endpoint_field("revocation_endpoint", m.revocation_endpoint.clone())}"
-    out = "${out}${endpoint_field("end_session_endpoint", m.end_session_endpoint.clone())}"
-    out = "${out}${endpoint_field("device_authorization_endpoint", m.device_authorization_endpoint.clone())}"
-    out = "${out}${endpoint_field("pushed_authorization_request_endpoint", m.pushed_authorization_request_endpoint.clone())}"
-    out = "${out}${endpoint_field("registration_endpoint", m.registration_endpoint.clone())}"
-    out = "${out}${array_field("response_types_supported", m.response_types_supported.clone())}"
-    out = "${out}${array_field("subject_types_supported", m.subject_types_supported.clone())}"
-    out = "${out}${array_field("id_token_signing_alg_values_supported", m.id_token_signing_alg_values_supported.clone())}"
-    out = "${out}${array_field("grant_types_supported", m.grant_types_supported.clone())}"
-    out = "${out}${array_field("code_challenge_methods_supported", m.code_challenge_methods_supported.clone())}"
-    out = "${out}${array_field("scopes_supported", m.scopes_supported.clone())}"
-    out = "${out}${array_field("claims_supported", m.claims_supported.clone())}"
+    let out = "{\"issuer\":${json_quote(m.issuer)}"
+    out = "${out}${endpoint_field("authorization_endpoint", m.authorization_endpoint)}"
+    out = "${out}${endpoint_field("token_endpoint", m.token_endpoint)}"
+    out = "${out}${endpoint_field("userinfo_endpoint", m.userinfo_endpoint)}"
+    out = "${out}${endpoint_field("jwks_uri", m.jwks_uri)}"
+    out = "${out}${endpoint_field("introspection_endpoint", m.introspection_endpoint)}"
+    out = "${out}${endpoint_field("revocation_endpoint", m.revocation_endpoint)}"
+    out = "${out}${endpoint_field("end_session_endpoint", m.end_session_endpoint)}"
+    out = "${out}${endpoint_field("device_authorization_endpoint", m.device_authorization_endpoint)}"
+    out = "${out}${endpoint_field("pushed_authorization_request_endpoint", m.pushed_authorization_request_endpoint)}"
+    out = "${out}${endpoint_field("registration_endpoint", m.registration_endpoint)}"
+    out = "${out}${array_field("response_types_supported", m.response_types_supported)}"
+    out = "${out}${array_field("subject_types_supported", m.subject_types_supported)}"
+    out = "${out}${array_field("id_token_signing_alg_values_supported", m.id_token_signing_alg_values_supported)}"
+    out = "${out}${array_field("grant_types_supported", m.grant_types_supported)}"
+    out = "${out}${array_field("code_challenge_methods_supported", m.code_challenge_methods_supported)}"
+    out = "${out}${array_field("scopes_supported", m.scopes_supported)}"
+    out = "${out}${array_field("claims_supported", m.claims_supported)}"
     "${out}}"
 }
 
@@ -396,13 +563,13 @@ priv fn array_field(name: str, values: Vec<str>) -> str {
     if values.is_empty() {
         ""
     } else {
-        ",${json_quote(name)}:${json_str_array_literal(values.clone())}"
+        ",${json_quote(name)}:${json_str_array_literal(values)}"
     }
 }
 
 /// Optional string field of `text`, or `""` when absent.
 priv fn opt_or_empty(text: str, name: str) -> str {
-    match json_opt_str(text.clone(), name.clone()) {
+    match json_opt_str(text, name) {
         .Some(v) => v,
         .None => "",
     }
@@ -413,24 +580,24 @@ priv fn opt_or_empty(text: str, name: str) -> str {
 /// present and non-empty.
 pub fn DiscoveryMetadata.parse(text: str) -> DiscoveryMetadata fails { OidcError } {
     let m = DiscoveryMetadata {
-        issuer: opt_or_empty(text.clone(), "issuer"),
-        authorization_endpoint: opt_or_empty(text.clone(), "authorization_endpoint"),
-        token_endpoint: opt_or_empty(text.clone(), "token_endpoint"),
-        userinfo_endpoint: opt_or_empty(text.clone(), "userinfo_endpoint"),
-        jwks_uri: opt_or_empty(text.clone(), "jwks_uri"),
-        introspection_endpoint: opt_or_empty(text.clone(), "introspection_endpoint"),
-        revocation_endpoint: opt_or_empty(text.clone(), "revocation_endpoint"),
-        end_session_endpoint: opt_or_empty(text.clone(), "end_session_endpoint"),
-        device_authorization_endpoint: opt_or_empty(text.clone(), "device_authorization_endpoint"),
-        pushed_authorization_request_endpoint: opt_or_empty(text.clone(), "pushed_authorization_request_endpoint"),
-        registration_endpoint: opt_or_empty(text.clone(), "registration_endpoint"),
-        response_types_supported: json_str_array(text.clone(), "response_types_supported"),
-        subject_types_supported: json_str_array(text.clone(), "subject_types_supported"),
-        id_token_signing_alg_values_supported: json_str_array(text.clone(), "id_token_signing_alg_values_supported"),
-        grant_types_supported: json_str_array(text.clone(), "grant_types_supported"),
-        code_challenge_methods_supported: json_str_array(text.clone(), "code_challenge_methods_supported"),
-        scopes_supported: json_str_array(text.clone(), "scopes_supported"),
-        claims_supported: json_str_array(text.clone(), "claims_supported"),
+        issuer: opt_or_empty(text, "issuer"),
+        authorization_endpoint: opt_or_empty(text, "authorization_endpoint"),
+        token_endpoint: opt_or_empty(text, "token_endpoint"),
+        userinfo_endpoint: opt_or_empty(text, "userinfo_endpoint"),
+        jwks_uri: opt_or_empty(text, "jwks_uri"),
+        introspection_endpoint: opt_or_empty(text, "introspection_endpoint"),
+        revocation_endpoint: opt_or_empty(text, "revocation_endpoint"),
+        end_session_endpoint: opt_or_empty(text, "end_session_endpoint"),
+        device_authorization_endpoint: opt_or_empty(text, "device_authorization_endpoint"),
+        pushed_authorization_request_endpoint: opt_or_empty(text, "pushed_authorization_request_endpoint"),
+        registration_endpoint: opt_or_empty(text, "registration_endpoint"),
+        response_types_supported: json_str_array(text, "response_types_supported"),
+        subject_types_supported: json_str_array(text, "subject_types_supported"),
+        id_token_signing_alg_values_supported: json_str_array(text, "id_token_signing_alg_values_supported"),
+        grant_types_supported: json_str_array(text, "grant_types_supported"),
+        code_challenge_methods_supported: json_str_array(text, "code_challenge_methods_supported"),
+        scopes_supported: json_str_array(text, "scopes_supported"),
+        claims_supported: json_str_array(text, "claims_supported"),
     }
     if m.issuer.is_empty() || m.authorization_endpoint.is_empty() || m.token_endpoint.is_empty() || m.jwks_uri.is_empty() {
         fail .Discovery
@@ -464,23 +631,23 @@ pub fn ProtectedResourceMetadata.new(resource: str, authorization_servers: Vec<s
 
 /// Serializes as an RFC 9728 JSON document.
 pub fn ProtectedResourceMetadata.to_json(m: ProtectedResourceMetadata) -> str {
-    "{\"resource\":${json_quote(m.resource.clone())},\"authorization_servers\":${json_str_array_literal(m.authorization_servers.clone())},\"scopes_supported\":${json_str_array_literal(m.scopes_supported.clone())},\"bearer_methods_supported\":${json_str_array_literal(m.bearer_methods_supported.clone())}}"
+    "{\"resource\":${json_quote(m.resource)},\"authorization_servers\":${json_str_array_literal(m.authorization_servers)},\"scopes_supported\":${json_str_array_literal(m.scopes_supported)},\"bearer_methods_supported\":${json_str_array_literal(m.bearer_methods_supported)}}"
 }
 
 /// Parses an RFC 9728 document. Fails `.Discovery` without a `resource`.
 pub fn ProtectedResourceMetadata.parse(text: str) -> ProtectedResourceMetadata fails { OidcError } {
-    let resource = match json_opt_str(text.clone(), "resource") {
+    let resource = match json_opt_str(text, "resource") {
         .Some(v) => v,
         .None => fail .Discovery,
     }
     if resource.is_empty() {
         fail .Discovery
     }
-    let bearer = json_str_array(text.clone(), "bearer_methods_supported")
+    let bearer = json_str_array(text, "bearer_methods_supported")
     ProtectedResourceMetadata {
         resource: resource.clone(),
-        authorization_servers: json_str_array(text.clone(), "authorization_servers"),
-        scopes_supported: json_str_array(text.clone(), "scopes_supported"),
+        authorization_servers: json_str_array(text, "authorization_servers"),
+        scopes_supported: json_str_array(text, "scopes_supported"),
         bearer_methods_supported: if bearer.is_empty() { ["header"] } else { bearer },
     }
 }
@@ -517,6 +684,9 @@ pub fn RemoteFetcher.new(policy: SsrfPolicy) -> RemoteFetcher fails { OidcError 
 
 /// Builds a fetcher with explicit TTL bounds.
 pub fn RemoteFetcher.with_ttls(policy: SsrfPolicy, min_ttl_secs: u64, default_ttl_secs: u64, max_ttl_secs: u64) -> RemoteFetcher fails { OidcError } {
+    if min_ttl_secs > default_ttl_secs || default_ttl_secs > max_ttl_secs {
+        fail .Discovery
+    }
     let cfg = cache.Config { max_entries: 64u64, max_weight: 0u64, ttl_ns: 0u64, tti_ns: 0u64, policy: cache.Policy.Lru }
     let built: Option<cache.Cache<str, CachedDocument>> = match (try cache.Cache.new<str, CachedDocument>(cfg)) {
         .Ok(c) => .Some(c),
@@ -543,7 +713,7 @@ pub fn RemoteFetcher.close(move f: RemoteFetcher) {
 
 /// Looks up a cached document body (live entries only).
 priv fn cache_get(f: RemoteFetcher, url: str, now: u64) -> Option<CachedDocument> {
-    let now_ns = now * 1000000000u64
+    let now_ns = saturating_mul_u64(now, 1000000000u64)
     std.sync.Shared.with_mutex(f.cache, { mut slot =>
         match std.mem.take(mut slot) {
             .Some(c) => {
@@ -559,12 +729,12 @@ priv fn cache_get(f: RemoteFetcher, url: str, now: u64) -> Option<CachedDocument
 
 /// Stores a document body with a per-entry TTL (nanoseconds).
 priv fn cache_put(f: RemoteFetcher, url: str, doc: CachedDocument, ttl_secs: u64, now: u64) {
-    let now_ns = now * 1000000000u64
+    let now_ns = saturating_mul_u64(now, 1000000000u64)
     std.sync.Shared.with_mutex(f.cache, { mut slot =>
         match std.mem.take(mut slot) {
             .Some(c) => {
                 let cv = c
-                let _ = cv.put_with_ttl(url.clone(), doc.clone(), ttl_secs * 1000000000u64, now_ns)
+                let _ = cv.put_with_ttl(url.clone(), doc.clone(), saturating_mul_u64(ttl_secs, 1000000000u64), now_ns)
                 slot = .Some(cv)
                 ()
             }
@@ -575,23 +745,43 @@ priv fn cache_put(f: RemoteFetcher, url: str, doc: CachedDocument, ttl_secs: u64
 
 /// Whether `url` currently has a live cached document at `now`.
 pub fn RemoteFetcher.is_cached(f: RemoteFetcher, url: str, now: u64) -> bool {
-    match cache_get(f, url.clone(), now) {
+    match cache_get(f, url.trim(), now) {
         .Some(doc) => doc.expires_at > now,
         .None => false,
     }
 }
 
-/// Fetches `url` as text: SSRF-validates first, serves the cache when
-/// live, otherwise GETs through `http.Client` (timeouts and body cap
-/// from the policy), refusing redirects and non-2xx statuses. The
-/// response `Cache-Control: max-age` (clamped to this fetcher's
-/// bounds) sets the cache TTL.
-pub fn RemoteFetcher.fetch_text(f: RemoteFetcher, url: str, now: u64, err: OidcError) -> str needs { http.Client } fails { OidcError } {
-    validate_url(url.clone(), f.policy)?
-    match cache_get(f, url.clone(), now) {
+/// Drops any cached document for `url` (use on unknown-`kid` key
+/// rotation so the next fetch re-reads the JWKS immediately).
+pub fn RemoteFetcher.invalidate(f: RemoteFetcher, url: str) {
+    let key = url.trim()
+    std.sync.Shared.with_mutex(f.cache, { mut slot =>
+        match std.mem.take(mut slot) {
+            .Some(c) => {
+                let cv = c
+                let _ = cv.remove(key)
+                slot = .Some(cv)
+                ()
+            }
+            .None => (),
+        }
+    })
+}
+
+/// Fetches `url.split` without storing: serves the cache when live,
+/// otherwise GETs through `http.Client`. Returns `(body, ttl)` where
+/// `ttl` is `.Some(ttl_secs)` only when the response permits caching
+/// (no `no-store`/`no-cache`) — callers cache *after* their parse
+/// succeeds so a corrupt 200 body can never poison the cache.
+/// Transport SSRF-class failures map to `.Ssrf` via `map_client_error`;
+/// invalid UTF-8 fails `err` (never lossy-decoded).
+priv fn fetch_uncached(f: RemoteFetcher, url: str, now: u64, err: OidcError) -> (str, Option<u64>) needs { http.Client } fails { OidcError } {
+    let trimmed = url.trim()
+    validate_url(trimmed, f.policy)?
+    match cache_get(f, trimmed, now) {
         .Some(doc) => {
             if doc.expires_at > now {
-                return doc.body.clone()
+                return (doc.body.clone(), .None)
             }
         }
         .None => (),
@@ -602,8 +792,8 @@ pub fn RemoteFetcher.fetch_text(f: RemoteFetcher, url: str, now: u64, err: OidcE
         total_ms: f.policy.timeout_ms,
         idle_ms: f.policy.timeout_ms,
     }
-    let req = http.ClientRequest.get(url.clone()).with_timeout(timeout).with_max_response_bytes(f.policy.max_response_bytes)
-    let resp = try { http.Client.execute(req)? } catch { _ => fail err }
+    let req = http.ClientRequest.get(trimmed).with_timeout(timeout).with_max_response_bytes(f.policy.max_response_bytes)
+    let resp = try { http.Client.execute(req)? } catch { e => fail map_client_error(e, err) }
     if resp.status >= 300u16 && resp.status < 400u16 {
         fail .Ssrf
     }
@@ -613,33 +803,68 @@ pub fn RemoteFetcher.fetch_text(f: RemoteFetcher, url: str, now: u64, err: OidcE
     if resp.body.len() > f.policy.max_response_bytes {
         fail err
     }
-    let max_age: Option<u64> = match resp.headers.get("Cache-Control") {
-        .Some(h) => cache_control_max_age(h.clone()),
-        .None => .None,
+    let header: str = match resp.headers.get("Cache-Control") {
+        .Some(h) => h,
+        .None => "",
     }
-    let ttl = clamp_ttl(max_age, f.default_ttl_secs, f.min_ttl_secs, f.max_ttl_secs)
-    let body: str = std.text.from_utf8_lossy(resp.body.clone())
-    cache_put(f, url.clone(), CachedDocument { body: body.clone(), expires_at: now + ttl }, ttl, now)
+    let body: str = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { std.Malformed { .. } => fail err }
+    if cache_control_forbids_caching(header) {
+        return (body, .None)
+    }
+    let ttl = clamp_ttl(cache_control_max_age(header), f.default_ttl_secs, f.min_ttl_secs, f.max_ttl_secs)
+    (body, .Some(ttl))
+}
+
+/// Stores `body` for `url` when `ttl` permits caching.
+priv fn maybe_cache(f: RemoteFetcher, url: str, body: str, ttl: Option<u64>, now: u64) {
+    match ttl {
+        .Some(secs) => cache_put(f, url.trim(), CachedDocument { body: body.clone(), expires_at: saturating_add_u64(now, secs) }, secs, now),
+        .None => (),
+    }
+}
+
+/// Fetches `url` as text: SSRF-validates first, serves the cache when
+/// live, otherwise GETs through `http.Client` (timeouts and body cap
+/// from the policy), refusing redirects and non-2xx statuses.
+/// NOTE: unlike `fetch_discovery`/`fetch_jwks`, this generic helper
+/// does **not** populate the cache (it cannot know whether the body
+/// parses); the typed fetchers cache only after a successful parse.
+pub fn RemoteFetcher.fetch_text(f: RemoteFetcher, url: str, now: u64, err: OidcError) -> str needs { http.Client } fails { OidcError } {
+    let (body, _ttl) = fetch_uncached(f, url, now, err)?
     body
 }
 
 /// Fetches and parses the discovery document for `issuer` (`kind`
 /// selects which well-known path; `OpenId` by default shape).
+/// Verifies `parsed.issuer == trim_trailing_slashes(issuer)` exactly
+/// (OIDC Discovery 1.0 §4.3 / RFC 8414 §3.3, mix-up defense) and
+/// caches only after both parse and issuer checks pass.
 pub fn RemoteFetcher.fetch_discovery(f: RemoteFetcher, issuer: str, kind: DiscoveryKind, now: u64) -> DiscoveryMetadata needs { http.Client } fails { OidcError } {
-    let url = discovery_url(issuer.clone(), kind)
-    let text = f.fetch_text(url.clone(), now, .Discovery)?
-    DiscoveryMetadata.parse(text.clone())?
+    let url = discovery_url(issuer, kind)
+    let (text, ttl) = fetch_uncached(f, url, now, .Discovery)?
+    let parsed = DiscoveryMetadata.parse(text)?
+    if parsed.issuer != trim_trailing_slashes(issuer) {
+        fail .Discovery
+    }
+    maybe_cache(f, url, text, ttl, now)
+    parsed
 }
 
-/// Fetches and parses a JWKS document at `url`.
+/// Fetches and parses a JWKS document at `url` (cached only after a
+/// successful parse).
 pub fn RemoteFetcher.fetch_jwks(f: RemoteFetcher, url: str, now: u64) -> JwkSet needs { http.Client } fails { OidcError } {
-    let text = f.fetch_text(url.clone(), now, .Jwks)?
-    JwkSet.parse_jwks(text.clone(), "")?
+    let (text, ttl) = fetch_uncached(f, url, now, .Jwks)?
+    let parsed = JwkSet.parse_jwks(text, "")?
+    maybe_cache(f, url, text, ttl, now)
+    parsed
 }
 
-/// Fetches and parses protected-resource metadata for `issuer`.
+/// Fetches and parses protected-resource metadata for `issuer`
+/// (cached only after a successful parse).
 pub fn RemoteFetcher.fetch_protected_resource(f: RemoteFetcher, issuer: str, now: u64) -> ProtectedResourceMetadata needs { http.Client } fails { OidcError } {
-    let url = discovery_url(issuer.clone(), .OAuthProtectedResource)
-    let text = f.fetch_text(url.clone(), now, .Discovery)?
-    ProtectedResourceMetadata.parse(text.clone())?
+    let url = discovery_url(issuer, .OAuthProtectedResource)
+    let (text, ttl) = fetch_uncached(f, url, now, .Discovery)?
+    let parsed = ProtectedResourceMetadata.parse(text)?
+    maybe_cache(f, url, text, ttl, now)
+    parsed
 }

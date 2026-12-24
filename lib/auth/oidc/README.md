@@ -57,7 +57,7 @@ ES384 (default parity with vaelx-auth-oidc).
 | `src/discovery.blood` | `DiscoveryMetadata`, `ProtectedResourceMetadata`, well-known paths, `SsrfPolicy`, `RemoteFetcher` (`pkg/cache` TTL + `Cache-Control: max-age` clamp) |
 | `src/idp.blood` | `OidcProvider`, `OidcStore` service + `MemoryOidcStore`, all provider flows |
 | `src/rp.blood` | `RpConfig`, `OidcTransaction`, `start_login`/`start_social_login`, callback parsing, `exchange_code`, `refresh_tokens`, `verify_id_token`, `fetch_userinfo` |
-| `src/oidc_tests.blood` | 22 zero-socket tests |
+| `src/oidc_tests.blood` | 42 zero-socket tests |
 
 Deps: `neotales.auth`, `neotales.crypto`, `neotales.uuid`, `jwt`
 (`.Blood`), `http` (`.Blood`), `cache` (`.Blood`).
@@ -70,7 +70,7 @@ namespace app.main
 fn demo() -> () needs { neotales.auth.oidc.OidcStore, std.sys.Random, std.sys.Clock } fails { neotales.auth.oidc.OidcError } {
     // signing_key / digest_key come from your vault (system-admin); never hardcode.
     let provider = neotales.auth.oidc.OidcProvider.new(
-        "https://issuer.example.com", digest_key, signing_key)
+        "https://issuer.example.com", digest_key, signing_key)?
     let (client, _secret) = provider.register_client(neotales.auth.oidc.ClientInput {
         client_id: "rp1", name: "RP", tenant_id: "t1",
         redirect_uris: ["https://rp.example.com/cb"],
@@ -95,12 +95,12 @@ Provider surface (all take explicit `now`; store = `OidcStore`):
 |---|---|
 | `register_client(input)` / `register_client_dcr(input)` | static / RFC 7591 registration; secret returned once |
 | `authorize(req, user, tenant, email, now)` | code + PKCE validation → raw code |
-| `push_authorization_request(req, now)` / `authorize_with_par(uri, subject…)` | RFC 9126 PAR → code |
+| `push_authorization_request(req, secret, now)` / `authorize_with_par(uri, client_id, subject, now)` | RFC 9126 PAR (client-authenticated, client/issuer-bound) → code |
 | `exchange_token(req, now)` | dispatch on `grant_type`: `authorization_code`, `refresh_token` (rotation + replay family revoke), device grant |
 | `userinfo(access, now)` / `introspect(token, now)` | verified, revocation-aware |
 | `revoke(token, client_id, secret, now)` | RFC 7009 (unknown tokens succeed) |
 | `build_backchannel_logout(client, sub, sid, now)` | signed logout JWT (delivery is the app's HTTP job) |
-| `device_authorization(client, secret, scope, now)` / `approve_device` / `deny_device` | RFC 8628 lifecycle |
+| `device_authorization(client, secret, scope, now)` / `approve_device(user_code, subject, now)` / `deny_device` | RFC 8628 lifecycle (atomic single-use consumption) |
 
 ## Quickstart — relying party / social login
 
@@ -118,7 +118,7 @@ provide {
     // redirect the browser to authorize_url; persist txn server-side (hashed)
     let params = parse_callback(query)?
     verify_callback_state(txn.clone(), params.state.clone(), now)?
-    let tokens = exchange_code(rp.clone(), discovery.clone(), txn.clone(), params.code ?? "")?
+    let tokens = exchange_code(rp.clone(), discovery.clone(), txn.clone(), params.code ?? "", now)?
     let claims = verify_id_token_with_jwks(rp.clone(), jwks.clone(), tokens.id_token ?? "", .Some(txn.nonce.clone()), now)?
     // claims.sub / claims.email identify the user — never trust unsigned claims
 }
@@ -135,15 +135,42 @@ Notes:
 - Social providers without discovery: `start_social_login(rp,
   authorize_endpoint, now)` + a hand-built `DiscoveryMetadata` whose
   `token_endpoint`/`userinfo_endpoint` point at the provider.
-- ID-token verification pins `iss` (when configured), requires `aud`
-  to contain your `client_id` (string or array form), enforces `exp`
-  via the offline verifier, and compares `nonce` in constant time.
+- ID-token verification pins `iss` *exactly* against the configured
+  issuer (empty issuer fails closed unless
+  `RpConfig.with_allow_unpinned_issuer(true)` was set explicitly for
+  social flows), requires `iat`, `aud` membership for your
+  `client_id` (string or array form), the `azp` rules, and rejects
+  access/logout tokens (`token_use`/`events`), then enforces `exp`
+  via the offline verifier and compares `nonce` in constant time.
   `auth`'s verifier only surfaces string `aud` for ES tokens, so the
   RP re-reads audiences from the verified payload — still
-  signature-checked first.
-- Cached discovery/JWKS: TTL = clamp(`Cache-Control: max-age`,
-  60 s … 3600 s), default 300 s. Second fetch inside the TTL makes
-  no HTTP request (tested via stub request counts).
+  signature-checked first. Use `verify_id_token_for_txn` (expiry +
+  nonce) and `verify_id_token_with_access_token` (required matching
+  `at_hash`) where applicable, and `fetch_userinfo_for_id_token` so
+  the UserInfo `sub` is bound to the ID token (OIDC Core §5.3.4).
+- Tokens minted here carry `token_use` (`id`/`access`/`logout`):
+  UserInfo/introspection accept only access tokens for this issuer
+  with the `openid` scope, and ID-token verification rejects
+  non-`id` token_use and any `events` claim (RFC 8725 §3.11). The
+  upstream signers always emit `typ: JWT`, so `token_use` is the
+  distinguishing claim (distinct `typ` values await upstream).
+- Cached discovery/JWKS: TTL = clamp(`Cache-Control: max-age`
+  (case-insensitive, directive-boundary matched),
+  60 s … 3600 s), default 300 s; `no-store`/`no-cache` are never
+  cached and documents are cached only after a successful parse
+  (and, for discovery, an exact `issuer` match per OIDC Discovery
+  1.0 §4.3). Second fetch inside the TTL makes no HTTP request
+  (tested via stub request counts). Call
+  `RemoteFetcher.invalidate(url)` on unknown-`kid` key rotation.
+- Known upstream workaround: `neotales.auth`'s ES256/ES384 verifier
+  path (`lib/auth/src/jwt_verify.blood`) currently lacks `crit`/
+  `b64`/`zip`/`enc` rejection, duplicate-key and size limits, and
+  strict-UTF-8 header/payload decoding, and drops array `aud` for
+  ES tokens. It is scheduled for the Tier-2 `neotales.auth` audit;
+  this package mitigates the array-`aud` loss by re-reading
+  audiences from the *signature-verified* payload
+  (`payload_audiences`) in RP checks and revocation, but does not
+  claim the missing header hardening until upstream lands it.
 
 ## Signing keys
 
@@ -159,7 +186,7 @@ Constructors: `SigningKey.ed25519(seed32, kid)`, `.es256(secret32, kid)`,
 `sign_id_token`, `sign_access_token`, `sign_logout_token` build the
 standard claim sets (logout tokens carry the
 `http://schemas.openid.net/event/backchannel-logout` event and no
-`nonce`, per OIDC Core §5.1.2).
+`nonce`, per OIDC Back-Channel Logout 1.0 §2.4).
 
 ## Errors
 
@@ -188,4 +215,11 @@ replay family revocation, introspect/revoke/UserInfo, device
 pending/slow_down/denied/approved, backchannel logout shape, DCR
 strictness, expired-code and unknown-client failures), and RP flows
 (RFC 7636 vector, state/nonce mismatch, aud/iss rejection, stubbed
-exchange + UserInfo).
+exchange + UserInfo), plus regression tests for cross-token
+confusion, discovery issuer mismatch, DCR userinfo bypass, SSRF
+zone/trailing-dot/non-canonical-IPv4 forms, PAR client binding and
+UTF-8 safety, `Cache-Control` overflow/case/`no-store`, JWKS
+mixed-family/`use`/`key_ops`/`alg`/duplicate-kid/off-curve points,
+`azp`/`iat`/`at_hash`, UserInfo `sub` binding, email-scope gating,
+atomic device consumption, refresh scope attenuation, and
+multi-audience ES256 revocation.
