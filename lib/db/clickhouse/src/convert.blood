@@ -3,6 +3,16 @@ namespace neotales.db.clickhouse
 /// Converts a `neotales.db.Value` to the value the ClickHouse
 /// client binds: text becomes `Str`, blobs become `Bytes`, and
 /// int/float/bool/null carry over directly.
+///
+/// Binding limits (enforced later, in `neotales.clickhouse`, at
+/// encode time — this conversion itself never fails): a `Blob`
+/// binds as `String`, so non-UTF-8 bytes fail with `TypeMismatch`
+/// when the parameter is encoded; a non-finite `Float`
+/// (`NaN`/`±Inf`) likewise fails at encode time; and `Null` binds
+/// as `Nullable(String)`, so it only lands in a `Nullable(...)`
+/// column (the schema builder creates non-nullable columns). A
+/// valid-UTF-8 `Blob` reads back as `Text`, never `Blob`: the
+/// `JSONCompact` decoder emits only `Str`, never `Bytes`.
 pub fn to_clickhouse_value(v: neotales.db.Value) -> neotales.clickhouse.ClickhouseValue {
     match v {
         .Null => neotales.clickhouse.ClickhouseValue.Null,
@@ -14,10 +24,28 @@ pub fn to_clickhouse_value(v: neotales.db.Value) -> neotales.clickhouse.Clickhou
     }
 }
 
+/// Owned-value twin of `to_clickhouse_value`: consumes `v`,
+/// moving `Text`/`Blob` payloads across with no copy. Prefer
+/// this form on owned values; the `Db` service hands layers
+/// borrowed parameter lists, so the layers use the borrowing
+/// `to_clickhouse_values` instead. The binding limits
+/// documented on `to_clickhouse_value` apply unchanged.
+pub fn into_clickhouse_value(move v: neotales.db.Value) -> neotales.clickhouse.ClickhouseValue {
+    match move v {
+        .Null => neotales.clickhouse.ClickhouseValue.Null,
+        .Bool(b) => neotales.clickhouse.ClickhouseValue.Bool(b),
+        .Int(n) => neotales.clickhouse.ClickhouseValue.Int(n),
+        .Float(x) => neotales.clickhouse.ClickhouseValue.Float(x),
+        .Text(s) => neotales.clickhouse.ClickhouseValue.Str(s),
+        .Blob(bytes) => neotales.clickhouse.ClickhouseValue.Bytes(bytes),
+    }
+}
+
 /// Converts every parameter to its ClickHouse-bound form, in
-/// order.
+/// order (borrowing form; payloads are copied once while
+/// relabelling).
 priv fn to_clickhouse_values(params: Vec<neotales.db.Value>) -> Vec<neotales.clickhouse.ClickhouseValue> {
-    let out: Vec<neotales.clickhouse.ClickhouseValue> = []
+    let out: Vec<neotales.clickhouse.ClickhouseValue> = Vec.with_capacity(params.len())
     for p in params {
         out.push(to_clickhouse_value(p))
     }
@@ -29,6 +57,12 @@ priv fn to_clickhouse_values(params: Vec<neotales.db.Value>) -> Vec<neotales.cli
 /// becomes a `Blob`, and the rest carry over directly. A `UInt`
 /// above `9223372036854775807` (`i64::MAX`) fails with
 /// `TypeMismatch` instead of silently wrapping.
+///
+/// Note `Bytes` never arrives from `ClickhouseDb.query`: the core
+/// `JSONCompact` decoder always emits `Str` for `String`/
+/// `FixedString` columns, so those read back as `Text`. The
+/// `Bytes` arm is reachable only through direct calls (and
+/// non-finite floats pass through unchanged on this path).
 pub fn from_clickhouse_value(v: neotales.clickhouse.ClickhouseValue) -> neotales.db.Value fails { neotales.db.DbError } {
     match v {
         .Null => neotales.db.Value.Null,
@@ -46,50 +80,227 @@ pub fn from_clickhouse_value(v: neotales.clickhouse.ClickhouseValue) -> neotales
     }
 }
 
-/// Converts a ClickHouse row to a `neotales.db.Row` with parallel
-/// column names and converted values. A short row pads with
-/// `NULL`s to the column count.
-pub fn from_clickhouse_row(row: neotales.clickhouse.ClickhouseRow) -> neotales.db.Row fails { neotales.db.DbError } {
-    let names: Vec<str> = []
-    for col in row.columns.clone() {
-        names.push(col.name.clone())
+/// Owned-value twin of `from_clickhouse_value`: consumes `v`,
+/// moving `Str`/`Bytes` payloads across with no copy.
+pub fn into_db_value(move v: neotales.clickhouse.ClickhouseValue) -> neotales.db.Value fails { neotales.db.DbError } {
+    match move v {
+        .Null => neotales.db.Value.Null,
+        .Bool(b) => neotales.db.Value.Bool(b),
+        .Int(n) => neotales.db.Value.Int(n),
+        .UInt(n) => {
+            if n > 9223372036854775807u64 {
+                fail neotales.db.DbError.TypeMismatch { message: "uint value exceeds i64 range" }
+            }
+            neotales.db.Value.Int(n.to_i64())
+        },
+        .Float(x) => neotales.db.Value.Float(x),
+        .Str(s) => neotales.db.Value.Text(s),
+        .Bytes(bytes) => neotales.db.Value.Blob(bytes),
     }
-    let values: Vec<neotales.db.Value> = []
+}
+
+/// Converts a ClickHouse row to a `neotales.db.Row` with parallel
+/// column names and converted values. A row whose value count
+/// disagrees with its column count fails with `TypeMismatch`
+/// (never padded with `NULL`s or truncated), and duplicate column
+/// names fail with `TypeMismatch` via `Row.try_new` instead of
+/// deferring an ambiguous lookup to a later getter.
+pub fn from_clickhouse_row(row: neotales.clickhouse.ClickhouseRow) -> neotales.db.Row fails { neotales.db.DbError } {
+    if row.values.len() != row.columns.len() {
+        fail neotales.db.DbError.TypeMismatch { message: "row has ${row.columns.len()} columns but ${row.values.len()} values" }
+    }
+    let names: Vec<str> = Vec.with_capacity(row.columns.len())
+    let values: Vec<neotales.db.Value> = Vec.with_capacity(row.values.len())
     let idx = 0u64
-    while idx < names.len() {
-        let cell = row.values.get_cloned(idx)
-        match cell {
-            .Some(v) => values.push(from_clickhouse_value(v)?),
-            .None => values.push(neotales.db.Value.Null),
-        }
+    while idx < row.columns.len() {
+        names.push(row.columns[idx].name.clone())
+        values.push(from_clickhouse_value(row.values[idx])?)
         idx += 1u64
     }
-    neotales.db.Row { columns: names, values }
+    neotales.db.Row.try_new(names, values)?
+}
+
+/// Owned-value twin of `from_clickhouse_row`: consumes `row`,
+/// moving the column names and every value payload across with
+/// no copy (the `ClickhouseDb` layers use this form). The
+/// length-mismatch and duplicate-column failures are the same.
+pub fn into_db_row(move row: neotales.clickhouse.ClickhouseRow) -> neotales.db.Row fails { neotales.db.DbError } {
+    if row.values.len() != row.columns.len() {
+        fail neotales.db.DbError.TypeMismatch { message: "row has ${row.columns.len()} columns but ${row.values.len()} values" }
+    }
+    let names: Vec<str> = Vec.with_capacity(row.columns.len())
+    for col in move row.columns {
+        names.push(col.name)
+    }
+    let values: Vec<neotales.db.Value> = Vec.with_capacity(row.values.len())
+    for cell in move row.values {
+        values.push(into_db_value(cell)?)
+    }
+    neotales.db.Row.try_new(names, values)?
 }
 
 /// Converts a ClickHouse result to a `neotales.db.QueryResult`.
 /// `rows_affected` is the server-reported row count when there
-/// is one (inserted/deleted rows from the summary header),
-/// otherwise the number of rows returned.
+/// is one (inserted rows from the summary header), otherwise the
+/// number of rows returned. Note the server reports `0` for DDL
+/// and may report `0` for lightweight `DELETE`/mutations even
+/// when rows changed — see the README.
 pub fn from_clickhouse_result(res: neotales.clickhouse.ClickhouseResult) -> neotales.db.QueryResult fails { neotales.db.DbError } {
-    let rows: Vec<neotales.db.Row> = []
-    for row in res.rows.clone() {
+    let rows: Vec<neotales.db.Row> = Vec.with_capacity(res.rows.len())
+    for row in res.rows {
         rows.push(from_clickhouse_row(row)?)
     }
     let affected = if res.rows_count > 0u64 { res.rows_count } else { rows.len() }
-    neotales.db.QueryResult { rows: rows.clone(), rows_affected: affected }
+    neotales.db.QueryResult { rows, rows_affected: affected }
+}
+
+/// Owned-value twin of `from_clickhouse_result`: consumes `res`,
+/// moving every row across with no copy (the `ClickhouseDb`
+/// layers use this form; the result columns and statistics have
+/// no `neotales.db` counterpart and are dropped).
+pub fn into_db_result(move res: neotales.clickhouse.ClickhouseResult) -> neotales.db.QueryResult fails { neotales.db.DbError } {
+    let rows_count = res.rows_count
+    let rows: Vec<neotales.db.Row> = Vec.with_capacity(res.rows.len())
+    for row in move res.rows {
+        rows.push(into_db_row(row)?)
+    }
+    let affected = if rows_count > 0u64 { rows_count } else { rows.len() }
+    neotales.db.QueryResult { rows, rows_affected: affected }
+}
+
+/// Whether a ClickHouse server exception `code` denotes an
+/// auth, network, or timeout failure rather than a bad statement:
+/// `497` (`ACCESS_DENIED`), `516` (`AUTHENTICATION_FAILED`),
+/// `209` (`SOCKET_TIMEOUT`), `210` (`NETWORK_ERROR`), and `159`
+/// (`TIMEOUT_EXCEEDED`). These map to `DbError.Connection`, so a
+/// caller retrying connection failures retries them.
+pub fn is_connection_server_code(code: i64) -> bool {
+    code == 497i64 || code == 516i64 || code == 209i64 || code == 210i64 || code == 159i64
+}
+
+/// ASCII-lowercases one byte (other bytes pass through).
+priv fn missing_table_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// The sanitized (final-segment) table name from a code-`60`
+/// server message (`Table <db>.<table> doesn't exist`, possibly
+/// backtick/quote-delimited), or `""` when no clean identifier
+/// is present. Only `[A-Za-z0-9_.$]` characters are accepted —
+/// the name is interpolated into our own error text (see
+/// `from_clickhouse_error`), never the raw server message, which
+/// can embed SQL fragments and parameter values.
+priv fn missing_table_name(message: str) -> str {
+    let needle = "table "
+    let n = message.len()
+    let m = needle.len()
+    let at: Option<u64> = .None
+    let i = 0u64
+    while at.is_none() && i + m <= n {
+        let same = true
+        let j = 0u64
+        while j < m {
+            if missing_table_lower(message.byte(i + j)) != needle.byte(j) {
+                same = false
+                j = m
+            } else {
+                j += 1u64
+            }
+        }
+        if same {
+            at = .Some(i)
+        }
+        i += 1u64
+    }
+    let start_at = match at {
+        .Some(v) => v + m,
+        .None => return "",
+    }
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = start_at
+    let done = false
+    while !done && pos < n {
+        let b = message.byte(pos)
+        let ident = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 36u8
+        if ident || b == 46u8 {
+            out.push_byte(b)
+        } else if b == 96u8 || b == 34u8 || b == 39u8 || b == 91u8 || b == 93u8 {
+            // Quote/bracket delimiters around identifier segments
+            // (`` `db`.`t` ``, `"db.t"`) carry no name characters.
+        } else {
+            done = true
+        }
+        pos += 1u64
+    }
+    let name: str = out.into_str_lossy()
+    if name.len() > 256u64 {
+        return ""
+    }
+    while !name.is_empty() && name.ends_with(".") {
+        name = name[0u64..name.len() - 1u64].clone()
+    }
+    if name.is_empty() {
+        return ""
+    }
+    // Keep only the final segment: a qualified `db.table` name
+    // would let a ledger named like the database falsely match.
+    let last_dot: Option<u64> = .None
+    let k = 0u64
+    while k < name.len() {
+        if name.byte(k) == 46u8 {
+            last_dot = .Some(k)
+        }
+        k += 1u64
+    }
+    let segment: str = match last_dot {
+        .Some(at_dot) => name[at_dot + 1u64..].clone(),
+        .None => name.clone(),
+    }
+    if segment.len() > 128u64 {
+        ""
+    } else {
+        segment
+    }
 }
 
 /// Maps a ClickHouse client failure onto the `neotales.db`
-/// taxonomy. Server exceptions become `Query` errors carrying
-/// the (credential-free) server code and message; protocol
-/// failures are `Query` errors too.
+/// taxonomy. Server exception text is never forwarded — it can
+/// embed SQL fragments, parameter values, and internal paths —
+/// so a `Server` error becomes a code-only message
+/// (`"clickhouse server error <code>"`), exactly like the MySQL
+/// and SQL Server adapters:
+///
+/// - auth/network/timeout codes (`497`, `516`, `209`, `210`,
+///   `159`; see `is_connection_server_code`) -> `Connection`
+/// - code `60` (`UNKNOWN_TABLE`) -> `Query` rebuilt as
+///   `"clickhouse server error 60: Table <name> doesn't exist"`
+///   from the validated final-segment table name only (or
+///   `unknown_table` when none is clean). This mirrors the
+///   PostgreSQL adapter's sanitized `42P01` shape: it is the one
+///   deliberate exception, because `neotales.db`'s
+///   `is_missing_table_error` recognizes a missing ledger table
+///   purely from that `Query` text shape (prefix + anchored
+///   table name). No other server text is carried.
+/// - every other `Server` code -> `Query`
+///
+/// The non-`Server` variants keep their kind and (core-generated,
+/// secret-free) message.
 pub fn from_clickhouse_error(err: neotales.clickhouse.ClickhouseError) -> neotales.db.DbError {
     match err {
         .Connection { message } => neotales.db.DbError.Connection { message: message.clone() },
         .Protocol { message } => neotales.db.DbError.Query { message: message.clone() },
         .Query { message } => neotales.db.DbError.Query { message: message.clone() },
-        .Server { code, message } => neotales.db.DbError.Query { message: "clickhouse server error ${code}: ${message}" },
+        .Server { code, message } => {
+            if code == 60i64 {
+                let name = missing_table_name(message)
+                let shown = if name.is_empty() { "unknown_table" } else { name.clone() }
+                neotales.db.DbError.Query { message: "clickhouse server error 60: Table ${shown} doesn't exist" }
+            } else if is_connection_server_code(code) {
+                neotales.db.DbError.Connection { message: "clickhouse server error ${code}" }
+            } else {
+                neotales.db.DbError.Query { message: "clickhouse server error ${code}" }
+            }
+        },
         .TypeMismatch { message } => neotales.db.DbError.TypeMismatch { message: message.clone() },
         .NotFound { message } => neotales.db.DbError.NotFound { message: message.clone() },
         .InvalidConfig { message } => neotales.db.DbError.InvalidConfig { message: message.clone() },
