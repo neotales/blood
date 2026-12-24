@@ -20,16 +20,21 @@ Blood 0.0.19.
 ## Install
 
 This package lives at `lib/win/acl` in the `neotales/blood`
-workspace:
+workspace (`package.blood` declares `neotales.win.acl` 0.1.0).
+Consume it from another Blood project with:
 
-```blood
-Package { name: "neotales.win.acl" }
+```sh
+blood pkg add github:neotales/blood@v0.1.0 --path lib/win/acl
 ```
 
-Consume it from another Blood project with
-`blood pkg add github:neotales/blood@v0.1.0 --path lib/win/acl`.
-Call its items with the `neotales.win.acl.` prefix, as in the examples
-below.
+Because the native layer is FFI, the dependency entry must allow it:
+
+```blood
+Dep { name: "neotales.win.acl", allow_ffi: true }
+```
+
+All symbols live in the `neotales.win.acl` namespace. Examples below
+are written as a consumer in another namespace would write them.
 
 ### Wiring the native service
 
@@ -62,7 +67,11 @@ backing it runs over:
 - `Acl.Memory(current_sid)` — a deterministic in-memory store
   backed by an `AclStore` behind a mutex, reporting `current_sid`
   as the current user. It works on every OS, so ACL logic can be
-  tested off Windows. One documented divergence: setting a DACL
+  tested off Windows. `current_sid` is not validated at
+  construction: an invalid value is reported verbatim by
+  `current_user_sid()` and only fails with `InvalidSid` when an
+  operation must use it (building an owner-only SDDL, or seeding
+  an unknown path). One documented divergence: setting a DACL
   for a path the store does not know creates a remembered entry
   owned by `current_sid` (mirroring `RegStore.Memory`'s implicit
   key creation), so tests can round-trip without a seeding
@@ -148,20 +157,24 @@ let dacl = neotales.win.acl.Dacl {
     ],
 }
 let text = dacl.to_sddl()
-assert text == "D:P(D;IO;GR0x10000;;;BU)(A;OICI;FA;;;S-1-5-21-1001)"
+assert text == "D:P(D;IO;GRSD;;;BU)(A;OICI;FA;;;S-1-5-21-1001)"
 let parsed = neotales.win.acl.Dacl.from_sddl(text)?
 assert parsed == dacl
 ```
 
 Rights render greedily from the named masks (`GA`, `GR`, `FA`,
-`FR`, `RC`, ...); bits with no named code fall back to a hex
-remainder (`0x10000` above is `DELETE`), which the parser reads
-back. Parsing also accepts a full security descriptor (the `D:`
-section is used) and a bare ACE list, which reads as unprotected.
-Only allow/deny ACEs are supported — audit and other ACE types,
-unknown rights codes, and malformed text fail with `InvalidSddl`
-(or `InvalidSid` for a bad trustee). DACL section flags `A`/`I`
-(auto-inherit) are accepted and ignored.
+`FR`, `RC`, `SD` for `DELETE`, ...); bits with no named code fall
+back to a hex remainder, which the parser reads back. Parsing
+requires a `D:` section: a full security descriptor is accepted
+(its `D:` section is used), but a bare ACE list and an `O:`/`S:`-only
+descriptor fail with `InvalidSddl` — a DACL is never manufactured
+from text that named none (on Windows the corresponding NULL DACL
+would grant Everyone full control). Only allow/deny ACEs are
+supported — audit and other ACE types, unknown rights or
+inheritance codes, odd trailing flag characters, and malformed
+text fail with `InvalidSddl` (or `InvalidSid` for a bad trustee).
+DACL section flags `P`, `AI`, and `AR` are accepted (`AI`/`AR`
+auto-inherit flags are ignored).
 
 ### 3. Parse a full security descriptor
 
@@ -182,8 +195,17 @@ A trailing SACL (`S:`) section is not part of `dacl_sddl`.
 `is_sddl_private(sddl, owner_sid)` is true only for a protected,
 non-empty DACL whose ACEs are all allows for the owner plus
 optionally SYSTEM/Administrators — never Everyone, Users, or
-Authenticated Users, and never a deny ACE. Malformed SDDL is
-simply not private.
+Authenticated Users, and never a deny ACE. The owner's grant must
+be effective on the object itself: an inherit-only (`IO`) or
+zero-rights owner ACE does not count, and a broad-group "owner"
+(`WD`/`BU`/`AU`/...) never counts. Malformed SDDL is simply not
+private. One alias rule applies: Windows abbreviates the local
+machine administrator/guest accounts to `LA`/`LG` in SDDL, so `LA`
+matches an owner SID only when it is a local-account-shaped
+`S-1-5-21-...-500` (at least two domain sub-authorities before the
+RID), and `LG` likewise for `...-501`. A SID from another domain
+or authority merely ending in `-500`/`-501` (such as `S-1-2-500`)
+never matches `LA`/`LG`.
 
 ```blood
 let uid = "S-1-5-21-1001"
@@ -254,21 +276,43 @@ exactly this round-trip on a real temp file.
 | `current_user_sid()`, `get_sddl(path)`, `set_dacl_sddl(path, sddl, protected)`, `set_owner_only(path)`, `set_owner_read_only(path)`, `is_owner_only(path)` | Native Windows operations; need `provide { neotales.win.acl.Native }` and fail with `AclError` off Windows. |
 
 Native failures map from the C shim's shared code protocol:
-file-not-found/path-not-found to `NotFound`, access-denied to
-`AccessDenied`, invalid parameter in a path to `InvalidPath`,
-invalid SDDL to `InvalidSddl`, and anything else to
-`SystemError` carrying the Win32 code.
+file-not-found/path-not-found to `NotFound` (a missing path passed
+to `set_dacl_sddl` reports `NotFound`, never `InvalidSddl`),
+access-denied to `AccessDenied`, invalid name/bad pathname/
+filename-too-long and `ERROR_INVALID_PARAMETER` from a path or
+handle operation to `InvalidPath`, invalid ACL/security-descriptor
+and `ERROR_INVALID_PARAMETER` from SDDL conversion to
+`InvalidSddl`, `ERROR_INVALID_SID` to `InvalidSid`, and anything
+else to `SystemError` carrying the Win32 code.
+
+Writing a DACL never installs a NULL DACL (which would grant
+Everyone unrestricted access): SDDL without a `D:` section is
+rejected by both the pure parser and the C shim. Deny ACEs are
+reordered before allow ACEs when a DACL is written (canonical
+order), and `protected == false` explicitly clears
+`SE_DACL_PROTECTED` (`UNPROTECTED_DACL_SECURITY_INFORMATION`) so
+parent inheritance really resumes.
 
 ## Platform notes
 
-- **Windows:** `c/win_acl_win.c` uses `GetNamedSecurityInfoW` +
-  `ConvertSecurityDescriptorToStringSecurityDescriptorW` to read,
-  `ConvertStringSecurityDescriptorToSecurityDescriptorW` +
-  `SetNamedSecurityInfoW` (`DACL_SECURITY_INFORMATION`, plus
-  `PROTECTED_DACL_SECURITY_INFORMATION` when requested) to write,
-  and `OpenProcessToken`/`TokenUser`/`ConvertSidToStringSidW` for
-  the current user. Paths and SDDL cross as UTF-8 and are widened
-  with `MultiByteToWideChar`.
+- **Windows:** `c/win_acl_win.c` opens the target with
+  `CreateFileW` (`FILE_FLAG_BACKUP_SEMANTICS |
+  FILE_FLAG_OPEN_REPARSE_POINT`, `READ_CONTROL` to read,
+  `READ_CONTROL | WRITE_DAC` to write), refuses reparse points
+  (symlinks/junctions fail with `InvalidPath`, so a link target's
+  DACL can never be rewritten through the link — no TOCTOU window),
+  then uses handle-based `GetSecurityInfo` /
+  `SetSecurityInfo` (`DACL_SECURITY_INFORMATION` plus
+  `PROTECTED_DACL_SECURITY_INFORMATION` or
+  `UNPROTECTED_DACL_SECURITY_INFORMATION`) with
+  `ConvertSecurityDescriptorToStringSecurityDescriptorW` /
+  `ConvertStringSecurityDescriptorToSecurityDescriptorW`, and
+  `OpenProcessToken`/`TokenUser`/`ConvertSidToStringSidW` for the
+  current user. Extended-length `\\?\` paths are passed through
+  untouched (long paths keep working) instead of being stripped.
+  Paths and SDDL cross as UTF-8 and are widened with
+  `MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, ...)` so
+  invalid UTF-8 fails closed.
 - **Linux/macOS:** `c/win_acl_stub.c` returns the unsupported code
   for every entry point. The package still typechecks, lints, and
   tests green; only the native test branch changes.

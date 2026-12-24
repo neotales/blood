@@ -7,7 +7,7 @@ namespace neotales.win.acl
 /// Implementations live in `c/win_acl_win.c` (Windows) and
 /// `c/win_acl_stub.c` (Linux/macOS, always unsupported). Callers at
 /// a root wire it with `provide { neotales.win.acl.Native } { ... }`.
-extern service Native {
+pub extern service Native {
     fn supported() -> i32 = "blood_win_acl_supported";
     fn get_sddl(path: [u8], mut out: [u8]) -> i32 = "blood_win_acl_get_sddl";
     fn set_dacl_sddl(path: [u8], sddl: [u8], prot: i32) -> i32 = "blood_win_acl_set_dacl_sddl";
@@ -182,7 +182,15 @@ priv fn decode_native_error(code: i32) -> AclError {
         return .InvalidSid("invalid SID")
     }
     if code <= -1000 {
-        return .SystemError(-code - 1000)
+        // Widen before negating: -i32::MIN would trap
+        // integer_overflow, and the saturated C encoding can name
+        // codes beyond i32::MAX, so clamp instead of trapping.
+        let v = -code.to_i64() - 1000i64
+        let max: i64 = 2147483647
+        if v > max {
+            return .SystemError(2147483647i32)
+        }
+        return .SystemError(v.to_i32())
     }
     if code < 0 {
         return .SystemError(-code)
@@ -199,9 +207,10 @@ priv fn check_code(code: i32) -> () fails { AclError } {
 
 /// True when `s` contains a NUL byte.
 priv fn contains_nul(s: str) -> bool {
+    let b: [u8] = s
     let i = 0u64
-    while i < s.len() {
-        if s.byte(i) == 0u8 {
+    while i < b.len() {
+        if b[i] == 0u8 {
             return true
         }
         i = i + 1
@@ -225,22 +234,37 @@ priv fn check_supported() -> () fails { AclError } {
 
 /// A zero-filled scratch buffer of `cap` bytes for the native shim.
 priv fn zero_buffer(cap: u64) -> Vec<u8> {
-    let out = Vec.new<u8>()
-    let i = 0u64
-    while i < cap {
-        out.push(0u8)
-        i = i + 1
-    }
+    let out = Vec.with_capacity_u8(cap)
+    out.resize_u8(cap, 0u8)
     out
 }
 
 /// Reads the `n` bytes a getter wrote into `buf` as owned text.
-priv fn buffer_to_str(mut buf: Vec<u8>, n: i32) -> str fails { AclError } {
+/// `sid_text` selects the invalid-text failure: `InvalidSid` for a
+/// SID, `InvalidSddl` for an SDDL (`current_user_sid` must not
+/// report a malformed SDDL). A native length past the buffer is
+/// corrupt and fails the same way rather than trapping. The buffer
+/// storage is transferred into the result, not copied.
+priv fn buffer_to_str(mut buf: Vec<u8>, n: i32, sid_text: bool) -> str fails { AclError } {
     if n < 0 {
         fail decode_native_error(n)
     }
-    buf.truncate(n.to_u64())
-    try { std.text.from_utf8_slice(buf.view_of())? } catch { std.Malformed { .. } => fail .InvalidSddl("SDDL text is not valid UTF-8") }
+    let len = n.to_u64()
+    if len > buf.len() {
+        if sid_text {
+            fail .InvalidSid("native SID length exceeds buffer")
+        }
+        fail .InvalidSddl("native SDDL length exceeds buffer")
+    }
+    buf.truncate(len)
+    let bytes = std.bytes.Bytes.from_vec(move buf)
+    buf = []
+    let text = if sid_text {
+        try { std.bytes.Bytes.into_str(move bytes)? } catch { std.Malformed { .. } => fail .InvalidSid("SID text is not valid UTF-8") }
+    } else {
+        try { std.bytes.Bytes.into_str(move bytes)? } catch { std.Malformed { .. } => fail .InvalidSddl("SDDL text is not valid UTF-8") }
+    }
+    text
 }
 
 /// The current user's SID string (`S-1-5-...`).
@@ -250,7 +274,7 @@ pub fn current_user_sid() -> str needs { Native } fails { AclError } {
     check_supported()?
     let out = zero_buffer(1024)
     let n = Native.current_user_sid(mut out)
-    buffer_to_str(mut out, n)?
+    buffer_to_str(mut out, n, true)?
 }
 
 /// Reads the security descriptor of `path` as SDDL, split into owner,
@@ -261,29 +285,30 @@ pub fn current_user_sid() -> str needs { Native } fails { AclError } {
 pub fn get_sddl(path: str) -> SecurityDescriptor needs { Native } fails { AclError } {
     check_supported()?
     check_path(path)?
-    let pb = std.bytes.of_str(path)
     let out = zero_buffer(MAX_SDDL_BYTES)
-    let n = Native.get_sddl(pb.view_of(), mut out)
-    let text = buffer_to_str(mut out, n)?
+    let n = Native.get_sddl(path, mut out)
+    let text = buffer_to_str(mut out, n, false)?
     SecurityDescriptor.from_sddl(text)?
 }
 
-/// Replaces the DACL of `path` with the one in `sddl` (`D:` form, as
-/// built by `Dacl.to_sddl` or `Dacl.owner_only_sddl`). When
-/// `protected` is true the new DACL blocks parent inheritance.
+/// Replaces the DACL of `path` with the one in `sddl`, which must
+/// contain a `D:` section (as built by `Dacl.to_sddl` or
+/// `Dacl.owner_only_sddl`; a bare ACE list or an `O:`/`S:`-only
+/// descriptor fails with `InvalidSddl`). When `protected` is true
+/// the new DACL blocks parent inheritance; when false any existing
+/// inheritance block is explicitly cleared. A NULL DACL is never
+/// written, and deny ACEs are ordered before allow ACEs.
 pub fn set_dacl_sddl(path: str, sddl: str, protected: bool) -> () needs { Native } fails { AclError } {
     check_supported()?
     check_path(path)?
     if sddl.is_empty() || contains_nul(sddl) {
         fail .InvalidSddl("empty SDDL or SDDL contains NUL")
     }
-    // Validate with the pure parser first so malformed input fails
-    // the same way on every platform.
+    // Validate with the pure parser first so malformed input (and
+    // a missing `D:` section) fails the same way on every platform.
     let _parsed = Dacl.from_sddl(sddl)?
-    let pb = std.bytes.of_str(path)
-    let sb = std.bytes.of_str(sddl)
     let prot: i32 = if protected { 1 } else { 0 }
-    check_code(Native.set_dacl_sddl(pb.view_of(), sb.view_of(), prot))?
+    check_code(Native.set_dacl_sddl(path, sddl, prot))?
 }
 
 /// Makes `path` private to the current user and SYSTEM: a protected
