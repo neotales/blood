@@ -226,6 +226,17 @@ priv struct ExpandState {
     priv windows_percent: bool,
     priv commands_left: u64,
     priv command_args_left: u64,
+    /// Live scratch budget: bytes currently held in expansion frame
+    /// outputs and command word buffers, charged by `push_checked` and
+    /// refunded when the owning frame or command finishes. Bounding the
+    /// *live* total by `max_output_bytes` (instead of checking each
+    /// buffer against the full limit) caps command argument scratch at
+    /// the output limit rather than `max_command_args * max_output_bytes`.
+    priv scratch_left: u64,
+    /// True while expanding a command body that `validate_command_preflight`
+    /// has already checked whole (nested substitutions included), so
+    /// nested `expand_command` calls skip the redundant re-validation.
+    priv commands_preflighted: bool,
 }
 
 @derive(Copy)
@@ -267,6 +278,8 @@ priv fn run_expand<E>(template: str, opts: ExpandOptions, mut scope: Environment
         windows_percent: opts.windows_percent,
         commands_left: opts.max_commands,
         command_args_left: opts.max_command_args,
+        scratch_left: opts.max_output_bytes,
+        commands_preflighted: false,
     }
     expand_range<E>(template, 0, template.len(), 0, false, mut st, mut scope, lookup, base, has_runner, run_cmd)?
 }
@@ -292,12 +305,18 @@ priv fn backslash_run(t: str, at: u64, hi: u64, braces: bool, trailing: bool) ->
     (slashes, escaped)
 }
 
-/// Appends `piece` to `out`, failing with `LimitExceeded { OutputBytes }`
-/// when the combined length would exceed `max_output`.
-priv fn push_checked(mut out: str, piece: str, max_output: u64) -> () fails { EnvError } {
-    if out.len() + piece.len() > max_output {
+/// Appends `piece` to `out`, charging its length against the live scratch
+/// budget in `st` and failing with `LimitExceeded { OutputBytes }` when
+/// the budget is exhausted. The subtraction form cannot overflow, unlike
+/// an addition against a limit near `u64::MAX`. Frames refund their
+/// charge when they return, and callers re-charge a returned piece when
+/// they push it into their own buffer, so each live byte is charged
+/// exactly once at any moment.
+priv fn push_checked(mut out: str, piece: str, mut st: ExpandState) -> () fails { EnvError } {
+    if piece.len() > st.scratch_left {
         fail EnvError { kind: .LimitExceeded { kind: .OutputBytes } }
     }
+    st.scratch_left = st.scratch_left - piece.len()
     out.push(piece)
 }
 
@@ -379,6 +398,10 @@ priv fn validate_percent(t: str, i: u64, hi: u64) -> u64 fails { EnvError } {
 }
 
 priv fn expand_range<E>(t: str, lo: u64, hi: u64, depth: u64, in_braces: bool, mut st: ExpandState, mut scope: Environment, lookup: (str) -> Option<str>, base: Environment, has_runner: bool, run_cmd: (str, Vec<str>) -> str fails E) -> str fails { EnvError, E } {
+    // This frame's output is charged to the scratch budget while it is
+    // built and refunded on return; the caller re-charges the returned
+    // piece when it pushes that piece into its own buffer.
+    let scratch_saved = st.scratch_left
     let out = ""
     let i = lo
     while i < hi {
@@ -388,38 +411,38 @@ priv fn expand_range<E>(t: str, lo: u64, hi: u64, depth: u64, in_braces: bool, m
             let kept = if escaped { slashes / 2 } else { slashes }
             if kept > 0 {
                 let piece: str = t[i..i + kept]
-                push_checked(mut out, piece, st.max_output_bytes)?
+                push_checked(mut out, piece, mut st)?
             }
             i = i + slashes
             if escaped && slashes % 2 == 1 && i < hi {
                 let piece: str = t[i..i + 1]
-                push_checked(mut out, piece, st.max_output_bytes)?
+                push_checked(mut out, piece, mut st)?
                 i = i + 1
             }
         } else if b == 36u8 {
             if i + 1 < hi && t.byte(i + 1) == 36u8 {
-                push_checked(mut out, "$", st.max_output_bytes)?
+                push_checked(mut out, "$", mut st)?
                 i = i + 2
             } else if i + 1 < hi && t.byte(i + 1) == 40u8 {
                 if has_runner {
                     let (piece, next) = expand_command<E>(t, i, hi, depth, mut st, mut scope, lookup, base, run_cmd)?
-                    push_checked(mut out, piece, st.max_output_bytes)?
+                    push_checked(mut out, piece, mut st)?
                     i = next
                 } else if in_braces {
                     let end = command_span(t, i, hi, depth, st.max_depth)?
                     let piece: str = t[i..end]
-                    push_checked(mut out, piece, st.max_output_bytes)?
+                    push_checked(mut out, piece, mut st)?
                     i = end
                 } else {
                     match command_span_outcome(t, i, hi, depth, st.max_depth) {
                         .End { end } => {
                             let piece: str = t[i..end]
-                            push_checked(mut out, piece, st.max_output_bytes)?
+                            push_checked(mut out, piece, mut st)?
                             i = end
                         }
                         .SyntaxFallback => {
                             let piece: str = t[i..hi]
-                            push_checked(mut out, piece, st.max_output_bytes)?
+                            push_checked(mut out, piece, mut st)?
                             i = hi
                         }
                         .OtherError { kind } => fail EnvError { kind },
@@ -427,7 +450,7 @@ priv fn expand_range<E>(t: str, lo: u64, hi: u64, depth: u64, in_braces: bool, m
                 }
             } else if i + 1 < hi && t.byte(i + 1) == 123u8 {
                 let (piece, next) = expand_braced<E>(t, i, hi, depth, mut st, mut scope, lookup, base, has_runner, run_cmd)?
-                push_checked(mut out, piece, st.max_output_bytes)?
+                push_checked(mut out, piece, mut st)?
                 i = next
             } else if i + 1 < hi && name_continue_byte(t.byte(i + 1)) {
                 if !name_start_byte(t.byte(i + 1)) {
@@ -440,15 +463,15 @@ priv fn expand_range<E>(t: str, lo: u64, hi: u64, depth: u64, in_braces: bool, m
                 }
                 let name: str = t[start..j]
                 let value = lookup_value(name, scope, lookup, base) ?? ""
-                push_checked(mut out, value, st.max_output_bytes)?
+                push_checked(mut out, value, mut st)?
                 i = j
             } else {
-                push_checked(mut out, "$", st.max_output_bytes)?
+                push_checked(mut out, "$", mut st)?
                 i = i + 1
             }
         } else if b == 37u8 && st.windows_percent {
             let (piece, next) = expand_percent(t, i, hi, scope, lookup, base)?
-            push_checked(mut out, piece, st.max_output_bytes)?
+            push_checked(mut out, piece, mut st)?
             i = next
         } else {
             let j = i
@@ -456,10 +479,11 @@ priv fn expand_range<E>(t: str, lo: u64, hi: u64, depth: u64, in_braces: bool, m
                 j = j + 1
             }
             let piece: str = t[i..j]
-            push_checked(mut out, piece, st.max_output_bytes)?
+            push_checked(mut out, piece, mut st)?
             i = j
         }
     }
+    st.scratch_left = scratch_saved
     out
 }
 
@@ -644,16 +668,32 @@ priv fn expand_braced<E>(t: str, i: u64, hi: u64, enclosing_depth: u64, mut st: 
                 st.assignments_left = st.assignments_left - 1
                 let expanded = expand_range<E>(t, head.operand_lo, operand_end_idx, head.depth, true, mut st, mut scope, lookup, base, has_runner, run_cmd)?
                 check_value(expanded)?
-                let charge = name.len() + expanded.len()
-                if charge > st.assignment_bytes_left {
+                // Subtraction form: `name.len() + expanded.len()` could
+                // wrap when the remaining budget is near `u64::MAX`.
+                if expanded.len() > st.assignment_bytes_left || name.len() > st.assignment_bytes_left - expanded.len() {
                     fail EnvError { kind: .LimitExceeded { kind: .Assignments } }
                 }
+                let charge = name.len() + expanded.len()
                 st.assignment_bytes_left = st.assignment_bytes_left - charge
                 scope.insert(name, expanded)?
                 (expanded, next)
             }
         }
     }
+}
+
+/// Finds the index just past the `}` closing the opaque `${...}` at `i`
+/// (the `rs-env` `opaque_reference` scan): structure and depth are
+/// checked, but the name is not validated, because in an opaque command
+/// the reference is literal text; a later preflight with a runner
+/// validates it for real. Without this, a `)` inside `${...}` would cut
+/// the enclosing command short and leak the rest as live template text.
+priv fn opaque_braced_span(t: str, i: u64, hi: u64, enclosing_depth: u64, max_depth: u64) -> u64 fails { EnvError } {
+    if enclosing_depth + 1 > max_depth {
+        fail EnvError { kind: .LimitExceeded { kind: .Depth } }
+    }
+    let end = operand_end(t, i + 2, hi, enclosing_depth + 1, max_depth)?
+    end + 1
 }
 
 /// Finds the index just past the `)` closing the opaque command at `i`,
@@ -681,6 +721,8 @@ priv fn command_span(t: str, i: u64, hi: u64, enclosing_depth: u64, max_depth: u
                 cursor = cursor + 2
             } else if b == 36u8 && cursor + 1 < hi && t.byte(cursor + 1) == 40u8 {
                 cursor = command_span(t, cursor, hi, enclosing_depth + 1, max_depth)?
+            } else if b == 36u8 && cursor + 1 < hi && t.byte(cursor + 1) == 123u8 {
+                cursor = opaque_braced_span(t, cursor, hi, enclosing_depth + 1, max_depth)?
             } else {
                 cursor = cursor + 1
             }
@@ -688,7 +730,7 @@ priv fn command_span(t: str, i: u64, hi: u64, enclosing_depth: u64, max_depth: u
             if cursor + 1 >= hi {
                 fail EnvError { kind: .Syntax { reason: .DanglingCommandEscape, offset: cursor + 1 } }
             }
-            cursor = cursor + 2
+            cursor = cursor + 1 + utf8_char_len(t.byte(cursor + 1))
         } else if b == 39u8 {
             quote = 1
             cursor = cursor + 1
@@ -709,6 +751,8 @@ priv fn command_span(t: str, i: u64, hi: u64, enclosing_depth: u64, max_depth: u
             cursor = cursor + 1
         } else if b == 36u8 && cursor + 1 < hi && t.byte(cursor + 1) == 40u8 {
             cursor = command_span(t, cursor, hi, enclosing_depth + 1, max_depth)?
+        } else if b == 36u8 && cursor + 1 < hi && t.byte(cursor + 1) == 123u8 {
+            cursor = opaque_braced_span(t, cursor, hi, enclosing_depth + 1, max_depth)?
         } else {
             cursor = cursor + 1
         }
@@ -1044,7 +1088,20 @@ priv fn expand_command_reference<E>(t: str, i: u64, hi: u64, enclosing_depth: u6
 /// program name and the rest as arguments. Returns the runner's text inserted
 /// literally and the index just past the closing `)`.
 priv fn expand_command<E>(t: str, i: u64, hi: u64, enclosing_depth: u64, mut st: ExpandState, mut scope: Environment, lookup: (str) -> Option<str>, base: Environment, run_cmd: (str, Vec<str>) -> str fails E) -> (str, u64) fails { EnvError, E } {
-    let end = validate_command_preflight(t, i, hi, enclosing_depth, st.max_depth, st.windows_percent)?
+    // The enclosing frame's live buffers stay charged in `scratch_left`
+    // while this command's words are built; on success the word buffers
+    // are refunded and the caller charges the runner's result instead.
+    let scratch_saved = st.scratch_left
+    let preflighted_saved = st.commands_preflighted
+    // A nested command reached from an already-preflighted command body
+    // (outer `validate_command_preflight` checked the whole subtree) only
+    // needs its span located, not a redundant recursive re-validation.
+    let end = if st.commands_preflighted {
+        command_span(t, i, hi, enclosing_depth, st.max_depth)?
+    } else {
+        validate_command_preflight(t, i, hi, enclosing_depth, st.max_depth, st.windows_percent)?
+    }
+    st.commands_preflighted = true
     let cmd_depth = enclosing_depth + 1
     let body_hi = end - 1
     if st.commands_left == 0 {
@@ -1070,7 +1127,7 @@ priv fn expand_command<E>(t: str, i: u64, hi: u64, enclosing_depth: u64, mut st:
                     j = j + 1
                 }
                 let piece: str = t[k..j]
-                push_checked(mut word, piece, st.max_output_bytes)?
+                push_checked(mut word, piece, mut st)?
                 k = j
             }
         } else if quote == 2u64 {
@@ -1079,15 +1136,15 @@ priv fn expand_command<E>(t: str, i: u64, hi: u64, enclosing_depth: u64, mut st:
                 k = k + 1
             } else if b == 92u8 && k + 1 < body_hi && (t.byte(k + 1) == 92u8 || t.byte(k + 1) == 34u8 || t.byte(k + 1) == 36u8) {
                 let piece: str = t[k + 1..k + 2]
-                push_checked(mut word, piece, st.max_output_bytes)?
+                push_checked(mut word, piece, mut st)?
                 k = k + 2
             } else if b == 36u8 {
                 let (piece, next) = expand_command_reference<E>(t, k, body_hi, cmd_depth + parens, mut st, mut scope, lookup, base, run_cmd)?
-                push_checked(mut word, piece, st.max_output_bytes)?
+                push_checked(mut word, piece, mut st)?
                 k = next
             } else if b == 37u8 && st.windows_percent {
                 let (piece, next) = expand_percent(t, k, body_hi, scope, lookup, base)?
-                push_checked(mut word, piece, st.max_output_bytes)?
+                push_checked(mut word, piece, mut st)?
                 k = next
             } else {
                 let j = k + 1
@@ -1095,7 +1152,7 @@ priv fn expand_command<E>(t: str, i: u64, hi: u64, enclosing_depth: u64, mut st:
                     j = j + 1
                 }
                 let piece: str = t[k..j]
-                push_checked(mut word, piece, st.max_output_bytes)?
+                push_checked(mut word, piece, mut st)?
                 k = j
             }
         } else if is_command_space(b) {
@@ -1120,7 +1177,7 @@ priv fn expand_command<E>(t: str, i: u64, hi: u64, enclosing_depth: u64, mut st:
             }
             let len = utf8_char_len(t.byte(k + 1))
             let piece: str = t[k + 1..k + 1 + len]
-            push_checked(mut word, piece, st.max_output_bytes)?
+            push_checked(mut word, piece, mut st)?
             k = k + 1 + len
         } else if b == 40u8 {
             in_word = true
@@ -1128,24 +1185,24 @@ priv fn expand_command<E>(t: str, i: u64, hi: u64, enclosing_depth: u64, mut st:
             if cmd_depth + parens > st.max_depth {
                 fail EnvError { kind: .LimitExceeded { kind: .Depth } }
             }
-            push_checked(mut word, "(", st.max_output_bytes)?
+            push_checked(mut word, "(", mut st)?
             k = k + 1
         } else if b == 41u8 {
             in_word = true
             if parens > 0 {
                 parens = parens - 1
             }
-            push_checked(mut word, ")", st.max_output_bytes)?
+            push_checked(mut word, ")", mut st)?
             k = k + 1
         } else if b == 36u8 {
             in_word = true
             let (piece, next) = expand_command_reference<E>(t, k, body_hi, cmd_depth + parens, mut st, mut scope, lookup, base, run_cmd)?
-            push_checked(mut word, piece, st.max_output_bytes)?
+            push_checked(mut word, piece, mut st)?
             k = next
         } else if b == 37u8 && st.windows_percent {
             in_word = true
             let (piece, next) = expand_percent(t, k, body_hi, scope, lookup, base)?
-            push_checked(mut word, piece, st.max_output_bytes)?
+            push_checked(mut word, piece, mut st)?
             k = next
         } else {
             in_word = true
@@ -1154,7 +1211,7 @@ priv fn expand_command<E>(t: str, i: u64, hi: u64, enclosing_depth: u64, mut st:
                 j = j + 1
             }
             let piece: str = t[k..j]
-            push_checked(mut word, piece, st.max_output_bytes)?
+            push_checked(mut word, piece, mut st)?
             k = j
         }
     }
@@ -1164,13 +1221,15 @@ priv fn expand_command<E>(t: str, i: u64, hi: u64, enclosing_depth: u64, mut st:
     if words.is_empty() {
         fail EnvError { kind: .Syntax { reason: .EmptyCommand, offset: i } }
     }
-    let program = words[0].clone()
-    let args: Vec<str> = []
-    let ai = 1u64
-    while ai < words.len() {
-        args.push(words[ai].clone())
-        ai = ai + 1
+    // Move word 0 out as the program and the remaining words vector as
+    // the arguments, instead of cloning every word into a second list.
+    let args = words
+    let program = match args.try_remove(0u64) {
+        .Some(p) => p,
+        .None => fail EnvError { kind: .Syntax { reason: .EmptyCommand, offset: i } },
     }
     let result = run_cmd(program, args)?
+    st.scratch_left = scratch_saved
+    st.commands_preflighted = preflighted_saved
     (result, end)
 }

@@ -123,7 +123,13 @@ later word (unmatched quote, dangling escape, empty `$( )`, invalid name or
 percent reference) fails with `Syntax` and calls nothing. `max_commands`
 (default 32, reserved before a command's arguments expand so nested calls
 count) and `max_command_args` (default 1024 total words, empty arguments
-counted) fail with `LimitExceeded` (`Commands` / `CommandArgs`). In Blood
+counted) fail with `LimitExceeded` (`Commands` / `CommandArgs`). Command
+word buffers (and nested brace-operand frames) are additionally bounded by
+the live remaining output budget — the bytes still available under
+`max_output_bytes` after the output built so far — so a command's argument
+scratch cannot amplify to `max_command_args * max_output_bytes`; the
+runner's returned text is then charged against the same budget as output.
+In Blood
 the runner's error type is the forwarded parameter `E`, so instantiate with
 `<EnvError>`; a runner that fails (conventionally with `CommandFailed`)
 propagates its error. Without a runner, plain expansion keeps `$(...)`
@@ -188,10 +194,18 @@ pub fn diff_demo() -> str fails { neotales.os.env.EnvError } {
 
 `EnvChange.PathRemove` / `EnvDiff.path_remove` (an addition over `rs-env`)
 removes every field matching an entry when applied; rendering emits a
-runtime filter over the current value (a POSIX shell loop, a Fish list
-comprehension, or a PowerShell/Nushell split-filter-join pipeline), since
-the current value is not known at render time. Use `render_for(shell,
-platform)` when the receiving platform is known but is not this host.
+runtime filter over the current value, since the current value is not
+known at render time. In every dialect an unset key stays unset (mirroring
+`apply`'s no-op): POSIX shells run a `while`/`case` loop guarded by
+`${KEY+y}` that preserves leading, interior, and trailing empty fields
+and uses key-derived temporary names (cleaned up with `unset -v`); Fish
+guards with `set -q` and prints survivors with `printf` (so `-n`-like
+entries are data, not flags); PowerShell guards with `Test-Path` and
+compares with `-cne` for a Unix target (`-ne` on Windows); Nushell guards
+with `if not (...? | is-empty)` and branches on `list` vs string for a
+`PATH` key (other keys are separator-joined strings). Use
+`render_for(shell, platform)` when the receiving platform is known but
+is not this host.
 
 ### 6. Read the process environment only on request
 
@@ -206,11 +220,18 @@ not UTF-8. `has_var` decides presence on the raw bytes
 (`std.os.env_bytes`), so a non-UTF-8 binding still counts as present even
 though `get_var` returns `.None` for it. `vars()` returns every binding as
 `(key, value)` pairs in OS order (first duplicate wins, later duplicates
-ignored uninspected) and fails with `NonUnicode` (key or value),
-`InvalidKey`, or `NulValue` on the first unrepresentable pair;
-`vars_lossy()` instead skips unrepresentable pairs without recording their
-key — so the first *representable* duplicate wins — and preserves empty
-values. In tests, provide `std.sys.Env.Test` and steer it with
+ignored uninspected) and fails with `NonUnicode` (key or value) on the
+first such pair among the entries it sees. It is built on
+`std.sys.Env.snapshot().entries_bytes()`, and that snapshot already
+skips entries violating OS key/value invariants (empty key, `=` in key,
+embedded NUL) before the reader sees them — so a Windows `=C:=...`
+per-drive pseudo-variable (omitted by `std.sys.Env` for its empty key)
+can never trigger `InvalidKey` here, and neither can a NUL-bearing pair.
+`vars_lossy()` instead skips pairs it cannot represent without recording
+their key — so the first *representable* duplicate wins — and preserves
+empty values. `process_environment_snapshot()` returns the same
+representable bindings as an `Environment`. In tests, provide
+`std.sys.Env.Test` and steer it with
 `std.sys.Env.Test.set` (or `set_bytes` for non-UTF-8 values). Any other
 shell name is rejected by `parse_shell`/`Shell.parse` without echoing the
 input.
@@ -243,11 +264,19 @@ test "process access goes through env only" {
 `std.sys.Env` is read-only, so this package offers in-process mutation
 that never touches the real environment. `ProcessEnv` is lazy: reads go
 straight to `std.sys.Env` until the first `set_var`/`unset_var` snapshots
-`std.sys.Env.vars()` into a private `Environment` (first occurrence wins
+the process bindings into a private `Environment` (first occurrence wins
 on duplicate keys); `is_cloned()` reports whether that snapshot has been
 taken, and rejected writes (invalid key, NUL value) do not take it. Take
 the mutated view with `snapshot()` and pass it to `expand`, `EnvDiff.apply`,
 or a child process command.
+
+Non-UTF-8 bindings: `Environment` stores `str` only, so a binding whose
+raw value is not valid UTF-8 cannot be represented in the snapshot. The
+view remembers such keys separately, so `has_var` stays `true` across
+the lazy clone and `unset_var` reports and removes them, and `set_var`
+on such a key replaces the raw binding with text. But `get_var` returns
+`.None` for them before and after cloning (as `std.sys.Env.var` does),
+and `vars`/`snapshot` omit them.
 
 ```blood
 pub fn child_env() -> neotales.os.env.Environment needs { std.sys.Env } fails { neotales.os.env.EnvError } {
@@ -266,8 +295,11 @@ serialized. It is a plain (not `shareable`) service because the `Live`
 layer snapshots lazily from `std.sys.Env`, which is not shareable; the
 free `get_var`/`has_var` keep their `needs { std.sys.Env }` meaning, while
 the free `set_var`/`unset_var` helpers and `MutableEnv.get`/`has`/`set`/
-`unset`/`vars`/`snapshot` operate on the provided view. `MutableEnv.FromEnv`
-starts from an explicit `Environment` and never consults `std.sys.Env`.
+`unset`/`vars`/`snapshot` operate on the provided view. Beware the
+asymmetry: after free `set_var("K", "v")`, a free `get_var("K")` still
+returns the stale process value — read the view back through
+`MutableEnv.get`/`has`. `MutableEnv.FromEnv` starts from an explicit
+`Environment`, never consults `std.sys.Env`, and declares no `needs`.
 Each `provide` gets a fresh view, so scopes are isolated.
 
 ```blood
@@ -305,7 +337,8 @@ test "mutable env service" {
   `E` as `EnvError`; §3a). Defaults: depth 16, 1 MiB in/out, 1024 assignments,
   1 MiB of assignment bytes, Windows percent off, 32 commands, 1024 command
   arguments. `MAX_DEPTH` is 128.
-- **`Environment`** (`environment.blood`): `new(platform)`, `get`,
+- **`Environment`** (`environment.blood`): `new(platform)`,
+  `with_capacity(platform, capacity)`, `reserve(additional)`, `get`,
   `get_key_value`, `contains_key`/`has`, `insert` (returns the previous
   value, `fails { EnvError }`), `remove`, `len`, `is_empty`, `clear`,
   `entries`, `keys`, `path`, `split_path` (missing/empty PATH yields no
@@ -315,15 +348,18 @@ test "mutable env service" {
   `std.os.target() is .Windows`),
   `path_separator()`, `path_key()` (`PATH` vs `Path`), `text_eq()`,
   `join_path()`, `split_path()`/`Platform.split_path()` (empty fields are
-  preserved) and `remove_path_platform()`/`Platform.remove_path()`, plus the
-  free helpers `split_path(raw, platform)`, `has_path_platform`,
+  preserved), `remove_path_platform()`/`Platform.remove_path()`, and the
+  method forms `has_path(raw, entry)`, `prepend_path(raw, entry)`,
+  `append_path(raw, entry)`, plus the free helpers
+  `split_path(raw, platform)`, `has_path_platform`,
   `prepend_path_platform`, `append_path_platform` (the last two
   `fail { EnvError }`).
 - **`EnvDiff`/`EnvChange`** (`diff.blood`): `EnvDiff.new()`, `set`, `unset`,
   `path_prepend`, `path_append`, `path_remove` (all `fail { EnvError }` and
   record nothing on error), `apply(base)` (new environment, input unchanged)
   and `apply_to(mut env)` (in place, atomic on validation failure),
-  `changes()`, `len()`, `is_empty()`, `clear()`, `extend(other)`,
+  `changes()`, `len()`, `is_empty()`, `clear()`, `extend(other)` (alias
+  `append(other)`), `affected_keys(platform)`, `reverse(base)`,
   `diff(before, after)`, `render(shell)` (host platform) and
   `render_for(shell, platform)`. `EnvChange` is `Set`/`Unset`/`PathPrepend`/
   `PathAppend`/`PathRemove`, each exposing its recorded `key()`.
@@ -335,32 +371,44 @@ test "mutable env service" {
   raw `std.os.env_bytes`, so non-UTF-8 bindings count), `try_get_var(key)`
   (`.None` only when missing; `NonUnicode` on a non-UTF-8 value), `vars()`
   (strict; first duplicate wins) and `vars_lossy()` (skips unrepresentable
-  pairs; first representable duplicate wins), all `needs { std.sys.Env }`
-  (except `vars_lossy`, which cannot fail). `ProcessEnv` (same file):
+  pairs; first representable duplicate wins), `has_path(entry)`, and
+  `process_environment_snapshot()`, all `needs { std.sys.Env }`
+  (except `vars_lossy` and `has_path`, which cannot fail). `ProcessEnv` (same file):
   lazy copy-on-write view — `new()` (uncloned, no snapshot), `get_var`,
-  `has_var`, `set_var`, `unset_var` (first write snapshots `std.sys.Env.vars()`,
-  first duplicate wins), `vars`, `snapshot`, `is_cloned`, and
+  `has_var`, `has_path`, `set_var`, `unset_var` (first write snapshots the
+  raw process bindings, first duplicate wins; non-UTF-8 values stay
+  present for `has_var`/`unset_var` but are omitted from `vars`/`snapshot`),
+  `vars`, `snapshot`, `is_cloned`, and
   `from_environment(env)` (starts cloned). The process environment is
   never modified.
 - **`MutableEnv`** (`mutable_env.blood`): a plain `service` holding a
   `ProcessEnv` behind `Shared<Mutex<...>>`, with ops `get`/`has`/`set`/
   `unset`/`vars`/`snapshot` (the first four `fail { EnvError }`). Layers
   `MutableEnv.Live` (lazy over `std.sys.Env`) and
-  `MutableEnv.FromEnv(move initial)` (explicit starting `Environment`),
-  both `needs { std.sys.Env }`. Free helpers `set_var`/`unset_var` take
+  `MutableEnv.FromEnv(move initial)` (explicit starting `Environment`, no
+  `needs`); `Live` needs `std.sys.Env`. Free helpers `set_var`/`unset_var` take
   `needs { MutableEnv }`; free `get_var`/`has_var` are unchanged.
 - **Errors** (`error.blood`): `EnvError.kind()` returns the structured
   `EnvErrorKind` (`InvalidKey`, `Syntax`, `Required`, `SetFailed`,
   `CommandFailed`, `NulValue`, `InvalidPathEntry`, `NushellKeyCollision`,
-  `NonUnicode`, `LimitExceeded`); `EnvError.describe()` and the `describe()`
-  of each reason enum (`InvalidKeyReason`, `InvalidPathEntryReason`,
-  `SyntaxReason`, `LimitKind`, `NonUnicodeTarget`, `ParseShellError`) are
-  redacted one-liners that never echo caller keys, values, or messages.
+  `NonUnicode`, `LimitExceeded`; `SetFailed` and
+  `SyntaxReason.PositionalAssignment` are reserved `rs-env` compatibility
+  variants this crate never produces); `EnvError.describe()` and the
+  `describe()` of each reason enum (`InvalidKeyReason`,
+  `InvalidPathEntryReason`, `SyntaxReason`, `LimitKind`,
+  `NonUnicodeTarget`, `ParseShellError`) are redacted one-liners that
+  never echo caller keys, values, or messages. Every public type also has
+  a redacted hand-written `std.Show` (never `@derive`): errors show their
+  `describe()` text, `Environment`/`EnvDiff` show platform/counts only,
+  and `EnvChange` shows only the edit kind.
 
 ## Security notes
 
 - Expansion is bounded in depth, input and output bytes, and assignments
   (counted including empty ones, charged by key plus value length).
+  Command argument scratch and nested brace-operand frames draw on the
+  same live remaining-output budget, so transient buffering is bounded by
+  `max_output_bytes` in total, not per word or per nesting level.
 - Command substitution runs only through the caller's runner (this crate
   spawns nothing); calls are bounded by `max_commands` and total words by
   `max_command_args` (empty arguments counted), and the whole substitution
@@ -368,15 +416,19 @@ test "mutable env service" {
   arguments if your runner spawns processes, and enforce time/capture
   limits there — the output limit can only bound the returned text after
   the call.
-- `EnvError.describe` redacts caller keys, values, and messages; read the
-  structured payload with `EnvError.kind()` only at destinations authorised
-  to receive caller data.
+- `EnvError.describe` redacts caller keys, values, and messages, and the
+  `std.Show` impls are likewise redacted; read the structured payload with
+  `EnvError.kind()` only at destinations authorised to receive caller data.
 - PATH entries are rejected when empty, containing NUL, containing a
   newline, or containing the target platform's separator (the newline rule
-  is stricter than `rs-env`).
+  is stricter than `rs-env`). Empty fields already inside an existing PATH
+  value are preserved by edits; on POSIX an empty field means the current
+  directory, so treat inherited values accordingly.
 - Nushell rendering escapes control characters, U+2028/U+2029, and bidi
   controls as `\u{...}`; a Nushell diff whose keys differ only in ASCII
-  case fails with `NushellKeyCollision`.
+  case fails with `NushellKeyCollision`. PowerShell single-quoting doubles
+  every apostrophe-like character (`'`, U+2018, U+2019, U+201A, U+201B),
+  including the last two, which PowerShell also treats as closing quotes.
 - Rendered scripts contain the actual values being set and are not safe to
   log. Values are ordinary heap strings that cannot be zeroized on drop;
   do not route secrets through templates, scripts, or error messages that
