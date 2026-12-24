@@ -12,8 +12,16 @@ only on `neotales.exec`.
 This package lives at `lib/run_script` in the `neotales/blood` workspace:
 
 ```blood
-Package { name: "neotales.run_script" }
+Package {
+    name: "neotales.run_script"
+    deps: [
+        Dep { name: "neotales.exec" }
+    ]
+}
 ```
+
+(That is the package's own manifest, shown in full — not a snippet
+to copy.)
 
 Consume it from another Blood project with
 `blood pkg add github:neotales/blood@v0.1.0 --path lib/run_script`.
@@ -102,12 +110,18 @@ assert ScriptBuilder.new(.Bash).build()?.get_args() == []
 assert new_command(.Bash).get_args() == []
 ```
 
-**Run inline source on a file-backed runtime — leak-free.** Deno, Pwsh, Fish,
-Nushell, Lua, Go, Dotnet, Php, Uv, Dart, Rscript, and Tclsh have no
-direct inline flag, so the source is materialized to a private temp
-file. Prefer the scoped terminals, which create the temp file, run
-the command through `neotales.exec`, and always delete it via
-`defer` — even when execution fails:
+**Run inline source on a file-backed runtime — leak-free.** Deno, Pwsh,
+PowerShell, Fish, Nushell, Lua, Go, Dotnet, Php, Uv, Dart, Rscript,
+and Tclsh (13 runtimes) have no direct inline flag, so the source
+is materialized to a private temp file: a `0700` directory (mode
+verified with `lstat` on POSIX hosts) containing a `0600` file,
+under a validated temp base (see the security note below). Prefer
+the scoped terminals, which create the temp file, run the command
+through `neotales.exec`, and always delete it via `defer` — even
+when execution fails. Execution options set on the builder
+(`.cwd(...)`, `.env(...)`, `.stdin_text(...)`, `.timeout_ms(...)`)
+apply to these runs too, and `run_temp_output_with` /
+`run_temp_status_with` additionally take `neotales.exec.CommandDefaults`:
 
 ```blood
 test "scoped temp run cleans up" {
@@ -146,10 +160,29 @@ On a host, provide `std.sys.Host` instead of the test layers.
 `cleanup()` needs `{ std.sys.Fs }`; `TempScript.remove_quiet(ts)`
 is the failure-swallowing variant for `defer`;
 `TempScript.command(args)`
-rebuilds the command for the same file. Php source without a `<?`
-opener gets `<?php` prepended automatically. Building plain
+rebuilds the command for the same file *preserving* the
+originating builder's shell flags (`allow_all`/`bypass`/custom
+`shell_arg`s) and exec options (`cwd`/`env`/`stdin`/`timeout`/stdio
+modes) — it does not drop them. `TempScript.create_with_random`
+additionally needs `{ std.sys.Random }` and fails closed if OS
+entropy is unavailable, instead of degrading to a predictable
+nonce. Php source without a `<?`
+opener gets `<?php` prepended automatically; PowerShell 5.1 temp
+files get a UTF-8 BOM on Windows targets. Building plain
 `.build()` on a file-backed runtime with inline source fails
 `UnsupportedOperation` — use `build_temp`.
+
+**Temp base trust.** The base directory is the first *trusted*
+of `TMPDIR`/`TEMP`/`TMP` (absolute, no NUL, no `..` segment;
+anything else is passed over), else `C:\Windows\Temp` or `/tmp`.
+Before and after ensuring it exists, every ancestor is checked
+with `lstat`: symlinked ancestors are refused, as are
+group/world-writable directories without the sticky bit (the
+`/tmp` model passes). Directory ownership is not checked —
+`std.sys.Stat` exposes no uid, so the mode/symlink checks are the
+enforceable subset; do not point `TMPDIR` at a directory you do
+not control. A failed creation (verification or write) removes
+the half-made directory, so failures never leak temp dirs.
 
 **Invalid combinations fail typed, without echoing your script.**
 Go rejects a first script argument ending in `.go` (it would be
@@ -174,16 +207,28 @@ assert RunScriptError.InvalidArgument { message: "bad combo" }.describe() == "in
   Cmd, `POWERSHELL_EXE`, …). Builders emit the bare program name
   and leave lookup to spawn (or resolve it yourself via
   `neotales.exec.which`), so construction is deterministic on Linux, macOS,
-  and Windows.
+  and Windows. One divergence from the Rust reference registry:
+  on Windows it names six executables `RUN_WIN_{BASH,BUN,DOTNET,GO,PWSH,SH}_EXE`;
+  `env_override_key` here returns the POSIX-style names on every
+  platform, since builders never consult the overrides.
 - **Core builder** (`builder.blood`): `ScriptBuilder.new(runtime)`,
   setters `.file(path)` / `.inline(source)` / `.script(input)`
   (file-vs-inline auto-detection), `.arg(a)` / `.args(xs)`,
   `.shell_arg(a)` / `.shell_args(xs)` (appended after the default
   flags), `.allow_all()` (Deno `-A`) and `.bypass()`
-  (`-ExecutionPolicy Bypass`); terminals `.build()`,
+  (`-ExecutionPolicy Bypass`; replaces any existing
+  case-insensitive `-ExecutionPolicy <value>` pair instead of
+  stacking a second flag); exec options `.cwd(dir)`, `.env(k, v)` /
+  `.envs(pairs)` / `.env_remove(k)` / `.env_clear()`,
+  `.stdin_text(s)` / `.stdin_bytes(b)`, `.timeout_ms(ms)`,
+  `.stdout(mode)` / `.stderr(mode)` (applied to every built
+  command); terminals `.build()`,
   `.build_temp()`, and the scoped `.run_temp_output()` /
   `.run_temp_status()` (build + run + always delete the temp file
-  via `defer`; execution failures wrap as `RunScriptError.Exec`).
+  via `defer`; execution failures wrap as `RunScriptError.Exec`),
+  plus `.run_temp_output_with(defaults)` /
+  `.run_temp_status_with(defaults)` taking
+  `neotales.exec.CommandDefaults` for unset timeout/stdio settings.
   Plus the public helpers `new_command(r)` (bare
   program) and `is_script_path(r, input)`. Direct-inline shapes:
   POSIX shells `-c <source> _ <args>`, Python `-c`, Node/Bun/
@@ -192,25 +237,25 @@ assert RunScriptError.InvalidArgument { message: "bad combo" }.describe() == "in
 - **Per-runtime companions** (`adapters.blood`): a named type per
   runtime (`Bash`, `Node`, `Cmd`, `Go`, `Nu`/`Nushell`, …) with
   `new()` / `file(path)` / `inline(source)` / `script(input)`
-  starting a `ScriptBuilder`. `Deno`, `Pwsh`, and `PowerShell`
-  have wrapper types with those static constructors plus instance
-  `.arg`/`.args`/`.shell_arg`/`.shell_args`/`.build`/`.build_temp`;
-  their `.allow_all()` / `.bypass()` opt-ins hand back the
-  configured `ScriptBuilder`, so
-  `Deno.new().allow_all().file("app.ts")` chains exactly like the
-  generic builder (Blood permits only one `Deno.file`, so the
-  wrappers expose the static constructors and the opt-in escapes
-  to `ScriptBuilder` rather than doubling the name).
-- **`TempScript`**: `create(r, source)`, `path()`, `command(args)`,
+  starting a `ScriptBuilder` — uniformly, with no per-runtime
+  wrapper types. `.allow_all()` / `.bypass()` and every other
+  `ScriptBuilder` setter chain directly off any companion
+  constructor, so `Deno.new().allow_all().file("app.ts")`,
+  `Deno.file("app.ts").allow_all()`, and
+  `Pwsh.new().bypass().file("a.ps1")` all work the same way.
+- **`TempScript`**: `create(r, source)`,
+  `create_with_random(r, source)` (128-bit OS-entropy nonce,
+  fails closed), `path()`, `command(args)` (preserving the
+  originating builder's shell flags and exec options),
   `cleanup()`, and `remove_quiet(ts)` (ignores every failure; the
-  `defer` companion to `create`/`build_temp`). The `Deno`, `Pwsh`,
-  and `PowerShell` wrappers expose the same `run_temp_output()` /
-  `run_temp_status()` terminals as the generic builder.
+  `defer` companion to `create`/`build_temp`).
 
 Validation highlights: Dotnet routes by extension (`.cs`/`.csx` →
 `run --file`, `.dll`/`.exe` → direct, else `run --project`); Go
-requires a local `.go` file (no leading `-`, no `://`) and rejects
-a first `.go` argument; Cmd file requires `.bat`/`.cmd` and path
+requires a local `.go` file (case-sensitive extension, filename
+does not start with `-`, no `://`, no Windows UNC/device prefix)
+and rejects a first `.go` argument (checked before inline source
+is written to a temp file); Cmd file requires `.bat`/`.cmd` and path
 characters `A-Za-z0-9_-.\/:`, and Cmd inline rejects
 multi-line/empty source and any arguments. A relative script path
 starting with `-` is normalized to `./-...` so it cannot be

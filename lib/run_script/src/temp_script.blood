@@ -2,35 +2,91 @@ namespace neotales.run_script
 
 /// A private temporary script file holding inline source for a
 /// file-backed runtime, plus the private directory that contains
-/// it. The caller owns it: build the command with `command`, run
-/// it, then `cleanup` (or register `remove_quiet` with `defer`
-/// right after `create`/`build_temp` so the file is deleted on
-/// every exit path). Prefer the scoped `ScriptBuilder.run_temp_output` /
-/// `run_temp_status` helpers, which do all of this for you. (Unlike
-/// the Rust reference, `neotales.exec.Command`
-/// cannot own the file — it is another package's builder — so
-/// ownership stays explicit here.)
+/// it. Ownership is by convention, not by type: making the
+/// handle `linear` was evaluated and rejected, because
+/// `build_temp` returns `Option<TempScript>` and a linear
+/// payload makes every `.None` arm awkward to consume. Instead
+/// the library paths cannot leak (creation failures remove the
+/// half-made directory, argument validation runs before any
+/// write, and the scoped runners always `defer`-delete), and
+/// the manual path is one `defer` away from the same guarantee:
+/// register `remove_quiet` with `defer` right after
+/// `create`/`build_temp`. Build the command with `command`, run
+/// it, then `cleanup` (or the `defer`). Prefer the scoped
+/// `ScriptBuilder.run_temp_output` / `run_temp_status` helpers,
+/// which do all of this for you. (Unlike the Rust reference,
+/// `neotales.exec.Command` cannot own the file — it is another
+/// package's builder — so ownership stays explicit here.)
 ///
-/// The directory is created atomically under the platform temp
-/// base (`TMPDIR`, else `TEMP`, else `TMP`, else the OS-aware
-/// fallback `C:\\Windows\\Temp` on Windows or `/tmp` on POSIX) with a
-/// `blood-run-script-<pid>-<nonce>-<attempt>` name, and the file
-/// inside it is `script.<ext>` with `r`'s temp extension. Creation
-/// retries with the next attempt number when a name is taken.
+/// The directory is created atomically (`0700`) under a validated
+/// temp base (see `validate_temp_base`) with a
+/// `blood-run-script-<pid>-<nonce>-<attempt>` name, its mode is
+/// verified with `lstat` on POSIX hosts, and the file inside it
+/// (`script.<ext>`, `0600`) is created exclusively and written in
+/// place — no sibling temp file, no `fsync`. Creation retries
+/// with the next attempt number when a name is taken, and removes
+/// the new directory again when verification or writing fails, so
+/// a failed `create` never leaks a directory. `command`
+/// preserves the originating builder's `shell_extra` flags
+/// (`allow_all`/`bypass`/custom) and exec options
+/// (`cwd`/`env`/`stdin`/`timeout`/stdio modes).
 pub struct TempScript {
     priv runtime_value: Runtime,
     priv file_path: str,
     priv dir_path: str,
+    priv shell_extra: Vec<str>,
+    priv exec_opts: ExecOptions,
 }
 
 /// Materializes `source` for `r` into a fresh private temp file
 /// and returns its handle. PHP source without a `<?` opener gets
 /// `<?php` prepended (after leading whitespace), as in the
-/// reference. Fails `IoError` when the directory or file cannot
-/// be created or written.
+/// reference; PowerShell (5.1) source gets a UTF-8 BOM on Windows
+/// targets so non-ASCII text is not mojibake. Fails `IoError`
+/// when the temp base is untrusted or the directory or file
+/// cannot be created, verified, or written.
 pub fn TempScript.create(r: Runtime, source: str) -> TempScript needs { std.sys.Fs, std.sys.Env } fails { RunScriptError } {
-    let text = if r is .Php { php_source(source) } else { source.clone() }
     let base = temp_base_dir()
+    let (pid, nonce) = std.sys.Fs.temp_seed(base)
+    create_temp_script(r, source, [], default_exec_options(), "${pid}-${nonce}")?
+}
+
+/// Like `create`, but the directory nonce is 128 bits of fresh OS
+/// entropy from `std.sys.Random` (plus the temp-seed pid): when
+/// the entropy source fails, creation fails closed with
+/// `IoError` instead of silently degrading to a predictable
+/// nonce. Prefer this on shared hosts where pre-creating guessed
+/// temp dirs is a concern.
+pub fn TempScript.create_with_random(r: Runtime, source: str) -> TempScript needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { RunScriptError } {
+    let drawn: Result<Vec<u8>, RunScriptError> = try {
+        .Ok(std.sys.Random.bytes(16u64)?)
+    } catch {
+        _ => .Err(RunScriptError.IoError { message: "random source unavailable" }),
+    }
+    let raw = match drawn {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    if raw.len() != 16u64 {
+        fail RunScriptError.IoError { message: "random source unavailable" }
+    }
+    let base = temp_base_dir()
+    let (pid, _) = std.sys.Fs.temp_seed(base)
+    create_temp_script(r, source, [], default_exec_options(), "${pid}-${hex_lower(raw)}")?
+}
+
+/// Shared creation path for `create`/`create_with_random` and the
+/// builder's `build_temp`: validates the temp base before and
+/// after ensuring it exists, creates the `0700` directory
+/// (retrying on name collisions), verifies it, writes the `0600`
+/// file, verifies the file, and removes the directory on every
+/// failure after creation. `shell_extra` and `exec_opts` are
+/// snapshotted so `TempScript.command` reproduces the
+/// originating builder's flags.
+priv fn create_temp_script(r: Runtime, source: str, shell_extra: Vec<str>, exec_opts: ExecOptions, nonce_tag: str) -> TempScript needs { std.sys.Fs, std.sys.Env } fails { RunScriptError } {
+    let text = temp_source_for(r, source)
+    let base = temp_base_dir()
+    validate_temp_base(base)?
     let base_err: Option<std.sys.IoKind> = try {
         std.sys.Fs.make_dir_all(base)?
         .None
@@ -40,29 +96,70 @@ pub fn TempScript.create(r: Runtime, source: str) -> TempScript needs { std.sys.
     if base_err is .Some(kind) {
         fail RunScriptError.IoError { message: kind.message() }
     }
-    let (pid, nonce) = std.sys.Fs.temp_seed(base)
+    // Re-validate now that the base exists: `make_dir_all` alone
+    // would happily follow a symlink standing at the leaf.
+    validate_temp_base(base)?
     let attempt = 0u64
-    while attempt < 256u64 {
-        let dir = "${base}/blood-run-script-${pid}-${nonce}-${attempt}"
+    while attempt < 65536u64 {
+        let dir = "${base}/blood-run-script-${nonce_tag}-${attempt}"
         let made: Option<std.sys.IoKind> = try {
-            std.sys.Fs.create_dir(dir)?
+            std.sys.Fs.create_dir_mode(dir, 448u32)?
             .None
         } catch {
             std.sys.IoError { kind, .. } => .Some(kind)
         }
         match made {
             .None => {
-                let file = "${dir}/script.${temp_extension(r)}"
-                let wrote: Option<std.sys.IoKind> = try {
-                    std.sys.Fs.write(file, std.bytes.of_str(text))?
-                    .None
+                let verified_dir: Result<(), RunScriptError> = try {
+                    verify_private_dir(dir)?
+                    .Ok(())
                 } catch {
-                    std.sys.IoError { kind, .. } => .Some(kind)
+                    e => .Err(e),
                 }
-                if wrote is .Some(kind) {
-                    fail RunScriptError.IoError { message: kind.message() }
+                match verified_dir {
+                    .Err(e) => {
+                        remove_dir_quiet(dir)
+                        fail e
+                    }
+                    .Ok(()) => {
+                        let file = "${dir}/script.${temp_extension(r)}"
+                        let written: Result<(), RunScriptError> = try {
+                            write_private_file(file, text)?
+                            .Ok(())
+                        } catch {
+                            e => .Err(e),
+                        }
+                        match written {
+                            .Err(e) => {
+                                remove_dir_quiet(dir)
+                                fail e
+                            }
+                            .Ok(()) => {
+                                let verified_file: Result<(), RunScriptError> = try {
+                                    verify_private_file(file)?
+                                    .Ok(())
+                                } catch {
+                                    e => .Err(e),
+                                }
+                                match verified_file {
+                                    .Err(e) => {
+                                        remove_dir_quiet(dir)
+                                        fail e
+                                    }
+                                    .Ok(()) => {
+                                        return TempScript {
+                                            runtime_value: r,
+                                            file_path: file,
+                                            dir_path: dir,
+                                            shell_extra: shell_extra.clone(),
+                                            exec_opts: clone_exec_options(exec_opts),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                return TempScript { runtime_value: r, file_path: file, dir_path: dir }
             }
             .Some(kind) => {
                 if kind is std.sys.IoKind.Exists {
@@ -82,18 +179,24 @@ pub fn TempScript.path(ts: TempScript) -> str {
 }
 
 /// The `r` file command for this script (the file shape on
-/// `path()`): the same argv the runtime would get for a
-/// caller-supplied file, including per-runtime validation (for
-/// example a first `.go` argument to `go run` is still rejected).
+/// `path()`): the same argv the runtime would get from the
+/// builder that created this script — its default flags plus the
+/// snapshotted `shell_extra` (`allow_all`/`bypass`/custom flags)
+/// — including per-runtime validation (for example a first `.go`
+/// argument to `go run` is still rejected), with the snapshotted
+/// exec options (`cwd`/`env`/`stdin`/`timeout`/stdio modes)
+/// applied.
 pub fn TempScript.command(ts: TempScript, args: Vec<str>) -> neotales.exec.Command fails { RunScriptError } {
-    file_command(ts.runtime_value, ts.file_path, args)?
+    let cmd = file_with_shell_args(ts.runtime_value, ts.file_path, effective_shell_args(ts.runtime_value, ts.shell_extra), args)?
+    apply_exec_options(cmd, ts.exec_opts)
 }
 
 /// Removes the script file and its private directory. A directory
 /// that is already gone is not an error.
 pub fn TempScript.cleanup(move ts: TempScript) -> () needs { std.sys.Fs } fails { RunScriptError } {
+    let TempScript { dir_path, .. } = move ts
     let removed: Option<std.sys.IoKind> = try {
-        std.sys.Fs.remove_tree(ts.dir_path)?
+        std.sys.Fs.remove_tree(dir_path)?
         .None
     } catch {
         std.sys.IoError { kind, .. } => .Some(kind)
@@ -119,40 +222,181 @@ pub fn TempScript.remove_quiet(move ts: TempScript) -> () needs { std.sys.Fs } {
     ()
 }
 
-/// The temp base directory: `TMPDIR`, else `TEMP`, else `TMP`
-/// (first non-empty), else the OS-aware fallback
-/// (`C:\\Windows\\Temp` on Windows, `/tmp` on POSIX), with trailing
-/// separators stripped (a lone root separator is kept).
-priv fn temp_base_dir() -> str needs { std.sys.Env } {
-    temp_base_dir_from(
-        std.sys.Env.var("TMPDIR") ?? "",
-        std.sys.Env.var("TEMP") ?? "",
-        std.sys.Env.var("TMP") ?? "",
-        std.sys.Env.var("OS") ?? "",
-        std.sys.Env.var("SystemRoot") ?? "",
-    )
+/// Writes `text` to a fresh `0600` file at `file` (exclusively
+/// created, written in place, closed): no atomic-save sibling
+/// file or `fsync` for an ephemeral script. The descriptor is
+/// closed on every path.
+priv fn write_private_file(file: str, text: str) -> () needs { std.sys.Fs } fails { RunScriptError } {
+    let bytes = std.bytes.of_str(text)
+    let opened: Result<std.os.Fd, std.sys.IoKind> = try {
+        .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), std.sys.OpenHow.CreateNew, 384u32)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind),
+    }
+    let fd = match opened {
+        .Ok(fd) => fd,
+        .Err(kind) => fail RunScriptError.IoError { message: kind.message() },
+    }
+    let wrote: Result<(), std.sys.IoKind> = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind),
+    }
+    match wrote {
+        .Err(kind) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail RunScriptError.IoError { message: kind.message() }
+        }
+        .Ok(()) => {
+            let closed: Result<(), std.sys.IoKind> = try {
+                std.sys.Fs.close(move fd)?
+                .Ok(())
+            } catch {
+                std.sys.IoError { kind, .. } => .Err(kind),
+            }
+            match closed {
+                .Ok(()) => (),
+                .Err(kind) => fail RunScriptError.IoError { message: kind.message() },
+            }
+        }
+    }
 }
 
-/// Picks the temp base from the candidate env values (pure, so the
-/// precedence is testable on every host OS): first non-empty of
-/// `tmpdir`/`temp`/`tmp`, else `C:\\Windows\\Temp` when the values
-/// signal Windows (`os` is `Windows_NT` or `system_root` is set),
-/// else `/tmp`. Trailing separators are stripped; a lone root
-/// separator is kept.
-priv fn temp_base_dir_from(tmpdir: str, temp: str, tmp: str, os_name: str, system_root: str) -> str {
-    let raw = if !tmpdir.is_empty() {
-        tmpdir.clone()
-    } else if !temp.is_empty() {
-        temp.clone()
-    } else if !tmp.is_empty() {
-        tmp.clone()
-    } else if os_name == "Windows_NT" || !system_root.is_empty() {
+/// Verifies `dir` is a directory whose permission bits are
+/// exactly `0700` (POSIX hosts; virtual layers report mode `0`
+/// and are skipped, as are non-POSIX targets whose mode word
+/// does not carry POSIX permission bits the same way).
+priv fn verify_private_dir(dir: str) -> () needs { std.sys.Fs } fails { RunScriptError } {
+    let st: Result<std.sys.Stat, std.sys.IoKind> = try {
+        .Ok(std.sys.Fs.lstat(dir)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind),
+    }
+    match st {
+        .Err(kind) => fail RunScriptError.IoError { message: kind.message() },
+        .Ok(s) => {
+            if s.kind is .Dir {
+                if is_posix_target() && s.mode != 0u16 && (s.mode & 0o7777u16) != 0o700u16 {
+                    fail RunScriptError.IoError { message: "temporary script directory is not private" }
+                }
+                ()
+            } else {
+                fail RunScriptError.IoError { message: "temporary script path is not a directory" }
+            }
+        }
+    }
+}
+
+/// Verifies `file` is a regular file whose permission bits are
+/// exactly `0600` (same POSIX/virtual skipping as
+/// `verify_private_dir`).
+priv fn verify_private_file(file: str) -> () needs { std.sys.Fs } fails { RunScriptError } {
+    let st: Result<std.sys.Stat, std.sys.IoKind> = try {
+        .Ok(std.sys.Fs.lstat(file)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind),
+    }
+    match st {
+        .Err(kind) => fail RunScriptError.IoError { message: kind.message() },
+        .Ok(s) => {
+            if s.kind is .File {
+                if is_posix_target() && s.mode != 0u16 && (s.mode & 0o7777u16) != 0o600u16 {
+                    fail RunScriptError.IoError { message: "temporary script file is not private" }
+                }
+                ()
+            } else {
+                fail RunScriptError.IoError { message: "temporary script path is not a file" }
+            }
+        }
+    }
+}
+
+/// Removes a directory tree, ignoring every failure (the
+/// no-leak cleanup for half-created temp scripts).
+priv fn remove_dir_quiet(dir: str) -> () needs { std.sys.Fs } {
+    let ignored: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.remove_tree(dir)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    let _ = ignored
+    ()
+}
+
+/// Whether this build targets a POSIX OS (Linux/macOS), where
+/// `Stat.mode` carries POSIX permission bits.
+priv fn is_posix_target() -> bool {
+    match std.os.target() {
+        .Linux | .MacOs => true,
+        _ => false,
+    }
+}
+
+/// Lowercase hex of `bytes` (for random temp nonces).
+priv fn hex_lower(bytes: Vec<u8>) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        let hi = (b / 16u8).to_u64()
+        let lo = (b % 16u8).to_u64()
+        out = "${out}${digits[hi..hi + 1u64]}${digits[lo..lo + 1u64]}"
+    }
+    out
+}
+
+/// The temp base directory: the first trusted non-empty of
+/// `TMPDIR`, `TEMP`, `TMP`, else the OS-aware fallback
+/// (`C:\\Windows\\Temp` on Windows, `/tmp` on POSIX). Candidates
+/// that are relative, contain NUL or a `..` segment, or are not
+/// absolute are passed over (see `temp_base_dir_from`); the
+/// chosen base is additionally validated against symlink and
+/// permission checks by `validate_temp_base` at creation time.
+priv fn temp_base_dir() -> str needs { std.sys.Env } {
+    temp_base_dir_from(TempDirEnv {
+        tmpdir: std.sys.Env.var("TMPDIR") ?? "",
+        temp: std.sys.Env.var("TEMP") ?? "",
+        tmp: std.sys.Env.var("TMP") ?? "",
+        os_name: std.sys.Env.var("OS") ?? "",
+        system_root: std.sys.Env.var("SystemRoot") ?? "",
+    })
+}
+
+/// The candidate environment values for temp-base selection,
+/// grouped so the five strings cannot be transposed at call
+/// sites.
+priv struct TempDirEnv {
+    priv tmpdir: str,
+    priv temp: str,
+    priv tmp: str,
+    priv os_name: str,
+    priv system_root: str,
+}
+
+/// Picks the temp base from `env` (pure, so the precedence is
+/// testable on every host OS): the first non-empty *trusted*
+/// candidate among `tmpdir`/`temp`/`tmp` (absolute, no NUL, no
+/// `..` segment — see `is_trusted_temp_base`), else
+/// `C:\\Windows\\Temp` when the values signal Windows (`os_name`
+/// is `Windows_NT` or `system_root` is set), else `/tmp`.
+/// Trailing separators are stripped; a lone root separator and
+/// a Windows drive root (`C:\\`, never bare `C:`) are kept.
+priv fn temp_base_dir_from(env: TempDirEnv) -> str {
+    let raw = if is_trusted_temp_base(env.tmpdir) {
+        env.tmpdir.clone()
+    } else if is_trusted_temp_base(env.temp) {
+        env.temp.clone()
+    } else if is_trusted_temp_base(env.tmp) {
+        env.tmp.clone()
+    } else if env.os_name == "Windows_NT" || !env.system_root.is_empty() {
         "C:\\Windows\\Temp"
     } else {
         "/tmp"
     }
+    let min_end = root_keep_len(raw)
     let end = raw.len()
-    while end > 1u64 {
+    while end > min_end {
         let last = raw.byte(end - 1u64)
         if last != 47u8 && last != 92u8 {
             break
@@ -162,16 +406,221 @@ priv fn temp_base_dir_from(tmpdir: str, temp: str, tmp: str, os_name: str, syste
     if end == raw.len() { raw.clone() } else { "${raw[0..end]}" }
 }
 
+/// How many leading bytes of `raw` are a root that trailing
+/// separator stripping must not eat: a Windows drive root
+/// (`C:\\`, 3 bytes — stripping it would leave the drive-relative
+/// `C:`), a UNC prefix (`//`/`\\`, 2 bytes), or a lone root
+/// separator (1 byte).
+priv fn root_keep_len(raw: str) -> u64 {
+    if is_drive_root_prefix(raw) {
+        return 3u64
+    }
+    if raw.len() >= 2u64 && is_sep_byte(raw.byte(0u64)) && is_sep_byte(raw.byte(1u64)) && !(raw.len() >= 3u64 && is_sep_byte(raw.byte(2u64))) {
+        return 2u64
+    }
+    1u64
+}
+
+/// Whether `s` starts with a Windows drive-root prefix
+/// (`<letter>:` followed by a separator, e.g. `C:\\`).
+priv fn is_drive_root_prefix(s: str) -> bool {
+    s.len() >= 3u64 && is_ascii_alpha_byte(s.byte(0u64)) && s.byte(1u64) == 58u8 && is_sep_byte(s.byte(2u64))
+}
+
+/// Whether `s` is acceptable as a temp base before any runtime
+/// checks: non-empty, absolute (leading `/` or `\\`, or a
+/// Windows drive root), no NUL byte, and no `..` segment.
+priv fn is_trusted_temp_base(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    if !is_absolute_temp_base(s) {
+        return false
+    }
+    let seg_start = 0u64
+    let j = 0u64
+    while j <= s.len() {
+        if j == s.len() || is_sep_byte(s.byte(j)) {
+            if j - seg_start == 2u64 && s.byte(seg_start) == 46u8 && s.byte(seg_start + 1u64) == 46u8 {
+                return false
+            }
+            seg_start = j + 1u64
+        }
+        j = j + 1u64
+    }
+    true
+}
+
+/// Whether `s` is an absolute path: `/...`, `\\...` (rooted or
+/// UNC), or a Windows drive root (`C:\\...`/`C:/...`). A
+/// drive-relative `C:foo` is not absolute.
+priv fn is_absolute_temp_base(s: str) -> bool {
+    if s.starts_with("/") || s.starts_with("\\") {
+        return true
+    }
+    is_drive_root_prefix(s)
+}
+
+/// Every ancestor prefix of `base`, root first, `base` last:
+/// `/tmp/x` → `["/", "/tmp", "/tmp/x"]`, `C:\\Windows\\Temp` →
+/// `["C:\\", "C:\\Windows", "C:\\Windows\\Temp"]`.
+priv fn ancestor_prefixes(base: str) -> Vec<str> {
+    let prefixes: Vec<str> = []
+    let len = base.len()
+    if len == 0u64 {
+        return prefixes
+    }
+    let root_end = root_keep_len(base)
+    if root_end > 0u64 && root_end <= len {
+        // Only a real root prefix (drive root, UNC, lone
+        // separator) counts when the base actually starts with
+        // one; a relative base gets no synthetic root.
+        if is_sep_byte(base.byte(0u64)) || is_drive_root_prefix(base) {
+            prefixes.push("${base[0..root_end]}")
+        }
+    }
+    let seg_start = if prefixes.is_empty() { 0u64 } else { root_end }
+    let i = seg_start
+    while i < len {
+        if is_sep_byte(base.byte(i)) {
+            if i > seg_start {
+                prefixes.push("${base[0..i]}")
+            }
+            seg_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if len > seg_start {
+        prefixes.push(base.clone())
+    }
+    prefixes
+}
+
+/// Runtime trust check for the temp base, run before and after
+/// `make_dir_all`: the base must be a trusted candidate
+/// (`is_trusted_temp_base`), and every existing ancestor of it
+/// must be a directory (never a symlink) with trusted
+/// permissions (`perm_is_trusted`). Missing ancestors are fine
+/// pre-creation (the loop simply has not got there yet); the
+/// post-creation pass then sees every step. Ownership cannot be
+/// checked through `std.sys.Stat` (it exposes no uid), so mode
+/// and symlink checks are the enforceable subset: a
+/// group/world-writable ancestor without the sticky bit, or a
+/// group-writable leaf without it, is refused — while a
+/// sticky-bit shared temp dir (`/tmp`, mode `1777`) passes, as
+/// the sticky bit restricts rename/unlink to the owner.
+priv fn validate_temp_base(base: str) -> () needs { std.sys.Fs } fails { RunScriptError } {
+    if !is_trusted_temp_base(base) {
+        fail RunScriptError.IoError { message: "temporary base directory is not trusted" }
+    }
+    let prefixes = ancestor_prefixes(base)
+    let idx = 0u64
+    while idx < prefixes.len() {
+        let is_leaf = idx + 1u64 == prefixes.len()
+        let st: Result<std.sys.Stat, std.sys.IoKind> = try {
+            .Ok(std.sys.Fs.lstat(prefixes[idx].clone())?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind),
+        }
+        match st {
+            .Err(std.sys.IoKind.NotFound) => (),
+            .Err(kind) => fail RunScriptError.IoError { message: kind.message() },
+            .Ok(s) => {
+                if s.kind is .Symlink {
+                    fail RunScriptError.IoError { message: "temporary base directory contains a symbolic link" }
+                } else if s.kind is .Dir {
+                    if !perm_is_trusted(s.mode, is_leaf) {
+                        fail RunScriptError.IoError { message: "temporary base directory permissions are not trusted" }
+                    }
+                } else {
+                    fail RunScriptError.IoError { message: "temporary base directory is not a directory" }
+                }
+            }
+        }
+        idx = idx + 1u64
+    }
+    ()
+}
+
+/// Whether POSIX permissions `mode` (raw `st_mode`; `0` on
+/// virtual layers) are trusted for a temp-base ancestor
+/// (`is_leaf` false) or the base directory itself (`is_leaf`
+/// true): a sticky-bit directory is trusted (the `/tmp` model);
+/// otherwise world-writable is refused anywhere and
+/// group-writable is refused at the leaf. Non-POSIX targets and
+/// mode `0` (virtual layers) pass.
+priv fn perm_is_trusted(mode: u16, is_leaf: bool) -> bool {
+    if mode == 0u16 || !is_posix_target() {
+        return true
+    }
+    let perm = mode & 0o7777u16
+    if (perm & 0o1000u16) != 0u16 {
+        return true
+    }
+    if (perm & 0o0002u16) != 0u16 {
+        return false
+    }
+    if is_leaf && (perm & 0o0020u16) != 0u16 {
+        return false
+    }
+    true
+}
+
+/// Whether byte `b` is a path separator (`/` or `\`).
+priv fn is_sep_byte(b: u8) -> bool {
+    b == 47u8 || b == 92u8
+}
+
+/// Whether byte `b` is an ASCII letter.
+priv fn is_ascii_alpha_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+/// Inline source for `r` as stored in its temp file: PHP gets
+/// its opener guard, Windows PowerShell 5.1 gets a UTF-8 BOM.
+priv fn temp_source_for(r: Runtime, source: str) -> str {
+    let text = if r is .Php { php_source(source) } else { source.clone() }
+    with_power_shell_bom(r, text, std.os.target_os() == 2u8)
+}
+
+/// Prepends a UTF-8 BOM to PowerShell source on Windows targets
+/// (PowerShell 5.1 otherwise assumes the legacy ANSI code page
+/// and mojibakes non-ASCII scripts); a no-op otherwise (Pwsh 7
+/// and non-Windows hosts handle UTF-8 directly).
+priv fn with_power_shell_bom(r: Runtime, text: str, windows: bool) -> str {
+    if windows && r is .PowerShell {
+        "\u{feff}${text}"
+    } else {
+        text.clone()
+    }
+}
+
 /// Inline PHP source as stored: leading whitespace skipped, and
 /// `<?php` prepended unless the source already opens with `<?`.
+/// Skipped whitespace is ASCII space/tab/LF/CR/VT/FF plus a
+/// leading U+00A0 (NBSP, UTF-8 `C2 A0`).
 priv fn php_source(source: str) -> str {
     let start = 0u64
     while start < source.len() {
         let b = source.byte(start)
-        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+        if b == 194u8 {
+            if start + 1u64 < source.len() && source.byte(start + 1u64) == 160u8 {
+                start = start + 2u64
+            } else {
+                break
+            }
+        } else if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8 {
+            start = start + 1u64
+        } else {
             break
         }
-        start = start + 1u64
     }
     let rest: str = "${source[start..source.len()]}"
     if rest.starts_with("<?") { rest } else { "<?php\n${rest}" }
