@@ -32,8 +32,11 @@ namespace neotales.linux.systemd
 pub service Systemd {
     /// Whether a systemd manager is usable for `scope` in this
     /// session. Always `true` for the `Memory` layer; probe-based
-    /// on `Live` (Linux + `systemctl` present, plus
-    /// `/run/systemd/system` for the system scope).
+    /// on `Live`: an executable `systemctl` at a trusted path,
+    /// plus `/run/systemd/system` for the system scope, or a
+    /// reachable per-user bus (validated
+    /// `DBUS_SESSION_BUS_ADDRESS` socket or `$XDG_RUNTIME_DIR/bus`)
+    /// for the user scope.
     fn is_available(scope: SystemdScope) -> bool
     /// Reads full status of `unit`, failing with `NotFound` when
     /// the unit does not exist in `scope`.
@@ -68,6 +71,11 @@ pub service Systemd {
     /// for every unit; `*`/`?` are wildcards), in `systemctl`
     /// order natively and installation order on `Memory`.
     fn list_units(scope: SystemdScope, pattern: str) -> Vec<UnitSummary> fails { SystemdError }
+    /// Lists timers in `scope` matching the glob `pattern`
+    /// (`""` for every timer), parsed from `systemctl
+    /// list-timers` natively; on `Memory` the rows are
+    /// synthesized from installed `.timer` units.
+    fn list_timers(scope: SystemdScope, pattern: str) -> Vec<TimerInfo> fails { SystemdError }
     /// Returns every `systemctl show` property of `unit` as a map.
     fn show(scope: SystemdScope, unit: str) -> Map<str, str> fails { SystemdError }
     /// Returns the unit file's content (`systemctl cat`).
@@ -158,6 +166,12 @@ pub fn list_units(scope: SystemdScope, pattern: str) -> Vec<UnitSummary> needs {
     Systemd.list_units(scope, pattern)?
 }
 
+/// Timers in `scope` matching `pattern`. See
+/// [`Systemd.list_timers`].
+pub fn list_timers(scope: SystemdScope, pattern: str) -> Vec<TimerInfo> needs { Systemd } fails { SystemdError } {
+    Systemd.list_timers(scope, pattern)?
+}
+
 /// Every `systemctl show` property of `unit`. See
 /// [`Systemd.show`].
 pub fn show(scope: SystemdScope, unit: str) -> Map<str, str> needs { Systemd } fails { SystemdError } {
@@ -204,36 +218,87 @@ priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
 
-/// Writes `content` as unit file `name` in `scope` on the live
-/// manager, then reloads it (the shared body of `install_unit`,
-/// `install_service`, and `install_timer` on `Live`).
-priv fn live_install_unit(scope: SystemdScope, name: str, content: str) -> () needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { SystemdError } {
+/// Canonicalizes `name` for a typed install (`install_service`
+/// expects `.service`, `install_timer` expects `.timer`): a bare
+/// or dotted-stem name gains `expected_suffix`, a name carrying
+/// the expected recognized suffix is kept, and a name carrying a
+/// *different* recognized suffix fails `InvalidUnitName` (a
+/// `[Timer]` written to `foo.service` would be dead on arrival).
+priv fn typed_unit_name(name: str, expected_suffix: str) -> str fails { SystemdError } {
+    let suffix = known_unit_suffix(name)
+    if !suffix.is_empty() && suffix != expected_suffix {
+        fail .InvalidUnitName
+    }
+    canonical_unit_name_with_suffix(name, expected_suffix)?
+}
+
+/// Maps a filesystem failure kind to this package's error shape:
+/// permission problems are `AccessDenied`, everything else a
+/// generic `Io` with the caller's fixed reason.
+priv fn map_io_kind(kind: std.sys.IoKind, reason: str) -> SystemdError {
+    match kind {
+        std.sys.IoKind.Denied => .AccessDenied,
+        _ => .Io(reason.clone()),
+    }
+}
+
+/// Writes `content` as the already-canonical unit file `canonical`
+/// in `scope` on the live manager, then reloads it (the shared
+/// body of `install_unit`, `install_service`, and
+/// `install_timer` on `Live`). Refuses to write through an
+/// existing symlink at the target path (a masked-unit link to
+/// `/dev/null` or a planted link must never be followed). If the
+/// post-write `daemon-reload` fails, the just-written file is
+/// removed again (best effort) and the reload error is returned,
+/// so a failed install leaves no half-installed unit behind.
+priv fn live_install_unit(scope: SystemdScope, canonical: str, content: str) -> () needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { SystemdError } {
     check_supported()?
     validate_unit_content(content)?
-    let path = unit_file_path(scope, name)?
+    let path = unit_file_path_for(scope, canonical)?
     let dir = unit_file_dir(scope)?
     let made: Result<(), SystemdError> = try {
         std.sys.Fs.make_dir_all(dir)?
         .Ok(())
     } catch {
-        std.sys.IoError { .. } => .Err(.Io("could not create the unit directory")),
+        std.sys.IoError { kind, .. } => .Err(map_io_kind(kind, "could not create the unit directory")),
     }
     match made {
         .Ok(()) => {},
         .Err(e) => fail e,
     }
+    if path_is_symlink(path) {
+        fail .AccessDenied
+    }
     let written: Result<(), SystemdError> = try {
         std.sys.write_text(path, content)?
         .Ok(())
     } catch {
-        std.sys.IoError { .. } => .Err(.Io("could not write the unit file")),
+        std.sys.IoError { kind, .. } => .Err(map_io_kind(kind, "could not write the unit file")),
     }
     match written {
         .Ok(()) => {},
         .Err(e) => fail e,
     }
-    let out = run_tool(daemon_reload_command(scope))?
-    check_output(out)?
+    let reloaded: Result<(), SystemdError> = try {
+        let out = run_tool(daemon_reload_command(scope))?
+        check_output(out, "systemctl")?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match reloaded {
+        .Ok(()) => {},
+        .Err(e) => {
+            // Roll back the just-written unit file (best effort).
+            let _ignored: Result<(), std.sys.IoError> = try {
+                std.sys.Fs.remove(path)?
+                .Ok(())
+            } catch {
+                err => .Err(err)
+            }
+            fail e
+        },
+    }
 }
 
 /// The native layer: `systemctl` verbs via `neotales.exec` (see
@@ -245,10 +310,9 @@ pub layer Systemd.Live: Systemd needs { std.sys.Process, std.sys.Env, std.sys.Fs
         if !std.os.linux() {
             return false
         }
-        let systemctl_paths = ["/usr/bin/systemctl", "/bin/systemctl", "/usr/sbin/systemctl", "/sbin/systemctl"]
         let found = false
-        for p in systemctl_paths {
-            if path_exists(p) {
+        for p in trusted_systemctl_paths() {
+            if is_executable_file(p) {
                 found = true
             }
         }
@@ -257,14 +321,14 @@ pub layer Systemd.Live: Systemd needs { std.sys.Process, std.sys.Env, std.sys.Fs
         }
         match scope {
             .System => path_exists("/run/systemd/system"),
-            .User => true,
+            .User => user_bus_available(),
         }
     }
     fn status(scope: SystemdScope, unit: str) -> UnitStatus fails { SystemdError } {
         check_supported()?
         let name = canonical_unit_name(unit)?
         let out = run_tool(status_command(scope, unit)?)?
-        check_output(out)?
+        check_output(out, "systemctl")?
         let status = parse_systemctl_show(out.text())
         if status.load_state == "not-found" {
             fail .NotFound
@@ -287,48 +351,48 @@ pub layer Systemd.Live: Systemd needs { std.sys.Process, std.sys.Env, std.sys.Fs
     fn start(scope: SystemdScope, unit: str) -> () fails { SystemdError } {
         check_supported()?
         let out = run_tool(start_command(scope, unit)?)?
-        check_output(out)?
+        check_output(out, "systemctl")?
     }
     fn stop(scope: SystemdScope, unit: str) -> () fails { SystemdError } {
         check_supported()?
         let out = run_tool(stop_command(scope, unit)?)?
-        check_output(out)?
+        check_output(out, "systemctl")?
     }
     fn restart(scope: SystemdScope, unit: str) -> () fails { SystemdError } {
         check_supported()?
         let out = run_tool(restart_command(scope, unit)?)?
-        check_output(out)?
+        check_output(out, "systemctl")?
     }
     fn reload(scope: SystemdScope, unit: str) -> () fails { SystemdError } {
         check_supported()?
         let out = run_tool(reload_command(scope, unit)?)?
-        check_output(out)?
+        check_output(out, "systemctl")?
     }
     fn enable(scope: SystemdScope, unit: str) -> () fails { SystemdError } {
         check_supported()?
         let out = run_tool(enable_command(scope, unit)?)?
-        check_output(out)?
+        check_output(out, "systemctl")?
     }
     fn disable(scope: SystemdScope, unit: str) -> () fails { SystemdError } {
         check_supported()?
         let out = run_tool(disable_command(scope, unit)?)?
-        check_output(out)?
+        check_output(out, "systemctl")?
     }
     fn daemon_reload(scope: SystemdScope) -> () fails { SystemdError } {
         check_supported()?
         let out = run_tool(daemon_reload_command(scope))?
-        check_output(out)?
+        check_output(out, "systemctl")?
     }
     fn list_units(scope: SystemdScope, pattern: str) -> Vec<UnitSummary> fails { SystemdError } {
         check_supported()?
         let out = run_tool(list_units_command(scope, pattern)?)?
-        check_output(out)?
+        check_output(out, "systemctl")?
         parse_systemctl_list(out.text())
     }
     fn show(scope: SystemdScope, unit: str) -> Map<str, str> fails { SystemdError } {
         check_supported()?
         let out = run_tool(status_command(scope, unit)?)?
-        check_output(out)?
+        check_output(out, "systemctl")?
         let props = parse_show_properties(out.text())
         match props.lookup("LoadState") {
             .Some(v) => {
@@ -343,41 +407,52 @@ pub layer Systemd.Live: Systemd needs { std.sys.Process, std.sys.Env, std.sys.Fs
     fn cat(scope: SystemdScope, unit: str) -> str fails { SystemdError } {
         check_supported()?
         let out = run_tool(cat_command(scope, unit)?)?
-        check_output(out)?
+        check_output(out, "systemctl")?
         out.text()
     }
+    fn list_timers(scope: SystemdScope, pattern: str) -> Vec<TimerInfo> fails { SystemdError } {
+        check_supported()?
+        let out = run_tool(list_timers_command(scope, pattern)?)?
+        check_output(out, "systemctl")?
+        parse_list_timers(out.text())
+    }
     fn install_unit(scope: SystemdScope, name: str, content: str) -> () fails { SystemdError } {
-        live_install_unit(scope, name, content)?
+        live_install_unit(scope, canonical_unit_name(name)?, content)?
     }
     fn install_service(scope: SystemdScope, name: str, cfg: ServiceUnitConfig) -> () fails { SystemdError } {
-        live_install_unit(scope, name, cfg.render()? )?
+        live_install_unit(scope, typed_unit_name(name, ".service")?, cfg.render()? )?
     }
     fn install_timer(scope: SystemdScope, name: str, cfg: TimerUnitConfig) -> () fails { SystemdError } {
-        live_install_unit(scope, name, cfg.render()? )?
+        live_install_unit(scope, typed_unit_name(name, ".timer")?, cfg.render()? )?
     }
     fn remove_unit(scope: SystemdScope, name: str) -> () fails { SystemdError } {
         check_supported()?
         let path = unit_file_path(scope, name)?
-        if !path_exists(path) {
-            fail .NotFound
-        }
+        // Remove directly (no existence pre-check to race): a
+        // missing file surfaces as NotFound from the remove.
         let removed: Result<(), SystemdError> = try {
             std.sys.Fs.remove(path)?
             .Ok(())
         } catch {
-            std.sys.IoError { .. } => .Err(.Io("could not remove the unit file")),
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.NotFound {
+                    .Err(.NotFound)
+                } else {
+                    .Err(map_io_kind(kind, "could not remove the unit file"))
+                }
+            },
         }
         match removed {
             .Ok(()) => {},
             .Err(e) => fail e,
         }
         let out = run_tool(daemon_reload_command(scope))?
-        check_output(out)?
+        check_output(out, "systemctl")?
     }
     fn journal_logs(scope: SystemdScope, unit: str, lines: u64) -> Vec<str> fails { SystemdError } {
         check_supported()?
         let out = run_tool(journal_logs_command(scope, unit, lines)?)?
-        check_output(out)?
+        check_output(out, "journalctl")?
         let all = out.lines()
         if lines > 0u64 && all.len() > lines {
             all.slice(all.len() - lines, all.len())
@@ -387,13 +462,20 @@ pub layer Systemd.Live: Systemd needs { std.sys.Process, std.sys.Env, std.sys.Fs
     }
 }
 
-/// Whether unit-file `content` is installable: non-empty and free
-/// of NUL/controls other than tab/newline/carriage-return.
+/// Maximum installable unit-file content (1 MiB): real unit files
+/// are a few KiB; the cap keeps a hostile or accidental giant
+/// payload out of the write path.
+priv const MAX_UNIT_CONTENT_BYTES: u64 = 1048576u64
+
+/// Whether unit-file `content` is installable: non-empty, at most
+/// 1 MiB, and free of NUL/controls other than
+/// tab/newline/carriage-return.
 priv fn validate_unit_content(content: str) -> () fails { SystemdError } {
-    if content.is_empty() {
+    if content.is_empty() || content.len() > MAX_UNIT_CONTENT_BYTES {
         fail .InvalidUnitFile
     }
-    for b in std.bytes.of_str(content) {
+    let bs: [u8] = content
+    for b in bs {
         if (b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8) || b == 127u8 {
             fail .InvalidUnitFile
         }
@@ -425,9 +507,16 @@ priv struct MemState {
     priv next_pid: u64 = 4100u64,
 }
 
-/// Clones every stored unit out of the mutex.
-priv fn mem_snapshot(state: view std.sync.Shared<std.sync.Mutex<MemState>>) -> Vec<MemUnit> {
-    std.sync.Shared.with_mutex(state, { mut v => v.units.clone() })
+/// Clones the single unit matching (`scope`, `canonical`) out of
+/// the mutex (never the whole store: reads project exactly one
+/// entry, writes mutate under the same lock — see `mem_apply`).
+priv fn mem_lookup(state: view std.sync.Shared<std.sync.Mutex<MemState>>, scope: SystemdScope, canonical: str) -> Option<MemUnit> {
+    std.sync.Shared.with_mutex(state, { mut v => {
+        match mem_find(v.units, scope, canonical.clone()) {
+            .Some(idx) => .Some(v.units[idx].clone()),
+            .None => .None,
+        }
+    }})
 }
 
 /// Finds the index of the canonical unit `name` in `scope`, or
@@ -443,13 +532,15 @@ priv fn mem_find(units: Vec<MemUnit>, scope: SystemdScope, name: str) -> Option<
     .None
 }
 
-/// Finds a unit or fails `NotFound` (validating and canonicalizing
-/// `unit` along the way).
-priv fn mem_require(state: view std.sync.Shared<std.sync.Mutex<MemState>>, scope: SystemdScope, unit: str) -> (Vec<MemUnit>, u64, str) fails { SystemdError } {
+/// Finds one unit (canonicalizing `unit`) or fails `NotFound`.
+/// Read-only callers use this; mutating callers must do their
+/// lookup inside the same lock acquisition as the mutation
+/// (`mem_apply` / `mem_remove`) so no stale index can ever be
+/// acted on.
+priv fn mem_require_one(state: view std.sync.Shared<std.sync.Mutex<MemState>>, scope: SystemdScope, unit: str) -> MemUnit fails { SystemdError } {
     let name = canonical_unit_name(unit)?
-    let all = mem_snapshot(state)
-    match mem_find(all, scope, name) {
-        .Some(idx) => (all, idx, name),
+    match mem_lookup(state, scope, name) {
+        .Some(entry) => entry,
         .None => fail .NotFound,
     }
 }
@@ -466,23 +557,47 @@ priv fn mem_status(entry: MemUnit) -> UnitStatus {
         memory_bytes: entry.memory_bytes,
         exec_main_status: 0i32,
         unit_file_state: if entry.enabled { .Enabled } else { .Disabled },
+        result: "",
     }
 }
 
-/// Extracts the first `Description=` value from unit-file content,
-/// or `""` when there is none.
-priv fn content_description(content: str) -> str {
+/// Scans unit-file `content` for directive `key` in `section`
+/// (spaces around `=` tolerated, last value wins, mirroring the
+/// codec's parse semantics), or `""` when absent. Used for the
+/// memory layer's `Description=` (from `[Unit]`) and `Unit=`
+/// (from `[Timer]`) projections.
+priv fn content_directive(content: str, section: str, key: str) -> str {
+    let current_section = ""
+    let found = ""
     for raw in content.lines() {
         let line = raw.trim()
-        if line.starts_with("Description=") {
-            return line["Description=".len()..].clone()
+        if line.starts_with("[") && line.ends_with("]") && line.len() >= 2u64 {
+            current_section = line[1..line.len() - 1u64].trim().clone()
+            continue
+        }
+        if current_section == section {
+            match split_once_eq(line) {
+                .Some(pair) => {
+                    if pair.0.trim() == key {
+                        found = pair.1.trim().clone()
+                    }
+                },
+                .None => {},
+            }
         }
     }
-    ""
+    found
 }
 
-priv fn mem_install(state: view std.sync.Shared<std.sync.Mutex<MemState>>, scope: SystemdScope, name: str, content: str) -> () fails { SystemdError } {
-    let canonical = canonical_unit_name(name)?
+/// Extracts the `[Unit]` `Description=` value from unit-file
+/// content, or `""` when there is none.
+priv fn content_description(content: str) -> str {
+    content_directive(content, "Unit", "Description")
+}
+
+/// Installs `content` under the already-canonical `canonical`
+/// name (lookup + upsert in one critical section).
+priv fn mem_install(state: view std.sync.Shared<std.sync.Mutex<MemState>>, scope: SystemdScope, canonical: str, content: str) -> () fails { SystemdError } {
     validate_unit_content(content)?
     let description = content_description(content)
     std.sync.Shared.with_mutex(state, { mut v => {
@@ -511,72 +626,99 @@ priv fn mem_install(state: view std.sync.Shared<std.sync.Mutex<MemState>>, scope
     }})
 }
 
+/// Removes a unit and its check in one critical section (no
+/// stale snapshot/index can race a concurrent mutation), keeping
+/// the remaining units in installation order.
 priv fn mem_remove(state: view std.sync.Shared<std.sync.Mutex<MemState>>, scope: SystemdScope, name: str) -> () fails { SystemdError } {
-    let found = mem_require(state, scope, name)?
-    let all = found.0
-    let idx = found.1
-    if all[idx].active_state == .Active {
-        fail .InvalidState
-    }
-    std.sync.Shared.with_mutex(state, { mut v => {
-        let last = v.units.len() - 1u64
-        v.units.swap(idx, last)
-        v.units.truncate(last)
-        ()
+    let canonical = canonical_unit_name(name)?
+    let outcome: str = std.sync.Shared.with_mutex(state, { mut v => {
+        match mem_find(v.units, scope, canonical.clone()) {
+            .None => "notfound",
+            .Some(idx) => {
+                if v.units[idx].active_state == .Active {
+                    "invalidstate"
+                } else {
+                    let kept: Vec<MemUnit> = []
+                    let i = 0u64
+                    while i < v.units.len() {
+                        if i != idx {
+                            kept.push(v.units[i].clone())
+                        }
+                        i += 1u64
+                    }
+                    v.units = kept
+                    ""
+                }
+            },
+        }
     }})
+    match outcome {
+        "notfound" => fail .NotFound,
+        "invalidstate" => fail .InvalidState,
+        _ => {},
+    }
 }
 
 /// Applies a lifecycle transition to a memory unit: `verb` is one
 /// of `start`/`stop`/`restart`/`reload`/`enable`/`disable` and is
 /// matched exactly (internal use only).
 priv fn mem_apply(state: view std.sync.Shared<std.sync.Mutex<MemState>>, scope: SystemdScope, unit: str, verb: str) -> () fails { SystemdError } {
-    let found = mem_require(state, scope, unit)?
-    let all = found.0
-    let idx = found.1
-    let canonical = found.2.clone()
-    let active = all[idx].active_state == .Active
-    if verb == "reload" && !active {
-        fail .InvalidState
-    }
-    // No-op verbs (start when active, stop when inactive) succeed
-    // silently, mirroring `systemctl`.
-    if verb == "start" && active {
-        return ()
-    }
-    if verb == "stop" && !active {
-        return ()
-    }
-    std.sync.Shared.with_mutex(state, { mut v => {
-        if verb == "start" || verb == "restart" {
-            let pid = v.next_pid
-            v.next_pid += 1u64
-            v.units[idx].active_state = .Active
-            v.units[idx].sub_state = "running"
-            v.units[idx].main_pid = pid
-            v.units[idx].memory_bytes = 16777216u64
-            v.units[idx].logs.push("${verb} ${canonical}")
-        } else if verb == "stop" {
-            v.units[idx].active_state = .Inactive
-            v.units[idx].sub_state = "dead"
-            v.units[idx].main_pid = 0u64
-            v.units[idx].memory_bytes = 0u64
-            v.units[idx].logs.push("stop ${canonical}")
-        } else if verb == "reload" {
-            v.units[idx].logs.push("reload ${canonical}")
-        } else if verb == "enable" {
-            v.units[idx].enabled = true
-            v.units[idx].logs.push("enable ${canonical}")
-        } else if verb == "disable" {
-            v.units[idx].enabled = false
-            v.units[idx].logs.push("disable ${canonical}")
+    let canonical = canonical_unit_name(unit)?
+    // Lookup, state checks, and mutation happen inside this one
+    // critical section: no snapshot or index can go stale between
+    // checking a unit and acting on it, and pid allocation is
+    // atomic with the transition that consumes the pid.
+    let outcome: str = std.sync.Shared.with_mutex(state, { mut v => {
+        match mem_find(v.units, scope, canonical.clone()) {
+            .None => "notfound",
+            .Some(idx) => {
+                let active = v.units[idx].active_state == .Active
+                // No-op verbs (start when active, stop when
+                // inactive) succeed silently, mirroring `systemctl`.
+                if verb == "reload" && !active {
+                    "invalidstate"
+                } else if verb == "start" && active {
+                    ""
+                } else if verb == "stop" && !active {
+                    ""
+                } else {
+                    if verb == "start" || verb == "restart" {
+                        let pid = v.next_pid
+                        v.next_pid += 1u64
+                        v.units[idx].active_state = .Active
+                        v.units[idx].sub_state = "running"
+                        v.units[idx].main_pid = pid
+                        v.units[idx].memory_bytes = 16777216u64
+                        v.units[idx].logs.push("${verb} ${canonical}")
+                    } else if verb == "stop" {
+                        v.units[idx].active_state = .Inactive
+                        v.units[idx].sub_state = "dead"
+                        v.units[idx].main_pid = 0u64
+                        v.units[idx].memory_bytes = 0u64
+                        v.units[idx].logs.push("stop ${canonical}")
+                    } else if verb == "reload" {
+                        v.units[idx].logs.push("reload ${canonical}")
+                    } else if verb == "enable" {
+                        v.units[idx].enabled = true
+                        v.units[idx].logs.push("enable ${canonical}")
+                    } else if verb == "disable" {
+                        v.units[idx].enabled = false
+                        v.units[idx].logs.push("disable ${canonical}")
+                    }
+                    ""
+                }
+            },
         }
-        ()
     }})
+    match outcome {
+        "notfound" => fail .NotFound,
+        "invalidstate" => fail .InvalidState,
+        _ => {},
+    }
 }
 
 priv fn mem_show(state: view std.sync.Shared<std.sync.Mutex<MemState>>, scope: SystemdScope, unit: str) -> Map<str, str> fails { SystemdError } {
-    let found = mem_require(state, scope, unit)?
-    let st = mem_status(found.0[found.1].clone())
+    let st = mem_status(mem_require_one(state, scope, unit)?)
     let unit_file_word = if st.unit_file_state == .Enabled { "enabled" } else { "disabled" }
     let out = Map.new<str, str>()
     out.insert("Id", st.name.clone())
@@ -588,6 +730,7 @@ priv fn mem_show(state: view std.sync.Shared<std.sync.Mutex<MemState>>, scope: S
     out.insert("MainPID", "${st.main_pid}")
     out.insert("MemoryCurrent", if st.memory_bytes == 0u64 { "[not set]" } else { "${st.memory_bytes}" })
     out.insert("ExecMainStatus", "${st.exec_main_status}")
+    out.insert("Result", st.result.clone())
     out
 }
 
@@ -601,16 +744,13 @@ pub layer Systemd.Memory: Systemd {
         true
     }
     fn status(scope: SystemdScope, unit: str) -> UnitStatus fails { SystemdError } {
-        let found = mem_require(state, scope, unit)?
-        mem_status(found.0[found.1].clone())
+        mem_status(mem_require_one(state, scope, unit)?)
     }
     fn is_active(scope: SystemdScope, unit: str) -> bool fails { SystemdError } {
-        let found = mem_require(state, scope, unit)?
-        found.0[found.1].active_state == .Active
+        mem_require_one(state, scope, unit)?.active_state == .Active
     }
     fn is_enabled(scope: SystemdScope, unit: str) -> bool fails { SystemdError } {
-        let found = mem_require(state, scope, unit)?
-        found.0[found.1].enabled
+        mem_require_one(state, scope, unit)?.enabled
     }
     fn start(scope: SystemdScope, unit: str) -> () fails { SystemdError } {
         mem_apply(state, scope, unit, "start")?
@@ -639,44 +779,73 @@ pub layer Systemd.Memory: Systemd {
     }
     fn list_units(scope: SystemdScope, pattern: str) -> Vec<UnitSummary> fails { SystemdError } {
         validate_pattern(pattern)?
-        let all = mem_snapshot(state)
-        let out: Vec<UnitSummary> = []
-        for entry in all {
-            if entry.scope == scope && (pattern.is_empty() || glob_match(pattern, entry.name)) {
-                let st = mem_status(entry)
-                out.push(UnitSummary {
-                    unit: st.name.clone(),
-                    load: st.load_state.clone(),
-                    active: st.active_state,
-                    sub: st.sub_state.clone(),
-                    description: st.description.clone(),
-                })
+        // Project summaries under the lock (no whole-store clone).
+        std.sync.Shared.with_mutex(state, { mut v => {
+            let out: Vec<UnitSummary> = []
+            let i = 0u64
+            while i < v.units.len() {
+                let entry_name = v.units[i].name.clone()
+                if v.units[i].scope == scope && (pattern.is_empty() || glob_match(pattern, entry_name)) {
+                    out.push(UnitSummary {
+                        unit: entry_name,
+                        load: "loaded",
+                        active: v.units[i].active_state,
+                        sub: v.units[i].sub_state.clone(),
+                        description: v.units[i].description.clone(),
+                    })
+                }
+                i += 1u64
             }
-        }
-        out
+            out
+        }})
+    }
+    fn list_timers(scope: SystemdScope, pattern: str) -> Vec<TimerInfo> fails { SystemdError } {
+        validate_pattern(pattern)?
+        std.sync.Shared.with_mutex(state, { mut v => {
+            let out: Vec<TimerInfo> = []
+            let i = 0u64
+            while i < v.units.len() {
+                let entry_name = v.units[i].name.clone()
+                if v.units[i].scope == scope && entry_name.ends_with(".timer") && (pattern.is_empty() || glob_match(pattern, entry_name)) {
+                    let activates = content_directive(v.units[i].content.clone(), "Timer", "Unit")
+                    if activates.is_empty() {
+                        let base = entry_name[0..entry_name.len() - 6u64].clone()
+                        activates = "${base}.service"
+                    }
+                    out.push(TimerInfo {
+                        unit: entry_name,
+                        activates,
+                        next: "-",
+                        left: "",
+                        last: "-",
+                        passed: "",
+                    })
+                }
+                i += 1u64
+            }
+            out
+        }})
     }
     fn show(scope: SystemdScope, unit: str) -> Map<str, str> fails { SystemdError } {
         mem_show(state, scope, unit)?
     }
     fn cat(scope: SystemdScope, unit: str) -> str fails { SystemdError } {
-        let found = mem_require(state, scope, unit)?
-        found.0[found.1].content.clone()
+        mem_require_one(state, scope, unit)?.content.clone()
     }
     fn install_unit(scope: SystemdScope, name: str, content: str) -> () fails { SystemdError } {
-        mem_install(state, scope, name, content)?
+        mem_install(state, scope, canonical_unit_name(name)?, content)?
     }
     fn install_service(scope: SystemdScope, name: str, cfg: ServiceUnitConfig) -> () fails { SystemdError } {
-        mem_install(state, scope, name, cfg.render()? )?
+        mem_install(state, scope, typed_unit_name(name, ".service")?, cfg.render()? )?
     }
     fn install_timer(scope: SystemdScope, name: str, cfg: TimerUnitConfig) -> () fails { SystemdError } {
-        mem_install(state, scope, name, cfg.render()? )?
+        mem_install(state, scope, typed_unit_name(name, ".timer")?, cfg.render()? )?
     }
     fn remove_unit(scope: SystemdScope, name: str) -> () fails { SystemdError } {
         mem_remove(state, scope, name)?
     }
     fn journal_logs(scope: SystemdScope, unit: str, lines: u64) -> Vec<str> fails { SystemdError } {
-        let found = mem_require(state, scope, unit)?
-        let logs = found.0[found.1].logs.clone()
+        let logs = mem_require_one(state, scope, unit)?.logs.clone()
         if lines > 0u64 && logs.len() > lines {
             logs.slice(logs.len() - lines, logs.len())
         } else {
