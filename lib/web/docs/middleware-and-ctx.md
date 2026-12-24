@@ -17,9 +17,12 @@ ones in `src/`.
    (needs Clock + Random; fails closed to `WebError.Internal`).
 2. **Extras.** A `RequestExtras` snapshot (request id, client IP —
    see below — a fresh random CSP nonce from `new_csp_nonce` (16 bytes
-   from `std.sys.Random`; the deprecated deterministic `csp_nonce_for`
-   is not used by the spine), cookie secret from config) is stored in the
-   `ExtrasStore` keyed by `meta.request_id`.
+   from `std.sys.Random`), minted only when `cfg.security.csp_nonce`
+   is on and the route sends security headers; the deprecated
+   deterministic `csp_nonce_for` is not used by the spine, cookie
+   secret from config) is stored in the `ExtrasStore` keyed by
+   `meta.request_id`. The trusted-proxy set is built once at layer
+   init, not per request.
 3. **Host allowlist.** `request_host_allowed(req, allowlist)` compares
    registered hosts (port stripped, case-insensitive). Empty list =
    allow all. Miss → `421` problem response (CORS applied when the
@@ -31,40 +34,48 @@ ones in `src/`.
 1. **CORS preflight.** When the route mask allows CORS,
    `http.cors_preflight` answers `OPTIONS`+`Origin` with `204` before
    any other work.
-2. **Session load.** When `session.enabled` and the mask allows it, the
+2. **Rate limit.** When enabled for the route, `check_limiter_slot`
+   runs one GCRA check keyed by `rate_key(key_header_value,
+   client_ip)` at `meta.start_ns` — *before* session load/mint, CSRF
+   mint/sign, or body form-parsing, so floods are rejected before
+   CSPRNG/store/body costs. Denial answers `429` with `Retry-After`
+   and `X-RateLimit-*` (no minted cookies), and emits `RateLimited`.
+   A misconfigured limiter (`LimiterSlot.valid == false`) denies closed.
+3. **Session load.** When `session.enabled` and the mask allows it, the
    session cookie (`SessionConfig.cookie_name`) is loaded through the
    provided `SessionStore` (flash buckets already promoted by the
    store). A missing/invalid cookie mints a fresh shell
    (`new_session_id`, UUIDv4); entropy failure degrades to *no session*
-   plus an error event rather than failing the request.
-3. **CSRF mint.** When enabled for the route: a verified existing
-   cookie yields its payload token; otherwise a fresh pair is minted
-   (`new_csrf_token`) and its `Set-Cookie` is queued for the response.
-4. **CSRF check.** Mutating methods on *matched* routes only
+   plus an error event rather than failing the request. The shell is
+   persisted only if the handler dirties it (see step 7).
+4. **CSRF mint.** When enabled for the route (and the secret is
+   non-empty): a verified existing cookie yields its payload token;
+   otherwise a fresh pair is minted (`new_csrf_token`) and its
+   `Set-Cookie` is queued for the response.
+5. **CSRF check.** Mutating methods on *matched* routes only
    (`meta.route_id != NO_ROUTE` — unmatched methods must answer
    `405`/fallback, not `419`):
    `csrf_check(cfg, method, cookie, presented, origin, host,
    sec_fetch_site)` — safe methods pass; `Sec-Fetch-Site: cross-site`
-   always rejects; `Origin` must match `Host` when both are present;
-   the presented token (first configured header in
-   `cfg.header_names`, else the `cfg.form_field` form field) must
-   constant-time-equal the verified cookie payload. Rejection emits
-   `CsrfRejected` to both seams and answers `419`.
-5. **Rate limit.** When enabled for the route, `check_limiter_slot`
-   runs one GCRA check keyed by `rate_key(key_header_value,
-   client_ip)` at `meta.start_ns`. Denial answers `429` with
-   `Retry-After` and `X-RateLimit-*`, and emits `RateLimited`.
-   A misconfigured limiter (`LimiterSlot.valid == false`) denies closed.
+   always rejects; `Origin` must match `Host` when both are present
+   (or the configured `CsrfConfig.canonical_origin` exactly, when set);
+   the presented token (first configured header in `cfg.header_names`
+   with a non-empty value, else the `cfg.form_field` form field of a
+   urlencoded body) must constant-time-equal the verified cookie
+   payload. Rejection emits `CsrfRejected` to both seams and answers `419`.
 6. **Dispatch.** `WebApp.handle_outcome(mut ctx)` with a `Ctx` whose
    `req` is a clone of the dispatched request and whose `extras` is the
    spine snapshot. Unmatched `404`s dispatch to the fallback id when
    one is registered (`405`s never do).
 7. **Post-processing (buffered replies).** Inertia `303` rewrite →
    compression (when `cfg.compression.enabled || flags.compress`) →
-   session save + `Set-Cookie` (value from `SessionStore.save`) →
-   CSRF `Set-Cookie` (when minted) → CORS headers → metrics + access
-   event. Streaming outcomes skip body post-processing (cookies are
-   saved store-side regardless; they ride the next buffered reply).
+   session handling — `SessionStore.save` + `Set-Cookie` only when the
+   handler dirtied/created/rotated the session (rotations also destroy
+   the old id store-side); on `destroy_session()` the stored id is
+   destroyed and the clearing cookie emitted instead → CSRF
+   `Set-Cookie` (when minted) → CORS headers → metrics + access event.
+   Streaming outcomes skip body post-processing (cookies are saved
+   store-side regardless; they ride the next buffered reply).
 
 ### `on_send` / `on_close`
 
@@ -105,7 +116,7 @@ unparseable entries are dropped (fail closed).
 | `header(name)` / `bearer()` | `Option<str>` | — |
 | `cookie(name)` / `signed_cookie(name)` | `Option<str>` | — (tamper ≡ absent) |
 | `client_ip()` / `request_id()` / `request_id_u64()` / `trace()` | resolved facts | — |
-| `session()` / `session_get` / `session_set` / `session_delete` / `set_session` | session access | — |
+| `session()` / `session_get` / `session_set` / `session_delete` / `set_session` / `destroy_session()` | session access (mutations mark dirty; destroy clears store + cookie) | — |
 | `session_mut()` | `Session` clone snapshot | `WebError.Internal` when none loaded |
 | `csrf_token()` | current token (`""` when disabled) | — |
 | `flash_get` / `flash_set` / `flash_delete` | flash buckets | — |

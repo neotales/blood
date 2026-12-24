@@ -78,9 +78,10 @@ options (no fake nesting):
 ## Middleware order cheatsheet
 
 `check_head`: request-id/extras → host allowlist (`421`).
-`handle`: CORS preflight → session load → CSRF mint/check (matched
-routes only) → rate limit → dispatch → Inertia 303 rewrite →
-compression → session/CSRF cookies → CORS headers → `on_send`
+`handle`: CORS preflight → rate limit → session load → CSRF mint/check
+(matched routes only) → dispatch → Inertia 303 rewrite →
+compression → session/CSRF cookies (session only when dirty/created;
+clearing cookie when destroyed) → CORS headers → `on_send`
 (security headers + `X-Request-Id`) → access/metrics → `on_close`
 evict extras. Per-route gates are `MiddlewareMask` fields; global
 defaults are `WebConfig`. Full table: README + `docs/middleware-and-ctx.md`.
@@ -105,12 +106,17 @@ pub layer AsApp: http.App needs { WebApp }                  // routing only, no 
 
 // ctx extractors (ctx.blood): param/param_u64/param_named/param_named_u64,
 //   query/query_all/query_u64, json<T>(), form/form_get, header, bearer,
-//   cookie, signed_cookie, client_ip, request_id, trace, session(),
-//   set_session, session_get/set/delete, csrf_token, flash_get/set/delete,
-//   principal_id/set_principal, full_url, method, path, route_id.
+//   cookie, signed_cookie, client_ip, request_id, request_id_u64, trace,
+//   session(), session_mut (clone snapshot), set_session, destroy_session(),
+//   session_get/set/delete, csrf_token, flash_get/set/delete,
+//   principal_id/set_principal, full_url, method, path, target, route_id,
+//   match_status.
 
 // sessions (session.blood): pub service SessionStore default SessionStore.None
-//   layers: SessionStore.None | .Memory | .SignedCookie(secret) | .Cache(cfg)
+//   layers: SessionStore.None | .Memory (needs Random+Clock; capped/TTL)
+//     | .MemoryBounded(max, ttl_secs) | .SignedCookie(secret) (needs Clock;
+//     expiry-stamped, 4KiB-checked) | .SignedCookieWithTtl(secret, ttl_secs)
+//     | .Cache(cfg). Spine saves only dirty/created/rotated sessions.
 
 // csrf (csrf.blood): new_csrf_token(cfg) needs { std.sys.Random } fails { WebError }
 //   verify_csrf_token(cfg, cookie, presented) -> bool   (ct_eq inside)
@@ -177,7 +183,8 @@ handler result, and assert the `BodyPlan.Worker` registration purely via
    service calls are the mechanism (`principal_id`, session, …).
 3. **Closures in props or route tables.** Blood closures are
    second-class. Dispatch by route id; compute props conditionally
-   with `wants_prop` instead of lazy closures.
+   with `wants_optional`/`wants_deferred` (kind-aware; plain
+   `wants_prop` is `true` on full loads) instead of lazy closures.
 4. **Raw error strings / `5xx` detail to clients.** Always convert via
    `WebError.to_response(ProblemPolicy.production())` (Redact). Internal
    messages are log-only.

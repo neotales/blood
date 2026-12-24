@@ -72,7 +72,8 @@ Production wiring (shape; see `pkg/http` worker docs for
 `WorkerPool.new`/`WorkerConfig` under `std.sys.Host`):
 
 ```blood
-provide { std.sys.Host, MyApp, neotales.web.AsExchange(cfg), neotales.web.SessionStore.Memory, http.WorkerLane.FromPool(pool) } {
+provide { std.sys.Host, MyApp, neotales.web.AsExchange(cfg), neotales.web.SessionStore.Memory, neotales.web.EventSink.None, neotales.web.AuditEventHook.None, http.WorkerLane.FromPool(pool) } {
+// (`std.sys.Host` supplies the Random/Clock the spine and stores need.)
     neotales.web.serve_web(8080)?
 }
 ```

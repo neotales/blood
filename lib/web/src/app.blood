@@ -56,6 +56,16 @@ priv fn session_set_cookie(cfg: SessionConfig, cookie_value: str) -> Option<str>
     session_cookie_header(cfg, cookie_value)
 }
 
+/// Mints a CSP nonce only when `cfg.security.csp_nonce` is on and the
+/// route sends security headers — otherwise `""` with no CSPRNG spend.
+priv fn gated_csp_nonce(cfg: WebConfig, security_headers: bool) -> str needs { std.sys.Random } {
+    if cfg.security.csp_nonce && security_headers {
+        mint_csp_nonce_or_empty()
+    } else {
+        ""
+    }
+}
+
 /// `AsExchange` layer state lookups (kept as free fns over the shared maps).
 priv fn lookup_mask(
     masks: std.sync.Shared<std.sync.Mutex<Map<u32, MiddlewareMask>>>,
@@ -73,10 +83,13 @@ priv fn lookup_mask(
 ///
 /// Middleware order (see README for the full table):
 /// `check_head` (request id + extras, host allowlist `421`) → CORS
-/// preflight → session load → CSRF mint/check → rate limit →
+/// preflight → rate limit → session load → CSRF mint/check →
 /// `WebApp.handle_outcome` → redirect rewrite (Inertia 303) → compression
-/// → session/CSRF cookies → CORS headers → `on_send` (security headers +
+/// → session/CSRF cookies (session only when modified/created, clearing
+/// cookie when destroyed) → CORS headers → `on_send` (security headers +
 /// `X-Request-Id`) → access/metrics events → `on_close` extras eviction.
+/// Rate limiting runs before any session/CSRF/form work so floods are
+/// rejected before CSPRNG, store, or body-parse costs are paid.
 ///
 /// The layer clones the dispatched `http.Request` into each `Ctx` (the
 /// Exchange spine borrows the original). That buffer copy is the v1 cost
@@ -90,6 +103,8 @@ pub layer AsExchange(move cfg: WebConfig): http.Exchange needs { WebApp, Session
     let request_counter: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
     let limiter_slot: LimiterSlot = new_limiter_slot(cfg)
     defer release_limiter_slot(move limiter_slot)
+    // Built once at layer init (was rebuilt per request in check_head).
+    let trusted_proxies: TrustedProxySet = trusted_proxies_for(cfg)
     let metrics: WebMetrics = WebMetrics.new()
     defer WebMetrics.release(move metrics)
 
@@ -115,9 +130,12 @@ pub layer AsExchange(move cfg: WebConfig): http.Exchange needs { WebApp, Session
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         let counter: u64 = request_counter.fetch_add(1u64, std.sync.Ordering.AcqRel)
         let rid: str = request_id_for(meta.request_id, counter, req.header("X-Request-Id"))
-        let nonce: str = mint_csp_nonce_or_empty()
+        let flags: MiddlewareMask = lookup_mask(masks, meta.route_id)
+        // CSPRNG nonce only when the config wants one and this route
+        // actually sends security headers.
+        let nonce: str = gated_csp_nonce(cfg, flags.security_headers)
         let ip: str = resolve_client_ip(
-            TrustedProxySet.from_config(cfg.proxy),
+            trusted_proxies,
             req.header("X-Forwarded-For"),
             Option.None,
         )
@@ -129,7 +147,6 @@ pub layer AsExchange(move cfg: WebConfig): http.Exchange needs { WebApp, Session
         }
         std.sync.Shared.with_mutex(extras_store, { mut store => store.insert(meta.request_id, extras.clone()) })
         if !request_host_allowed(req, cfg.host_allowlist) {
-            let flags: MiddlewareMask = lookup_mask(masks, meta.route_id)
             let base: http.Response = misdirected_response(cfg.problem_policy)
             let resp: http.Response = if flags.cors {
                 apply_cors_to(req, base, cfg.cors)
@@ -155,42 +172,77 @@ pub layer AsExchange(move cfg: WebConfig): http.Exchange needs { WebApp, Session
                 let counter: u64 = request_counter.fetch_add(1u64, std.sync.Ordering.AcqRel)
                 RequestExtras {
                     request_id: request_id_for(meta.request_id, counter, req.header("X-Request-Id")),
-                    client_ip: resolve_client_ip(TrustedProxySet.from_config(cfg.proxy), req.header("X-Forwarded-For"), Option.None),
-                    csp_nonce: mint_csp_nonce_or_empty(),
+                    client_ip: resolve_client_ip(trusted_proxies, req.header("X-Forwarded-For"), Option.None),
+                    csp_nonce: gated_csp_nonce(cfg, flags.security_headers),
                     cookie_secret: cfg.cookie_secret.clone(),
                 }
             },
         }
         let extras_live: RequestExtras = extras_base
-        // CORS preflight short-circuit (before session/CSRF/rate work).
+        // CORS preflight short-circuit (before rate/session/CSRF work).
         if flags.cors {
             match http.cors_preflight(req.wire(), req.rx.view_of(), cfg.cors) {
                 .Some(resp) => return http.Outcome.Reply(resp),
                 .None => (),
             }
         }
-        // Session load (or fresh shell) when enabled for this route.
-        if cfg.session.enabled && flags.session {
-            let cookie_header: str = req.header("Cookie") ?? ""
+        // Early-exit response (rate limiting or CSRF rejection), if any.
+        let early_resp: Option<http.Response> = Option.None
+        let csrf_set_cookie: Option<str> = Option.None
+        // Rate limit FIRST: before session load/mint, CSRF mint/sign, or
+        // any body form-parsing, so floods cost one GCRA check and the
+        // 429 never carries a freshly minted CSRF/session cookie.
+        if cfg.rate_limit.enabled && flags.rate_limit {
+            let key_header_value: Option<str> = if cfg.rate_limit.key_header.len() > 0u64 {
+                req.header(cfg.rate_limit.key_header)
+            } else {
+                Option.None
+            }
+            let key: str = rate_key(key_header_value, extras_live.client_ip.clone())
+            let decision: RateLimitDecision = check_limiter_slot(limiter_slot, key, meta.start_ns, cfg.rate_limit.burst)
+            if !decision.allowed {
+                EventSink.emit(WebEvent.RateLimited { key, retry_after_secs: decision.retry_after_secs })
+                early_resp = Option.Some(rate_limited_response(decision, cfg.problem_policy))
+            }
+        }
+        // The Cookie header is parsed once and shared by session + CSRF.
+        let cookie_header: str = req.header("Cookie") ?? ""
+        // Session load (or fresh shell) when enabled for this route. The
+        // shell is *not* persisted unless the handler dirties it (see
+        // dispatch below), so anonymous reads neither grow the store
+        // nor emit Set-Cookie.
+        if early_resp.is_none() && cfg.session.enabled && flags.session {
             let cookie_value: str = http.Cookie.get(cookie_header, cfg.session.cookie_name) ?? ""
             let loaded: Option<Session> = SessionStore.load(cookie_value)
-            extras_live.session = match loaded {
-                .Some(session) => Option.Some(session),
+            match loaded {
+                .Some(session) => {
+                    // Flash promotion already mutated the loaded copy:
+                    // persist the consumed buckets (dirty) so the flash
+                    // does not reappear on the next request.
+                    if session.has_current_flash() {
+                        extras_live.session_dirty = true
+                    }
+                    extras_live.session_is_new = false
+                    extras_live.session = Option.Some(session)
+                },
                 .None => {
                     match (try new_session_id()) {
-                        .Ok(id) => Option.Some(Session.new(id)),
+                        .Ok(id) => {
+                            extras_live.session_is_new = true
+                            extras_live.session_dirty = false
+                            extras_live.session = Option.Some(Session.new(id))
+                        },
                         .Err(_) => {
                             EventSink.emit(WebEvent.Error { status: 500u16, message: "session id generation failed" })
-                            Option.None
                         },
                     }
                 },
             }
         }
-        // CSRF token: reuse a verified cookie payload, else mint a new pair.
-        let csrf_set_cookie: Option<str> = Option.None
-        if cfg.csrf.enabled && flags.csrf {
-            let cookie_header: str = req.header("Cookie") ?? ""
+        // CSRF token: reuse a verified cookie payload, else mint a new
+        // pair. An empty secret mints nothing (no CSPRNG spend, no empty
+        // Set-Cookie) — `csrf_check` still fails closed for mutations.
+        if early_resp.is_none() && cfg.csrf.enabled && flags.csrf && cfg.csrf.secret.len() > 0u64 {
             let cookie_value: str = http.Cookie.get(cookie_header, cfg.csrf.cookie_name) ?? ""
             let existing: Option<str> = csrf_token_payload(cfg.csrf, cookie_value)
             match existing {
@@ -205,24 +257,21 @@ pub layer AsExchange(move cfg: WebConfig): http.Exchange needs { WebApp, Session
                             extras_live.csrf_cookie_value = pair.cookie_value.clone()
                             csrf_set_cookie = csrf_cookie_header(cfg.csrf, pair.cookie_value)
                         },
-                        .Err(_) => (),
+                        .Err(_) => {
+                            EventSink.emit(WebEvent.Error { status: 500u16, message: "csrf token generation failed" })
+                        },
                     }
                 },
             }
         }
-        // Early-exit response (CSRF rejection or rate limiting), if any.
-        // CSRF only guards matched routes: an unmatched method must answer
-        // 405 (or the fallback), not 419.
-        let early_resp: Option<http.Response> = Option.None
-        if cfg.csrf.enabled && flags.csrf && !is_safe_method(method) && meta.route_id != http.NO_ROUTE {
+        // CSRF only guards matched routes: an unmatched method must
+        // answer 405 (or the fallback), not 419.
+        if early_resp.is_none() && cfg.csrf.enabled && flags.csrf && !is_safe_method(method) && meta.route_id != http.NO_ROUTE {
             let presented: Option<str> = presented_csrf_token(req, cfg.csrf)
             let check: Result<(), WebError> = try csrf_check(
                 cfg.csrf.clone(),
                 method,
-                match req.header("Cookie") {
-                    .Some(header) => http.Cookie.get(header, cfg.csrf.cookie_name),
-                    .None => Option.None,
-                },
+                http.Cookie.get(cookie_header, cfg.csrf.cookie_name),
                 presented,
                 req.header("Origin"),
                 host_header,
@@ -237,21 +286,9 @@ pub layer AsExchange(move cfg: WebConfig): http.Exchange needs { WebApp, Session
                 },
             }
         }
-        if early_resp.is_none() && cfg.rate_limit.enabled && flags.rate_limit {
-            let key_header_value: Option<str> = if cfg.rate_limit.key_header.len() > 0u64 {
-                req.header(cfg.rate_limit.key_header)
-            } else {
-                Option.None
-            }
-            let key: str = rate_key(key_header_value, extras_live.client_ip.clone())
-            let decision: RateLimitDecision = check_limiter_slot(limiter_slot, key, meta.start_ns, cfg.rate_limit.burst)
-            if !decision.allowed {
-                EventSink.emit(WebEvent.RateLimited { key, retry_after_secs: decision.retry_after_secs })
-                early_resp = Option.Some(rate_limited_response(decision, cfg.problem_policy))
-            }
-        }
         // Dispatch (buffered replies continue into post-processing below).
         let session_cookie_value: Option<str> = Option.None
+        let session_clear_header: Option<str> = Option.None
         let principal_for_log: Option<str> = Option.None
         let buffered_resp: Option<http.Response> = early_resp
         let streaming: Option<http.Outcome> = Option.None
@@ -259,13 +296,46 @@ pub layer AsExchange(move cfg: WebConfig): http.Exchange needs { WebApp, Session
             let dispatched_id: u32 = dispatched_route_id(meta, fallback_id.load(std.sync.Ordering.Acquire))
             let ctx_meta: http.RequestMeta = meta
             ctx_meta.route_id = dispatched_id
+            // The id presented/loaded before dispatch: rotation and
+            // destruction are judged against it afterwards.
+            let pre_session_id: Option<str> = match extras_live.session.clone() {
+                .Some(session) => Option.Some(session.id.clone()),
+                .None => Option.None,
+            }
             let ctx: Ctx = Ctx { meta: ctx_meta, req: req.clone(), extras: extras_live.clone() }
             let outcome: http.Outcome = WebApp.handle_outcome(mut ctx)
             principal_for_log = ctx.principal_id()
             if cfg.session.enabled && flags.session {
-                match ctx.extras.session.clone() {
-                    .Some(session) => session_cookie_value = Option.Some(SessionStore.save(session)),
-                    .None => (),
+                if ctx.extras.session_destroyed {
+                    // Logout: forget the stored id and clear the cookie;
+                    // never re-save the old session (no resurrection).
+                    match pre_session_id.clone() {
+                        .Some(old_id) => SessionStore.destroy(old_id),
+                        .None => (),
+                    }
+                    session_clear_header = clear_session_cookie_header(cfg.session)
+                } else if ctx.extras.session_dirty {
+                    // Only modified/created/rotated sessions persist and
+                    // refresh the cookie; untouched shells stay unsaved.
+                    match ctx.extras.session.clone() {
+                        .Some(session) => {
+                            // Rotated id (set_session with a new id):
+                            // forget the old one so it cannot be replayed.
+                            match pre_session_id.clone() {
+                                .Some(old_id) => {
+                                    if old_id != session.id && !extras_live.session_is_new {
+                                        SessionStore.destroy(old_id)
+                                    }
+                                },
+                                .None => (),
+                            }
+                            let saved: str = SessionStore.save(session)
+                            if saved.len() > 0u64 {
+                                session_cookie_value = Option.Some(saved)
+                            }
+                        },
+                        .None => (),
+                    }
                 }
             }
             match outcome {
@@ -277,18 +347,30 @@ pub layer AsExchange(move cfg: WebConfig): http.Exchange needs { WebApp, Session
             .Some(resp) => {
                 let rewritten: http.Response = rewrite_redirect_response(method, is_inertia, resp)
                 let compressed: http.Response = if cfg.compression.enabled || flags.compress {
-                    apply_compression(rewritten, method, accept_encoding, cfg.compression)
+                    apply_compression(move rewritten, method, accept_encoding, cfg.compression)
                 } else {
                     rewritten
+                }
+                let with_cleared: http.Response = match session_clear_header.clone() {
+                    .Some(header) => compressed.with_added_header("Set-Cookie", header),
+                    .None => compressed,
                 }
                 let with_session: http.Response = match session_cookie_value.clone() {
                     .Some(value) => {
                         match session_set_cookie(cfg.session, value) {
-                            .Some(header) => compressed.with_added_header("Set-Cookie", header),
-                            .None => compressed,
+                            // Defense in depth: never emit a formatted
+                            // cookie past the 4 KiB browser ceiling.
+                            .Some(header) => {
+                                if header.len() > COOKIE_MAX_BYTES {
+                                    with_cleared
+                                } else {
+                                    with_cleared.with_added_header("Set-Cookie", header)
+                                }
+                            },
+                            .None => with_cleared,
                         }
                     },
-                    .None => compressed,
+                    .None => with_cleared,
                 }
                 let with_csrf: http.Response = match csrf_set_cookie.clone() {
                     .Some(header) => with_session.with_added_header("Set-Cookie", header),
@@ -320,17 +402,27 @@ pub layer AsExchange(move cfg: WebConfig): http.Exchange needs { WebApp, Session
         if flags.security_headers {
             let nonce: str = match stored.clone() {
                 .Some(found) => found.csp_nonce.clone(),
-                .None => mint_csp_nonce_or_empty(),
+                .None => gated_csp_nonce(cfg, true),
             }
-            head = apply_security_headers_head(head, cfg.security, nonce)
+            head = apply_security_headers_head(move head, cfg.security, nonce)
         }
         let rid: str = match stored {
             .Some(found) => found.request_id.clone(),
             .None => "req-${meta.request_id}",
         }
-        match (try http.ResponseHead.with_added_header(head.clone(), "X-Request-Id", rid)) {
-            .Ok(updated) => head = updated,
-            .Err(_) => (),
+        // Sanitized/generated ids are visible ASCII, so the head can be
+        // moved through the fallible add (clone only as the fallback).
+        if header_value_plausible(rid) {
+            let saved_status: u16 = head.status
+            match (try http.ResponseHead.with_added_header(move head, "X-Request-Id", rid)) {
+                .Ok(updated) => head = updated,
+                .Err(_) => head = http.ResponseHead.new(saved_status),
+            }
+        } else {
+            match (try http.ResponseHead.with_added_header(head.clone(), "X-Request-Id", rid)) {
+                .Ok(updated) => head = updated,
+                .Err(_) => (),
+            }
         }
     }
 
@@ -353,14 +445,27 @@ priv fn dispatched_route_id(meta: http.RequestMeta, fallback_stored: u64) -> u32
     }
 }
 
-/// The presented CSRF token: first configured header with a value, else
-/// the configured form field from a urlencoded body.
+/// The presented CSRF token: first configured header with a non-empty
+/// value (empty headers fall through to the next name / the form field,
+/// mirroring `laravel-rust`'s forgery check), else the configured form
+/// field from a urlencoded body. Bodies are only string-copied and
+/// form-parsed when `Content-Type` is
+/// `application/x-www-form-urlencoded` — JSON/multipart/binary bodies
+/// never pay that cost here.
 priv fn presented_csrf_token(req: http.Request, cfg: CsrfConfig) -> Option<str> {
     for i in 0..cfg.header_names.len() {
         match req.header(cfg.header_names[i].clone()) {
-            .Some(value) => return Option.Some(value),
+            .Some(value) => {
+                if value.trim().len() > 0u64 {
+                    return Option.Some(value)
+                }
+            },
             .None => (),
         }
+    }
+    let content_type: str = lower_ascii((req.header("Content-Type") ?? "").trim())
+    if !content_type.starts_with("application/x-www-form-urlencoded") {
+        return Option.None
     }
     let body: str = bytes_to_string(req.body_bytes())
     let pairs: Vec<(str, str)> = http.Form.parse(body)

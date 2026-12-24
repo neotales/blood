@@ -42,8 +42,10 @@ Prop kinds:
 - **Optional** — full loads never; partials only when the key is
   requested explicitly.
 - **Deferred(group)** (v2) — not in `props` on full loads; listed under
-  `deferredProps: {group: [keys]}`; sent when the key *or the group
-  name* appears in `X-Inertia-Partial-Data`.
+  `deferredProps: {group: [keys]}` (full visits only — partial reloads
+  never re-emit it); sent when the key *or the group name* appears in
+  `X-Inertia-Partial-Data`. `X-Inertia-Partial-Except` excludes
+  optional and deferred props by key, like normal ones.
 
 `merge(key)` / `deep_merge(key)` populate `mergeProps` /
 `deepMergeProps` for included keys, minus keys named in
@@ -57,13 +59,16 @@ expensive work yourself:
 ```blood
 let ireq = neotales.web.InertiaRequest.from_ctx(ctx)
 let page = page.prop("users", cheap_users())
-if neotales.web.wants_prop(ireq, "Users/Index", "stats") {
+if neotales.web.wants_optional(ireq, "Users/Index", "stats") {
     page = page.optional("stats", expensive_stats())
 }
 ```
 
 (`optional` already excludes unrequested values from the wire, but the
-gate above avoids computing them at all.)
+gate above avoids computing them at all. Use the kind-aware helpers:
+`wants_prop` is `true` on full loads (right for normal props, wrong for
+optional ones), while `wants_optional`/`wants_deferred` are `false` on
+full loads and honor `X-Inertia-Partial-Except`.)
 
 ## `respond` rules (in order)
 

@@ -1,15 +1,28 @@
 namespace neotales.web
 
-/// Process-latched SipHash key for pure `SecureMap` construction (the same
-/// trick `neotales.dotenv` uses): maps keyed by attacker-controlled strings
-/// (session ids, session keys) get a per-process keyed hash with no
-/// `std.sys.Random` need and no failure path.
+/// Per-map SipHash key for pure `SecureMap` construction, derived only
+/// from `std.sync.next_unique_id()`. This deliberately never calls
+/// `std.sync.latch_process_seed`: latching a hardcoded constant would
+/// poison the process-wide runtime seed (blocking every later caller
+/// from latching real OS entropy — see `lib/dotenv/README.md`).
+///
+/// Caveat: `next_unique_id()` is sequential, so maps built through the
+/// pure constructors (`Session.new`, `FlashBag.new`) are predictable to
+/// an attacker who can observe the sequence — they are *not*
+/// HashDoS-resistant. Server stores that face attacker-controlled keys
+/// (`SessionStore.Memory`) seed from `std.sys.Random` instead
+/// (see `random_sip_key`).
 @overflow(wrap)
 priv fn session_sip_key() -> std.crypto.SipKey {
-    let seed: u64 = std.sync.latch_process_seed(12_401_236_934_845_016_255u64)
     let unique: u64 = std.sync.next_unique_id()
-    let k0: u64 = seed ^ (unique * 11_400_714_819_323_398_485u64)
-    let k1: u64 = (seed ^ (unique + 7_046_029_288_634_856_823u64)) * 26_858_216_577_763_387_17u64
+    let k0: u64 = (unique ^ 0x9e37_79b9_7f4a_7c15u64) * 11_400_714_819_323_398_485u64
+    let k1: u64 = ((k0 ^ 0xbf58_476d_1ce4_e5b9u64) + 7_046_029_288_634_856_823u64) * 26_858_216_577_763_387_17u64
+    sip_key_from_halves(k0, k1)
+}
+
+/// Packs two `u64` halves into a `SipKey` (little-endian bytes).
+@overflow(wrap)
+priv fn sip_key_from_halves(k0: u64, k1: u64) -> std.crypto.SipKey {
     let bytes: [u8; 16] = [0u8; 16]
     let i: u64 = 0u64
     while i < 8u64 {
@@ -20,9 +33,24 @@ priv fn session_sip_key() -> std.crypto.SipKey {
     std.crypto.SipKey.from_bytes(bytes)
 }
 
-/// An empty attacker-key-hardened string map (see `session_sip_key`).
+/// CSPRNG SipHash key for server-side stores keyed by attacker-presented
+/// session ids (`SessionStore.Memory`). Falls back to the sequential
+/// pure key when the random source refuses entropy (never a constant).
+priv fn random_sip_key() -> std.crypto.SipKey needs { std.sys.Random } {
+    match (try std.crypto.SipKey.random()) {
+        .Ok(key) => key,
+        .Err(_) => session_sip_key(),
+    }
+}
+
+/// An empty string map keyed by the pure (sequential) SipHash key.
 priv fn fresh_string_map<V>() -> std.SecureMap<str, V> {
     std.SecureMap.with_key(session_sip_key())
+}
+
+/// An empty string map keyed by a fresh CSPRNG SipHash key.
+priv fn random_string_map<V>() -> std.SecureMap<str, V> needs { std.sys.Random } {
+    std.SecureMap.with_key(random_sip_key())
 }
 
 /// Flash messages with a one-request lifetime.
@@ -60,14 +88,21 @@ pub fn FlashBag.delete(mut bag: FlashBag, key: str) {
 /// Advances the buckets by one request: queued values become current and
 /// the old current bucket is discarded.
 pub fn FlashBag.promote(mut bag: FlashBag) {
-    bag.current.clear()
-    for key in bag.next.keys() {
-        match bag.next.get_cloned_str(key.clone()) {
-            .Some(value) => bag.current.insert(key.clone(), value.clone()),
-            .None => (),
-        }
-    }
-    bag.next.clear()
+    // Swap buckets instead of copying every entry: the queued map becomes
+    // current wholesale and `next` restarts empty.
+    bag.current = std.mem.replace(mut bag.next, fresh_string_map<str>())
+}
+
+/// Whether any flash value is visible in the *current* bucket (the spine
+/// uses this to decide whether a promoted load must be re-saved so the
+/// flash does not reappear on every subsequent request).
+pub fn FlashBag.has_current(bag: FlashBag) -> bool {
+    !bag.current.is_empty()
+}
+
+/// Whether any promoted flash value is visible on `session`.
+pub fn Session.has_current_flash(session: Session) -> bool {
+    session.flash.has_current()
 }
 
 /// One session: an opaque id, application string data, and flash messages.
@@ -82,12 +117,35 @@ pub struct Session {
     pub id: str,
     priv data: std.SecureMap<str, str>,
     priv flash: FlashBag,
+    /// Server-side expiry (epoch nanoseconds from `std.sys.Clock.now()`);
+    /// `0` means no expiry recorded yet. Stamped by `SessionStore`
+    /// implementations that enforce TTLs (checked on load).
+    priv expires_at_ns: u64,
 }
 
 /// A fresh empty session with caller-chosen `id` (see `new_session_id` for
-/// the random variant used by the framework).
+/// the random variant used by the framework). Pure constructor: its maps
+/// use the sequential SipHash key (see `session_sip_key` caveat).
 pub fn Session.new(id: str) -> Session {
-    Session { id: id.clone(), data: fresh_string_map<str>(), flash: FlashBag.new() }
+    Session { id: id.clone(), data: fresh_string_map<str>(), flash: FlashBag.new(), expires_at_ns: 0u64 }
+}
+
+/// The recorded server-side expiry in epoch nanoseconds (`0` = none).
+pub fn Session.expires_at_ns(session: Session) -> u64 {
+    session.expires_at_ns
+}
+
+/// Returns `session` with its recorded expiry set to `expires_at_ns`
+/// (epoch nanoseconds; `0` clears it so the next store save re-stamps).
+pub fn Session.with_expires_at(move session: Session, expires_at_ns: u64) -> Session {
+    session.expires_at_ns = expires_at_ns
+    session
+}
+
+/// Whether `session` is expired at `now_ns` (epoch nanoseconds). A
+/// session with no recorded expiry (`0`) never expires.
+pub fn Session.is_expired_at(session: Session, now_ns: u64) -> bool {
+    session.expires_at_ns != 0u64 && now_ns >= session.expires_at_ns
 }
 
 /// The session's value for `key`, if present.
@@ -142,6 +200,9 @@ pub fn Session.promote_flash(mut session: Session) {
 pub fn Session.rotated(session: Session, new_id: str) -> Session {
     let copy: Session = session.clone()
     copy.id = new_id.clone()
+    // Rotation is a fresh lifetime: clear the recorded expiry so the
+    // next store save stamps a full TTL instead of inheriting the old one.
+    copy.expires_at_ns = 0u64
     copy
 }
 
@@ -165,7 +226,10 @@ priv fn encode_field(mut out: std.bytes.Bytes, value: str) {
 /// Reads one `<len>:<bytes>` field starting at `at`, advancing `at`.
 priv fn decode_field(text: str, mut at: u64) -> Option<str> {
     let bytes: [u8] = text
-    let colon: u64 = 0u64
+    // `colon` starts at `at` (like `decode_count`'s `bar`): when no colon
+    // exists the `colon == at` guard below must fire — initializing to `0`
+    // made `decode_session("v1|123")` slice `text[3..0]` and trap.
+    let colon: u64 = at
     for i in at..bytes.len {
         if bytes[i] == 58u8 {
             colon = i
@@ -193,12 +257,22 @@ priv fn decode_field(text: str, mut at: u64) -> Option<str> {
     Option.Some(text[start..start + len].clone())
 }
 
-/// Serializes a session for a signed cookie: `v1` tag, id, then
-/// length-prefixed data and flash-next entries. Lengths make the format
-/// safe for arbitrary `str` keys/values (including separators).
+/// Serializes a session for a signed cookie: `v2` tag, the recorded
+/// `expires_at_ns` (`0` = none), id, then length-prefixed data and
+/// flash-next entries. Lengths make the format safe for arbitrary `str`
+/// keys/values (including separators). `decode_session` still accepts
+/// legacy `v1` payloads (no expiry field) for cookie compatibility.
 pub fn encode_session(session: Session) -> str {
+    encode_session_with_expiry(session, session.expires_at_ns)
+}
+
+/// Serializes `session` with an explicit `expires_at_ns` (epoch
+/// nanoseconds, `0` = no expiry), overriding the recorded expiry.
+pub fn encode_session_with_expiry(session: Session, expires_at_ns: u64) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_str("v1|")
+    out.push_str("v2|")
+    out.push_str("${expires_at_ns}")
+    out.push_byte(124u8)
     encode_field(mut out, session.id)
     out.push_byte(124u8)
     let data_keys: Vec<str> = session.keys()
@@ -228,7 +302,7 @@ pub fn encode_session(session: Session) -> str {
     }
     match (try out.to_str()) {
         .Ok(text) => text,
-        .Err(_) => "v1|0:|0||0|",
+        .Err(_) => "v2|0|0:|0||0|",
     }
 }
 
@@ -236,10 +310,21 @@ pub fn encode_session(session: Session) -> str {
 /// (wrong tag, truncated field, bogus length): callers treat that as
 /// "no session", never as a partial session.
 pub fn decode_session(payload: str) -> Option<Session> {
-    if !payload.starts_with("v1|") {
+    let is_v2: bool = payload.starts_with("v2|")
+    if !is_v2 && !payload.starts_with("v1|") {
         return Option.None
     }
     let at: u64 = 3u64
+    // `v2` carries the expiry as a `<digits>|` count field before the id;
+    // legacy `v1` payloads have none (`0` = never expires).
+    let expires_at_ns: u64 = if is_v2 {
+        match decode_count(payload, mut at) {
+            .Some(v) => v,
+            .None => return Option.None,
+        }
+    } else {
+        0u64
+    }
     let id: str = match decode_field(payload, mut at) {
         .Some(v) => v,
         .None => return Option.None,
@@ -254,6 +339,7 @@ pub fn decode_session(payload: str) -> Option<Session> {
         .None => return Option.None,
     }
     let session: Session = Session.new(id)
+    session.expires_at_ns = expires_at_ns
     let i: u64 = 0u64
     while i < data_count {
         let key: str = match decode_field(payload, mut at) {
@@ -292,6 +378,25 @@ pub fn decode_session(payload: str) -> Option<Session> {
         return Option.None
     }
     Option.Some(session)
+}
+
+/// `decode_session` plus server-side expiry enforcement: a payload whose
+/// recorded `expires_at_ns` is at or before `now_ns` (epoch nanoseconds)
+/// decodes to `None` exactly like a malformed payload. This is the
+/// server-side expiry `SignedCookie` loads check — the `Max-Age` cookie
+/// attribute alone is only a client-side hint. Legacy `v1` payloads (no
+/// expiry) are accepted as before.
+pub fn decode_session_at(payload: str, now_ns: u64) -> Option<Session> {
+    match decode_session(payload) {
+        .Some(session) => {
+            if session.is_expired_at(now_ns) {
+                Option.None
+            } else {
+                Option.Some(session)
+            }
+        },
+        .None => Option.None,
+    }
 }
 
 /// Reads a `<digits>|` count field, advancing `at` past the separator.
@@ -361,31 +466,188 @@ pub layer SessionStore.None: SessionStore {
     fn destroy(_session_id: str) {}
 }
 
-/// In-process memory store (`SecureMap<session-id, Session>` behind shared
-/// mutex; process-local, lost on restart — tests and single-node apps).
-pub layer SessionStore.Memory: SessionStore {
-    let store: std.sync.Shared<std.sync.Mutex<std.SecureMap<str, Session>>> =
-        std.sync.Shared.new_mutex<std.SecureMap<str, Session>>(fresh_string_map<Session>())
+/// Default entry cap for `SessionStore.Memory`: past this many live
+/// sessions the least-recently *inserted* entries are evicted (hash
+/// order) so an anonymous flood cannot grow the process without bound.
+pub const SESSION_MEMORY_MAX_ENTRIES: u64 = 10_000u64
 
-    fn load(cookie_value: str) -> Option<Session> {
-        let found: Option<Session> = std.sync.Shared.with_mutex(store, { map => map.get_cloned_str(cookie_value.clone()) })
-        match found {
-            .Some(s) => {
-                let copy: Session = s
-                copy.promote_flash()
-                Option.Some(copy)
+/// Default TTL for `SessionStore.Memory` entries: 24 hours in nanoseconds,
+/// refreshed on every `save`. Expired entries decode as misses and are
+/// removed on load.
+pub const SESSION_MEMORY_TTL_NS: u64 = 86_400_000_000_000u64
+
+/// One stored memory-session entry with its expiry (epoch nanoseconds,
+/// `0` = never expires when the configured TTL is `0`).
+priv struct MemoryEntry {
+    session: Session,
+    expires_at_ns: u64,
+}
+
+/// Shared bounded memory-store state (separate fn: layer `let`
+/// initializers accept only simple steps). Keyed by a CSPRNG SipHash key
+/// because session ids are attacker-presented.
+priv fn new_memory_store() -> std.sync.Shared<std.sync.Mutex<std.SecureMap<str, MemoryEntry>>> needs { std.sys.Random } {
+    std.sync.Shared.new_mutex<std.SecureMap<str, MemoryEntry>>(random_string_map<MemoryEntry>())
+}
+
+/// Evicts arbitrary entries until `map` holds fewer than `max_entries`
+/// (no-op when `max_entries == 0`, meaning unbounded — never used by the
+/// default layers). Eviction order is hash order, not LRU.
+priv fn evict_memory_overflow(move map: std.SecureMap<str, MemoryEntry>, max_entries: u64) -> std.SecureMap<str, MemoryEntry> {
+    if max_entries == 0u64 {
+        return map
+    }
+    while map.len() >= max_entries {
+        let keys: Vec<str> = map.keys()
+        if keys.len() == 0u64 {
+            return map
+        }
+        let _ = map.remove(keys[0].clone())
+    }
+    map
+}
+
+/// Loads one bounded-memory session: expired entries are misses (and
+/// removed), live entries are flash-promoted clones.
+priv fn memory_load(
+    store: std.sync.Shared<std.sync.Mutex<std.SecureMap<str, MemoryEntry>>>,
+    cookie_value: str,
+    now_ns: u64,
+) -> Option<Session> {
+    let found: Option<MemoryEntry> = std.sync.Shared.with_mutex(store, { mut map =>
+        match map.get_cloned_str(cookie_value.clone()) {
+            .Some(entry) => {
+                if entry.expires_at_ns != 0u64 && now_ns >= entry.expires_at_ns {
+                    let _ = map.remove(cookie_value.clone())
+                    Option.None
+                } else {
+                    Option.Some(entry)
+                }
             },
             .None => Option.None,
         }
+    })
+    match found {
+        .Some(entry) => {
+            let copy: Session = entry.session
+            copy.promote_flash()
+            Option.Some(copy)
+        },
+        .None => Option.None,
+    }
+}
+
+/// Saves one session into the bounded memory store, stamping a fresh
+/// TTL (`ttl_ns == 0` records no expiry) and evicting past the cap.
+/// Returns the session id (the cookie value for server stores).
+priv fn memory_save(
+    store: std.sync.Shared<std.sync.Mutex<std.SecureMap<str, MemoryEntry>>>,
+    session: Session,
+    now_ns: u64,
+    ttl_ns: u64,
+    max_entries: u64,
+) -> str {
+    let expires_at_ns: u64 = if ttl_ns == 0u64 { 0u64 } else { now_ns.saturating_add(ttl_ns) }
+    let session_id: str = session.id.clone()
+    let stamped: Session = session.clone().with_expires_at(expires_at_ns)
+    std.sync.Shared.with_mutex(store, { mut map => {
+        if !map.contains_str(session_id.clone()) {
+            map = evict_memory_overflow(move map, max_entries)
+        }
+        map.insert(session_id.clone(), MemoryEntry { session: stamped.clone(), expires_at_ns })
+        map.len()
+    } })
+    session_id
+}
+
+/// In-process memory store (`SecureMap<session-id, Session>` behind a
+/// shared mutex; process-local, lost on restart — tests and single-node
+/// apps). Bounded: at most `SESSION_MEMORY_MAX_ENTRIES` live sessions
+/// with a sliding `SESSION_MEMORY_TTL_NS` expiry (checked via the
+/// provided `std.sys.Clock`), and keyed by a CSPRNG SipHash key. Use
+/// `SessionStore.MemoryBounded` for smaller/custom bounds.
+pub layer SessionStore.Memory: SessionStore needs { std.sys.Random, std.sys.Clock } {
+    let store: std.sync.Shared<std.sync.Mutex<std.SecureMap<str, MemoryEntry>>> = new_memory_store()
+
+    fn load(cookie_value: str) -> Option<Session> {
+        memory_load(store, cookie_value, std.sys.Clock.now())
     }
 
     fn save(session: Session) -> str {
-        std.sync.Shared.with_mutex(store, { mut map => map.insert(session.id.clone(), session.clone()) })
-        session.id.clone()
+        memory_save(store, session, std.sys.Clock.now(), SESSION_MEMORY_TTL_NS, SESSION_MEMORY_MAX_ENTRIES)
     }
 
     fn destroy(session_id: str) {
         let _ = std.sync.Shared.with_mutex(store, { mut map => map.remove(session_id.clone()).is_some() })
+    }
+}
+
+/// Bounded memory store with caller-chosen cap and TTL (`ttl_secs == 0`
+/// means entries never expire; `max_entries == 0` means unbounded —
+/// both opt-outs are explicit, unlike the capped defaults above).
+pub layer SessionStore.MemoryBounded(max_entries: u64, ttl_secs: u64): SessionStore needs { std.sys.Random, std.sys.Clock } {
+    let store: std.sync.Shared<std.sync.Mutex<std.SecureMap<str, MemoryEntry>>> = new_memory_store()
+
+    fn load(cookie_value: str) -> Option<Session> {
+        memory_load(store, cookie_value, std.sys.Clock.now())
+    }
+
+    fn save(session: Session) -> str {
+        memory_save(store, session, std.sys.Clock.now(), ttl_secs.saturating_mul(1_000_000_000u64), max_entries)
+    }
+
+    fn destroy(session_id: str) {
+        let _ = std.sync.Shared.with_mutex(store, { mut map => map.remove(session_id.clone()).is_some() })
+    }
+}
+
+/// Default server-side lifetime stamped into signed cookies by
+/// `SessionStore.SignedCookie`: 30 days in nanoseconds. `Max-Age` is only
+/// a client hint — a captured signed cookie stays valid until this
+/// recorded expiry (or secret rotation), never forever.
+pub const SIGNED_COOKIE_DEFAULT_TTL_NS: u64 = 2_592_000_000_000_000u64
+
+/// Browser cookie size ceiling: a formatted `Set-Cookie` above 4,096
+/// bytes is silently dropped by browsers, so saves past it fail closed
+/// (empty cookie value) instead of pretending to persist.
+pub const COOKIE_MAX_BYTES: u64 = 4096u64
+
+/// Signs `session` with a server-side expiry (`ttl_ns == 0` keeps the
+/// session's recorded expiry; otherwise a session with no recorded
+/// expiry is stamped `now + ttl`). Returns `""` when the signed value
+/// would exceed `COOKIE_MAX_BYTES` (see the constant docs).
+priv fn signed_cookie_save(secret: str, session: Session, now_ns: u64, ttl_ns: u64) -> str {
+    let expires_at_ns: u64 = if session.expires_at_ns != 0u64 {
+        session.expires_at_ns
+    } else if ttl_ns == 0u64 {
+        0u64
+    } else {
+        now_ns.saturating_add(ttl_ns)
+    }
+    let secret_bytes: [u8] = secret
+    let signed: str = http.Cookie.sign(secret_bytes, encode_session_with_expiry(session, expires_at_ns))
+    if signed.len() > COOKIE_MAX_BYTES {
+        ""
+    } else {
+        signed
+    }
+}
+
+/// Verifies and decodes a signed cookie, rejecting expired payloads.
+priv fn signed_cookie_load(secret: str, cookie_value: str, now_ns: u64) -> Option<Session> {
+    let secret_bytes: [u8] = secret
+    match http.Cookie.verify(secret_bytes, cookie_value) {
+        .Some(payload) => {
+            match decode_session_at(payload, now_ns) {
+                .Some(session) => {
+                    let copy: Session = session
+                    copy.promote_flash()
+                    Option.Some(copy)
+                },
+                .None => Option.None,
+            }
+        },
+        .None => Option.None,
     }
 }
 
@@ -394,27 +656,31 @@ pub layer SessionStore.Memory: SessionStore {
 /// server state. Cookies are self-authenticating but *not* confidential and
 /// cannot be revoked server-side — prefer `Memory`/`Cache` for sensitive
 /// data, and rotate the secret to invalidate all sessions at once.
-pub layer SessionStore.SignedCookie(secret: str): SessionStore {
+/// Saves stamp a server-side expiry (`SIGNED_COOKIE_DEFAULT_TTL_NS`,
+/// checked against the provided `std.sys.Clock` on load) and refuse
+/// values over `COOKIE_MAX_BYTES` by returning an empty cookie value
+/// (the spine then skips `Set-Cookie`).
+pub layer SessionStore.SignedCookie(secret: str): SessionStore needs { std.sys.Clock } {
     fn load(cookie_value: str) -> Option<Session> {
-        let secret_bytes: [u8] = secret
-        match http.Cookie.verify(secret_bytes, cookie_value) {
-            .Some(payload) => {
-                match decode_session(payload) {
-                    .Some(session) => {
-                        let copy: Session = session
-                        copy.promote_flash()
-                        Option.Some(copy)
-                    },
-                    .None => Option.None,
-                }
-            },
-            .None => Option.None,
-        }
+        signed_cookie_load(secret, cookie_value, std.sys.Clock.now())
     }
 
     fn save(session: Session) -> str {
-        let secret_bytes: [u8] = secret
-        http.Cookie.sign(secret_bytes, encode_session(session))
+        signed_cookie_save(secret, session, std.sys.Clock.now(), SIGNED_COOKIE_DEFAULT_TTL_NS)
+    }
+
+    fn destroy(_session_id: str) {}
+}
+
+/// Signed-cookie store with a caller-chosen TTL in seconds
+/// (`ttl_secs == 0` stamps no expiry beyond a session's recorded one).
+pub layer SessionStore.SignedCookieWithTtl(secret: str, ttl_secs: u64): SessionStore needs { std.sys.Clock } {
+    fn load(cookie_value: str) -> Option<Session> {
+        signed_cookie_load(secret, cookie_value, std.sys.Clock.now())
+    }
+
+    fn save(session: Session) -> str {
+        signed_cookie_save(secret, session, std.sys.Clock.now(), ttl_secs.saturating_mul(1_000_000_000u64))
     }
 
     fn destroy(_session_id: str) {}

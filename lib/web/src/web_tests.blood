@@ -61,6 +61,7 @@ layer WebTestApp: WebApp {
         router.get("/signed", 12u32)
         router.get("/headers", 13u32)
         router.fallback(14u32)
+        router.add_with_flags(http.Method.Post, "/logout", 15u32, MiddlewareMask { csrf: false })
     }
 
     fn handle_ctx(mut ctx: Ctx) -> http.Response {
@@ -133,9 +134,13 @@ layer WebTestApp: WebApp {
             },
             13u32 => {
                 let bearer: str = ctx.bearer() ?? "none"
-                Reply.text(200u16, "rid=${ctx.request_id()} ip=${ctx.client_ip()} bearer=${bearer}").into_response()
+                Reply.text(200u16, "rid=${ctx.request_id()} ip=${ctx.client_ip()} bearer=${bearer} nonce=${ctx.extras.csp_nonce.len()}").into_response()
             },
             14u32 => Reply.text(200u16, "fallback path=${ctx.path()}").into_response(),
+            15u32 => {
+                ctx.destroy_session()
+                Reply.text(200u16, "logged out").into_response()
+            },
             _ => unmatched_ctx_response(ctx),
         }
     }
@@ -482,7 +487,7 @@ test "Session values, flash lifecycle, encode/decode, stores" {
 }
 
 test "SessionStore.Memory load save destroy" {
-    provide { SessionStore.Memory } {
+    provide { SessionStore.Memory, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session: Session = Session.new("mem-1")
         session.set("k", "v")
         let cookie: str = SessionStore.save(session)
@@ -497,7 +502,7 @@ test "SessionStore.Memory load save destroy" {
 }
 
 test "SessionStore.SignedCookie roundtrip and tamper" {
-    provide { SessionStore.SignedCookie("store-secret-0123456789") } {
+    provide { SessionStore.SignedCookie("store-secret-0123456789"), std.sys.Clock.Fixed } {
         let session: Session = Session.new("cookie-1")
         session.set("user", "ada")
         session.flash_set("notice", "queued")
@@ -535,7 +540,7 @@ test "SessionStore.Cache load promotes queued flash" {
 }
 
 test "SessionStore.Memory load promotes queued flash" {
-    provide { SessionStore.Memory } {
+    provide { SessionStore.Memory, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let session: Session = Session.new("mem-flash-1")
         session.flash_set("notice", "queued-memory")
         let cookie: str = SessionStore.save(session)
@@ -1287,3 +1292,490 @@ test "negotiate_error_response html vs json vs inertia" {
     let parsed: AssertablePage = AssertablePage.parse_response(inertia_resp)
     assert parsed.error_messages("email") == ["required"]
 }
+
+// ---------------------------------------------------------------------------
+// Audit regression tests (fix-b8-web): one per Must-Fix item in
+// `.tmp/blood/audit-web.md` (#1-#10, minus AuditEventHook forwarding,
+// which is intentionally unchanged).
+// ---------------------------------------------------------------------------
+
+test "audit #4 decode_session malformed fields never trap" {
+    assert decode_session("v1|123").is_none()
+    assert decode_session("v1|abc").is_none()
+    assert decode_session("v1|").is_none()
+    assert decode_session("v2|123").is_none()
+    assert decode_session("v2|0|5:ab").is_none()
+    assert decode_session("").is_none()
+    // Legacy v1 payloads still decode (cookie compatibility).
+    match decode_session("v1|3:abc|0||0|") {
+        .Some(session) => assert session.id == "abc",
+        .None => assert false,
+    }
+}
+
+test "audit #5 signed cookie expiry, legacy v1, and 4KB ceiling" {
+    let session: Session = Session.new("exp-1")
+    session.set("user", "ada")
+    let payload: str = encode_session_with_expiry(session, 1000u64)
+    assert payload.starts_with("v2|1000|")
+    assert decode_session_at(payload, 999u64).is_some()
+    assert decode_session_at(payload, 1000u64).is_none()
+    // No recorded expiry (0) never expires; encode_session stamps v2.
+    let plain: str = encode_session(session)
+    assert plain.starts_with("v2|0|")
+    assert decode_session_at(plain, std.u64.MAX).is_some()
+    provide { SessionStore.SignedCookie("ttl-secret-0123456789"), std.sys.Clock.Fixed } {
+        let small: Session = Session.new("small-1")
+        small.set("k", "v")
+        let cookie: str = SessionStore.save(small)
+        assert cookie.len() > 0u64
+        assert SessionStore.load(cookie).is_some()
+        // Oversized payloads fail closed instead of silently vanishing
+        // in the browser.
+        let big: Session = Session.new("big-1")
+        let filler: str = ""
+        for _i in 0..5000u64 {
+            filler.push("a")
+        }
+        big.set("blob", filler)
+        assert SessionStore.save(big) == ""
+    }
+}
+
+test "audit #2 MemoryBounded cap and TTL expiry" {
+    provide { SessionStore.MemoryBounded(2u64, 3600u64), std.sys.Random.Fixed, std.sys.Clock.Test } {
+        let a: Session = Session.new("cap-a")
+        a.set("k", "a")
+        let _ = SessionStore.save(a)
+        let b: Session = Session.new("cap-b")
+        b.set("k", "b")
+        let _ = SessionStore.save(b)
+        let c: Session = Session.new("cap-c")
+        c.set("k", "c")
+        let _ = SessionStore.save(c)
+        assert SessionStore.load("cap-c").is_some()
+        let present: u64 = 0u64
+        if SessionStore.load("cap-a").is_some() {
+            present = present + 1u64
+        }
+        if SessionStore.load("cap-b").is_some() {
+            present = present + 1u64
+        }
+        assert present == 1u64
+        // TTL: entries stamped at save expire after the TTL elapses.
+        std.sys.Clock.Test.advance(std.time.millis(3_601_000i64))
+        assert SessionStore.load("cap-c").is_none()
+    }
+}
+
+test "audit #2 loopback anonymous reads do not persist or cookie; logout destroys" {
+    let cfg: WebConfig = test_cfg()
+    provide { WebTestApp, AsExchange(move cfg), SessionStore.Memory, EventSink.None, AuditEventHook.None, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let client: TestClient = TestClient.new()?
+        // Anonymous read: fresh shell stays unsaved — no sid cookie.
+        let home: http.TestRes = client.get("/")
+        assert home.status == 200u16
+        assert extract_cookie(home, "sid") == ""
+        // Login dirties the session: persisted + cookie issued.
+        let login: http.TestRes = client.call(http.TestReq.post("/login"))
+        assert login.status == 303u16
+        let sid: str = extract_cookie(login, "sid")
+        assert sid.len() > 0u64
+        let dash: http.TestRes = client.call(http.TestReq.get("/dash").header("Cookie", "sid=${sid}"))
+        assert dash.body_text()?.contains("user=ada")
+        // Logout destroys: clearing cookie emitted…
+        let logout: http.TestRes = client.call(http.TestReq.post("/logout").header("Cookie", "sid=${sid}"))
+        assert logout.status == 200u16
+        let saw_clear: bool = false
+        for header in logout.headers_all("Set-Cookie") {
+            if header.starts_with("sid=") && header.contains("Max-Age=0") {
+                saw_clear = true
+            }
+        }
+        assert saw_clear
+        // …and the old id does not resurrect on the next request.
+        let after: http.TestRes = client.call(http.TestReq.get("/dash").header("Cookie", "sid=${sid}"))
+        assert after.body_text()?.contains("user=anon")
+    }
+}
+
+test "audit #3 rate limiter runs before session and CSRF work" {
+    let cfg: WebConfig = test_cfg()
+    cfg.rate_limit = RateLimitConfig { enabled: true, per_second: 1u64, burst: 1u64 }
+    provide { WebTestApp, AsExchange(move cfg), SessionStore.Memory, EventSink.None, AuditEventHook.None, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let client: TestClient = TestClient.new()?
+        // First POST passes the limiter, then fails CSRF (419) — with a
+        // minted CSRF cookie, no session cookie (nothing dirtied it).
+        let first: http.TestRes = client.call(http.TestReq.post("/submit"))
+        assert first.status == 419u16
+        assert extract_cookie(first, "sid") == ""
+        // Second POST is denied by the limiter before CSRF: 429, and no
+        // freshly minted CSRF/session cookie rides the denial.
+        let second: http.TestRes = client.call(http.TestReq.post("/submit"))
+        assert second.status == 429u16
+        assert extract_cookie(second, "neotales_csrf") == ""
+        assert extract_cookie(second, "sid") == ""
+    }
+}
+
+test "audit #3 empty CSRF header falls through; form field urlencoded only" {
+    let cfg: WebConfig = test_cfg()
+    provide { WebTestApp, AsExchange(move cfg), SessionStore.Memory, EventSink.None, AuditEventHook.None, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let client: TestClient = TestClient.new()?
+        let form: http.TestRes = client.get("/form")
+        let token: str = form.body_text()?
+        let csrf_cookie: str = extract_cookie(form, "neotales_csrf")
+        assert csrf_cookie.len() > 0u64
+        // Empty X-CSRF-TOKEN must not shadow the valid X-XSRF-TOKEN.
+        let fallback: http.TestRes = client.call(
+            http.TestReq.post("/submit")
+                .header("Cookie", "neotales_csrf=${csrf_cookie}")
+                .header("X-CSRF-TOKEN", "")
+                .header("X-XSRF-TOKEN", token),
+        )
+        assert fallback.status == 200u16
+        // Urlencoded _token field is accepted when no header presents.
+        let form_post: http.TestRes = client.call(
+            http.TestReq.post("/submit")
+                .header("Cookie", "neotales_csrf=${csrf_cookie}")
+                .header("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+                .body_text("_token=${token}"),
+        )
+        assert form_post.status == 200u16
+        // A JSON body carrying _token is never form-parsed for CSRF.
+        let json_post: http.TestRes = client.call(
+            http.TestReq.post("/submit")
+                .header("Cookie", "neotales_csrf=${csrf_cookie}")
+                .header("Content-Type", "application/json")
+                .body_text("{\"_token\":\"${token}\"}"),
+        )
+        assert json_post.status == 419u16
+    }
+}
+
+test "audit #6 compression.level clamps to 0..=9 in from_pairs" {
+    let cfg256: WebConfig = WebConfig.from_pairs([("compression.level", "256")])
+    assert cfg256.compression.level == 9u8
+    let cfg10: WebConfig = WebConfig.from_pairs([("compression.level", "10")])
+    assert cfg10.compression.level == 9u8
+    let cfg0: WebConfig = WebConfig.from_pairs([("compression.level", "0")])
+    assert cfg0.compression.level == 0u8
+    let cfgc: WebConfig = WebConfig.from_pairs([
+        ("csrf.canonical_origin", "https://example.com"),
+        ("csrf.header_names", "X-One, X-Two"),
+    ])
+    assert cfgc.csrf.canonical_origin == "https://example.com"
+    assert cfgc.csrf.header_names == ["X-One", "X-Two"]
+}
+
+test "audit #7 resilient client retries only idempotent methods by default" {
+    assert is_idempotent_method(http.Method.Get)
+    assert is_idempotent_method(http.Method.Put)
+    assert is_idempotent_method(http.Method.Delete)
+    assert !is_idempotent_method(http.Method.Post)
+    assert !is_idempotent_method(http.Method.Patch)
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/pay", 503u16, "nope")
+        http.ClientStubCtrl.on_get("/probe", 503u16, "nope")
+        // Invalid breaker tuning is a dedicated InvalidConfig, not Internal.
+        match (try ResilientHttpClient.new_checked(ResilientConfig { breaker_failures: 0u64 })) {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                match err {
+                    .InvalidConfig => (),
+                    _ => assert false,
+                }
+            },
+        }
+        let cfg: ResilientConfig = ResilientConfig {
+            max_attempts: 3u64,
+            base_delay_ms: 0u64,
+            max_delay_ms: 0u64,
+            breaker_failures: 100u64,
+            bulkhead_max: 4u64,
+        }
+        let client: ResilientHttpClient = match (try ResilientHttpClient.new(cfg)) {
+            .Ok(c) => c,
+            .Err(_) => {
+                assert false
+                panic_client()
+            },
+        }
+        // POST is not retried: exactly one upstream attempt.
+        let before_post: u64 = http.ClientStubCtrl.request_count()
+        match (try client.execute(http.ClientRequest.post("https://svc.test/pay"))) {
+            .Ok(resp) => assert resp.status == 503u16,
+            .Err(_) => assert false,
+        }
+        assert http.ClientStubCtrl.request_count() == before_post + 1u64
+        // GET still retries up to max_attempts.
+        let before_get: u64 = http.ClientStubCtrl.request_count()
+        match (try client.execute(http.ClientRequest.get("https://svc.test/probe"))) {
+            .Ok(resp) => assert resp.status == 503u16,
+            .Err(_) => assert false,
+        }
+        assert http.ClientStubCtrl.request_count() == before_get + 3u64
+        // An Idempotency-Key header opts a POST back into retries (the
+        // upstream can deduplicate the replay).
+        let keyed_cfg: ResilientConfig = ResilientConfig {
+            max_attempts: 2u64,
+            base_delay_ms: 0u64,
+            max_delay_ms: 0u64,
+            breaker_failures: 100u64,
+            bulkhead_max: 4u64,
+        }
+        let keyed_client: ResilientHttpClient = match (try ResilientHttpClient.new(keyed_cfg)) {
+            .Ok(c) => c,
+            .Err(_) => {
+                assert false
+                panic_client()
+            },
+        }
+        let keyed_req: http.ClientRequest = match (try http.ClientRequest.with_added_header(http.ClientRequest.post("https://svc.test/pay"), "Idempotency-Key", "pay-123")) {
+            .Ok(r) => r,
+            .Err(_) => {
+                assert false
+                http.ClientRequest.post("https://svc.test/pay")
+            },
+        }
+        let before_keyed: u64 = http.ClientStubCtrl.request_count()
+        match (try keyed_client.execute(keyed_req)) {
+            .Ok(resp) => assert resp.status == 503u16,
+            .Err(_) => assert false,
+        }
+        assert http.ClientStubCtrl.request_count() == before_keyed + 2u64
+    }
+}
+
+test "audit #8 inertia except on optional/deferred, no deferredProps on partials" {
+    let cfg: InertiaConfig = InertiaConfig { version: "v1" }
+    let page: InertiaPage = InertiaPage.new("Users/Index", "/users", "v1")
+        .prop_json("user", "\"ada\"")
+        .optional_json("stats", "{\"n\":1}")
+        .defer_json("analytics", "chart", "{\"pts\":[]}")
+    // Except excludes optional + deferred even when requested.
+    let except_req: InertiaRequest = InertiaRequest {
+        is_inertia: true,
+        version: Option.Some("v1"),
+        partial_component: "Users/Index",
+        partial_data: ["stats", "chart"],
+        partial_except: ["stats", "chart"],
+        method: http.Method.Get,
+    }
+    let except_page: AssertablePage = AssertablePage.parse_response(respond(except_req, http.Method.Get, "http://localhost/users", cfg, page))
+    assert !except_page.has_prop("stats")
+    assert !except_page.has_prop("chart")
+    // Partial reloads never re-emit deferredProps.
+    let partial_req: InertiaRequest = InertiaRequest {
+        is_inertia: true,
+        version: Option.Some("v1"),
+        partial_component: "Users/Index",
+        partial_data: ["stats"],
+        method: http.Method.Get,
+    }
+    let partial_page: AssertablePage = AssertablePage.parse_response(respond(partial_req, http.Method.Get, "http://localhost/users", cfg, page))
+    assert partial_page.has_prop("stats")
+    assert partial_page.deferred_groups().len() == 0u64
+    // Kind-aware want helpers: false on full loads, exact on partials.
+    let visit: InertiaRequest = InertiaRequest {
+        is_inertia: true,
+        version: Option.Some("v1"),
+        method: http.Method.Get,
+    }
+    assert !wants_optional(visit, "Users/Index", "stats")
+    assert !wants_deferred(visit, "Users/Index", "analytics", "chart")
+    assert wants_optional(partial_req, "Users/Index", "stats")
+    assert wants_deferred(partial_req, "Users/Index", "analytics", "chart") == false
+    let group_req: InertiaRequest = InertiaRequest {
+        is_inertia: true,
+        version: Option.Some("v1"),
+        partial_component: "Users/Index",
+        partial_data: ["analytics"],
+        method: http.Method.Get,
+    }
+    assert wants_deferred(group_req, "Users/Index", "analytics", "chart")
+    assert !wants_optional(except_req, "Users/Index", "stats")
+    assert !wants_deferred(except_req, "Users/Index", "analytics", "chart")
+}
+
+test "audit #9 5xx detail redacted under IncludeDetails in JSON and HTML" {
+    let secret: str = "db exploded at /srv/secret"
+    let json_resp: http.Response = WebError.internal(secret).to_response(http.ProblemPolicy.IncludeDetails)
+    let json_body: str = match json_resp.body.clone() {
+        .Text(s) => s,
+        _ => "",
+    }
+    assert json_resp.status == 500u16
+    assert !json_body.contains("db exploded")
+    assert !json_body.contains("/srv/secret")
+    let html_resp: http.Response = html_error_response(WebError.internal(secret), http.ProblemPolicy.IncludeDetails)
+    let html_body: str = match html_resp.body.clone() {
+        .Text(s) => s,
+        _ => "",
+    }
+    assert !html_body.contains("db exploded")
+    assert !html_body.contains("/srv/secret")
+    // 4xx detail still renders under both policies.
+    let client_resp: http.Response = WebError.bad_request("name is required").to_response(http.ProblemPolicy.IncludeDetails)
+    let client_body: str = match client_resp.body.clone() {
+        .Text(s) => s,
+        _ => "",
+    }
+    assert client_body.contains("name is required")
+}
+
+test "audit #10 csrf authority hardening and canonical origin" {
+    assert origin_host("://example.com") == ""
+    assert !origin_matches_host("http://example.com:80:443", "example.com")
+    assert !origin_matches_host("http://exam\\ple.com", "exam\\ple.com")
+    assert !origin_matches_host("http://exam\tple.com", "exam\tple.com")
+    assert origin_matches_host("http://[2001:db8::1]", "[2001:db8::1]")
+    provide { std.sys.Random.Fixed } {
+        let cfg: CsrfConfig = CsrfConfig { secret: "csrf-secret-0123456789", canonical_origin: "https://example.com" }
+        let pair: CsrfToken = new_csrf_token(cfg)?
+        // HTTP downgrade against the canonical https origin is rejected
+        // even with a valid token; the exact https origin passes.
+        match (try csrf_check(
+            cfg,
+            http.Method.Post,
+            Option.Some(pair.cookie_value.clone()),
+            Option.Some(pair.token.clone()),
+            Option.Some("http://example.com"),
+            Option.Some("example.com"),
+            Option.None,
+        )) {
+            .Ok(_) => assert false,
+            .Err(_) => (),
+        }
+        assert (try csrf_check(
+            cfg,
+            http.Method.Post,
+            Option.Some(pair.cookie_value.clone()),
+            Option.Some(pair.token.clone()),
+            Option.Some("https://example.com"),
+            Option.Some("example.com"),
+            Option.None,
+        )).is_ok()
+    }
+}
+
+test "audit #10 validation url shape and byte-length messages" {
+    assert is_url_shape("HTTPS://Example.com/x")
+    assert !is_url_shape("http://?foo")
+    assert !is_url_shape("http://#bar")
+    assert !is_url_shape("http://@")
+    assert !is_url_shape("http://user@example.com")
+    assert is_url_shape("https://example.com:8443/a?b=1#c")
+    let validator: Validator = Validator.new()
+    validator.min_len("name", "A", 2u64)
+    let errors: ValidationErrors = validator.finish()
+    assert errors.messages("name") == ["The name field must be at least 2 bytes."]
+}
+
+test "audit #10 static replace, etag forms, encoded traversal, HEAD, index cache" {
+    let assets: StaticAssets = StaticAssets.new()
+    assets.add_text("/index.html", "<html>v1</html>", "text/html; charset=utf-8")
+    assets.add_text("/index.html", "<html>v2</html>", "text/html; charset=utf-8")
+    match assets.get("/index.html") {
+        .Some(file) => {
+            assert file.bytes.len() == 15u64
+            assert file.cache_control == "no-cache"
+        },
+        .None => assert false,
+    }
+    assets.add_text("/app.js", "console.log(2)", "text/javascript; charset=utf-8")
+    let etag: str = match assets.get("/app.js") {
+        .Some(file) => file.etag.clone(),
+        .None => {
+            assert false
+            ""
+        },
+    }
+    match assets.serve("/app.js", Option.Some("W/${etag}")) {
+        .Some(resp) => assert resp.status == 304u16,
+        .None => assert false,
+    }
+    match assets.serve("/app.js", Option.Some("\"other\", ${etag}")) {
+        .Some(resp) => assert resp.status == 304u16,
+        .None => assert false,
+    }
+    match assets.serve("/app.js", Option.Some("*")) {
+        .Some(resp) => assert resp.status == 304u16,
+        .None => assert false,
+    }
+    assert etag_matches("W/\"x\", \"y\"", "\"y\"")
+    assert !path_is_safe("/%2e%2e/secret")
+    assert !path_is_safe("/files/%2Fetc")
+    assert !path_is_safe("/files/%5csecret")
+    assert !path_is_safe("/files/a%00b")
+    match assets.serve_for_method("/app.js", Option.None, http.Method.Head) {
+        .Some(resp) => {
+            assert resp.status == 200u16
+            assert resp.body.len() == 0u64
+            assert resp.header("ETag").is_some()
+        },
+        .None => assert false,
+    }
+}
+
+test "audit #10 router duplicate ids, saturating ids, mount prefix rules" {
+    let router: WebRouter = WebRouter.new()
+    router.add_with_flags(http.Method.Get, "/a", 1u32, MiddlewareMask.default())
+    router.add_with_flags(http.Method.Post, "/a", 1u32, MiddlewareMask.api())
+    match router.flags_for(1u32) {
+        .Some(flags) => assert flags.csrf == false,
+        .None => assert false,
+    }
+    let sub: WebRouter = WebRouter.new()
+    sub.get("/dup", 1u32)
+    sub.get("/fresh", 2u32)
+    router.mount("/m", sub, MiddlewareMask.default())
+    // Duplicate id 1 from the mount is skipped; id 2 lands.
+    assert router.len() == 3u64
+    assert router.flags_for(2u32).is_some()
+    let ids: RouteIds = RouteIds.new(std.u32.MAX)
+    assert ids.next_id() == std.u32.MAX
+    assert ids.peek() == std.u32.MAX
+    let saturated: WebRouter = WebRouter.new()
+    let next_free: u32 = saturated.resource("/items", std.u32.MAX - 1u32, MiddlewareMask.default())
+    assert next_free == std.u32.MAX
+    assert saturated.len() == 6u64
+}
+
+test "audit #10 compression gates, access-log first hop, rate key cap" {
+    assert !compressible_content_type("")
+    assert accepts_gzip("gzip;q=0.5")
+    assert !accepts_gzip("gzip;q=0.0000")
+    assert !accepts_gzip("br, gzip;q = 0")
+    assert accepts_gzip("gzip;q=0.0001")
+    assert first_forwarded_hop(Option.Some("203.0.113.9, 10.0.0.5")) == "203.0.113.9"
+    assert first_forwarded_hop(Option.None) == "unknown"
+    assert first_forwarded_hop(Option.Some("  ")) == "unknown"
+    let long_key: str = ""
+    for _i in 0..300u64 {
+        long_key.push("k")
+    }
+    assert rate_key(Option.Some(long_key), "1.2.3.4").len() == 256u64
+    assert rate_key(Option.Some("  "), "1.2.3.4") == "1.2.3.4"
+}
+
+test "audit perf CSP nonce minted only when configured on" {
+    let cfg: WebConfig = test_cfg()
+    provide { WebTestApp, AsExchange(move cfg), SessionStore.Memory, EventSink.None, AuditEventHook.None, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let client: TestClient = TestClient.new()?
+        let res: http.TestRes = client.get("/headers")
+        assert res.body_text()?.contains("nonce=0")
+    }
+    let nonce_cfg: WebConfig = test_cfg()
+    nonce_cfg.security = SecurityHeadersConfig { csp_nonce: true, content_security_policy: "script-src 'nonce-{nonce}'" }
+    provide { WebTestApp, AsExchange(move nonce_cfg), SessionStore.Memory, EventSink.None, AuditEventHook.None, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let client: TestClient = TestClient.new()?
+        let res: http.TestRes = client.get("/headers")
+        assert res.body_text()?.contains("nonce=32")
+        match res.header("Content-Security-Policy") {
+            .Some(csp) => assert csp.contains("'nonce-") && !csp.contains("{nonce}"),
+            .None => assert false,
+        }
+    }
+}
+
