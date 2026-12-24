@@ -1,47 +1,56 @@
 /* Windows implementation of the is_elevated native interface.
- *
- * ABI shared with c/is_elevated_unix.c:
- *   - blood_is_elevated_check() returns 1 when the process token is
- *     elevated, 0 when it is not, -1 when OpenProcessToken failed, -2
- *     when GetTokenInformation(TokenElevation) failed, and -3 for any
- *     other system error. On failure the Win32 error code is captured
- *     in a thread-local slot readable via
- *     blood_is_elevated_error_code().
- *   - blood_is_elevated_euid() and blood_is_elevated_uid() always
- *     return -1: Windows has no numeric user ids, so the Blood layer
- *     reports Option.None for both.
- */
+ * The shared ABI is declared in c/is_elevated.h: the status and the
+ * Win32 error code travel in a single packed i64 return value, so there
+ * is no thread-local error slot and no second FFI call to read it. */
 #ifndef UNICODE
 #define UNICODE 1
 #endif
 #ifndef _UNICODE
 #define _UNICODE 1
 #endif
+#include "is_elevated.h"
+
 #include <stdint.h>
 #include <windows.h>
 
-static _Thread_local int32_t blood_is_elevated_last_error = 0;
+/* Captures GetLastError() cleanly. GetLastError returns an unsigned
+ * DWORD; a direct cast to int32_t would wrap values >= 0x80000000 to
+ * negative. ElevationError payloads are i32 for backwards compatibility
+ * (standard Win32 errors are < 2^31), so values above INT32_MAX
+ * saturate at INT32_MAX instead of wrapping. Call this before
+ * CloseHandle so closing the token cannot clobber the captured code. */
+static uint32_t blood_is_elevated_win32_error(void) {
+    DWORD err = GetLastError();
+    if (err > (DWORD)INT32_MAX) {
+        return (uint32_t)INT32_MAX;
+    }
+    return (uint32_t)err;
+}
 
-int32_t blood_is_elevated_check(void) {
+int64_t blood_is_elevated_check(void) {
     HANDLE token = NULL;
-    TOKEN_ELEVATION elevation;
+    TOKEN_ELEVATION elevation = {0};
     DWORD returned = 0;
-    int32_t result;
+    int32_t status;
+    uint32_t os_error = 0;
 
-    blood_is_elevated_last_error = 0;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
-        blood_is_elevated_last_error = (int32_t)GetLastError();
-        return -1;
+        return blood_is_elevated_pack(-1, blood_is_elevated_win32_error());
     }
     if (!GetTokenInformation(token, TokenElevation, &elevation,
                              sizeof(elevation), &returned)) {
-        blood_is_elevated_last_error = (int32_t)GetLastError();
-        result = -2;
+        os_error = blood_is_elevated_win32_error();
+        status = -2;
+    } else if ((size_t)returned != sizeof(elevation)) {
+        /* Never read TokenIsElevated unless the whole structure was
+         * written (the buffer is also zero-initialized above). */
+        status = -2;
+        os_error = (uint32_t)ERROR_INVALID_DATA;
     } else {
-        result = elevation.TokenIsElevated != 0 ? 1 : 0;
+        status = elevation.TokenIsElevated != 0 ? 1 : 0;
     }
     CloseHandle(token);
-    return result;
+    return blood_is_elevated_pack(status, os_error);
 }
 
 int64_t blood_is_elevated_euid(void) {
@@ -50,8 +59,4 @@ int64_t blood_is_elevated_euid(void) {
 
 int64_t blood_is_elevated_uid(void) {
     return -1;
-}
-
-int32_t blood_is_elevated_error_code(void) {
-    return blood_is_elevated_last_error;
 }

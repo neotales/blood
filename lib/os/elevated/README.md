@@ -17,14 +17,20 @@ The native calls sit behind the `Sys` extern service, and the same
 operations are exposed twice: as free helpers that need `Sys`
 directly, and through the mockable
 [`Elevation`](#the-elevation-service) service (`Elevation.Live` for
-the host, `Elevation.Fixed(elevated)` for deterministic tests).
+the host — the service's default layer — `Elevation.Fixed(elevated)`
+for deterministic answers, and `Elevation.Failing(err)` for
+deterministic failures in tests). The free helpers deliberately keep
+their original `needs { Sys }` contract for backwards compatibility:
+existing roots that wire only `Sys` keep working unchanged. Depend
+on `Elevation` when the answer must be mockable.
 
 > Elevation is a statement about this process's token / effective
-> uid, not a general authorisation decision: on Windows a standard
-> user can hold an unelevated filtered token while being a member of
-> Administrators, and on Unix a setuid-root binary is "elevated"
-> only while it runs with euid 0. Check it to decide whether *this*
-> process already has the rights it needs, not who the user is.
+> uid, not a general authorisation decision: on Windows an
+> administrator account holds an unelevated filtered token under UAC
+> while running unelevated, and on Unix a setuid-root binary is
+> "elevated" only while it runs with euid 0. Check it to decide
+> whether *this* process already has the rights it needs, not who
+> the user is.
 
 ## Install
 
@@ -38,8 +44,7 @@ blood pkg add github:neotales/blood@v0.1.0 --path lib/os/elevated
 
 It uses FFI, so an external consumer needs
 `Dep { name: "neotales.os", allow_ffi: true }`. All symbols live in
-the `neotales.os` namespace (note the doubled name in
-`neotales.os.is_elevated()` below). Wire the native surface at an
+the `neotales.os` namespace. Wire the native surface at an
 authorized root:
 
 ```blood
@@ -67,7 +72,12 @@ pub enum ElevationError {
 
 The `i32` payload is the operating-system error code reported by
 the failed call (a Win32 error on Windows) — a number, never caller
-input. `ElevationError.describe(err)` renders a redacted one-liner
+input. Payloads stay `i32` for backwards compatibility; a Win32
+`DWORD` code above `i32.MAX` saturates at `i32.MAX` in the shim
+rather than wrapping negative (standard Win32 errors are `< 2^31`).
+When a shim reports an unexpected status with no operating-system
+code, the payload preserves that status code instead of `0`.
+`ElevationError.describe(err)` renders a redacted one-liner
 such as `"failed to open process token (error 5)"`;
 `ElevationStatus.describe(status)` is `"elevated"` / `"standard"`,
 and `ElevationStatus.is_elevated(status)` folds a status back to a
@@ -204,7 +214,12 @@ test "standard path" {
 ### 6. The live service
 
 `Elevation.Live` forwards every operation to the host check and
-needs `Sys` wired alongside it at the root.
+needs `Sys` wired alongside it at the root. It is also the
+service's default layer (`pub service Elevation default
+Elevation.Live`), so an eligible `main` that declares
+`needs { neotales.os.Elevation }` is wired to the host check
+without an explicit `provide` of `Elevation.Live` (tests write
+explicit `provide`).
 
 ```blood
 test "live service" {
@@ -215,21 +230,41 @@ test "live service" {
 }
 ```
 
+### 7. Test failure paths deterministically with `Elevation.Failing`
+
+`Elevation.Fixed` cannot answer with an error, so failure handling
+is exercised with `Elevation.Failing(err)`: `is_elevated` /
+`status` fail with `err`, `is_elevated_or_false` answers `false`,
+and both uids answer `.None` — on every OS, with no host access.
+
+```blood
+test "failing service" {
+    provide { neotales.os.Elevation.Failing(neotales.os.ElevationError.TokenOpenFailed(5)) } {
+        assert !neotales.os.Elevation.is_elevated_or_false()
+        assert neotales.os.Elevation.effective_uid() == .None
+        // Elevation.is_elevated()? fails with TokenOpenFailed(5) here.
+    }
+}
+```
+
 ## The `Elevation` service
 
-| Operation | Live (`Elevation.Live`, needs `Sys`) | Fixed (`Elevation.Fixed(elevated)`) |
-|---|---|---|
-| `is_elevated() -> bool` | host check, fails `{ ElevationError }` | the given bool |
-| `status() -> ElevationStatus` | host check, fails `{ ElevationError }` | `.Elevated` / `.Standard` from the bool |
-| `effective_uid() -> Option<u32>` | `geteuid()` on Unix, `.None` on Windows | `.None` |
-| `real_uid() -> Option<u32>` | `getuid()` on Unix, `.None` on Windows | `.None` |
-| `is_elevated_or_false() -> bool` | host check, `false` on failure | the given bool |
+| Operation | Live (`Elevation.Live`, needs `Sys`; the default layer) | Fixed (`Elevation.Fixed(elevated)`) | Failing (`Elevation.Failing(err)`) |
+|---|---|---|---|
+| `is_elevated() -> bool` | host check, fails `{ ElevationError }` | the given bool | fails with `err` |
+| `status() -> ElevationStatus` | host check, fails `{ ElevationError }` | `.Elevated` / `.Standard` from the bool | fails with `err` |
+| `effective_uid() -> Option<u32>` | `geteuid()` on Unix, `.None` on Windows | `.None` | `.None` |
+| `real_uid() -> Option<u32>` | `getuid()` on Unix, `.None` on Windows | `.None` | `.None` |
+| `is_elevated_or_false() -> bool` | host check, `false` on failure | the given bool | `false` |
 
 Every operation is also a free helper in the `neotales.os`
-namespace (`neotales.os.is_elevated()`, `neotales.os.status()`, …)
-that needs `Sys` directly. Depend on `Elevation` when the answer
-must be mockable; depend on `Sys` (via the free helpers) for a
-one-off check in a root.
+namespace (`neotales.os.is_elevated()`, `neotales.os.status()`, …).
+The free helpers keep their original `needs { Sys }` contract and
+call the native `Sys` surface directly, for backwards compatibility
+with downstream roots that wire only `Sys`; switching them to
+`needs { Elevation }` would break those callers' `needs` rows.
+Depend on `Elevation` when the answer must be mockable; depend on
+`Sys` (via the free helpers) for a one-off check in a root.
 
 Wire the live service explicitly in tests and other roots:
 
@@ -239,21 +274,49 @@ provide { neotales.os.Sys, neotales.os.Elevation.Live } {
 }
 ```
 
+`Elevation.Live` is the service's default layer, so an eligible
+`main` that declares `needs { neotales.os.Elevation }` is wired to
+the host check without an explicit `provide` of `Elevation.Live`;
+the live layer still needs `Sys` at an authorized root. Tests write
+explicit `provide` (including `Elevation.Fixed` / `Elevation.Failing`).
+
 ## Native shims
 
 Both shims export the same `blood_is_elevated_*` symbols (declared
-as a trailing-`*` glob in `package.blood`'s `ffi.symbols`):
+as a trailing-`*` glob in `package.blood`'s `ffi.symbols`), declared
+once in the shared header `c/is_elevated.h` and included by both
+`.c` files, so the Unix and Windows signatures are
+compiler-verified to match (`gcc -std=c11 -Wall -Wextra -Wpedantic
+-Wstrict-prototypes -Wmissing-prototypes -fsyntax-only
+lib/os/elevated/c/is_elevated_unix.c` passes cleanly):
 
 | Symbol | Unix | Windows |
 |---|---|---|
-| `blood_is_elevated_check() -> i32` | `1` if `geteuid() == 0`, else `0` | `1`/`0` from `TokenElevation`; `-1` token-open failed, `-2` token-query failed, `-3` other, each capturing the Win32 code |
+| `blood_is_elevated_check() -> i64` (packed) | status `1` if `geteuid() == 0`, else `0`; error bits `0` | status `1`/`0` from `TokenElevation`, `-1` token-open failed, `-2` token-query failed; error bits carry the Win32 code |
 | `blood_is_elevated_euid() -> i64` | `geteuid()` | `-1` (unsupported) |
 | `blood_is_elevated_uid() -> i64` | `getuid()` | `-1` (unsupported) |
-| `blood_is_elevated_error_code() -> i32` | `0` | thread-local Win32 code from the last failing check, `0` after success |
+
+The check result is a single packed `i64`: the low 32 bits are the
+status as an `i32` bit pattern and the high 32 bits are the
+operating-system error code as a `u32` bit pattern (`0` on success).
+Status and error therefore travel in one FFI call — there is no
+second error-code call and no thread-local error slot (the former
+`blood_is_elevated_error_code()` entry point is gone). On Windows
+the shim zero-initializes its `TOKEN_ELEVATION`, requires
+`returned == sizeof(elevation)` before reading `TokenIsElevated`
+(a short return is a token-query failure with `ERROR_INVALID_DATA`),
+and captures `GetLastError()` before `CloseHandle`, saturating a
+`DWORD` above `i32.MAX` instead of wrapping it negative. The Blood
+side range-checks native user ids (`0 <= uid <= u32.MAX`) before
+narrowing to `u32`, so an out-of-range positive id can never
+truncate to `0` (root).
 
 `Sys` is a `shareable extern service`: `geteuid`/`getuid` and the
 token calls are thread-safe, and the Windows shim opens and closes
 its own token handle per call, so concurrent checks need no lock.
+Its methods are package-private: external callers cannot invoke the
+raw `blood_is_elevated_*` entry points directly and should use the
+free helpers or `Elevation`.
 
 ## API overview
 
@@ -261,16 +324,20 @@ its own token handle per call, so concurrent checks need no lock.
   `@derive(Copy, Eq)`; `is_elevated()`, `describe()`),
   `ElevationError` (`TokenOpenFailed(i32)`, `TokenQueryFailed(i32)`,
   `SystemError(i32)`; `@derive(Copy, Eq)`; `describe()`).
-- **Free helpers** (all `needs { Sys }`): `is_elevated() -> bool`
+- **Free helpers** (all `needs { Sys }`, kept for backwards
+  compatibility): `is_elevated() -> bool`
   and `status() -> ElevationStatus`, both
   `fails { ElevationError }`; `effective_uid() -> Option<u32>`,
   `real_uid() -> Option<u32>`, `is_elevated_or_false() -> bool`,
   none of which fail.
-- **Service** `Elevation` with layers `Elevation.Live`
-  (`needs { Sys }`) and `Elevation.Fixed(move elevated: bool)`.
-- **Native surface** `Sys` (`pub shareable extern service`): the
-  four `blood_is_elevated_*` entry points above. Prefer the free
-  helpers or `Elevation` unless you need the raw codes.
+- **Service** `Elevation` (`default Elevation.Live`) with layers
+  `Elevation.Live` (`needs { Sys }`),
+  `Elevation.Fixed(move elevated: bool)`, and
+  `Elevation.Failing(move err: ElevationError)`.
+- **Native surface** `Sys` (`pub shareable extern service`): an
+  opaque capability token whose three `blood_is_elevated_*` methods
+  are package-private. Use the free helpers or `Elevation`; the raw
+  entry points are not callable from outside the package.
 
 ## Security notes
 
@@ -287,6 +354,17 @@ its own token handle per call, so concurrent checks need no lock.
 - `is_elevated_or_false()` deliberately collapses failure to
   `false`: use it only where treating "unknown" as "not elevated"
   is the safe direction for your guard.
+- Unix edge cases the `geteuid() == 0` check does not cover: a
+  setuid-root binary that temporarily drops privileges
+  (`seteuid(user)`) reports `Standard` even though its saved
+  set-user-id is still `0` and privilege can be regained; Linux
+  file/ambient capabilities (for example `CAP_SYS_ADMIN` with a
+  non-zero euid) report `Standard`; and root inside an unprivileged
+  user namespace reports `Elevated` even without host root
+  privileges. On Windows the check reads the *process* token
+  (`OpenProcessToken(GetCurrentProcess(), …)`), not a thread
+  impersonation token. `std.os.current_euid()` is an alternative
+  for Unix-only callers that need neither `real_uid()` nor Windows.
 
 ## Test
 
@@ -300,8 +378,12 @@ The suite runs the live check against the host OS (free helpers and
 `Elevation.Live` agreeing, `effective_uid()` matching
 `std.os.current_euid()` on Unix and `.None` on Windows,
 status/elevation consistency) plus fully deterministic
-`Elevation.Fixed(true)` / `Elevation.Fixed(false)` cases and the
-`describe()` strings.
+`Elevation.Fixed(true)` / `Elevation.Fixed(false)` cases, the
+`describe()` strings, and regression tests for the packed
+status/error result, `error_of` preserving unexpected status codes,
+the `u32` range-check on native user ids, and every
+`ElevationError` variant (plus `is_elevated_or_false() == false`)
+through `Elevation.Failing`.
 
 ## Licence
 

@@ -31,7 +31,12 @@ pub fn ElevationStatus.describe(status: ElevationStatus) -> str {
 }
 
 /// Why an elevation check failed. The payload is the operating-system
-/// error code reported by the failed call (a Win32 error on Windows).
+/// error code reported by the failed call (a Win32 error on Windows,
+/// saturated at `i32.MAX` rather than wrapped if a `DWORD` ever exceeded
+/// it — standard Win32 errors are `< 2^31`). Payloads stay `i32` for
+/// backwards compatibility with existing callers. When a shim reports an
+/// unexpected status with no operating-system code, the payload is that
+/// status code instead of `0`, so no information is discarded.
 @derive(Copy, Eq)
 pub enum ElevationError {
     /// Opening the process token failed (`OpenProcessToken`, Windows).
@@ -48,62 +53,64 @@ pub enum ElevationError {
 /// include; no paths, token data, or secrets can appear here.
 pub fn ElevationError.describe(err: ElevationError) -> str {
     match err {
-        .TokenOpenFailed(code) => {
-            let out = "failed to open process token (error "
-            std.text.push_i64(mut out, code.to_i64())
-            out.push(")")
-            out
-        }
-        .TokenQueryFailed(code) => {
-            let out = "failed to query process token elevation (error "
-            std.text.push_i64(mut out, code.to_i64())
-            out.push(")")
-            out
-        }
-        .SystemError(code) => {
-            let out = "elevation check failed (error "
-            std.text.push_i64(mut out, code.to_i64())
-            out.push(")")
-            out
-        }
+        .TokenOpenFailed(code) => "failed to open process token (error ${code})",
+        .TokenQueryFailed(code) => "failed to query process token elevation (error ${code})",
+        .SystemError(code) => "elevation check failed (error ${code})",
     }
 }
 
 /// Low-level operating-system elevation checks, implemented by the C
 /// shims in `c/is_elevated_unix.c` (Linux/macOS) and
-/// `c/is_elevated_win.c` (Windows). Declared as a `shareable extern
-/// service` because the underlying calls (`geteuid`/`getuid` on Unix,
+/// `c/is_elevated_win.c` (Windows), which share the ABI declared in
+/// `c/is_elevated.h`. Declared as a `shareable extern service` because
+/// the underlying calls (`geteuid`/`getuid` on Unix,
 /// `OpenProcessToken`/`GetTokenInformation` on Windows) are
 /// thread-safe; each call opens and closes its own token handle.
 ///
-/// `check` returns `1` when elevated, `0` when standard, `-1` when
-/// opening the token failed, `-2` when querying the token failed, and
-/// `-3` for any other system error; `error_code` then yields the
-/// operating-system error code (always `0` on the Unix success path,
-/// where `geteuid()` cannot fail). `euid`/`uid` return the
+/// `check` returns a packed `i64` in a single call (no second FFI call
+/// and no thread-local error slot): the low 32 bits are the status —
+/// `1` when elevated, `0` when standard, `-1` when opening the token
+/// failed, `-2` when querying the token failed — and the high 32 bits
+/// are the operating-system error code (`0` on success, and always `0`
+/// on Unix, where `geteuid()` cannot fail). `euid`/`uid` return the
 /// effective/real user id, or `-1` on Windows, which has no numeric
 /// user ids.
 ///
-/// Wire it at an authorized root: `provide { neotales.os.Sys }`.
-/// External consumers need `Dep { name: "neotales.os", allow_ffi: true }`.
-/// Prefer the free `is_elevated()` / `status()` helpers, or the
-/// mockable [`Elevation`] service, unless you need the native surface
-/// directly.
+/// `Sys` is an opaque capability token: its methods are package-private,
+/// so external callers cannot invoke the raw `blood_is_elevated_*`
+/// entry points directly. Wire it at an authorized root:
+/// `provide { neotales.os.Sys }`. External consumers need
+/// `Dep { name: "neotales.os", allow_ffi: true }`. Use the free
+/// `is_elevated()` / `status()` helpers, or the mockable [`Elevation`]
+/// service.
 pub shareable extern service Sys {
-    priv fn blood_is_elevated_check() -> i32 = "blood_is_elevated_check";
+    priv fn blood_is_elevated_check() -> i64 = "blood_is_elevated_check";
     priv fn blood_is_elevated_euid() -> i64 = "blood_is_elevated_euid";
     priv fn blood_is_elevated_uid() -> i64 = "blood_is_elevated_uid";
-    priv fn blood_is_elevated_error_code() -> i32 = "blood_is_elevated_error_code";
 }
 
-/// Maps a negative native `check` status to an [`ElevationError`],
-/// taking the operating-system error code from the shim's error slot.
-priv fn error_of(code: i32) -> ElevationError needs { Sys } {
-    let os_code = Sys.blood_is_elevated_error_code()
-    match code {
-        -1i32 => .TokenOpenFailed(os_code),
-        -2i32 => .TokenQueryFailed(os_code),
-        _ => .SystemError(os_code),
+/// The status packed in the low 32 bits of a `check` result.
+priv fn unpack_status(packed: i64) -> i32 {
+    packed.to_u64().to_i32()
+}
+
+/// The operating-system error code packed in the high 32 bits of a
+/// `check` result.
+priv fn unpack_error(packed: i64) -> i32 {
+    (packed.to_u64() >> 32u64).to_i32()
+}
+
+/// Maps a negative native `check` status to an [`ElevationError`]. The
+/// payload is the operating-system error code carried in the same
+/// packed result; when the shim supplied none (`0`) — including for an
+/// unexpected status such as `-3` — the status code itself is preserved
+/// instead of discarding it behind a payload of `0`.
+priv fn error_of(status: i32, os_code: i32) -> ElevationError {
+    let payload = if os_code == 0i32 { status } else { os_code }
+    match status {
+        -1i32 => .TokenOpenFailed(payload),
+        -2i32 => .TokenQueryFailed(payload),
+        _ => .SystemError(payload),
     }
 }
 
@@ -121,13 +128,14 @@ pub fn is_elevated() -> bool needs { Sys } fails { ElevationError } {
 /// The native elevation check behind [`is_elevated`]. See there for
 /// the platform semantics and failure modes.
 priv fn native_is_elevated() -> bool needs { Sys } fails { ElevationError } {
-    // The native result replaces any previous error code, so read the
-    // error slot only on the failing path (see `error_of`).
-    let rc = Sys.blood_is_elevated_check()
-    match rc {
+    // Status and operating-system error arrive in a single packed
+    // result, so no second call (and no thread-local state) is needed.
+    let packed = Sys.blood_is_elevated_check()
+    let status = unpack_status(packed)
+    match status {
         1i32 => true,
         0i32 => false,
-        _ => fail error_of(rc),
+        _ => fail error_of(status, unpack_error(packed)),
     }
 }
 
@@ -153,15 +161,23 @@ pub fn effective_uid() -> Option<u32> needs { Sys } {
     native_effective_uid()
 }
 
-/// The native effective-uid read behind [`effective_uid`]. See there
-/// for the platform semantics.
-priv fn native_effective_uid() -> Option<u32> needs { Sys } {
-    let uid = Sys.blood_is_elevated_euid()
-    if uid < 0i64 {
+/// Converts a native `i64` user id to an `Option<u32>`: `.None` for a
+/// negative id (the unsupported sentinel) and for any positive value
+/// above `u32.MAX`. The upper bound matters because integer casts in
+/// Blood truncate: an out-of-range positive `i64` must never wrap to a
+/// small `u32` such as `0` (root).
+priv fn uid_of(uid: i64) -> Option<u32> {
+    if uid < 0i64 || uid > std.u32.MAX.to_i64() {
         .None
     } else {
         .Some(uid.to_u32())
     }
+}
+
+/// The native effective-uid read behind [`effective_uid`]. See there
+/// for the platform semantics.
+priv fn native_effective_uid() -> Option<u32> needs { Sys } {
+    uid_of(Sys.blood_is_elevated_euid())
 }
 
 /// The process's real user id on Linux and macOS (`getuid()`), or
@@ -178,12 +194,7 @@ pub fn real_uid() -> Option<u32> needs { Sys } {
 /// The native real-uid read behind [`real_uid`]. See there for the
 /// platform semantics.
 priv fn native_real_uid() -> Option<u32> needs { Sys } {
-    let uid = Sys.blood_is_elevated_uid()
-    if uid < 0i64 {
-        .None
-    } else {
-        .Some(uid.to_u32())
-    }
+    uid_of(Sys.blood_is_elevated_uid())
 }
 
 /// Whether the current process is elevated, answering `false` when the
@@ -202,20 +213,33 @@ pub fn is_elevated_or_false() -> bool needs { Sys } {
 ///
 /// Provide a layer at the root:
 ///
-/// - `Elevation.Live` — the host check. Needs `neotales.os.Sys` wired
-///   alongside it: `provide { neotales.os.Sys, neotales.os.Elevation.Live }`.
+/// - `Elevation.Live` — the host check, and the service's default
+///   layer: an eligible `main` that declares
+///   `needs { neotales.os.Elevation }` is wired to the host check
+///   without an explicit `provide` of `Elevation.Live`. The live layer
+///   needs `neotales.os.Sys` wired at an authorized root alongside it:
+///   `provide { neotales.os.Sys, neotales.os.Elevation.Live }` keeps
+///   working unchanged.
 /// - `Elevation.Fixed(elevated)` — a deterministic fixed answer:
 ///   `is_elevated` / `status` / `is_elevated_or_false` report the given
 ///   value, and `effective_uid` / `real_uid` answer `.None` (a fixed
 ///   boolean carries no user id). Use it to exercise both the elevated
 ///   and the standard code paths on every OS.
+/// - `Elevation.Failing(err)` — every elevation check fails with the
+///   given [`ElevationError`] and both uids answer `.None`. Use it to
+///   exercise failure handling (`is_elevated_or_false()` answering
+///   `false`, `TokenOpenFailed` / `TokenQueryFailed` / `SystemError`
+///   propagation) deterministically on every OS.
 ///
-/// The service operations are also available as the free helpers
+/// The service operations are also available as free helpers
 /// `is_elevated()` / `status()` / `effective_uid()` / `real_uid()` /
-/// `is_elevated_or_false()` in this namespace, which call the native
-/// `Sys` surface directly; code that needs mockability should depend
-/// on `Elevation` instead.
-pub service Elevation {
+/// `is_elevated_or_false()` in this namespace. For backwards
+/// compatibility those helpers keep their original `needs { Sys }`
+/// contract and call the native `Sys` surface directly, rather than
+/// `needs { Elevation }`: existing downstream roots that wire only
+/// `Sys` keep working unchanged. Code that needs mockability should
+/// depend on `Elevation` instead.
+pub service Elevation default Elevation.Live {
     /// Whether the current process is elevated.
     fn is_elevated() -> bool fails { ElevationError }
     /// The current process's elevation as an [`ElevationStatus`].
@@ -231,10 +255,11 @@ pub service Elevation {
     fn is_elevated_or_false() -> bool
 }
 
-/// The live layer: every operation reads the host operating system
-/// through the `Sys` C shims (`geteuid()`/`getuid()` on Linux/macOS;
-/// `OpenProcessToken` + `GetTokenInformation(TokenElevation)` on
-/// Windows). Provide it together with `Sys` at an authorized root:
+/// The live layer (the service's default layer): every operation reads
+/// the host operating system through the `Sys` C shims
+/// (`geteuid()`/`getuid()` on Linux/macOS; `OpenProcessToken` +
+/// `GetTokenInformation(TokenElevation)` on Windows). Provide it
+/// together with `Sys` at an authorized root:
 /// `provide { neotales.os.Sys, neotales.os.Elevation.Live }`.
 pub layer Elevation.Live: Elevation needs { Sys } {
     fn is_elevated() -> bool fails { ElevationError } {
@@ -287,5 +312,34 @@ pub layer Elevation.Fixed(move elevated: bool): Elevation {
     }
     fn is_elevated_or_false() -> bool {
         elevated
+    }
+}
+
+/// The failing layer: `is_elevated` / `status` always fail with the
+/// given error, `is_elevated_or_false` answers `false` (its documented
+/// failure fallback), and `effective_uid` / `real_uid` answer `.None`.
+/// Needs no host access, so error paths are deterministic on every
+/// platform:
+///
+/// ```blood
+/// provide { neotales.os.Elevation.Failing(neotales.os.ElevationError.TokenOpenFailed(5)) } {
+///     assert !neotales.os.Elevation.is_elevated_or_false()
+/// }
+/// ```
+pub layer Elevation.Failing(move err: ElevationError): Elevation {
+    fn is_elevated() -> bool fails { ElevationError } {
+        fail err
+    }
+    fn status() -> ElevationStatus fails { ElevationError } {
+        fail err
+    }
+    fn effective_uid() -> Option<u32> {
+        .None
+    }
+    fn real_uid() -> Option<u32> {
+        .None
+    }
+    fn is_elevated_or_false() -> bool {
+        false
     }
 }
