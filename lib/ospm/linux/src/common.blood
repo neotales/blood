@@ -1,15 +1,52 @@
 namespace neotales.ospm.linux
 
+/// Default per-operation timeout in milliseconds (5 minutes), applied
+/// whenever the caller's `timeout_ms` is `0` ("use the backend
+/// default", per `neotales.ospm.core`). The 300 s bound mirrors the
+/// Rust `rs-ospm` Linux backends: a stalled mirror, held package-manager
+/// lock, debconf prompt, or `sudo` password prompt can never hang the
+/// caller forever.
+priv const DEFAULT_TIMEOUT_MS: u64 = 300000u64
+
+/// The standard system `PATH` seeded into query commands and non-
+/// interactive `apt-get` commands. `neotales.exec` environment is an
+/// exact-replacement list, so setting `LC_ALL=C` there also replaces
+/// the inherited `PATH`; seeding this standard value keeps program
+/// resolution working (`apk` lives in `/sbin` on Alpine). The tradeoff
+/// is documented in the README: inherited variables such as `HOME` and
+/// proxy settings are not carried into those commands, because the
+/// execution helpers cannot overlay the inherited environment without
+/// an `std.sys.Env` need that the `neotales.ospm` facade does not hold.
+priv const STANDARD_PATH: str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+/// Whether a codepoint is a Unicode bidi mark/control/override or an
+/// invisible format character: soft hyphen U+00AD, Arabic letter mark
+/// U+061C, zero-width space/joiners U+200B..U+200D, LRM/RLM
+/// U+200E..U+200F, embeddings/overrides U+202A..U+202E, word joiner
+/// U+2060, isolates U+2066..U+2069, and BOM U+FEFF. Mirrors the
+/// canonical core `is_bidi_control` ranges.
+priv fn is_bidi_or_format(c: u32) -> bool {
+    c == 173u32
+        || c == 1564u32
+        || (c >= 8203u32 && c <= 8207u32)
+        || (c >= 8234u32 && c <= 8238u32)
+        || c == 8288u32
+        || (c >= 8294u32 && c <= 8297u32)
+        || c == 65279u32
+}
+
 /// Whether `query` is safe to pass as one argv element to a search command.
 ///
-/// Rejects empty (unless `allow_empty`), over-long, untrimmed, flag-like
-/// (leading `-`), and control-character queries. Shell metacharacters
-/// (`; | & < > " ' \`` and `$`) are rejected even though every command here
+/// Rejects empty, over-long (> 256 bytes), untrimmed, flag-like
+/// (leading `-`), and control-character queries, including C1 controls
+/// (U+007F..U+009F) and Unicode bidi/format characters. Shell
+/// metacharacters (`; | & < > " ' \`` and `$`, plus `^ % !` for parity
+/// with the Rust backends) are rejected even though every command here
 /// is structured argv with no shell, so a query can never be re-read as
 /// syntax downstream.
-priv fn is_valid_search_query(query: str, allow_empty: bool) -> bool {
+priv fn is_valid_search_query(query: str) -> bool {
     if query.is_empty() {
-        return allow_empty
+        return false
     }
     if query.len() > 256u64 {
         return false
@@ -17,37 +54,77 @@ priv fn is_valid_search_query(query: str, allow_empty: bool) -> bool {
     if query.byte(0u64) == 45u8 {
         return false
     }
-    if query.trim() != query {
+    if std.text.trim_view(query).len() != query.len() {
         return false
     }
     if query == "." || query == ".." {
         return false
     }
-    let bad = false
     for c in query.chars() {
-        if c < 32u32 || c == 127u32 || c == 59u32 || c == 124u32 || c == 38u32 || c == 60u32 || c == 62u32 || c == 34u32 || c == 39u32 || c == 96u32 || c == 36u32 {
-            bad = true
+        if c < 32u32 || (c >= 127u32 && c <= 159u32) || is_bidi_or_format(c) {
+            return false
+        }
+        if c == 59u32 || c == 124u32 || c == 38u32 || c == 60u32 || c == 62u32 || c == 34u32 || c == 39u32 || c == 96u32 || c == 36u32 || c == 94u32 || c == 37u32 || c == 33u32 {
+            return false
         }
     }
-    !bad
+    true
 }
 
 /// Builds a command for `program`, prefixed with `sudo --` only when the
 /// caller explicitly opted into elevation (`allow_elevated`). There is never
-/// implicit elevation.
-priv fn backend_command(program: str, allow_elevated: bool) -> neotales.exec.Command {
+/// implicit elevation. When elevation is combined with
+/// `non_interactive`, `sudo -n` is emitted so a missing credential cache
+/// fails immediately instead of prompting on the terminal (where nobody
+/// can see the prompt: stdout/stderr are piped here).
+priv fn backend_command(program: str, allow_elevated: bool, non_interactive: bool) -> neotales.exec.Command {
     if allow_elevated {
-        neotales.exec.Command.new("sudo").arg("--").arg(program)
+        if non_interactive {
+            neotales.exec.Command.new("sudo").arg("-n").arg("--").arg(program)
+        } else {
+            neotales.exec.Command.new("sudo").arg("--").arg(program)
+        }
     } else {
         neotales.exec.Command.new(program)
     }
 }
 
-/// Applies `timeout_ms` to `cmd` when it is non-zero (`0` = no timeout, the
-/// backend default).
+/// The effective timeout for an operation: the caller's `timeout_ms`,
+/// or `DEFAULT_TIMEOUT_MS` when it is `0` (the core contract: `0` means
+/// "use the backend's own default timeout", never "no timeout").
+priv fn effective_timeout_ms(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0u64 {
+        DEFAULT_TIMEOUT_MS
+    } else {
+        timeout_ms
+    }
+}
+
+/// Applies the effective timeout (see `effective_timeout_ms`) to `cmd`;
+/// every command built here is bounded.
 priv fn apply_timeout(move cmd: neotales.exec.Command, timeout_ms: u64) -> neotales.exec.Command {
-    if timeout_ms > 0u64 {
-        cmd.timeout_ms(timeout_ms)
+    cmd.timeout_ms(effective_timeout_ms(timeout_ms))
+}
+
+/// Applies the query-command hygiene shared by every `list`/`search`
+/// builder: `LC_ALL=C` so banner/header parsing is locale-independent
+/// (on a non-English locale, managers localize the very strings the
+/// parsers match), a standard `PATH` (see `STANDARD_PATH`), empty stdin
+/// (queries never read it; a manager left attached to an inherited
+/// terminal stdin could block on it), and the default timeout.
+priv fn with_query_defaults(move cmd: neotales.exec.Command) -> neotales.exec.Command {
+    cmd.env("PATH", STANDARD_PATH).env("LC_ALL", "C").stdin_text("").timeout_ms(DEFAULT_TIMEOUT_MS)
+}
+
+/// Applies the non-interactive `apt-get` environment when requested:
+/// `DEBIAN_FRONTEND=noninteractive` (the `-y` flag alone does not
+/// suppress debconf/dpkg prompts), plus `LC_ALL=C` and the standard
+/// `PATH`. Interactive commands keep the inherited environment
+/// unchanged. Note `sudo` may still strip these variables unless the
+/// host's sudoers keeps them; the flag is best-effort elevation-side.
+priv fn with_apt_env(move cmd: neotales.exec.Command, non_interactive: bool) -> neotales.exec.Command {
+    if non_interactive {
+        cmd.env("PATH", STANDARD_PATH).env("LC_ALL", "C").env("DEBIAN_FRONTEND", "noninteractive")
     } else {
         cmd
     }
@@ -56,16 +133,8 @@ priv fn apply_timeout(move cmd: neotales.exec.Command, timeout_ms: u64) -> neota
 /// The package operand in `name=version` syntax (apt, apk, zypper).
 priv fn spec_eq(pkg: neotales.ospm.core.PackageRef) -> str {
     match pkg.version {
-        .Some(spec) => "${pkg.name.as_str()}=${spec.as_str()}",
-        .None => pkg.name.as_str(),
-    }
-}
-
-/// The package operand in `name@version` syntax (brew, port, scoop).
-priv fn spec_at(pkg: neotales.ospm.core.PackageRef) -> str {
-    match pkg.version {
-        .Some(spec) => "${pkg.name.as_str()}@${spec.as_str()}",
-        .None => pkg.name.as_str(),
+        .Some(spec) => "${pkg.name.as_str_view()}=${spec.as_str_view()}",
+        .None => "${pkg.name.as_str_view()}",
     }
 }
 
@@ -73,26 +142,134 @@ priv fn spec_at(pkg: neotales.ospm.core.PackageRef) -> str {
 /// apk-style `name-version` tokens when parsing).
 priv fn spec_dash(pkg: neotales.ospm.core.PackageRef) -> str {
     match pkg.version {
-        .Some(spec) => "${pkg.name.as_str()}-${spec.as_str()}",
-        .None => pkg.name.as_str(),
+        .Some(spec) => "${pkg.name.as_str_view()}-${spec.as_str_view()}",
+        .None => "${pkg.name.as_str_view()}",
     }
 }
 
-/// Runs `cmd` and returns its captured output, mapping every `ExecError` to
-/// the core `OspmError` a caller can log safely.
-priv fn run_output(move cmd: neotales.exec.Command) -> neotales.exec.Output needs { std.sys.Process } fails { neotales.ospm.core.OspmError } {
-    let program = cmd.program()
+/// Whether `text` ends with `suffix`, ASCII case-insensitively.
+priv fn ends_with_ci(text: str, suffix: str) -> bool {
+    if text.len() < suffix.len() {
+        return false
+    }
+    let start = text.len() - suffix.len()
+    let i = 0u64
+    while i < suffix.len() {
+        let b = text.byte(start + i)
+        let lower = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if lower != suffix.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Whether `name` looks like a local package file rather than a
+/// repository package name (`.rpm`, `.apk`, `.deb`, `.flatpak`,
+/// `.flatpakref`).
+priv fn has_package_file_suffix(name: str) -> bool {
+    ends_with_ci(name, ".rpm")
+        || ends_with_ci(name, ".apk")
+        || ends_with_ci(name, ".deb")
+        || ends_with_ci(name, ".flatpak")
+        || ends_with_ci(name, ".flatpakref")
+}
+
+/// Whether `name` is usable as a repository-package operand on the
+/// system backends. Core `PackageName` validation accepts shapes the
+/// Linux managers would misread: path separators and `@scope/pkg`
+/// forms (`dir/evil.rpm`, `@scope/pkg`), local package-file suffixes
+/// (`foo.rpm` installs a local file on dnf/apk/zypper), and a trailing
+/// `-` (which `apt-get install` reads as "remove this package"). Those
+/// are rejected here; the execution helpers (`install`/`remove`) fail
+/// with `OspmError.InvalidPackageName` before anything runs. The pure
+/// `*_command` builders cannot fail without breaking the
+/// `neotales.ospm` facade signatures, so they document this rule
+/// instead of enforcing it.
+priv fn is_valid_repo_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    if name.contains("/") || name.contains("@") {
+        return false
+    }
+    if name.byte(name.len() - 1u64) == 45u8 {
+        return false
+    }
+    if has_package_file_suffix(name) {
+        return false
+    }
+    true
+}
+
+/// Whether `spec` is usable as the version part of a backend operand.
+/// Core `VersionSpec` validation rejects whitespace/controls but
+/// accepts `/`, glob metacharacters (`*`, `?`, `[`, `]`), comparison
+/// operators, and `=`, which the Linux managers would misread
+/// (`curl-/../evil.rpm`, `curl-*` glob expansion, `name=>1.0` on apk,
+/// `name=1.0/sid` target-release selection on apt). Those are rejected
+/// here; see `is_valid_repo_name` for where this is enforced.
+priv fn is_valid_backend_version(spec: str) -> bool {
+    for c in spec.chars() {
+        if c == 47u32 || c == 42u32 || c == 63u32 || c == 91u32 || c == 93u32 || c == 60u32 || c == 62u32 || c == 61u32 {
+            return false
+        }
+    }
+    true
+}
+
+/// Fails `OspmError.InvalidPackageName` when `name` is not a usable
+/// repository operand (see `is_valid_repo_name`).
+priv fn require_repo_name(name: neotales.ospm.core.PackageName) -> () fails { neotales.ospm.core.OspmError } {
+    if !is_valid_repo_name(name.as_str()) {
+        fail .InvalidPackageName
+    }
+    ()
+}
+
+/// Fails `OspmError.InvalidVersion` when `pkg` carries a version that
+/// is not usable in a backend operand (see `is_valid_backend_version`).
+priv fn require_backend_version(pkg: neotales.ospm.core.PackageRef) -> () fails { neotales.ospm.core.OspmError } {
+    match pkg.version {
+        .Some(spec) => {
+            if !is_valid_backend_version(spec.as_str()) {
+                fail .InvalidVersion
+            }
+            ()
+        }
+        .None => (),
+    }
+}
+
+/// Maps an `ExecError` onto the core `OspmError` a caller can log
+/// safely, naming `display_program` (the manager, not `sudo`, when the
+/// command was elevated). The detail is passed through raw:
+/// `OspmError.command_failed` sanitizes it (ANSI/control stripping,
+/// URL-credential redaction, truncation), so no second sanitize pass
+/// is needed here. The `NonZeroExit`/`EmptyPipeline`/`Utf8Error` arms
+/// are unreachable from `Command.output()` today and are retained so
+/// the mapping stays exhaustive if the runner ever changes.
+priv fn map_exec_error(err: neotales.exec.ExecError, display_program: str) -> neotales.ospm.core.OspmError {
+    match err {
+        neotales.exec.ExecError.NotFound { .. } => neotales.ospm.core.OspmError.NotAvailable,
+        neotales.exec.ExecError.SpawnFailed { .. } => neotales.ospm.core.OspmError.IoError,
+        neotales.exec.ExecError.NonZeroExit { code, stderr, .. } => neotales.ospm.core.OspmError.command_failed(display_program, code, std.text.from_utf8_lossy(stderr)),
+        neotales.exec.ExecError.Timeout { .. } => neotales.ospm.core.OspmError.command_failed(display_program, -1i32, "timed out"),
+        neotales.exec.ExecError.InvalidCommand { .. } => neotales.ospm.core.OspmError.IoError,
+        neotales.exec.ExecError.IoError { .. } => neotales.ospm.core.OspmError.IoError,
+        neotales.exec.ExecError.EmptyPipeline => neotales.ospm.core.OspmError.IoError,
+        neotales.exec.ExecError.Utf8Error { .. } => neotales.ospm.core.OspmError.ParseError,
+    }
+}
+
+/// Runs `cmd` and returns its captured output, naming
+/// `display_program` in any `CommandFailed` it produces.
+priv fn run_output_named(move cmd: neotales.exec.Command, display_program: str) -> neotales.exec.Output needs { std.sys.Process } fails { neotales.ospm.core.OspmError } {
     let result: Result<neotales.exec.Output, neotales.ospm.core.OspmError> = try {
         .Ok(cmd.output()?)
     } catch {
-        neotales.exec.ExecError.NotFound { .. } => .Err(neotales.ospm.core.OspmError.NotAvailable),
-        neotales.exec.ExecError.SpawnFailed { .. } => .Err(neotales.ospm.core.OspmError.IoError),
-        neotales.exec.ExecError.NonZeroExit { code, stderr, .. } => .Err(neotales.ospm.core.OspmError.command_failed(program, code, neotales.ospm.core.sanitize_stderr_default(std.text.from_utf8_lossy(stderr)))),
-        neotales.exec.ExecError.Timeout { .. } => .Err(neotales.ospm.core.OspmError.command_failed(program, -1i32, "timed out")),
-        neotales.exec.ExecError.InvalidCommand { .. } => .Err(neotales.ospm.core.OspmError.IoError),
-        neotales.exec.ExecError.IoError { .. } => .Err(neotales.ospm.core.OspmError.IoError),
-        neotales.exec.ExecError.EmptyPipeline => .Err(neotales.ospm.core.OspmError.IoError),
-        neotales.exec.ExecError.Utf8Error { .. } => .Err(neotales.ospm.core.OspmError.ParseError),
+        err => .Err(map_exec_error(err, display_program))
     }
     match result {
         .Ok(out) => out,
@@ -100,13 +277,19 @@ priv fn run_output(move cmd: neotales.exec.Command) -> neotales.exec.Output need
     }
 }
 
+/// Runs `cmd` and returns its captured output, naming the command's own
+/// program in any `CommandFailed` it produces.
+priv fn run_output(move cmd: neotales.exec.Command) -> neotales.exec.Output needs { std.sys.Process } fails { neotales.ospm.core.OspmError } {
+    let program = cmd.program()
+    run_output_named(cmd, program)?
+}
+
 /// Runs `cmd` for effect, failing with a sanitized `CommandFailed` on a
 /// non-zero exit.
-priv fn run_checked(move cmd: neotales.exec.Command) -> () needs { std.sys.Process } fails { neotales.ospm.core.OspmError } {
-    let program = cmd.program()
-    let out = run_output(cmd)?
+priv fn run_checked_named(move cmd: neotales.exec.Command, display_program: str) -> () needs { std.sys.Process } fails { neotales.ospm.core.OspmError } {
+    let out = run_output_named(cmd, display_program)?
     if out.code != 0 {
-        fail neotales.ospm.core.OspmError.command_failed(program, out.code, neotales.ospm.core.sanitize_stderr_default(out.error_text()))
+        fail neotales.ospm.core.OspmError.command_failed(display_program, out.code, out.error_text())
     }
     ()
 }
@@ -115,27 +298,21 @@ priv fn run_checked(move cmd: neotales.exec.Command) -> () needs { std.sys.Proce
 /// `CommandFailed` on a non-zero exit.
 priv fn run_capture(move cmd: neotales.exec.Command) -> str needs { std.sys.Process } fails { neotales.ospm.core.OspmError } {
     let program = cmd.program()
-    let out = run_output(cmd)?
+    let out = run_output_named(cmd, program)?
     if out.code != 0 {
-        fail neotales.ospm.core.OspmError.command_failed(program, out.code, neotales.ospm.core.sanitize_stderr_default(out.error_text()))
+        fail neotales.ospm.core.OspmError.command_failed(program, out.code, out.error_text())
     }
     out.text()
 }
 
-/// Splits `line` on runs of spaces and tabs.
+/// Splits `line` on runs of whitespace (spaces and tabs).
 priv fn ws_tokens(line: str) -> Vec<str> {
-    let spaced = line.replace("\t", " ")
-    let tokens: Vec<str> = []
-    for tok in spaced.split(" ") {
-        if !tok.is_empty() {
-            tokens.push(tok.clone())
-        }
-    }
-    tokens
+    std.text.split_whitespace(line)
 }
 
 /// Splits `text` at the last occurrence of byte `needle`, if any.
-priv fn rsplit_last(text: str, needle: u8) -> Option<(str, str)> {
+/// `needle` must be ASCII so the slice points are char boundaries.
+priv fn rsplit_last(text: str, needle: u8) -> Option<(str, str)> requires needle < 128u8 {
     let found: Option<u64> = .None
     let i = 0u64
     while i < text.len() {
@@ -150,6 +327,20 @@ priv fn rsplit_last(text: str, needle: u8) -> Option<(str, str)> {
     }
 }
 
+/// Splits `text` at the first `sep`, if present, keeping the remainder
+/// (including any later separators) intact in the second element.
+priv fn split_once_opt(text: str, sep: str) -> Option<(str, str)> {
+    let found: Option<std.text.Pair> = try {
+        .Some(std.text.split_once(text, sep)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    match found {
+        .Some(pair) => .Some((pair.before, pair.after)),
+        .None => .None,
+    }
+}
+
 /// Whether `line` is a table separator row (only `-`, `=`, spaces, or tabs,
 /// with at least one rule character).
 priv fn is_separator_row(line: str) -> bool {
@@ -157,11 +348,28 @@ priv fn is_separator_row(line: str) -> bool {
     if trimmed.is_empty() {
         return false
     }
-    let bad = false
     for c in trimmed.chars() {
         if c != 45u32 && c != 61u32 && c != 32u32 && c != 9u32 {
-            bad = true
+            return false
         }
     }
-    !bad && (trimmed.contains("-") || trimmed.contains("="))
+    trimmed.contains("-") || trimmed.contains("=")
+}
+
+/// Whether a trimmed dnf/yum line is a banner/diagnostic line rather
+/// than a package row: repository-loading chatter ("Updating and
+/// loading repositories:", "Loaded plugins: ...", "Last metadata
+/// expiration check: ...") and no-match reports ("No matching
+/// packages to list", "No matches found") all tokenize like
+/// `name version source` rows and must never become packages.
+priv fn is_rpm_banner(trimmed: str) -> bool {
+    trimmed.starts_with("Installed")
+        || trimmed.starts_with("Updating")
+        || trimmed.starts_with("Loaded plugins")
+        || trimmed.starts_with("Last metadata")
+        || trimmed.starts_with("No matching")
+        || trimmed.starts_with("No matches")
+        || trimmed.starts_with("No packages")
+        || trimmed.starts_with("Matched")
+        || trimmed.starts_with("===")
 }
