@@ -22,11 +22,16 @@ Examples below are from a consuming package, so names carry the
 ## Builders are explicit
 
 `BuilderEndpoint.parse` accepts cleartext TCP (`tcp://`/`http://`, explicit
-port required), TLS TCP (`https://`), and Unix sockets (`unix:///` or
-`unix:/…` with an absolute, contained path). Credentials, queries,
-fragments, whitespace/controls, and path-bearing network endpoints are
-rejected. `BuilderSelection.new(label, endpoint)` pairs the endpoint with a
-diagnostic label that never routes anything.
+port required), TLS TCP (`https://`), and Unix sockets (`unix:///` or the
+short `unix:/…` form, with an absolute, contained path). Scheme matching is
+case-insensitive in every form. Credentials, queries, fragments (including
+in the short `unix:` form), Unicode whitespace and controls (including C1
+controls such as U+0085), backslashes, empty or non-IPv6 bracketed hosts,
+and path-bearing network endpoints are rejected; non-ASCII input is handled
+without trapping. Error messages never echo raw endpoint input:
+`UnsupportedScheme` carries only a short validated scheme token (or nothing),
+never credentials. `BuilderSelection.new(label, endpoint)` pairs the
+endpoint with a diagnostic label that never routes anything.
 
 ```blood
 let builder = neotales.docker.buildkit.BuilderSelection.new(
@@ -46,8 +51,14 @@ backslashes). Fluent `with_*` helpers add build args, named contexts,
 cache imports/exports (`CacheSpec`), secret mounts (`SecretMount`: env,
 file, or inline bytes), SSH mounts (`SshMount`), platforms, tags, stage,
 frontend (`BuildFrontend`), `no_cache`, and `pull`. `request.validate()`
-re-checks the whole shape; `request.check()` fails with the specific
-`BuildKitError` variant.
+re-checks the whole shape (including bounded list sizes and unique
+secret/SSH ids); `request.check()` fails with the specific
+`BuildKitError` variant naming the offending field (`args`,
+`named_contexts`, `platforms`, `tags`, or `stage`). `CacheSpec.validate()`
+requires a non-empty bounded cache reference and well-formed, duplicate-free
+attributes, and `SecretMount.file(...)` paths are confined inside the build
+context exactly like Dockerfile paths (no absolute paths, `..`, drive
+prefixes, backslashes, or controls).
 
 Diagnostics are metadata-only by design: `describe()` on requests,
 responses, mounts, and progress events reports endpoint, Dockerfile,
@@ -80,8 +91,15 @@ which makes accidental daemon access impossible to wire by omission.
 (`with_response(s)`, returned in order), and may lower the context limit
 (`with_context_limit`). The fixture:
 
-- **records every solve request** (including ones it then rejects) behind
-  `recorded_requests()` / `recorded_count()`;
+- **records solve requests** (including ones it then rejects) behind
+  `recorded_requests()` / `recorded_count()`. Retention is bounded
+  (`MAX_RECORDED_REQUESTS` requests and `MAX_RECORDED_CONTEXT_BYTES` of
+  context/inline-secret bytes); `recorded_count()` always reports the total
+  number of solve calls;
+- validates each request with `request.check()` before serving it, and
+  revalidates the queued response's event plan, image references, metadata,
+  and (when present) its solve id — an invalid queued response fails with
+  `InvalidFixture` and is not consumed;
 - matches builders by **endpoint only** — a mismatched endpoint fails with
   `BuilderMismatch` and consumes no queued response (labels are
   diagnostics);
@@ -115,8 +133,12 @@ Fixture plans can also come from the versioned JSON format the Rust
 adapter uses — `FixtureConfig.from_json(builder, text)` parses
 `{"version":1,"statuses":[…]}` with the same phases/fields and the same
 validation (exactly one terminal event, at the end; bounded text;
-sane progress counts), and `FixtureConfig.from_events(builder, events)`
-takes a programmatic plan.
+sane progress counts). The JSON reader is strict: the root must be an
+object, unknown or duplicate keys (root and per-status) are rejected,
+malformed field types (a non-u64 `total`/`current`/`context_bytes`, a
+non-string element in `image_refs`, …) fail instead of being dropped, and a
+`failed` status needs a non-empty, control-free message.
+`FixtureConfig.from_events(builder, events)` takes a programmatic plan.
 
 ## Differences from the Rust contract
 
@@ -134,8 +156,12 @@ intentionally leaves for a future real adapter.
   filesystem, or Docker/Buildx configuration.
 - A request whose builder endpoint differs from the fixture's pinned
   endpoint never falls back to any other builder.
-- Secret bytes live in memory in `SecretMount` values and recorded
-  requests; treat fixture recordings as sensitive in tests.
+- Secret and context bytes live in memory in `SecretMount` values,
+  `SolveRequest.context`, and retained fixture recordings; treat fixture
+  recordings as sensitive in tests. Blood provides no automatic drop
+  zeroization for these plain structs: call `SecretMount.wipe()`,
+  `SolveRequest.clear_secrets()`, `SolveRequest.wipe_context()`, or
+  `wipe_bytes()` to zeroize explicitly with volatile stores when done.
 
 ## Tests
 
@@ -158,4 +184,13 @@ paths, label length (128-byte) and control-character bounds, cache
 importer/exporter/mode contracts, `SecretSource.kind_name()` and
 secret/SSH mount validation (including `check()` naming the invalid
 field), and deterministic replay of failed and cancelled fixture plans
-plus exhausted-queue failure.
+plus exhausted-queue failure. Regression coverage also pins the audit
+findings: non-ASCII endpoints never trap, the short `unix:` form rejects
+queries/fragments and accepts any scheme case, `UnsupportedScheme` never
+echoes credentials, empty/backslash/non-IPv6 hosts are rejected, C1 and
+Unicode-whitespace controls are rejected everywhere, secret file mounts
+are context-confined, cache references/attributes are validated, JSON
+fixtures reject unknown keys and malformed fields, `check()` names each
+invalid field (including duplicate secret/SSH ids), the fixture validates
+requests and queued responses (including solve ids) under one lock with
+bounded recording, and the `wipe` helpers zeroize secret/context bytes.
