@@ -1,5 +1,10 @@
 namespace neotales.retry
 
+/// Largest token capacity whose milli-token form (`capacity * 1000`) still
+/// fits in a `u64`. Bigger requests are clamped to this at construction, so
+/// `capacity_tokens()` always matches the milli-tokens actually held.
+priv const MAX_CAPACITY_TOKENS: u64 = 18446744073709551615u64 / 1000u64
+
 /// A budget that stops retries from becoming a self-inflicted storm.
 ///
 /// Two shapes share one token counter (tracked in milli-tokens so ratio
@@ -12,16 +17,25 @@ namespace neotales.retry
 ///   `ratio(1, 10, burst)` mints one retry per ten successes), capped at
 ///   `burst_tokens`. This is the Finagle-style rule that retries may claim
 ///   only a fixed fraction of successful work. `den == 0` is clamped to `1`.
+///   The budget starts full at `burst_tokens`; afterwards minting is exact
+///   rational arithmetic — the fractional remainder is carried between
+///   successes, so `ratio(1, 3, ..)` grants a token every 3 successes and
+///   `ratio(1, 1001, ..)` still grants one every 1001 successes instead of
+///   minting zero forever.
 ///
 /// One retry costs one token. Time is always supplied by the caller as
-/// `now_ms`, so tests advance a `ManualClock` instead of sleeping. The
-/// budget is a plain value: drive it with `mut` methods, or pass it
-/// (mutably borrowed) to `retry_call_with_budget`.
+/// `now_ms`, so tests advance a `ManualClock` instead of sleeping. A
+/// backward clock reading (`now_ms` before the last refill) mints nothing
+/// and does not rewind the refill stamp, so a later reading at the original
+/// time cannot refill the same interval twice. The budget is a plain value:
+/// drive it with `mut` methods, or pass it (mutably borrowed) to
+/// `retry_call_with_budget`.
 pub struct RetryBudget {
     priv capacity_tokens: u64,
     priv refill_per_second: u64,
     priv ratio_num: u64,
     priv ratio_den: u64,
+    priv ratio_credit: u64,
     priv ratio_mode: bool,
     priv tokens_milli: u64,
     priv last_ms: u64,
@@ -31,14 +45,18 @@ pub struct RetryBudget {
 }
 
 /// A token bucket starting full, refilling over injected-clock time.
+///
+/// Capacity above `u64::MAX / 1000` tokens is clamped to that bound.
 pub fn RetryBudget.token_bucket(capacity_tokens: u64, refill_per_second: u64) -> RetryBudget {
+    let capacity = std.num.min(capacity_tokens, MAX_CAPACITY_TOKENS)
     RetryBudget {
-        capacity_tokens,
+        capacity_tokens: capacity,
         refill_per_second,
         ratio_num: 0u64,
         ratio_den: 1u64,
+        ratio_credit: 0u64,
         ratio_mode: false,
-        tokens_milli: sat_mul(capacity_tokens, 1000u64),
+        tokens_milli: capacity * 1000u64,
         last_ms: 0u64,
         started: false,
         successes: 0u64,
@@ -47,14 +65,19 @@ pub fn RetryBudget.token_bucket(capacity_tokens: u64, refill_per_second: u64) ->
 }
 
 /// A ratio budget: each success mints `num/den` tokens up to `burst_tokens`.
+///
+/// Starts full at `burst_tokens` (clamped to `u64::MAX / 1000`). Fractional
+/// credit below one token is carried exactly between successes.
 pub fn RetryBudget.ratio(num: u64, den: u64, burst_tokens: u64) -> RetryBudget {
+    let capacity = std.num.min(burst_tokens, MAX_CAPACITY_TOKENS)
     RetryBudget {
-        capacity_tokens: burst_tokens,
+        capacity_tokens: capacity,
         refill_per_second: 0u64,
         ratio_num: num,
         ratio_den: if den == 0u64 { 1u64 } else { den },
+        ratio_credit: 0u64,
         ratio_mode: true,
-        tokens_milli: sat_mul(burst_tokens, 1000u64),
+        tokens_milli: capacity * 1000u64,
         last_ms: 0u64,
         started: false,
         successes: 0u64,
@@ -91,7 +114,7 @@ pub fn RetryBudget.try_acquire(mut b: RetryBudget, now_ms: u64) -> bool {
     b.refill(now_ms)
     if b.tokens_milli >= 1000u64 {
         b.tokens_milli = b.tokens_milli - 1000u64
-        b.retries_granted = sat_add(b.retries_granted, 1u64)
+        b.retries_granted = b.retries_granted.saturating_add(1u64)
         true
     } else {
         false
@@ -104,11 +127,23 @@ pub fn RetryBudget.try_acquire(mut b: RetryBudget, now_ms: u64) -> bool {
 /// buckets only advance their refill clock.
 pub fn RetryBudget.record_success(mut b: RetryBudget, now_ms: u64) {
     b.refill(now_ms)
-    b.successes = sat_add(b.successes, 1u64)
+    b.successes = b.successes.saturating_add(1u64)
     if b.ratio_mode {
-        let mint = sat_mul(b.ratio_num, 1000u64) / b.ratio_den
-        let cap = sat_mul(b.capacity_tokens, 1000u64)
-        b.tokens_milli = min_u64(cap, sat_add(b.tokens_milli, mint))
+        // Exact rational minting: `whole` tokens per success plus the
+        // remainder `num % den`, carried in `ratio_credit` (always below
+        // `den`) until it completes another whole token. Splitting first
+        // keeps huge ratios exact: ratio(u64::MAX/10, u64::MAX/10) mints
+        // a full token, where saturating `num * 1000` minted only 10
+        // milli-tokens.
+        let whole = b.ratio_num / b.ratio_den
+        let rem = b.ratio_num % b.ratio_den
+        let sum = b.ratio_credit.wrapping_add(rem)
+        let carried = sum < b.ratio_credit || sum >= b.ratio_den
+        b.ratio_credit = if carried { sum.wrapping_sub(b.ratio_den) } else { sum }
+        let frac_milli = if carried { 1000u64 } else { 0u64 }
+        let mint = whole.saturating_mul(1000u64).saturating_add(frac_milli)
+        let cap = b.capacity_tokens * 1000u64
+        b.tokens_milli = std.num.min(cap, b.tokens_milli.saturating_add(mint))
     }
 }
 
@@ -125,20 +160,27 @@ pub fn RetryBudget.available_milli(mut b: RetryBudget, now_ms: u64) -> u64 {
 }
 
 /// Refills a token bucket from elapsed injected-clock time and stamps `now_ms`.
+///
+/// A reading at or before the stamp (equal, or a backward clock jump) leaves
+/// the stamp untouched and mints nothing, so intervals are never refilled
+/// twice.
 priv fn RetryBudget.refill(mut b: RetryBudget, now_ms: u64) {
     if !b.started {
         b.started = true
         b.last_ms = now_ms
         return
     }
-    let elapsed_ms = sat_sub(now_ms, b.last_ms)
+    if now_ms <= b.last_ms {
+        return
+    }
+    let elapsed_ms = now_ms - b.last_ms
     b.last_ms = now_ms
-    if b.ratio_mode || elapsed_ms == 0u64 {
+    if b.ratio_mode {
         return
     }
     // One token per second is 1000 milli-tokens per 1000 ms, i.e. exactly
     // `refill_per_second` milli-tokens per elapsed millisecond.
-    let added = sat_mul(elapsed_ms, b.refill_per_second)
-    let cap = sat_mul(b.capacity_tokens, 1000u64)
-    b.tokens_milli = min_u64(cap, sat_add(b.tokens_milli, added))
+    let added = elapsed_ms.saturating_mul(b.refill_per_second)
+    let cap = b.capacity_tokens * 1000u64
+    b.tokens_milli = std.num.min(cap, b.tokens_milli.saturating_add(added))
 }
