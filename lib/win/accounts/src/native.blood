@@ -32,9 +32,17 @@ pub shareable extern service Sys {
 /// Largest output buffer a single packed retry may grow to.
 priv const MAX_PACKED_BYTES: u64 = 16777216u64
 
+/// Saturation value for a raw error code whose positive magnitude
+/// does not fit `i32` (`i32::MIN`, where negation would trap under
+/// `@overflow(trap)`). Local packed-buffer/protocol failures use
+/// `SystemError(-1)` instead (see `types.blood`).
+priv const PROTOCOL_ERROR_CODE: i32 = 2147483647i32
+
 /// Maps a native status code to an `AccountError`. Status `7` is handled
 /// by the retry loops and never reaches here; any other unlisted
-/// positive code surfaces as `SystemError(code)`.
+/// positive code surfaces as `SystemError(code)`. A negative raw code
+/// surfaces as its positive magnitude, except `i32::MIN`, whose
+/// negation would trap: it saturates to `SystemError(2147483647)`.
 priv fn error_of(rc: i32) -> AccountError {
     match rc {
         1i32 => .UnsupportedPlatform,
@@ -43,14 +51,23 @@ priv fn error_of(rc: i32) -> AccountError {
         4i32 => .AccessDenied,
         5i32 => .InvalidName,
         6i32 => .PasswordPolicy,
-        _ => if rc < 0i32 { .SystemError(-rc) } else { .SystemError(rc) },
+        _ => if rc < 0i32 {
+            if rc == -2147483647i32 - 1i32 {
+                .SystemError(PROTOCOL_ERROR_CODE)
+            } else {
+                .SystemError(-rc)
+            }
+        } else {
+            .SystemError(rc)
+        },
     }
 }
 
 /// Reads a little-endian `u32` at `at`, or `0` when out of range (the
 /// packed-buffer parsers bounds-check against the declared total first).
+/// Written as `b.len() - at >= 4` so a huge `at` cannot overflow.
 priv fn u32le(b: [u8], at: u64) -> u64 {
-    if at + 4u64 <= b.len() {
+    if at <= b.len() && b.len() - at >= 4u64 {
         b[at].to_u64() | (b[at + 1u64].to_u64() << 8u64) | (b[at + 2u64].to_u64() << 16u64) | (b[at + 3u64].to_u64() << 24u64)
     } else {
         0u64
@@ -58,10 +75,16 @@ priv fn u32le(b: [u8], at: u64) -> u64 {
 }
 
 /// Takes one length-prefixed field from a packed buffer, advancing `at`.
+/// Bounds are checked against the declared `total` (which must itself
+/// fit the buffer) before any read, using subtraction form so no
+/// addition can overflow under `@overflow(trap)`.
 priv fn take_field(b: [u8], mut at: u64, total: u64) -> Vec<u8> fails { AccountError } {
+    if total > b.len() || at > total || total - at < 4u64 {
+        fail .SystemError(-1i32)
+    }
     let len = u32le(b, at)
     at += 4u64
-    if at + len > total {
+    if len > total - at {
         fail .SystemError(-1i32)
     }
     let out = b[at..at + len].to_vec()
@@ -75,21 +98,25 @@ priv fn text_of(bytes: Vec<u8>) -> str {
     std.text.from_utf8_lossy(bytes)
 }
 
-/// Whether `name` is a usable SAM account name: non-empty, NUL-free,
-/// no trailing/leading space rules beyond non-emptiness, and none of
-/// the characters Windows forbids in account names
-/// (`" / \ [ ] : ; | = , + * ? < > @`).
+/// Whether `name` is a usable SAM account name: 1..=256 bytes, not
+/// `"."`/`".."`, no leading/trailing whitespace, NUL-free, and none
+/// of the characters Windows forbids in account names
+/// (`" / \ [ ] : ; | = , + * ? < > @`), DEL (`0x7F`), or any other
+/// control character. Interior spaces are allowed.
 priv fn is_valid_account_name(name: str) -> bool {
-    if name.is_empty() || name.contains("\0") {
+    if name.is_empty() || name == "." || name == ".." || name.trim() != name {
         return false
     }
     let bytes = std.bytes.of_str(name)
+    if bytes.len() > 256u64 {
+        return false
+    }
     for b in bytes {
         let bad = b == 34u8 || b == 47u8 || b == 92u8 || b == 91u8 || b == 93u8 || b == 58u8 || b == 59u8 || b == 124u8 || b == 61u8 || b == 44u8 || b == 43u8 || b == 42u8 || b == 63u8 || b == 60u8 || b == 62u8 || b == 64u8
         if bad {
             return false
         }
-        if b < 32u8 {
+        if b < 32u8 || b == 127u8 {
             return false
         }
     }
@@ -99,6 +126,48 @@ priv fn is_valid_account_name(name: str) -> bool {
 /// Validates a single account name for any operation.
 priv fn validate_name(name: str) -> () fails { AccountError } {
     if !is_valid_account_name(name) {
+        fail .InvalidName
+    }
+}
+
+/// The account part of a possibly qualified member specifier:
+/// `"DOMAIN\\alice"` -> `"alice"`, `"alice"` -> `"alice"`. Anything
+/// that is not a single-backslash split keeps the whole string (such
+/// input is rejected by `validate_member_name` before this matters).
+priv fn member_account_name(member: str) -> str {
+    let parts = member.split("\\")
+    if parts.len() == 2u64 {
+        parts[1].clone()
+    } else {
+        member.clone()
+    }
+}
+
+/// Validates a group member specifier: either a plain account name or
+/// a qualified `DOMAIN\account` (as returned by
+/// `NetLocalGroupGetMembers` level 3 on Windows, e.g.
+/// `"MACHINE\\Alice"`). The domain and account parts must both be
+/// non-empty and valid, and there may be only one backslash.
+priv fn validate_member_name(member: str) -> () fails { AccountError } {
+    if member.is_empty() || member.len() > 256u64 || member.contains("\0") {
+        fail .InvalidName
+    }
+    let bytes = std.bytes.of_str(member)
+    for b in bytes {
+        if b < 32u8 || b == 127u8 {
+            fail .InvalidName
+        }
+    }
+    let parts = member.split("\\")
+    if parts.len() == 1u64 {
+        validate_name(member)?
+    } else if parts.len() == 2u64 {
+        if parts[0].is_empty() || parts[1].is_empty() {
+            fail .InvalidName
+        }
+        validate_name(parts[0])?
+        validate_name(parts[1])?
+    } else {
         fail .InvalidName
     }
 }
@@ -139,10 +208,16 @@ priv fn users_from_packed(b: [u8]) -> Vec<LocalUser> fails { AccountError } {
         let name = text_of(take_field(b, mut at, total)?)
         let full_name = text_of(take_field(b, mut at, total)?)
         let comment = text_of(take_field(b, mut at, total)?)
+        if at > total || total - at < 4u64 {
+            fail .SystemError(-1i32)
+        }
         let disabled = u32le(b, at) != 0u64
         at += 4u64
         out.push(LocalUser { name, full_name, comment, disabled })
         i += 1u64
+    }
+    if at != total {
+        fail .SystemError(-1i32)
     }
     out
 }
@@ -163,6 +238,9 @@ priv fn groups_from_packed(b: [u8]) -> Vec<LocalGroup> fails { AccountError } {
         out.push(LocalGroup { name, comment })
         i += 1u64
     }
+    if at != total {
+        fail .SystemError(-1i32)
+    }
     out
 }
 
@@ -179,6 +257,9 @@ priv fn members_from_packed(b: [u8]) -> Vec<str> fails { AccountError } {
     while i < count {
         out.push(text_of(take_field(b, mut at, total)?))
         i += 1u64
+    }
+    if at != total {
+        fail .SystemError(-1i32)
     }
     out
 }
@@ -208,7 +289,7 @@ pub fn list_users() -> Vec<LocalUser> needs { Sys } fails { AccountError } {
         }
         if rc == 7i32 {
             let need = u32le(out, 0u64)
-            if need == 0u64 || need > MAX_PACKED_BYTES {
+            if need == 0u64 || need <= cap || need > MAX_PACKED_BYTES {
                 fail .SystemError(-1i32)
             }
             cap = need + 16u64
@@ -256,7 +337,7 @@ pub fn list_groups() -> Vec<LocalGroup> needs { Sys } fails { AccountError } {
         }
         if rc == 7i32 {
             let need = u32le(out, 0u64)
-            if need == 0u64 || need > MAX_PACKED_BYTES {
+            if need == 0u64 || need <= cap || need > MAX_PACKED_BYTES {
                 fail .SystemError(-1i32)
             }
             cap = need + 16u64
@@ -289,25 +370,29 @@ pub fn delete_group(name: str) -> () needs { Sys } fails { AccountError } {
     }
 }
 
-/// Adds `member` to `group` natively (`NetLocalGroupAddMembers`).
-/// Missing group or member fails with `NotFound`; an existing
-/// membership fails with `AlreadyExists`.
+/// Adds `member` to `group` natively (`NetLocalGroupAddMembers`
+/// level 3). `member` may be a plain account name or a qualified
+/// `DOMAIN\account` specifier. Missing group or member fails with
+/// `NotFound`; an existing membership fails with `AlreadyExists`.
 /// On Linux/macOS: `UnsupportedPlatform`.
 pub fn add_group_member(group: str, member: str) -> () needs { Sys } fails { AccountError } {
     validate_name(group)?
-    validate_name(member)?
+    validate_member_name(member)?
     let rc = Sys.blood_win_acct_add_group_member(group, member)
     if rc != 0i32 {
         fail error_of(rc)
     }
 }
 
-/// Removes `member` from `group` natively (`NetLocalGroupDelMembers`).
-/// Missing group or membership fails with `NotFound`.
+/// Removes `member` from `group` natively
+/// (`NetLocalGroupDelMembers` level 3). `member` may be a plain
+/// account name or a qualified `DOMAIN\account` specifier (such as
+/// one returned by `list_group_members` on Windows). Missing group
+/// or membership fails with `NotFound`.
 /// On Linux/macOS: `UnsupportedPlatform`.
 pub fn remove_group_member(group: str, member: str) -> () needs { Sys } fails { AccountError } {
     validate_name(group)?
-    validate_name(member)?
+    validate_member_name(member)?
     let rc = Sys.blood_win_acct_remove_group_member(group, member)
     if rc != 0i32 {
         fail error_of(rc)
@@ -315,7 +400,10 @@ pub fn remove_group_member(group: str, member: str) -> () needs { Sys } fails { 
 }
 
 /// Lists the members of `group` natively (`NetLocalGroupGetMembers`
-/// level 0) as member names. Missing groups fail with `NotFound`.
+/// level 3) as member names. On Windows these are qualified
+/// `DOMAIN\name` specifiers (e.g. `"MACHINE\\Alice"`); both
+/// `add_group_member` and `remove_group_member` accept that form.
+/// Missing groups fail with `NotFound`.
 /// On Linux/macOS: `UnsupportedPlatform`.
 pub fn list_group_members(group: str) -> Vec<str> needs { Sys } fails { AccountError } {
     validate_name(group)?
@@ -330,7 +418,7 @@ pub fn list_group_members(group: str) -> Vec<str> needs { Sys } fails { AccountE
         }
         if rc == 7i32 {
             let need = u32le(out, 0u64)
-            if need == 0u64 || need > MAX_PACKED_BYTES {
+            if need == 0u64 || need <= cap || need > MAX_PACKED_BYTES {
                 fail .SystemError(-1i32)
             }
             cap = need + 16u64

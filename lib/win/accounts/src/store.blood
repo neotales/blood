@@ -85,11 +85,14 @@ pub layer AccountStore.Live: AccountStore needs { Sys } {
     }
 }
 
-/// One remembered user. The password stays inside this private record:
-/// no accessor returns it, and `LocalUser` rows never carry it.
+/// One remembered user. The password stays inside this private record
+/// as raw bytes (never `str`, so it can be wiped): no accessor
+/// returns it, `LocalUser` rows never carry it, and it is overwritten
+/// with zeros before the record is dropped on delete. `Vec<u8>` also
+/// means read paths never need to clone it (see `mem_list_*`).
 priv struct MemUser {
     user: LocalUser,
-    password: str,
+    password: Vec<u8>,
 }
 
 /// One remembered group with its member names.
@@ -105,20 +108,27 @@ priv struct MemState {
     groups: Vec<MemGroup>,
 }
 
-/// ASCII case-folds text the way SAM account-name matching does:
-/// `A-Z` become `a-z`, every other byte is kept.
-priv fn fold_ascii(s: str) -> str {
-    let bs = std.bytes.of_str(s)
-    let out: Vec<u8> = []
-    for b in bs {
-        out.push(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
-    }
-    std.text.from_utf8_lossy(out)
+/// Folds one byte the way SAM account-name matching does: `A-Z`
+/// become `a-z`, every other byte is kept.
+priv fn fold_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
 }
 
-/// Whether two account names match ignoring ASCII case.
+/// Whether two account names match ignoring ASCII case. Compares
+/// `str` bytes in place (via `.byte(i)`), so a comparison inside an
+/// O(N) scan allocates nothing.
 priv fn same_name(a: str, b: str) -> bool {
-    fold_ascii(a) == fold_ascii(b)
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if fold_byte(a.byte(i)) != fold_byte(b.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
 }
 
 /// Index of the user `name` in `state.users`, or `None`.
@@ -146,7 +156,7 @@ priv fn group_index(state: MemState, name: str) -> Option<u64> {
 }
 
 /// Whether `members` already contains `name` (case-insensitive).
-priv fn has_member(members: Vec<str>, name: str) -> bool {
+priv fn has_member(members: [str], name: str) -> bool {
     for member in members {
         if same_name(member, name) {
             return true
@@ -155,31 +165,45 @@ priv fn has_member(members: Vec<str>, name: str) -> bool {
     false
 }
 
-/// Clones the whole memory state out of the mutex.
-priv fn mem_snapshot(state: view std.sync.Shared<std.sync.Mutex<MemState>>) -> MemState {
-    std.sync.Shared.with_mutex(state, { mut v => v.clone() })
+/// Wipes a password byte buffer in place (best-effort hygiene for a
+/// `Vec<u8>` owner; copies made elsewhere are not reached).
+priv fn wipe_password(mut pw: Vec<u8>) {
+    if !pw.is_empty() {
+        std.mem.volatile_zero(mut pw)
+    }
+    pw.clear()
 }
 
+// Read projections are built inside the mutex from the live state:
+// the whole state (including every plaintext password) is never
+// cloned out just to list users/groups/members.
+
 priv fn mem_list_users(state: view std.sync.Shared<std.sync.Mutex<MemState>>) -> Vec<LocalUser> {
-    let snap = mem_snapshot(state)
-    let out: Vec<LocalUser> = []
-    for entry in snap.users {
-        out.push(entry.user.clone())
-    }
-    out
+    std.sync.Shared.with_mutex(state, { mut v => {
+        let out: Vec<LocalUser> = []
+        let i = 0u64
+        while i < v.users.len() {
+            out.push(v.users[i].user.clone())
+            i += 1u64
+        }
+        out
+    }})
 }
 
 priv fn mem_create_user(state: view std.sync.Shared<std.sync.Mutex<MemState>>, spec: CreateUserSpec) -> () fails { AccountError } {
     validate_spec(spec)?
-    let entry = MemUser {
-        user: LocalUser { name: spec.name.clone(), full_name: spec.full_name.clone(), comment: spec.comment.clone(), disabled: spec.disabled },
-        password: spec.password.clone(),
-    }
     let existed: bool = std.sync.Shared.with_mutex(state, { mut v => {
-        if user_index(v, entry.user.name.clone()).is_some() {
+        if user_index(v, spec.name).is_some() {
+            // Duplicate: the would-be entry is never stored; wipe the
+            // transient password copy instead of dropping it live.
+            let pw = std.bytes.of_str(spec.password)
+            wipe_password(mut pw)
             true
         } else {
-            v.users.push(entry.clone())
+            v.users.push(MemUser {
+                user: LocalUser { name: spec.name.clone(), full_name: spec.full_name.clone(), comment: spec.comment.clone(), disabled: spec.disabled },
+                password: std.bytes.of_str(spec.password),
+            })
             false
         }
     }})
@@ -191,10 +215,13 @@ priv fn mem_create_user(state: view std.sync.Shared<std.sync.Mutex<MemState>>, s
 priv fn mem_delete_user(state: view std.sync.Shared<std.sync.Mutex<MemState>>, name: str) -> () fails { AccountError } {
     validate_name(name)?
     let existed: bool = std.sync.Shared.with_mutex(state, { mut v => {
-        let found = match user_index(v, name.clone()) {
+        let found = match user_index(v, name) {
             .Some(i) => {
                 let last = v.users.len() - 1u64
                 v.users.swap(i, last)
+                // Wipe the deleted user's password copy before the
+                // record is truncated away (never drop it live).
+                wipe_password(mut v.users[last].password)
                 v.users.truncate(last)
                 true
             }
@@ -204,10 +231,13 @@ priv fn mem_delete_user(state: view std.sync.Shared<std.sync.Mutex<MemState>>, n
             let gi = 0u64
             while gi < v.groups.len() {
                 let kept: Vec<str> = []
-                for member in v.groups[gi].members.clone() {
+                let mi = 0u64
+                while mi < v.groups[gi].members.len() {
+                    let member = v.groups[gi].members[mi].clone()
                     if !same_name(member, name) {
-                        kept.push(member.clone())
+                        kept.push(member)
                     }
+                    mi += 1u64
                 }
                 v.groups[gi].members = kept
                 gi += 1u64
@@ -221,19 +251,22 @@ priv fn mem_delete_user(state: view std.sync.Shared<std.sync.Mutex<MemState>>, n
 }
 
 priv fn mem_list_groups(state: view std.sync.Shared<std.sync.Mutex<MemState>>) -> Vec<LocalGroup> {
-    let snap = mem_snapshot(state)
-    let out: Vec<LocalGroup> = []
-    for group in snap.groups {
-        out.push(LocalGroup { name: group.name.clone(), comment: group.comment.clone() })
-    }
-    out
+    std.sync.Shared.with_mutex(state, { mut v => {
+        let out: Vec<LocalGroup> = []
+        let i = 0u64
+        while i < v.groups.len() {
+            out.push(LocalGroup { name: v.groups[i].name.clone(), comment: v.groups[i].comment.clone() })
+            i += 1u64
+        }
+        out
+    }})
 }
 
 priv fn mem_create_group(state: view std.sync.Shared<std.sync.Mutex<MemState>>, name: str, comment: str) -> () fails { AccountError } {
     validate_name(name)?
     validate_text(comment)?
     let existed: bool = std.sync.Shared.with_mutex(state, { mut v => {
-        if group_index(v, name.clone()).is_some() {
+        if group_index(v, name).is_some() {
             true
         } else {
             v.groups.push(MemGroup { name: name.clone(), comment: comment.clone(), members: [] })
@@ -248,7 +281,7 @@ priv fn mem_create_group(state: view std.sync.Shared<std.sync.Mutex<MemState>>, 
 priv fn mem_delete_group(state: view std.sync.Shared<std.sync.Mutex<MemState>>, name: str) -> () fails { AccountError } {
     validate_name(name)?
     let existed: bool = std.sync.Shared.with_mutex(state, { mut v => {
-        match group_index(v, name.clone()) {
+        match group_index(v, name) {
             .Some(i) => {
                 let last = v.groups.len() - 1u64
                 v.groups.swap(i, last)
@@ -263,48 +296,53 @@ priv fn mem_delete_group(state: view std.sync.Shared<std.sync.Mutex<MemState>>, 
     }
 }
 
-/// Membership mutation status: `0` ok, `2` already a member, `3` not found.
 priv fn mem_add_member(state: view std.sync.Shared<std.sync.Mutex<MemState>>, group: str, member: str) -> () fails { AccountError } {
     validate_name(group)?
-    validate_name(member)?
-    let rc: i32 = std.sync.Shared.with_mutex(state, { mut v => {
-        let gi = group_index(v, group.clone())
-        let ui = user_index(v, member.clone())
-        let g = match gi {
-            .Some(i) => i,
-            .None => 18446744073709551615u64,
-        }
-        if gi.is_none() || ui.is_none() {
-            3i32
-        } else if has_member(v.groups[g].members.clone(), member) {
-            2i32
-        } else {
-            v.groups[g].members.push(member.clone())
-            0i32
+    validate_member_name(member)?
+    // Accept `DOMAIN\name` (as `Live` returns on Windows): the user
+    // is looked up by its account part, and the stored casing is the
+    // user's first-stored casing, not the caller's.
+    let account = member_account_name(member)
+    let err: Option<AccountError> = std.sync.Shared.with_mutex(state, { mut v => {
+        match group_index(v, group) {
+            .Some(gi) => match user_index(v, account) {
+                .Some(ui) => {
+                    if has_member(v.groups[gi].members, account) {
+                        .Some(.AlreadyExists)
+                    } else {
+                        v.groups[gi].members.push(v.users[ui].user.name.clone())
+                        .None
+                    }
+                }
+                .None => .Some(.NotFound),
+            },
+            .None => .Some(.NotFound),
         }
     }})
-    if rc == 2i32 {
-        fail .AlreadyExists
-    }
-    if rc != 0i32 {
-        fail .NotFound
+    match err {
+        .Some(e) => fail e,
+        .None => (),
     }
 }
 
 priv fn mem_remove_member(state: view std.sync.Shared<std.sync.Mutex<MemState>>, group: str, member: str) -> () fails { AccountError } {
     validate_name(group)?
-    validate_name(member)?
+    validate_member_name(member)?
+    let account = member_account_name(member)
     let removed: bool = std.sync.Shared.with_mutex(state, { mut v => {
         let done = false
-        match group_index(v, group.clone()) {
+        match group_index(v, group) {
             .Some(gi) => {
                 let kept: Vec<str> = []
-                for existing in v.groups[gi].members.clone() {
-                    if same_name(existing, member.clone()) {
+                let mi = 0u64
+                while mi < v.groups[gi].members.len() {
+                    let existing = v.groups[gi].members[mi].clone()
+                    if same_name(existing, account) {
                         done = true
                     } else {
-                        kept.push(existing.clone())
+                        kept.push(existing)
                     }
+                    mi += 1u64
                 }
                 v.groups[gi].members = kept
                 done
@@ -319,9 +357,14 @@ priv fn mem_remove_member(state: view std.sync.Shared<std.sync.Mutex<MemState>>,
 
 priv fn mem_list_members(state: view std.sync.Shared<std.sync.Mutex<MemState>>, group: str) -> Vec<str> fails { AccountError } {
     validate_name(group)?
-    let snap = mem_snapshot(state)
-    match group_index(snap, group) {
-        .Some(gi) => snap.groups[gi].members.clone(),
+    let found: Option<Vec<str>> = std.sync.Shared.with_mutex(state, { mut v => {
+        match group_index(v, group) {
+            .Some(gi) => .Some(v.groups[gi].members.clone()),
+            .None => .None,
+        }
+    }})
+    match found {
+        .Some(members) => members,
         .None => fail .NotFound,
     }
 }
@@ -329,8 +372,12 @@ priv fn mem_list_members(state: view std.sync.Shared<std.sync.Mutex<MemState>>, 
 /// The deterministic in-memory layer: same validation and error shapes
 /// as `Live`, stored in a mutex-guarded state. Names match ASCII
 /// case-insensitively with first-stored casing preserved, deleting a
-/// user also drops its group memberships, and passwords never leave
-/// the layer. Tests and development only — it does not touch the host.
+/// user also drops its group memberships (and wipes its stored
+/// password copy), and passwords never leave the layer: read paths
+/// build their projections inside the lock without cloning passwords.
+/// Member specifiers may be qualified (`DOMAIN\name`); they resolve
+/// to the named user and are stored under its first-stored casing.
+/// Tests and development only — it does not touch the host.
 pub layer AccountStore.Memory: AccountStore {
     let state: std.sync.Shared<std.sync.Mutex<MemState>> = std.sync.Shared.new_mutex(MemState { users: [], groups: [] })
     fn is_supported() -> bool {
