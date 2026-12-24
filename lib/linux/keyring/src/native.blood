@@ -27,6 +27,10 @@ pub shareable extern service Sys {
     priv fn blood_keyring_keyctl_set_timeout(key_id: i32, seconds: u32) -> i64 = "blood_keyring_keyctl_set_timeout";
     priv fn blood_keyring_keyctl_describe(key_id: i32, mut buf: [u8]) -> i64 = "blood_keyring_keyctl_describe";
     priv fn blood_keyring_keyctl_search(keyring: i32, key_type: [u8], description: [u8], dest_keyring: i32) -> i64 = "blood_keyring_keyctl_search";
+    priv fn blood_keyring_keyctl_get_keyring_id(spec: i32, create: i32) -> i64 = "blood_keyring_keyctl_get_keyring_id";
+    priv fn blood_keyring_keyctl_setperm(key_id: i32, perm: u32) -> i64 = "blood_keyring_keyctl_setperm";
+    priv fn blood_keyring_keyctl_link(key_id: i32, keyring: i32) -> i64 = "blood_keyring_keyctl_link";
+    priv fn blood_keyring_host_big_endian() -> i32 = "blood_keyring_host_big_endian";
 }
 
 /// Largest payload / listing / describe buffer a single native retry
@@ -66,14 +70,85 @@ priv fn native_is_available() -> bool needs { Sys } {
     Sys.blood_keyring_available() != 0i32
 }
 
+/// Permission mask granted to keys staged for the user keyring:
+/// possessor + owning user may view/read/write/search/link/setattr
+/// (`KEY_POS_ALL | KEY_USR_ALL` = `0x3f3f_0000`). Group and other
+/// classes deliberately get zero bits.
+priv const KEY_PERM_OWNER_ONLY: u32 = 1061093376u32
+
+/// Best-effort `KEYCTL_REVOKE` for cleanup paths: revoking twice (or
+/// after the key is already gone) is expected here, so every error
+/// shape answers `false` instead of failing the cleanup.
+priv fn try_revoke_key(key_id: i32) -> bool needs { Sys } {
+    try { native_revoke_key(key_id)?; true } catch { KeyringError.Unsupported | KeyringError.NotFound | KeyringError.AccessDenied | KeyringError.Revoked | KeyringError.Expired | KeyringError.QuotaExceeded | KeyringError.InvalidArgument | KeyringError.Syscall(_) => false }
+}
+
+/// Best-effort `KEYCTL_UNLINK` for cleanup paths (see `try_revoke_key`).
+priv fn try_unlink_key(key_id: i32, keyring: KeyringSpec) -> bool needs { Sys } {
+    try { native_unlink_key(key_id, keyring)?; true } catch { KeyringError.Unsupported | KeyringError.NotFound | KeyringError.AccessDenied | KeyringError.Revoked | KeyringError.Expired | KeyringError.QuotaExceeded | KeyringError.InvalidArgument | KeyringError.Syscall(_) => false }
+}
+
+/// Adds a key directly with `add_key` in the given raw keyring (a
+/// `KEY_SPEC_*` special or a real keyring serial), returning its
+/// kernel serial. No payload validation beyond `validate_type_desc`;
+/// `native_add_key` layers the `"user"` payload limits and the
+/// `.User` staging sequence on top of this.
+priv fn native_add_key_direct(key_type: str, description: str, payload: [u8], keyring_raw: i32) -> i32 needs { Sys } fails { KeyringError } {
+    validate_type_desc(key_type, description)?
+    let rc = Sys.blood_keyring_add_key(std.bytes.of_str(key_type), std.bytes.of_str(description), payload, keyring_raw)
+    serial_of(rc.to_i64())?
+}
+
+/// Adds a key to the per-user keyring (`KEY_SPEC_USER_KEYRING`)
+/// through a staging keyring, mirroring the `vaeljs` sequence: a key
+/// added directly to `.User` is not possessed by this process, so
+/// the kernel gives it view-only default permissions (`0x3f010000`)
+/// and it becomes unreadable/undeletable through this API whenever
+/// the user keyring is not linked into the process/session keyring.
+/// Instead: stage the key in a fresh temporary keyring linked into
+/// `KEY_SPEC_PROCESS_KEYRING` (where we possess it), grant
+/// possessor+owner-only permissions with `KEYCTL_SETPERM`, link it
+/// into the user keyring with `KEYCTL_LINK`, unlink it from staging,
+/// then revoke-before-unlink the staging keyring itself. On any
+/// failure the staged key is unlinked from staging and revoked
+/// (best-effort) so no orphan remains, and the original error wins.
+priv fn native_add_key_user(key_type: str, description: str, payload: [u8]) -> i32 needs { Sys } fails { KeyringError } {
+    let user_id = serial_of(Sys.blood_keyring_keyctl_get_keyring_id(KEY_SPEC_USER_KEYRING, 1i32))?
+    let unique = std.sync.next_unique_id()
+    let stage_desc = "\x1fneotales:stage-keyring-${unique}"
+    let staging_id = native_add_key_direct("keyring", stage_desc, [], KEY_SPEC_PROCESS_KEYRING)?
+    let serial = 0i32
+    let result = try {
+        serial = native_add_key_direct(key_type, description, payload, staging_id)?
+        check_void_rc(Sys.blood_keyring_keyctl_setperm(serial, KEY_PERM_OWNER_ONLY))?
+        check_void_rc(Sys.blood_keyring_keyctl_link(serial, user_id))?
+        check_void_rc(Sys.blood_keyring_keyctl_unlink(serial, staging_id))?
+        serial
+    } catch { e => {
+        if serial != 0i32 {
+            let _unlinked = try_unlink_key(serial, .Id(staging_id))
+            let _revoked = try_revoke_key(serial)
+        }
+        fail e
+    } }
+    let _stage_revoked = try_revoke_key(staging_id)
+    let _stage_unlinked = try_unlink_key(staging_id, .Process)
+    result
+}
+
 /// Adds (or updates, when a key with the same type and description
 /// already lives in `keyring`) a key holding `payload`, returning
 /// its kernel serial. `keyring` may be a `KEY_SPEC_*` special or a
-/// real keyring serial. On non-Linux: `Unsupported`.
+/// real keyring serial. `.User` goes through the staging sequence
+/// in `native_add_key_user`; every other scope is a direct
+/// `add_key`. On non-Linux: `Unsupported`.
 priv fn native_add_key(key_type: str, description: str, payload: [u8], keyring: KeyringSpec) -> i32 needs { Sys } fails { KeyringError } {
     validate_type_desc(key_type, description)?
-    let rc = Sys.blood_keyring_add_key(std.bytes.of_str(key_type), std.bytes.of_str(description), payload, keyring.raw())
-    serial_of(rc.to_i64())?
+    validate_user_payload(key_type, payload)?
+    if keyring == .User {
+        return native_add_key_user(key_type, description, payload)?
+    }
+    native_add_key_direct(key_type, description, payload, keyring.raw())?
 }
 
 /// Looks up (or, with a kernel callout program, constructs) the key
@@ -92,13 +167,20 @@ priv fn native_request_key(key_type: str, description: str, dest_keyring: Keyrin
 /// Reads the payload of `key_id` (`KEYCTL_READ`): first a size probe
 /// with an empty buffer, then a right-sized read, retrying when the
 /// payload grows between probe and read. On non-Linux: `Unsupported`.
+///
+/// Secret hygiene: the read buffer may hold payload bytes on every
+/// path (the kernel leaves it untouched on a short buffer today, but
+/// older kernels / non-`user` key types may copy up to `buflen`), so
+/// it is `volatile_zero`ed before any retry or error exit, and on
+/// success the tail past the payload is zeroed and the buffer itself
+/// is truncated and returned — no second copy of the secret.
 priv fn native_read_key(key_id: i32) -> Vec<u8> needs { Sys } fails { KeyringError } {
     let empty: Vec<u8> = []
     let size = check_rc(Sys.blood_keyring_keyctl_read(key_id, mut empty))?
     if size == 0i64 {
         return []
     }
-    if size < 0i64 || size.to_u64() > MAX_NATIVE_BYTES {
+    if size.to_u64() > MAX_NATIVE_BYTES {
         fail .QuotaExceeded
     }
     let cap0 = size.to_u64()
@@ -106,14 +188,26 @@ priv fn native_read_key(key_id: i32) -> Vec<u8> needs { Sys } fails { KeyringErr
     while attempts < 4u64 {
         attempts += 1u64
         let buf: Vec<u8> = Vec.zeroed_u8(cap0)
-        let got = check_rc(Sys.blood_keyring_keyctl_read(key_id, mut buf))?
-        if got < 0i64 || got.to_u64() > MAX_NATIVE_BYTES {
+        let rc = Sys.blood_keyring_keyctl_read(key_id, mut buf)
+        if rc < 0i64 {
+            std.mem.volatile_zero(mut buf)
+            fail error_of_errno(rc)
+        }
+        if rc.to_u64() > MAX_NATIVE_BYTES {
+            std.mem.volatile_zero(mut buf)
             fail .QuotaExceeded
         }
-        let n = got.to_u64()
+        let n = rc.to_u64()
         if n <= cap0 {
-            return buf[0u64..n].to_vec()
+            let at = n
+            while at < cap0 {
+                buf[at] = 0u8
+                at += 1u64
+            }
+            buf.truncate(n)
+            return buf
         }
+        std.mem.volatile_zero(mut buf)
         cap0 = n
     }
     fail .QuotaExceeded
@@ -165,32 +259,77 @@ priv fn native_describe_key(key_id: i32) -> KeyDescription needs { Sys } fails {
         }
         let n = rc.to_u64()
         if n <= cap0 {
-            let text = std.text.from_utf8_lossy(buf[0u64..n].to_vec())
+            let text = std.text.from_utf8_lossy(buf.view_of()[0u64..n])
             return parse_key_description(text)?
         }
         if n > MAX_NATIVE_BYTES {
             fail .QuotaExceeded
         }
-        cap0 = n + 1u64
+        // `KEYCTL_DESCRIBE` counts the trailing NUL in its length, so
+        // the reported size is already exact — no `+1` slack (which
+        // could also allocate `MAX_NATIVE_BYTES + 1`).
+        cap0 = n
     }
     fail .QuotaExceeded
 }
 
 /// Searches `keyring` for a key of `key_type` with `description`
-/// (`KEYCTL_SEARCH`), links a found key into `keyring` itself
-/// (dest == source), and returns its serial. `ENOKEY` surfaces as
+/// (`KEYCTL_SEARCH`) and returns its serial. `ENOKEY` surfaces as
 /// `NotFound`.
+///
+/// Read-only: `dest_keyring` is `0`, so a found key is never linked
+/// into `keyring` as a side effect (passing the source keyring as
+/// the destination would mutate it, and would demand write
+/// permission on a keyring the caller may only search). The kernel
+/// searches recursively through keyrings linked into `keyring`;
+/// `KernelKeyring.Memory` searches only keys linked directly in
+/// the named keyring, so a key reachable only through a nested
+/// keyring is found on `Live` but not on `Memory`.
 priv fn native_search_keyring(key_type: str, description: str, keyring: KeyringSpec) -> i32 needs { Sys } fails { KeyringError } {
     validate_type_desc(key_type, description)?
-    let rc = Sys.blood_keyring_keyctl_search(keyring.raw(), std.bytes.of_str(key_type), std.bytes.of_str(description), keyring.raw())
+    let rc = Sys.blood_keyring_keyctl_search(keyring.raw(), std.bytes.of_str(key_type), std.bytes.of_str(description), 0i32)
     serial_of(rc)?
+}
+
+/// Whether this host is big-endian, per the C shim's runtime probe.
+/// `KEYCTL_READ` on a keyring writes host-endian `key_serial_t`
+/// values, so serial decoding must follow the host byte order.
+priv fn native_host_big_endian() -> bool needs { Sys } {
+    Sys.blood_keyring_host_big_endian() != 0i32
+}
+
+/// Decodes `n` bytes of host-endian `key_serial_t` values from `buf`
+/// (`big_endian` selects the byte order). A trailing partial serial
+/// (`n % 4 != 0`) is rejected with `InvalidArgument` instead of
+/// being silently discarded: the kernel only ever writes whole
+/// serials, so a remainder means the buffer did not come from a
+/// keyring read (or the keyring changed shape mid-read beyond the
+/// retry bound).
+priv fn decode_serials(buf: [u8], n: u64, big_endian: bool) -> Vec<i32> fails { KeyringError } {
+    if n % 4u64 != 0u64 {
+        fail .InvalidArgument
+    }
+    let out: Vec<i32> = []
+    let at = 0u64
+    while at < n {
+        let serial = if big_endian {
+            (buf[at].to_u64() << 24u64) | (buf[at + 1u64].to_u64() << 16u64) | (buf[at + 2u64].to_u64() << 8u64) | buf[at + 3u64].to_u64()
+        } else {
+            buf[at].to_u64() | (buf[at + 1u64].to_u64() << 8u64) | (buf[at + 2u64].to_u64() << 16u64) | (buf[at + 3u64].to_u64() << 24u64)
+        }
+        out.push(serial.to_i32())
+        at += 4u64
+    }
+    out
 }
 
 /// Lists the kernel serials linked directly in `keyring`
 /// (`KEYCTL_READ` on the keyring itself): a size probe, then a
-/// right-sized read of little-endian `i32` serials. A keyring that
-/// has not been created yet (`ENOKEY`) lists as empty, matching the
-/// kernel's absent-session-keyring behavior. Never reads payloads.
+/// right-sized read of host-endian `i32` serials (see
+/// `decode_serials`). A keyring that has not been created yet
+/// (`ENOKEY`) lists as empty, matching the kernel's
+/// absent-session-keyring behavior — including for an explicit
+/// `.Id(...)` that does not exist. Never reads payloads.
 priv fn native_list_keyring(keyring: KeyringSpec) -> Vec<i32> needs { Sys } fails { KeyringError } {
     let empty: Vec<u8> = []
     let probe = Sys.blood_keyring_keyctl_read(keyring.raw(), mut empty)
@@ -223,14 +362,7 @@ priv fn native_list_keyring(keyring: KeyringSpec) -> Vec<i32> needs { Sys } fail
         }
         let n = got.to_u64()
         if n <= cap0 {
-            let out: Vec<i32> = []
-            let at = 0u64
-            while at + 4u64 <= n {
-                let serial = buf[at].to_u64() | (buf[at + 1u64].to_u64() << 8u64) | (buf[at + 2u64].to_u64() << 16u64) | (buf[at + 3u64].to_u64() << 24u64)
-                out.push(serial.to_i32())
-                at += 4u64
-            }
-            return out
+            return decode_serials(buf, n, native_host_big_endian())?
         }
         cap0 = got.to_u64()
     }

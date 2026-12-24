@@ -49,6 +49,30 @@ priv fn contains_id(ids: Vec<i32>, want: i32) -> bool {
     false
 }
 
+priv fn decode_error(buf: Vec<u8>, n: u64, big_endian: bool) -> Option<KeyringError> {
+    try { decode_serials(buf, n, big_endian)?; .None } catch { e => .Some(e) }
+}
+
+/// Best-effort live cleanup in an arbitrary keyring scope: revoke
+/// first (while a link still grants possession where possible), then
+/// unlink from `spec`. Errors are expected on repeat cleanup and are
+/// ignored here, by design.
+priv fn live_cleanup_in(key_id: i32, spec: KeyringSpec) -> bool needs { KernelKeyring } {
+    let revoked = try { KernelKeyring.revoke_key(key_id)?; true } catch { KeyringError.Unsupported | KeyringError.NotFound | KeyringError.AccessDenied | KeyringError.Revoked | KeyringError.Expired | KeyringError.QuotaExceeded | KeyringError.InvalidArgument | KeyringError.Syscall(_) => false }
+    let unlinked = try { KernelKeyring.unlink_key(key_id, spec)?; true } catch { KeyringError.Unsupported | KeyringError.NotFound | KeyringError.AccessDenied | KeyringError.Revoked | KeyringError.Expired | KeyringError.QuotaExceeded | KeyringError.InvalidArgument | KeyringError.Syscall(_) => false }
+    revoked && unlinked
+}
+
+/// Best-effort nested cleanup: unlink + revoke the inner key from
+/// its keyring, then revoke + unlink the keyring from `.Process`.
+priv fn live_cleanup_nested(key_id: i32, ring_id: i32) -> bool needs { Sys } {
+    let key_unlinked = try_unlink_key(key_id, .Id(ring_id))
+    let key_revoked = try_revoke_key(key_id)
+    let ring_revoked = try_revoke_key(ring_id)
+    let ring_unlinked = try_unlink_key(ring_id, .Process)
+    key_unlinked && key_revoked && ring_revoked && ring_unlinked
+}
+
 /// Best-effort live cleanup: revoke first (while the process-keyring
 /// link still grants possession), then unlink. Errors are expected
 /// on the second cleanup pass and are ignored here, by design.
@@ -254,6 +278,12 @@ test "live linux process keyring lifecycle" {
         assert KernelKeyring.read_key(id)? == std.bytes.of_str("live-secret-1")
         KernelKeyring.update_key(id, std.bytes.of_str("live-secret-2"))?
         assert KernelKeyring.read_key(id)? == std.bytes.of_str("live-secret-2")
+        // Shrink after grow: the read buffer is truncated and
+        // returned (no stale tail bytes from the longer payload).
+        KernelKeyring.update_key(id, std.bytes.of_str("x"))?
+        assert KernelKeyring.read_key(id)? == std.bytes.of_str("x")
+        KernelKeyring.update_key(id, std.bytes.of_str("live-secret-2"))?
+        assert KernelKeyring.read_key(id)? == std.bytes.of_str("live-secret-2")
         let desc = KernelKeyring.describe_key(id)?
         assert desc.key_type == "user"
         assert desc.description == description
@@ -269,6 +299,206 @@ test "live linux process keyring lifecycle" {
         } else {
             // Off Linux, or Linux without usable keyrings: assert
             // exactly why the lifecycle branch did not run.
+            assert !on_linux || !avail
+        }
+    }
+}
+
+test "errno mapping is portable and saturates out-of-range magnitudes" {
+    // POSIX errnos go through std.os constants (target-correct on
+    // every arch), key-specific errnos through asm-generic numbers.
+    assert error_of_errno(-(std.os.EACCES.to_i64())) == .AccessDenied
+    assert error_of_errno(-(std.os.EPERM.to_i64())) == .AccessDenied
+    assert error_of_errno(-(std.os.ENOSYS.to_i64())) == .Unsupported
+    assert error_of_errno(-(std.os.ENOTSUP.to_i64())) == .Unsupported
+    assert error_of_errno(-(std.os.ENOENT.to_i64())) == .NotFound
+    assert error_of_errno(-(std.os.EINVAL.to_i64())) == .InvalidArgument
+    assert error_of_errno(-(std.os.ENOSPC.to_i64())) == .QuotaExceeded
+    assert error_of_errno(-126i64) == .NotFound
+    assert error_of_errno(-127i64) == .Expired
+    assert error_of_errno(-128i64) == .Revoked
+    assert error_of_errno(-129i64) == .AccessDenied
+    assert error_of_errno(-122i64) == .QuotaExceeded
+    assert error_of_errno(-999i64) == .Syscall(999i32)
+    assert is_enokey(-126i64)
+    assert is_enokey(-2i64) == false
+    // Regression: `-neg_errno` on i64.MIN trapped with
+    // integer_overflow, and magnitudes above i32.MAX truncated.
+    // Both now saturate to Syscall(EIO) without trapping.
+    let i64_min = 0i64 - 9223372036854775807i64 - 1i64
+    assert error_of_errno(i64_min) == .Syscall(std.os.EIO)
+    assert error_of_errno(-2147483648i64) == .Syscall(std.os.EIO)
+    assert error_of_errno(-9223372036854775807i64) == .Syscall(std.os.EIO)
+    assert error_of_errno(0i64) == .Syscall(std.os.EIO)
+}
+
+test "error and spec show implementations are secret-free" {
+    assert std.text.show(KeyringError.NotFound) == "kernel key not found"
+    assert std.text.show(KeyringError.Syscall(999i32)) == "kernel keyring syscall failed (errno 999)"
+    assert std.text.show(KeyringSpec.User).contains("User")
+    assert std.text.show(KeyringSpec.Process).contains("Process")
+    assert std.text.show(KeyringSpec.Id(93560151i32)).contains("Id")
+}
+
+test "serial decoding follows host byte order and rejects trailing bytes" {
+    // 143417 == 0x00023039; little-endian then big-endian encodings.
+    let le: Vec<u8> = [0x39u8, 0x30u8, 0x02u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    let be: Vec<u8> = [0x00u8, 0x02u8, 0x30u8, 0x39u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+    assert decode_serials(le, 8u64, false)? == [143417i32, 1i32]
+    assert decode_serials(be, 8u64, true)? == [143417i32, 1i32]
+    assert decode_serials(le, 0u64, false)? == []
+    // Regression: a trailing partial serial was silently discarded.
+    assert decode_error(le, 5u64, false) == .Some(.InvalidArgument)
+    assert decode_error(le, 6u64, true) == .Some(.InvalidArgument)
+    assert decode_error(le, 7u64, false) == .Some(.InvalidArgument)
+}
+
+test "memory user payload and length limits match the native layer" {
+    provide { KernelKeyring.Memory } {
+        // Empty "user" payloads are rejected by the kernel (EINVAL).
+        assert add_error("user", "empty-payload", [], .Process) == .Some(.InvalidArgument)
+        let oversized: Vec<u8> = Vec.zeroed_u8(32768u64)
+        assert add_error("user", "oversized", oversized, .Process) == .Some(.QuotaExceeded)
+        // The 32 767-byte cap is exactly at the boundary: allowed.
+        let at_cap: Vec<u8> = Vec.zeroed_u8(32767u64)
+        let capped = KernelKeyring.add_key("user", "at-cap", at_cap, .Process)?
+        assert KernelKeyring.read_key(capped)?.len() == 32767u64
+        // Non-user types are not capped at 32 767 on the mock (the
+        // kernel's per-type limits apply on Live only).
+        let ring_payload: Vec<u8> = Vec.zeroed_u8(32768u64)
+        let ring = KernelKeyring.add_key("keyring", "big-ring", ring_payload, .Process)?
+        assert KernelKeyring.read_key(ring)?.len() == 32768u64
+        // Update enforces the same "user" payload limits.
+        assert update_error(capped, []) == .Some(.InvalidArgument)
+        assert update_error(capped, oversized) == .Some(.QuotaExceeded)
+        assert KernelKeyring.read_key(capped)?.len() == 32767u64
+        // Type/description length caps match the C shim buffers.
+        assert add_error(std.text.repeat("u", 256u64), "desc", std.bytes.of_str("v"), .Process) == .Some(.InvalidArgument)
+        assert add_error("user", std.text.repeat("d", 4096u64), std.bytes.of_str("v"), .Process) == .Some(.InvalidArgument)
+        let maxed = KernelKeyring.add_key(std.text.repeat("k", 255u64), std.text.repeat("d", 4095u64), std.bytes.of_str("v"), .Process)?
+        assert KernelKeyring.read_key(maxed)? == std.bytes.of_str("v")
+    }
+}
+
+test "memory revoke and invalidate re-add allocates a new serial" {
+    provide { KernelKeyring.Memory } {
+        let revoked = KernelKeyring.add_key("user", "revive-after-revoke", std.bytes.of_str("v1"), .Process)?
+        KernelKeyring.revoke_key(revoked)?
+        let revived = KernelKeyring.add_key("user", "revive-after-revoke", std.bytes.of_str("v2"), .Process)?
+        assert revived != revoked
+        assert KernelKeyring.read_key(revived)? == std.bytes.of_str("v2")
+        assert KernelKeyring.search_keyring("user", "revive-after-revoke", .Process)? == revived
+        // The mock drops the dead entry (payload wiped); the kernel
+        // keeps the revoked serial readable-as-Revoked until unlink.
+        assert read_error(revoked) == .Some(.NotFound)
+        let invalidated = KernelKeyring.add_key("user", "revive-after-invalidate", std.bytes.of_str("v1"), .Process)?
+        KernelKeyring.invalidate_key(invalidated)?
+        let revived2 = KernelKeyring.add_key("user", "revive-after-invalidate", std.bytes.of_str("v2"), .Process)?
+        assert revived2 != invalidated
+        assert KernelKeyring.read_key(revived2)? == std.bytes.of_str("v2")
+    }
+}
+
+test "memory search is direct-only and non-mutating" {
+    provide { KernelKeyring.Memory } {
+        let id = KernelKeyring.add_key("user", "direct-only", std.bytes.of_str("v"), .Session)?
+        // Not linked directly in .Process: not found, and the search
+        // must not link/move it there as a side effect.
+        assert search_error("user", "direct-only", .Process) == .Some(.NotFound)
+        assert KernelKeyring.list_keyring(.Process)? == []
+        assert KernelKeyring.list_keyring(.Session)? == [id]
+        assert KernelKeyring.search_keyring("user", "direct-only", .Session)? == id
+        assert KernelKeyring.list_keyring(.Session)? == [id]
+        assert KernelKeyring.list_keyring(.Process)? == []
+    }
+}
+
+test "memory serials stay unique and updates are not lost under churn" {
+    provide { KernelKeyring.Memory } {
+        // Regression invariant for the single-lock rewrite: serials
+        // are handed out exactly once (1000, 1001, ...) and every
+        // write survives later writes to other keys.
+        let n = 0u64
+        while n < 64u64 {
+            let id = KernelKeyring.add_key("user", "churn-${n}", std.bytes.of_str("v${n}"), .Process)?
+            assert id == (1000u64 + n).to_i32()
+            n += 1u64
+        }
+        assert KernelKeyring.list_keyring(.Process)?.len() == 64u64
+        let m = 0u64
+        while m < 64u64 {
+            KernelKeyring.update_key((1000u64 + m).to_i32(), std.bytes.of_str("w${m}"))?
+            m += 1u64
+        }
+        let k = 0u64
+        while k < 64u64 {
+            let id = (1000u64 + k).to_i32()
+            assert KernelKeyring.read_key(id)? == std.bytes.of_str("w${k}")
+            assert KernelKeyring.search_keyring("user", "churn-${k}", .Process)? == id
+            k += 1u64
+        }
+        KernelKeyring.revoke_key(1032i32)?
+        assert read_error(1032i32) == .Some(.Revoked)
+        assert KernelKeyring.read_key(1031i32)? == std.bytes.of_str("w31")
+        assert KernelKeyring.read_key(1033i32)? == std.bytes.of_str("w33")
+        assert KernelKeyring.list_keyring(.Process)?.len() == 64u64
+    }
+}
+
+test "live linux search is recursive and does not mutate the searched keyring" {
+    provide { Sys, KernelKeyring.Live } {
+        let on_linux = std.os.linux()
+        let avail = KernelKeyring.is_available()
+        if on_linux && avail {
+            let key_desc = "neotales-blood-keyring-test;nested-key"
+            let ring_id = KernelKeyring.add_key("keyring", "neotales-blood-keyring-test;nested-ring", [], .Process)?
+            defer live_cleanup_nested(0i32, ring_id)
+            let key_id = KernelKeyring.add_key("user", key_desc, std.bytes.of_str("nested-secret"), .Id(ring_id))?
+            assert contains_id(KernelKeyring.list_keyring(.Id(ring_id))?, key_id)
+            // Recursive search from .Process finds the nested key...
+            assert KernelKeyring.search_keyring("user", key_desc, .Process)? == key_id
+            // ...but must NOT link it into .Process as a side effect
+            // (dest_keyring == 0). Regression for the old
+            // dest == source mutation.
+            assert contains_id(KernelKeyring.list_keyring(.Process)?, key_id) == false
+            let _cleaned = live_cleanup_nested(key_id, ring_id)
+            assert contains_id(KernelKeyring.list_keyring(.Process)?, ring_id) == false
+            assert search_error("user", key_desc, .Process) == .Some(.NotFound)
+        } else {
+            assert !on_linux || !avail
+        }
+    }
+}
+
+test "live linux user keyring add is readable through staging" {
+    provide { Sys, KernelKeyring.Live } {
+        let on_linux = std.os.linux()
+        let avail = KernelKeyring.is_available()
+        if on_linux && avail {
+            let description = "neotales-blood-keyring-test;user-staging"
+            // Clear any residue from an interrupted earlier run so
+            // the search assertions below address exactly this key.
+            let existing: Option<i32> = try { .Some(KernelKeyring.search_keyring("user", description, .User)?) } catch { KeyringError.Unsupported | KeyringError.NotFound | KeyringError.AccessDenied | KeyringError.Revoked | KeyringError.Expired | KeyringError.QuotaExceeded | KeyringError.InvalidArgument | KeyringError.Syscall(_) => .None }
+            if existing is .Some(old) {
+                let _r = live_cleanup_in(old, .User)
+            }
+            let id = KernelKeyring.add_key("user", description, std.bytes.of_str("user-secret"), .User)?
+            defer live_cleanup_in(id, .User)
+            assert id > 0i32
+            // Regression: a direct add_key into .User grants
+            // view-only default permissions to an unpossessed key;
+            // the staging sequence (setperm + link) keeps it
+            // readable and updatable by the owning UID.
+            assert KernelKeyring.read_key(id)? == std.bytes.of_str("user-secret")
+            KernelKeyring.update_key(id, std.bytes.of_str("user-secret-2"))?
+            assert KernelKeyring.read_key(id)? == std.bytes.of_str("user-secret-2")
+            let desc = KernelKeyring.describe_key(id)?
+            assert desc.perm == 1061093376u32
+            assert contains_id(KernelKeyring.list_keyring(.User)?, id)
+            assert KernelKeyring.search_keyring("user", description, .User)? == id
+            let _cleaned = live_cleanup_in(id, .User)
+            assert contains_id(KernelKeyring.list_keyring(.User)?, id) == false
+        } else {
             assert !on_linux || !avail
         }
     }

@@ -38,8 +38,12 @@ pub service KernelKeyring {
     fn unlink_key(key_id: i32, keyring: KeyringSpec) -> () fails { KeyringError }
     /// Revokes `key_id`: its payload becomes permanently unreadable.
     fn revoke_key(key_id: i32) -> () fails { KeyringError }
-    /// Invalidates `key_id`: later reads fail instead of returning
-    /// the payload.
+    /// Invalidates `key_id` (`KEYCTL_INVALIDATE` on `Live`): the key
+    /// is scheduled for garbage collection (unlinked as GC
+    /// proceeds), so later reads fail instead of returning the
+    /// payload — on the kernel typically `ENOKEY`/`EACCES`, not
+    /// `Revoked`. The `Memory` layer instead keeps the entry flagged
+    /// invalidated and reports `Expired` until it is unlinked.
     fn invalidate_key(key_id: i32) -> () fails { KeyringError }
     /// Sets (or, with `seconds == 0`, clears) the timeout on `key_id`.
     fn set_timeout(key_id: i32, seconds: u32) -> () fails { KeyringError }
@@ -49,7 +53,10 @@ pub service KernelKeyring {
     /// keyring lists as empty.
     fn list_keyring(keyring: KeyringSpec) -> Vec<i32> fails { KeyringError }
     /// Serial of the key of `key_type` with `description` in
-    /// `keyring`; `NotFound` when none exists there.
+    /// `keyring`; `NotFound` when none exists there. Read-only on
+    /// every layer (never links the found key anywhere). `Live`
+    /// searches recursively through linked sub-keyrings; `Memory`
+    /// matches only keys linked directly in `keyring`.
     fn search_keyring(key_type: str, description: str, keyring: KeyringSpec) -> i32 fails { KeyringError }
 }
 
@@ -200,21 +207,27 @@ priv struct StoredState {
     pub keys: Vec<StoredKey> = [],
 }
 
-/// Clones the whole mock state out of the mutex (the memory layer is
-/// a test double; production keys belong behind `Live`).
-priv fn mem_snapshot(state: view std.sync.Shared<std.sync.Mutex<StoredState>>) -> StoredState {
-    std.sync.Shared.with_mutex(state, { mut v => v.clone() })
+/// Every mutator below runs its whole read-modify-write inside ONE
+/// `with_mutex` critical section on the shared state (via a
+/// `mem_*_in` helper taking `mut` state): snapshot-out / mutate /
+/// save-back would be a lost-update race — two concurrent calls
+/// could each clone, mutate, and overwrite, silently dropping one
+/// write (or un-revoking a concurrently revoked key). Helpers read
+/// fields in place instead of cloning whole keys or the whole
+/// state; the only payload clone is the one `read_key` returns.
+///
+/// Zeroizes `key`'s payload bytes in place and clears the payload.
+/// Used before an overwrite, removal, revoke, or invalidate so no
+/// secret residue lingers in freed/reused storage.
+priv fn wipe_key_payload(mut key: StoredKey) {
+    if !key.payload.is_empty() {
+        std.mem.volatile_zero(mut key.payload)
+    }
+    key.payload.clear()
 }
 
-/// Writes a mutated mock state back.
-priv fn mem_save(state: view std.sync.Shared<std.sync.Mutex<StoredState>>, next: StoredState) {
-    std.sync.Shared.with_mutex(state, { mut v => {
-        v = next.clone()
-        ()
-    }})
-}
-
-/// Index of the key with `id`, if present.
+/// Index of the key with `id`, if present. Reads in place; the
+/// caller holds the state (borrowed for reads, locked for writes).
 priv fn find_by_id(state: StoredState, id: i32) -> Option<u64> {
     let i = 0u64
     while i < state.keys.len() {
@@ -231,8 +244,7 @@ priv fn find_by_id(state: StoredState, id: i32) -> Option<u64> {
 priv fn find_match(state: StoredState, keyring_raw: i32, key_type: str, description: str) -> Option<u64> {
     let i = 0u64
     while i < state.keys.len() {
-        let key = state.keys[i].clone()
-        if key.keyring == keyring_raw && key.key_type == key_type && key.description == description {
+        if state.keys[i].keyring == keyring_raw && state.keys[i].key_type == key_type && state.keys[i].description == description {
             return .Some(i)
         }
         i += 1u64
@@ -244,8 +256,7 @@ priv fn find_match(state: StoredState, keyring_raw: i32, key_type: str, descript
 priv fn find_anywhere(state: StoredState, key_type: str, description: str) -> Option<u64> {
     let i = 0u64
     while i < state.keys.len() {
-        let key = state.keys[i].clone()
-        if key.key_type == key_type && key.description == description {
+        if state.keys[i].key_type == key_type && state.keys[i].description == description {
             return .Some(i)
         }
         i += 1u64
@@ -254,37 +265,48 @@ priv fn find_anywhere(state: StoredState, key_type: str, description: str) -> Op
 }
 
 /// The failure a dead key reports: revoked wins over invalidated.
-priv fn dead_error(key: StoredKey) -> Option<KeyringError> {
-    if key.revoked {
+/// Takes the two flags (both `Copy`) so callers never clone a key
+/// (payload included) just to inspect its liveness.
+priv fn dead_error(revoked: bool, invalidated: bool) -> Option<KeyringError> {
+    if revoked {
         return .Some(.Revoked)
     }
-    if key.invalidated {
+    if invalidated {
         return .Some(.Expired)
     }
     .None
 }
 
-priv fn mem_add_key(state: view std.sync.Shared<std.sync.Mutex<StoredState>>, key_type: str, description: str, payload: [u8], keyring: KeyringSpec) -> i32 fails { KeyringError } {
-    validate_type_desc(key_type, description)?
-    let st = mem_snapshot(state)
-    match find_match(st, keyring.raw(), key_type, description) {
-        .Some(at) => {
+/// Removes the key at `at`, wiping its payload first. Order is not
+/// preserved (swap-with-last); the layer promises no ordering.
+priv fn remove_key_in(mut state: StoredState, at: u64) {
+    wipe_key_payload(mut state.keys[at])
+    let last = state.keys.len() - 1u64
+    state.keys.swap(at, last)
+    state.keys.truncate(last)
+}
+
+/// In-place `add_key` body; runs inside the caller's one lock.
+priv fn mem_add_key_in(mut state: StoredState, key_type: str, description: str, payload: [u8], keyring: KeyringSpec) -> i32 {
+    if find_match(state, keyring.raw(), key_type, description) is .Some(at) {
+        if state.keys[at].revoked || state.keys[at].invalidated {
+            // Kernel parity: `add_key` after revoke/invalidate
+            // allocates a NEW serial; it does not revive the dead
+            // key. Drop the dead entry (payload wiped) and fall
+            // through to create a fresh key below.
+            remove_key_in(mut state, at)
+        } else {
             // Kernel `add_key` updates a key with the same type and
-            // description in the same keyring; a revoked/invalidated
-            // match is replaced by a live key under the same serial.
-            st.keys[at].payload = payload.to_vec()
-            st.keys[at].revoked = false
-            st.keys[at].invalidated = false
-            st.keys[at].timeout = 0u32
-            let id = st.keys[at].id
-            mem_save(state, st)
-            return id
+            // description in the same keyring, under the same serial.
+            wipe_key_payload(mut state.keys[at])
+            state.keys[at].payload = payload.to_vec()
+            state.keys[at].timeout = 0u32
+            return state.keys[at].id
         }
-        .None => {}
     }
-    let id = st.next_id
-    st.next_id += 1i32
-    st.keys.push(StoredKey {
+    let id = state.next_id
+    state.next_id += 1i32
+    state.keys.push(StoredKey {
         id,
         key_type: key_type.clone(),
         description: description.clone(),
@@ -297,53 +319,93 @@ priv fn mem_add_key(state: view std.sync.Shared<std.sync.Mutex<StoredState>>, ke
         invalidated: false,
         timeout: 0u32,
     })
-    mem_save(state, st)
     id
 }
 
-priv fn mem_request_key(state: view std.sync.Shared<std.sync.Mutex<StoredState>>, key_type: str, description: str, dest_keyring: KeyringSpec) -> i32 fails { KeyringError } {
+priv fn mem_add_key(state: view std.sync.Shared<std.sync.Mutex<StoredState>>, key_type: str, description: str, payload: [u8], keyring: KeyringSpec) -> i32 fails { KeyringError } {
     validate_type_desc(key_type, description)?
-    let st = mem_snapshot(state)
-    let at = match find_match(st, dest_keyring.raw(), key_type, description) {
+    validate_user_payload(key_type, payload)?
+    std.sync.Shared.with_mutex(state, { mut v => mem_add_key_in(mut v, key_type, description, payload, keyring) })
+}
+
+/// In-place `request_key` body; runs inside the caller's one lock.
+priv fn mem_request_key_in(mut state: StoredState, key_type: str, description: str, dest_keyring: KeyringSpec) -> i32 fails { KeyringError } {
+    let at = match find_match(state, dest_keyring.raw(), key_type, description) {
         .Some(at) => at,
-        .None => match find_anywhere(st, key_type, description) {
+        .None => match find_anywhere(state, key_type, description) {
             .Some(at) => at,
             .None => fail .NotFound,
         },
     }
-    if dead_error(st.keys[at]) is .Some(err) {
+    if dead_error(state.keys[at].revoked, state.keys[at].invalidated) is .Some(err) {
         fail err
     }
-    // `request_key` links the found key into the destination keyring.
-    st.keys[at].keyring = dest_keyring.raw()
-    let id = st.keys[at].id
-    mem_save(state, st)
-    id
+    // The mock models each key's single membership as its `keyring`
+    // field, so `request_key` MOVES the key into the destination
+    // keyring (the kernel instead links it there and keeps the
+    // source link). Documented divergence; see README.
+    state.keys[at].keyring = dest_keyring.raw()
+    state.keys[at].id
+}
+
+priv fn mem_request_key(state: view std.sync.Shared<std.sync.Mutex<StoredState>>, key_type: str, description: str, dest_keyring: KeyringSpec) -> i32 fails { KeyringError } {
+    validate_type_desc(key_type, description)?
+    std.sync.Shared.with_mutex(state, { mut v => mem_request_key_in(mut v, key_type, description, dest_keyring)? })
+}
+
+/// In-place `read_key` body; runs inside the caller's one lock. The
+/// returned payload clone is the caller's owned copy (the one clone
+/// a read cannot avoid).
+priv fn mem_read_key_in(state: StoredState, key_id: i32) -> Vec<u8> fails { KeyringError } {
+    match find_by_id(state, key_id) {
+        .Some(at) => {
+            if dead_error(state.keys[at].revoked, state.keys[at].invalidated) is .Some(err) {
+                fail err
+            }
+            state.keys[at].payload.clone()
+        }
+        .None => fail .NotFound,
+    }
 }
 
 priv fn mem_read_key(state: view std.sync.Shared<std.sync.Mutex<StoredState>>, key_id: i32) -> Vec<u8> fails { KeyringError } {
-    let st = mem_snapshot(state)
-    match find_by_id(st, key_id) {
+    std.sync.Shared.with_mutex(state, { v => mem_read_key_in(v, key_id)? })
+}
+
+/// In-place `update_key` body; runs inside the caller's one lock.
+priv fn mem_update_key_in(mut state: StoredState, key_id: i32, payload: [u8]) -> () fails { KeyringError } {
+    match find_by_id(state, key_id) {
         .Some(at) => {
-            let key = st.keys[at].clone()
-            if dead_error(key) is .Some(err) {
+            if dead_error(state.keys[at].revoked, state.keys[at].invalidated) is .Some(err) {
                 fail err
             }
-            key.payload.clone()
+            let is_user = state.keys[at].key_type == "user"
+            if is_user && payload.is_empty() {
+                fail .InvalidArgument
+            }
+            if is_user && payload.len() > MAX_USER_PAYLOAD_BYTES {
+                fail .QuotaExceeded
+            }
+            wipe_key_payload(mut state.keys[at])
+            state.keys[at].payload = payload.to_vec()
+            ()
         }
         .None => fail .NotFound,
     }
 }
 
 priv fn mem_update_key(state: view std.sync.Shared<std.sync.Mutex<StoredState>>, key_id: i32, payload: [u8]) -> () fails { KeyringError } {
-    let st = mem_snapshot(state)
-    match find_by_id(st, key_id) {
+    std.sync.Shared.with_mutex(state, { mut v => mem_update_key_in(mut v, key_id, payload)? })
+}
+
+/// In-place `unlink_key` body; runs inside the caller's one lock.
+priv fn mem_unlink_key_in(mut state: StoredState, key_id: i32, keyring: KeyringSpec) -> () fails { KeyringError } {
+    match find_by_id(state, key_id) {
         .Some(at) => {
-            if dead_error(st.keys[at]) is .Some(err) {
-                fail err
+            if state.keys[at].keyring != keyring.raw() {
+                fail .NotFound
             }
-            st.keys[at].payload = payload.to_vec()
-            mem_save(state, st)
+            remove_key_in(mut state, at)
             ()
         }
         .None => fail .NotFound,
@@ -351,16 +413,17 @@ priv fn mem_update_key(state: view std.sync.Shared<std.sync.Mutex<StoredState>>,
 }
 
 priv fn mem_unlink_key(state: view std.sync.Shared<std.sync.Mutex<StoredState>>, key_id: i32, keyring: KeyringSpec) -> () fails { KeyringError } {
-    let st = mem_snapshot(state)
-    match find_by_id(st, key_id) {
+    std.sync.Shared.with_mutex(state, { mut v => mem_unlink_key_in(mut v, key_id, keyring)? })
+}
+
+/// In-place `revoke_key` body; runs inside the caller's one lock.
+/// The payload is wiped and cleared: a revoked payload is
+/// permanently unreadable, so no secret bytes stay resident.
+priv fn mem_revoke_key_in(mut state: StoredState, key_id: i32) -> () fails { KeyringError } {
+    match find_by_id(state, key_id) {
         .Some(at) => {
-            if st.keys[at].keyring != keyring.raw() {
-                fail .NotFound
-            }
-            let last = st.keys.len() - 1u64
-            st.keys.swap(at, last)
-            st.keys.truncate(last)
-            mem_save(state, st)
+            wipe_key_payload(mut state.keys[at])
+            state.keys[at].revoked = true
             ()
         }
         .None => fail .NotFound,
@@ -368,11 +431,16 @@ priv fn mem_unlink_key(state: view std.sync.Shared<std.sync.Mutex<StoredState>>,
 }
 
 priv fn mem_revoke_key(state: view std.sync.Shared<std.sync.Mutex<StoredState>>, key_id: i32) -> () fails { KeyringError } {
-    let st = mem_snapshot(state)
-    match find_by_id(st, key_id) {
+    std.sync.Shared.with_mutex(state, { mut v => mem_revoke_key_in(mut v, key_id)? })
+}
+
+/// In-place `invalidate_key` body; runs inside the caller's one
+/// lock. Like revoke, the payload is wiped and cleared.
+priv fn mem_invalidate_key_in(mut state: StoredState, key_id: i32) -> () fails { KeyringError } {
+    match find_by_id(state, key_id) {
         .Some(at) => {
-            st.keys[at].revoked = true
-            mem_save(state, st)
+            wipe_key_payload(mut state.keys[at])
+            state.keys[at].invalidated = true
             ()
         }
         .None => fail .NotFound,
@@ -380,11 +448,17 @@ priv fn mem_revoke_key(state: view std.sync.Shared<std.sync.Mutex<StoredState>>,
 }
 
 priv fn mem_invalidate_key(state: view std.sync.Shared<std.sync.Mutex<StoredState>>, key_id: i32) -> () fails { KeyringError } {
-    let st = mem_snapshot(state)
-    match find_by_id(st, key_id) {
+    std.sync.Shared.with_mutex(state, { mut v => mem_invalidate_key_in(mut v, key_id)? })
+}
+
+/// In-place `set_timeout` body; runs inside the caller's one lock.
+priv fn mem_set_timeout_in(mut state: StoredState, key_id: i32, seconds: u32) -> () fails { KeyringError } {
+    match find_by_id(state, key_id) {
         .Some(at) => {
-            st.keys[at].invalidated = true
-            mem_save(state, st)
+            if dead_error(state.keys[at].revoked, state.keys[at].invalidated) is .Some(err) {
+                fail err
+            }
+            state.keys[at].timeout = seconds
             ()
         }
         .None => fail .NotFound,
@@ -392,75 +466,91 @@ priv fn mem_invalidate_key(state: view std.sync.Shared<std.sync.Mutex<StoredStat
 }
 
 priv fn mem_set_timeout(state: view std.sync.Shared<std.sync.Mutex<StoredState>>, key_id: i32, seconds: u32) -> () fails { KeyringError } {
-    let st = mem_snapshot(state)
-    match find_by_id(st, key_id) {
+    std.sync.Shared.with_mutex(state, { mut v => mem_set_timeout_in(mut v, key_id, seconds)? })
+}
+
+/// In-place `describe_key` body; runs inside the caller's one lock.
+/// Only the two metadata strings are cloned — never the payload.
+priv fn mem_describe_key_in(state: StoredState, key_id: i32) -> KeyDescription fails { KeyringError } {
+    match find_by_id(state, key_id) {
         .Some(at) => {
-            if dead_error(st.keys[at]) is .Some(err) {
+            if dead_error(state.keys[at].revoked, state.keys[at].invalidated) is .Some(err) {
                 fail err
             }
-            st.keys[at].timeout = seconds
-            mem_save(state, st)
-            ()
+            KeyDescription {
+                key_type: state.keys[at].key_type.clone(),
+                uid: state.keys[at].uid,
+                gid: state.keys[at].gid,
+                perm: state.keys[at].perm,
+                description: state.keys[at].description.clone(),
+            }
         }
         .None => fail .NotFound,
     }
 }
 
 priv fn mem_describe_key(state: view std.sync.Shared<std.sync.Mutex<StoredState>>, key_id: i32) -> KeyDescription fails { KeyringError } {
-    let st = mem_snapshot(state)
-    match find_by_id(st, key_id) {
-        .Some(at) => {
-            let key = st.keys[at].clone()
-            if dead_error(key) is .Some(err) {
-                fail err
-            }
-            KeyDescription {
-                key_type: key.key_type.clone(),
-                uid: key.uid,
-                gid: key.gid,
-                perm: key.perm,
-                description: key.description.clone(),
-            }
-        }
-        .None => fail .NotFound,
-    }
+    std.sync.Shared.with_mutex(state, { v => mem_describe_key_in(v, key_id)? })
 }
 
-priv fn mem_list_keyring(state: view std.sync.Shared<std.sync.Mutex<StoredState>>, keyring: KeyringSpec) -> Vec<i32> {
-    let st = mem_snapshot(state)
+/// In-place `list_keyring` body; runs inside the caller's one lock,
+/// reading ids in place (no state clone).
+priv fn mem_list_keyring_in(state: StoredState, keyring: KeyringSpec) -> Vec<i32> {
     let out: Vec<i32> = []
-    for key in st.keys {
-        if key.keyring == keyring.raw() {
-            out.push(key.id)
+    let i = 0u64
+    while i < state.keys.len() {
+        if state.keys[i].keyring == keyring.raw() {
+            out.push(state.keys[i].id)
         }
+        i += 1u64
     }
     out
 }
 
-priv fn mem_search_keyring(state: view std.sync.Shared<std.sync.Mutex<StoredState>>, key_type: str, description: str, keyring: KeyringSpec) -> i32 fails { KeyringError } {
-    validate_type_desc(key_type, description)?
-    let st = mem_snapshot(state)
-    match find_match(st, keyring.raw(), key_type, description) {
+priv fn mem_list_keyring(state: view std.sync.Shared<std.sync.Mutex<StoredState>>, keyring: KeyringSpec) -> Vec<i32> {
+    std.sync.Shared.with_mutex(state, { v => mem_list_keyring_in(v, keyring) })
+}
+
+/// In-place `search_keyring` body; runs inside the caller's one
+/// lock. Direct-only and non-mutating (see README): unlike `Live`,
+/// it does not descend into nested keyrings — the mock has no
+/// nesting, each key naming exactly one keyring.
+priv fn mem_search_keyring_in(state: StoredState, key_type: str, description: str, keyring: KeyringSpec) -> i32 fails { KeyringError } {
+    match find_match(state, keyring.raw(), key_type, description) {
         .Some(at) => {
-            let key = st.keys[at].clone()
-            if dead_error(key) is .Some(err) {
+            if dead_error(state.keys[at].revoked, state.keys[at].invalidated) is .Some(err) {
                 fail err
             }
-            key.id
+            state.keys[at].id
         }
         .None => fail .NotFound,
     }
 }
 
+priv fn mem_search_keyring(state: view std.sync.Shared<std.sync.Mutex<StoredState>>, key_type: str, description: str, keyring: KeyringSpec) -> i32 fails { KeyringError } {
+    validate_type_desc(key_type, description)?
+    std.sync.Shared.with_mutex(state, { v => mem_search_keyring_in(v, key_type, description, keyring)? })
+}
+
 /// The deterministic in-memory layer: same validation and error
-/// shapes as `Live`, stored in a mutex-guarded list. Serials start
-/// at 1000 and increase by one per new key. `add_key` updates an
-/// existing key with the same type/description in the same keyring
-/// (and revives a revoked/invalidated match under the same serial);
-/// `request_key` findings are linked into the destination keyring;
-/// `unlink_key` drops the entry entirely. Timeouts are recorded but
-/// never enforced, and mock owners are `uid`/`gid` 0 with perm
-/// `0x3f3f_0000`. Payloads sit in plain memory — tests only.
+/// shapes as `Live`, stored in a mutex-guarded list. Every
+/// operation's read-modify-write runs inside a single lock
+/// acquisition (no snapshot/clone/save-back cycle), and payloads
+/// are wiped before overwrite, removal, revoke, or invalidate.
+/// Serials start at 1000 and increase by one per new key.
+/// `add_key` updates a live key with the same type/description in
+/// the same keyring under the same serial, but after
+/// revoke/invalidate it allocates a NEW serial (matching the
+/// kernel) and drops the dead entry. `request_key` findings are
+/// MOVED into the destination keyring (single-membership model;
+/// the kernel links and keeps the source). `search_keyring` is
+/// direct-only and non-mutating (unlike `Live`, which searches
+/// recursively). `unlink_key` drops the entry entirely. Timeouts
+/// are recorded but never enforced, and mock owners are `uid`/`gid`
+/// 0 with perm `0x3f3f_0000` (the kernel's fresh-key default for a
+/// directly added `"user"` key is `0x3f010000`; `.User` keys staged
+/// through `Live` carry `0x3f3f_0000`). Payloads sit in plain
+/// memory — tests only, never production secrets.
 pub layer KernelKeyring.Memory: KernelKeyring {
     let state: std.sync.Shared<std.sync.Mutex<StoredState>> = std.sync.Shared.new_mutex(StoredState { next_id: 1000i32, keys: [] })
     fn is_available() -> bool {
