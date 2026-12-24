@@ -1,40 +1,73 @@
 namespace neotales.amqp
 
-/// The socket session shared (by value) between an
-/// `AmqpConnection` and the `AmqpChannel`s it opens.
+/// The maximum number of completed consumer deliveries buffered on
+/// one channel (for `next_delivery`) before the channel fails with
+/// `Limit`.
+pub const MAX_PENDING_DELIVERIES: u64 = 10000u64
+
+/// The maximum total content bytes of buffered consumer deliveries
+/// on one channel.
+pub const MAX_PENDING_DELIVERY_BYTES: u64 = 33554432u64
+
+/// The maximum number of `Basic.Return` messages buffered on one
+/// channel (readable via `take_returns`).
+pub const MAX_PENDING_RETURNS: u64 = 64u64
+
+/// The maximum total content bytes of buffered `Basic.Return`
+/// messages on one channel.
+pub const MAX_PENDING_RETURNS_BYTES: u64 = 16777216u64
+
+/// The socket session state shared between an `AmqpConnection` and
+/// the `AmqpChannel`s it opens.
 ///
-/// The raw descriptor is held as an `i32` (via
-/// `std.os.into_raw`/`std.os.from_raw`) so the connection and
-/// channel values stay ordinary structs that move freely; `close`
-/// hands the descriptor back to `std.os.from_raw` for the actual
-/// close-and-release. `inbox` holds bytes read from the socket but
-/// not yet decoded into a frame.
+/// Held behind `Shared<Mutex<AmqpSession>>` in both structs: the raw
+/// descriptor is an integer in the inner state, but the handle is
+/// shared (never cloned by value), so closing the connection never
+/// aliases a descriptor a channel still uses by integer, buffered
+/// `inbox` bytes are never duplicated or dropped when a channel
+/// opens/closes, and `fd_closed_flag` makes every later channel
+/// operation fail closed instead of touching a closed (or
+/// OS-reused) descriptor. `inbox` is a `std.bytes.Bytes` buffer
+/// read into directly and consumed in O(1) when drained.
+///
+/// Handles are linear: release them exactly once with
+/// `AmqpConnection.release` / `AmqpChannel.release` (typically via
+/// `defer`), and always `close` first for a graceful shutdown.
 pub struct AmqpSession {
     priv raw_fd_value: i32,
-    priv inbox: Vec<u8>,
+    priv fd_closed_flag: bool,
+    priv peer_closed_flag: bool,
+    priv inbox: std.bytes.Bytes,
     priv frame_max_state: u32,
     priv channel_max_state: u16,
     priv heartbeat_state: u16,
+    priv last_rx_ns: u64,
+    priv last_tx_ns: u64,
 }
 
 /// A live AMQP 0-9-1 connection over a `std.sys.Net` TCP socket.
 ///
 /// Create one with `AmqpConnection.connect`, open channels with
-/// `open_channel`, and finish with `close`. A channel carries a
-/// by-value copy of the session (same socket descriptor, negotiated
-/// limits, and any bytes buffered at open time), so use channels
-/// one at a time: finish (close) one channel before opening the
-/// next, and close the connection last.
+/// `open_channel`, and finish with `close` followed by `release`.
+/// Channels share the connection's session handle, so interleaved
+/// use of a channel after the connection is closed fails closed
+/// (never reads/writes a reused descriptor), and bytes buffered in
+/// the session inbox survive channel open/close.
 pub struct AmqpConnection {
-    priv session_state: AmqpSession,
+    priv session_state: std.sync.Shared<std.sync.Mutex<AmqpSession>>,
     priv config_state: AmqpConfig,
     priv closed_flag: bool,
     priv next_channel_state: u16,
 }
 
 /// Incomplete content (method + header + body) being assembled on a
-/// channel; preserved across `next_delivery` timeouts.
+/// channel; preserved across `next_delivery` timeouts. `kind_state`
+/// is 0 for `Basic.Deliver`, 1 for `Basic.GetOk`, and 2 for
+/// `Basic.Return` — completed contents are routed to separate
+/// queues per kind so a pending return or consumer delivery can
+/// never be handed out as the result of `basic_get` (or vice versa).
 priv struct PendingContent {
+    priv kind_state: u8,
     priv consumer_tag: Option<str>,
     priv delivery_tag: u64,
     priv redelivered: bool,
@@ -52,12 +85,15 @@ priv struct PendingContent {
 ///
 /// Methods that wait for the broker (`queue_declare`, `basic_get`,
 /// ...) automatically reply to Heartbeat frames and buffer
-/// `Basic.Deliver` messages that arrive while waiting in
-/// `pending_deliveries` for `next_delivery`. Closing a channel
-/// (`close`) sends `Channel.Close`/`CloseOk` and leaves the TCP
-/// socket (owned by the connection) open.
+/// `Basic.Deliver` messages in `pending_deliveries` (bounded),
+/// `Basic.Return` messages in `pending_returns` (bounded, read via
+/// `take_returns`), and a `Basic.GetOk` separately in
+/// `pending_get_ok_state`. Closing a channel (`close`) sends
+/// `Channel.Close`/`CloseOk` and leaves the TCP socket (owned by
+/// the connection session) open; `release` drops the session
+/// handle exactly once.
 pub struct AmqpChannel {
-    priv session_state: AmqpSession,
+    priv session_state: std.sync.Shared<std.sync.Mutex<AmqpSession>>,
     priv channel_id_state: u16,
     priv closed_flag: bool,
     priv confirm_mode_flag: bool,
@@ -66,6 +102,13 @@ pub struct AmqpChannel {
     priv confirm_failed_state: bool,
     priv command_timeout_state: u64,
     priv pending_deliveries: Vec<AmqpDelivery>,
+    priv pending_head_state: u64,
+    priv pending_bytes_state: u64,
+    priv pending_returns: Vec<AmqpDelivery>,
+    priv returns_head_state: u64,
+    priv returns_bytes_state: u64,
+    priv pending_get_ok_state: Option<AmqpDelivery>,
+    priv broker_cancelled_state: Option<str>,
     priv partial_state: Option<PendingContent>,
 }
 
@@ -93,13 +136,17 @@ pub fn AmqpConnection.connect(config: AmqpConfig) -> AmqpConnection needs { std.
         std.sys.IoError { .. } => fail AmqpError.Connection { message: "could not connect to amqp" },
     }
     let conn: AmqpConnection = AmqpConnection {
-        session_state: AmqpSession {
+        session_state: std.sync.Shared.new_mutex(AmqpSession {
             raw_fd_value: std.os.into_raw(fd),
-            inbox: [],
-            frame_max_state: MAX_FRAME_BYTES.to_u32(),
+            fd_closed_flag: false,
+            peer_closed_flag: false,
+            inbox: std.bytes.Bytes.new(),
+            frame_max_state: DEFAULT_FRAME_MAX,
             channel_max_state: 0u16,
             heartbeat_state: 0u16,
-        },
+            last_rx_ns: 0u64,
+            last_tx_ns: 0u64,
+        }),
         config_state: config.clone(),
         closed_flag: false,
         next_channel_state: 1u16,
@@ -109,9 +156,22 @@ pub fn AmqpConnection.connect(config: AmqpConfig) -> AmqpConnection needs { std.
         .Ok(()) => conn,
         .Err(err) => {
             conn.close()
+            conn.release()
             fail err.clone()
         }
     }
+}
+
+/// Releases this connection's share of the session state, closing
+/// the connection first (idempotently) if it is still open. Every
+/// handle obtained from `connect`/`open_channel` must be released
+/// exactly once (typically `defer conn.release()` beside creation);
+/// releasing the connection while a channel still holds its share
+/// is safe — the channel's later operations fail closed.
+pub fn AmqpConnection.release(move c: AmqpConnection) needs { std.sys.Net, std.sys.Clock } {
+    c.close()
+    let AmqpConnection { session_state, .. } = move c
+    std.sync.Shared.release_mutex(move session_state)
 }
 
 /// The connect timeout for `timeout_ms` as a `Net.connect` timeout
@@ -126,15 +186,18 @@ priv fn connect_timeout_amqp(timeout_ms: u64) -> Option<std.os.Timespec> {
 }
 
 /// Runs the connection handshake on a dialed connection; the
-/// caller in `connect` closes the socket on failure.
+/// caller in `connect` closes the socket on failure. Pre-auth
+/// frames are capped at `DEFAULT_FRAME_MAX` (128 KiB) until `Tune`
+/// negotiates the real limit.
 priv fn handshake_amqp_inner(mut c: AmqpConnection) -> () needs { std.sys.Net, std.sys.Clock } fails { AmqpError } {
     let deadline = amqp_deadline_after_ms(c.config_state.connect_timeout_ms)
-    session_send_all_amqp(mut c.session_state, amqp_protocol_header().clone())?
+    session_send_all_amqp(c.session_state, amqp_protocol_header())?
     let start = conn_expect_method_amqp(mut c, deadline)?
     if start.0 != 10u16 || start.1 != 10u16 {
         fail AmqpError.Protocol { message: "expected Connection.Start" }
     }
-    let _parsed_start = parse_connection_start(start.2.clone())?
+    let parsed_start = parse_connection_start(start.2)?
+    validate_connection_start(parsed_start)?
     let client_props: Vec<(str, AmqpFieldValue)> = [
         ("product", AmqpFieldValue.long_string("neotales.amqp")),
         ("version", AmqpFieldValue.long_string("0.1.0")),
@@ -142,61 +205,68 @@ priv fn handshake_amqp_inner(mut c: AmqpConnection) -> () needs { std.sys.Net, s
     let start_ok = encode_connection_start_ok(
         client_props,
         "PLAIN",
-        plain_sasl_response(c.config_state.username, c.config_state.password),
+        plain_sasl_response(c.config_state.username, c.config_state.password)?,
         "en_US",
     )?
     conn_send_frame_amqp(mut c, AmqpFrame.new(FRAME_METHOD, 0u16, start_ok))?
+    // The password is only needed for StartOk; drop it from the
+    // retained connection config immediately.
+    c.config_state.password = ""
     let tune_frame = conn_expect_method_amqp(mut c, deadline)?
     if tune_frame.0 == 10u16 && tune_frame.1 == 50u16 {
         let close = parse_server_close(tune_frame.2.clone(), 10u16, 50u16)?
         let _sent = conn_send_frame_quiet_amqp(mut c, AmqpFrame.new(FRAME_METHOD, 0u16, encode_connection_close_ok()))
+        session_mark_peer_closed_amqp(c.session_state)
         fail server_close_error("connection", close)
     }
     if tune_frame.0 != 10u16 || tune_frame.1 != 30u16 {
         fail AmqpError.Protocol { message: "expected Connection.Tune" }
     }
-    let tune = parse_connection_tune(tune_frame.2.clone())?
+    let tune = parse_connection_tune(tune_frame.2)?
+    if tune.frame_max != 0u32 && tune.frame_max < MIN_FRAME_MAX {
+        fail AmqpError.Protocol { message: "broker sent invalid frame_max in Connection.Tune" }
+    }
     let channel_max = negotiate_channel_max(c.config_state.channel_max, tune.channel_max)
     let frame_max = negotiate_frame_max(c.config_state.frame_max, tune.frame_max)
     let heartbeat = negotiate_heartbeat(c.config_state.heartbeat, tune.heartbeat)
-    c.session_state.channel_max_state = channel_max
-    c.session_state.frame_max_state = frame_max
-    c.session_state.heartbeat_state = heartbeat
+    session_set_limits_amqp(c.session_state, channel_max, frame_max, heartbeat)
     conn_send_frame_amqp(mut c, AmqpFrame.new(FRAME_METHOD, 0u16, encode_connection_tune_ok(channel_max, frame_max, heartbeat)))?
     conn_send_frame_amqp(mut c, AmqpFrame.new(FRAME_METHOD, 0u16, encode_connection_open(c.config_state.vhost)?))?
     let open_frame = conn_expect_method_amqp(mut c, deadline)?
     if open_frame.0 == 10u16 && open_frame.1 == 50u16 {
         let close = parse_server_close(open_frame.2.clone(), 10u16, 50u16)?
         let _sent = conn_send_frame_quiet_amqp(mut c, AmqpFrame.new(FRAME_METHOD, 0u16, encode_connection_close_ok()))
+        session_mark_peer_closed_amqp(c.session_state)
         fail server_close_error("connection", close)
     }
     if open_frame.0 != 10u16 || open_frame.1 != 41u16 {
         fail AmqpError.Protocol { message: "expected Connection.OpenOk" }
     }
-    let _reserved = parse_connection_open_ok(open_frame.2.clone())?
+    let _reserved = parse_connection_open_ok(open_frame.2)?
     ()
 }
 
 /// Reads the next connection-level (channel 0) method frame before
 /// `deadline_ns`, replying to any Heartbeat frames on the way.
-/// Returns `(class_id, method_id, payload)`.
+/// Returns `(class_id, method_id, payload)`. A Heartbeat frame with
+/// a non-empty payload fails with `Protocol` (§4.2.7).
 priv fn conn_expect_method_amqp(mut c: AmqpConnection, deadline_ns: u64) -> (u16, u16, Vec<u8>) needs { std.sys.Net, std.sys.Clock } fails { AmqpError } {
     let attempts = 0u64
     while attempts < 1000000u64 {
         attempts += 1u64
-        match session_next_frame_until_amqp(mut c.session_state, deadline_ns)? {
+        match session_next_frame_until_amqp(c.session_state, deadline_ns)? {
             .None => fail AmqpError.Connection { message: "amqp handshake timed out" },
             .Some(frame) => {
                 if frame.frame_type == FRAME_HEARTBEAT {
-                    if frame.channel != 0u16 {
+                    if frame.channel != 0u16 || !frame.payload.is_empty() {
                         fail AmqpError.Protocol { message: "malformed amqp heartbeat frame" }
                     }
                     conn_send_frame_amqp(mut c, AmqpFrame.new(FRAME_HEARTBEAT, 0u16, []))?
                 } else if frame.frame_type != FRAME_METHOD || frame.channel != 0u16 {
                     fail AmqpError.Protocol { message: "expected amqp connection method frame" }
                 } else {
-                    let ids = read_method_id(frame.payload.clone())?
-                    return (ids.0, ids.1, frame.payload.clone())
+                    let ids = read_method_id(frame.payload)?
+                    return (ids.0, ids.1, frame.payload)
                 }
             }
         }
@@ -204,48 +274,60 @@ priv fn conn_expect_method_amqp(mut c: AmqpConnection, deadline_ns: u64) -> (u16
     fail AmqpError.Connection { message: "amqp handshake timed out" }
 }
 
-/// The configuration this connection was opened with.
-pub fn AmqpConnection.config(c: AmqpConnection) -> AmqpConfig {
+/// The configuration this connection was opened with, with the
+/// password redacted (it is dropped right after `StartOk` and is
+/// never handed back out).
+pub fn AmqpConnection.config(mut c: AmqpConnection) -> AmqpConfig {
+    c.config_state.password = ""
     c.config_state.clone()
 }
 
-/// Whether `close` has been called on this connection.
+/// Whether `close` has been called on this connection (or the
+/// broker closed it and `CloseOk` was replied).
 pub fn AmqpConnection.is_closed(c: AmqpConnection) -> bool {
-    c.closed_flag
+    if c.closed_flag {
+        return true
+    }
+    session_fd_closed_amqp(c.session_state)
 }
 
 /// The negotiated maximum channel id (`0` = unlimited).
 pub fn AmqpConnection.channel_max(c: AmqpConnection) -> u16 {
-    c.session_state.channel_max_state
+    session_channel_max_amqp(c.session_state)
 }
 
 /// The negotiated maximum frame size in bytes.
 pub fn AmqpConnection.frame_max(c: AmqpConnection) -> u32 {
-    c.session_state.frame_max_state
+    session_frame_max_amqp(c.session_state)
 }
 
 /// The negotiated heartbeat interval in seconds (`0` = disabled).
 pub fn AmqpConnection.heartbeat(c: AmqpConnection) -> u16 {
-    c.session_state.heartbeat_state
+    session_heartbeat_amqp(c.session_state)
 }
 
 /// Opens the next channel (`Channel.Open` -> `Channel.OpenOk`).
 /// Channel ids are allocated in increasing order starting at 1 and
-/// bounded by the negotiated `channel_max` when non-zero.
+/// bounded by the negotiated `channel_max` when non-zero. The
+/// channel shares the connection's session handle: buffered inbox
+/// bytes carry over, and closing either side fails the other's
+/// later operations closed instead of aliasing the descriptor.
 pub fn AmqpConnection.open_channel(mut c: AmqpConnection) -> AmqpChannel needs { std.sys.Net, std.sys.Clock } fails { AmqpError } {
-    if c.closed_flag {
+    if c.closed_flag || session_fd_closed_amqp(c.session_state) {
         fail AmqpError.Connection { message: "amqp connection is closed" }
     }
+    let channel_max = session_channel_max_amqp(c.session_state)
     let channel_id = c.next_channel_state
-    if c.session_state.channel_max_state != 0u16 && channel_id > c.session_state.channel_max_state {
+    if channel_max != 0u16 && channel_id > channel_max {
         fail AmqpError.Limit { message: "amqp channel id exceeds negotiated channel_max" }
     }
     if channel_id == 65535u16 {
         fail AmqpError.Limit { message: "amqp channel id space exhausted" }
     }
     c.next_channel_state = channel_id + 1u16
+    let open_payload = encode_channel_open()?
     let channel: AmqpChannel = AmqpChannel {
-        session_state: c.session_state.clone(),
+        session_state: std.sync.Shared.share(c.session_state),
         channel_id_state: channel_id,
         closed_flag: false,
         confirm_mode_flag: false,
@@ -254,96 +336,212 @@ pub fn AmqpConnection.open_channel(mut c: AmqpConnection) -> AmqpChannel needs {
         confirm_failed_state: false,
         command_timeout_state: c.config_state.command_timeout_ms,
         pending_deliveries: [],
+        pending_head_state: 0u64,
+        pending_bytes_state: 0u64,
+        pending_returns: [],
+        returns_head_state: 0u64,
+        returns_bytes_state: 0u64,
+        pending_get_ok_state: .None,
+        broker_cancelled_state: .None,
         partial_state: .None,
     }
-    ch_send_method_amqp(mut channel, encode_channel_open()?)?;
-    let deadline = amqp_deadline_after_ms(channel.command_timeout_state)
-    match pump_until_amqp(mut channel, deadline, 20u16, 11u16, false, false)? {
-        .Some(payload) => {
-            let _reserved = parse_channel_open_ok(payload.clone())?
-            channel
+    let try_result_1 = try ch_send_method_amqp(mut channel, open_payload)
+    match try_result_1 {
+        .Ok(()) => (),
+        .Err(err) => {
+            channel.release()
+            fail err.clone()
         }
-        .None => fail AmqpError.Connection { message: "timed out waiting for Channel.OpenOk" },
+    }
+    let deadline = amqp_deadline_after_ms(channel.command_timeout_state)
+    let try_result_2 = try pump_until_amqp(mut channel, deadline, 20u16, 11u16, false, false, false)
+    match try_result_2 {
+        .Ok(.Some(payload)) => {
+            let try_result_3 = try parse_channel_open_ok(payload)
+            match try_result_3 {
+                .Ok(_reserved) => channel,
+                .Err(err) => {
+                    channel.release()
+                    fail err.clone()
+                }
+            }
+        }
+        .Ok(.None) => {
+            channel.release()
+            fail AmqpError.Connection { message: "timed out waiting for Channel.OpenOk" }
+        }
+        .Err(err) => {
+            channel.release()
+            fail err.clone()
+        }
     }
 }
 
 /// Sends `Connection.Close`, waits (best-effort, up to 2s) for
 /// `Connection.CloseOk`, and closes the TCP socket. Idempotent:
-/// closing an already-closed connection does nothing. Never fails.
+/// closing an already-closed connection does nothing, and a
+/// connection the broker already closed (where `CloseOk` was
+/// replied) is not closed a second time. Never fails.
 pub fn AmqpConnection.close(mut c: AmqpConnection) -> () needs { std.sys.Net, std.sys.Clock } {
     if c.closed_flag {
         return ()
     }
     c.closed_flag = true
-    let close_payload = try encode_connection_close(200u16, "Normal shutdown")
-    match close_payload {
-        .Ok(payload) => {
-            let _sent = conn_send_frame_quiet_amqp(mut c, AmqpFrame.new(FRAME_METHOD, 0u16, payload.clone()))
+    if !session_peer_closed_amqp(c.session_state) {
+        let close_payload = try encode_connection_close(200u16, "Normal shutdown")
+        match close_payload {
+            .Ok(payload) => {
+                let _sent = conn_send_frame_quiet_amqp(mut c, AmqpFrame.new(FRAME_METHOD, 0u16, payload))
+            }
+            .Err(_) => (),
         }
-        .Err(_) => (),
-    }
-    let deadline = amqp_deadline_after_ms(2000u64)
-    let done: bool = false
-    let attempts = 0u64
-    while !done && attempts < 1000000u64 && !amqp_deadline_passed(deadline) {
-        attempts += 1u64
-        let frame_result = try session_next_frame_until_amqp(mut c.session_state, deadline)
-        match frame_result {
-            .Ok(.Some(frame)) => {
-                if frame.frame_type == FRAME_HEARTBEAT {
-                    let _sent = conn_send_frame_quiet_amqp(mut c, AmqpFrame.new(FRAME_HEARTBEAT, 0u16, []))
-                } else if frame.frame_type == FRAME_METHOD && frame.channel == 0u16 {
-                    let ids_result = try read_method_id(frame.payload.clone())
-                    match ids_result {
-                        .Ok(ids) => {
-                            if ids.0 == 10u16 && ids.1 == 51u16 {
-                                done = true
-                            }
+        let deadline = amqp_deadline_after_ms(2000u64)
+        let done: bool = false
+        let attempts = 0u64
+        while !done && attempts < 1000000u64 && !amqp_deadline_passed(deadline) {
+            attempts += 1u64
+            let frame_result = try session_next_frame_until_amqp(c.session_state, deadline)
+            match frame_result {
+                .Ok(.Some(frame)) => {
+                    if frame.frame_type == FRAME_HEARTBEAT {
+                        if frame.payload.is_empty() {
+                            let _sent = conn_send_frame_quiet_amqp(mut c, AmqpFrame.new(FRAME_HEARTBEAT, 0u16, []))
+                        } else {
+                            done = true
                         }
-                        .Err(_) => done = true,
+                    } else if frame.frame_type == FRAME_METHOD && frame.channel == 0u16 {
+                        let ids_result = try read_method_id(frame.payload)
+                        match ids_result {
+                            .Ok(ids) => {
+                                if ids.0 == 10u16 && ids.1 == 51u16 {
+                                    done = true
+                                }
+                            }
+                            .Err(_) => done = true,
+                        }
                     }
                 }
+                .Ok(.None) => done = true,
+                .Err(_) => done = true,
             }
-            .Ok(.None) => done = true,
-            .Err(_) => done = true,
         }
     }
-    let close_fd = std.os.from_raw(c.session_state.raw_fd_value)
-    std.sys.Net.close_quiet(move close_fd)
+    session_close_fd_amqp(c.session_state)
     ()
 }
 
-/// Sends every byte of `bytes` on the session socket.
-priv fn session_send_all_amqp(mut s: AmqpSession, bytes: [u8]) -> () needs { std.sys.Net } fails { AmqpError } {
-    let fd = std.os.from_raw(s.raw_fd_value)
-    let ok: bool = try {
-        std.sys.Net.send(fd, bytes)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
+/// Whether an I/O error kind is transient on a non-blocking socket
+/// (would-block, or interrupted/`EINTR`) and the poll loop should
+/// retry. Every other kind (reset, broken pipe, bad fd, timed out)
+/// fails immediately instead of hanging until the deadline.
+priv fn io_retryable_amqp(kind: std.sys.IoKind) -> bool {
+    match kind {
+        std.sys.IoKind.WouldBlock => true,
+        std.sys.IoKind.Other { code } => code == std.os.EINTR,
+        _ => kind.is_interrupted(),
     }
-    let raw = std.os.into_raw(fd)
-    s.raw_fd_value = raw
-    if !ok {
-        fail AmqpError.Connection { message: "amqp send failed" }
+}
+
+/// The session frame max.
+priv fn session_frame_max_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>) -> u32 {
+    std.sync.Shared.with_mutex(s, { v => v.frame_max_state })
+}
+
+/// The session channel max.
+priv fn session_channel_max_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>) -> u16 {
+    std.sync.Shared.with_mutex(s, { v => v.channel_max_state })
+}
+
+/// The session heartbeat interval.
+priv fn session_heartbeat_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>) -> u16 {
+    std.sync.Shared.with_mutex(s, { v => v.heartbeat_state })
+}
+
+/// Whether the session socket has been closed locally.
+priv fn session_fd_closed_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>) -> bool {
+    std.sync.Shared.with_mutex(s, { v => v.fd_closed_flag })
+}
+
+/// Whether the broker closed the connection and `CloseOk` was
+/// already replied (so no second `Connection.Close` may be sent).
+priv fn session_peer_closed_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>) -> bool {
+    std.sync.Shared.with_mutex(s, { v => v.peer_closed_flag })
+}
+
+/// Records that the broker closed the connection and `CloseOk` was
+/// replied; later sends fail closed and `close` skips re-closing.
+priv fn session_mark_peer_closed_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>) {
+    std.sync.Shared.with_mutex(s, { mut v => v.peer_closed_flag = true })
+}
+
+/// Stores the negotiated `Tune` limits on the session.
+priv fn session_set_limits_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>, channel_max: u16, frame_max: u32, heartbeat: u16) {
+    std.sync.Shared.with_mutex(s, { mut v =>
+        v.channel_max_state = channel_max
+        v.frame_max_state = frame_max
+        v.heartbeat_state = heartbeat
+    })
+}
+
+/// Closes the session socket exactly once (later calls no-op).
+priv fn session_close_fd_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>) -> () needs { std.sys.Net } {
+    std.sync.Shared.with_mutex(s, { mut v =>
+        if !v.fd_closed_flag {
+            v.fd_closed_flag = true
+            let fd = std.os.from_raw(v.raw_fd_value)
+            std.sys.Net.close_quiet(move fd)
+        }
+    })
+}
+
+/// Sends all of `bytes` on the session socket. Returns `0` on
+/// success, `1` when the session is already (peer-)closed, and `2`
+/// on a send failure. The descriptor is borrowed from and returned
+/// to the inner state; it is never closed here.
+priv fn session_send_status_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>, bytes: [u8]) -> i32 needs { std.sys.Net } {
+    std.sync.Shared.with_mutex(s, { mut v =>
+        if v.fd_closed_flag || v.peer_closed_flag {
+            1i32
+        } else {
+            let fd = std.os.from_raw(v.raw_fd_value)
+            let ok: bool = try {
+                std.sys.Net.send(fd, bytes)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let raw = std.os.into_raw(fd)
+            v.raw_fd_value = raw
+            if ok { 0i32 } else { 2i32 }
+        }
+    })
+}
+
+/// Sends every byte of `bytes` on the session socket, failing with
+/// `Connection` when the session is closed or the send fails.
+priv fn session_send_all_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>, bytes: [u8]) -> () needs { std.sys.Net } fails { AmqpError } {
+    match session_send_status_amqp(s, bytes) {
+        0i32 => (),
+        1i32 => fail AmqpError.Connection { message: "amqp connection is closed" },
+        _ => fail AmqpError.Connection { message: "amqp send failed" },
     }
 }
 
 /// Frames and sends `frame` on the connection (channel 0) session,
 /// bounded by the session frame max.
 priv fn conn_send_frame_amqp(mut c: AmqpConnection, frame: AmqpFrame) -> () needs { std.sys.Net } fails { AmqpError } {
-    let framed = frame.encode_with_frame_max(c.session_state.frame_max_state)?
-    session_send_all_amqp(mut c.session_state, framed.clone())?
+    let framed = frame.encode_with_frame_max(session_frame_max_amqp(c.session_state))?
+    session_send_all_amqp(c.session_state, framed)?
 }
 
 /// Like `conn_send_frame_amqp` but reports success as a bool and
 /// never fails (for best-effort close paths).
 priv fn conn_send_frame_quiet_amqp(mut c: AmqpConnection, frame: AmqpFrame) -> bool needs { std.sys.Net } {
-    let framed_result = try frame.encode_with_frame_max(c.session_state.frame_max_state)
+    let framed_result = try frame.encode_with_frame_max(session_frame_max_amqp(c.session_state))
     match framed_result {
         .Ok(framed) => {
-            let send_result = try session_send_all_amqp(mut c.session_state, framed.clone())
-            match send_result {
+            let try_result_4 = try session_send_all_amqp(c.session_state, framed)
+            match try_result_4 {
                 .Ok(()) => true,
                 .Err(_) => false,
             }
@@ -352,49 +550,123 @@ priv fn conn_send_frame_quiet_amqp(mut c: AmqpConnection, frame: AmqpFrame) -> b
     }
 }
 
-/// Tries to decode one frame from the session inbox (without
-/// touching the socket); `.None` means more bytes are needed.
-priv fn session_try_frame_amqp(s: AmqpSession) -> Option<(AmqpFrame, u64)> fails { AmqpError } {
-    try_decode_frame(s.inbox.clone(), s.frame_max_state)?
-}
-
-/// Pops the first decoded frame off the session inbox.
-priv fn session_consume_frame_amqp(mut s: AmqpSession, pair: (AmqpFrame, u64)) -> AmqpFrame {
-    let consumed = pair.1
-    s.inbox = s.inbox[consumed..s.inbox.len()].to_vec()
-    pair.0.clone()
-}
-
 /// Sets non-blocking mode on the session socket; `false` on error.
-priv fn session_set_nonblocking_amqp(mut s: AmqpSession, on: bool) -> bool needs { std.sys.Net } {
+priv fn session_set_nonblocking_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>, on: bool) -> bool needs { std.sys.Net } {
+    std.sync.Shared.with_mutex(s, { mut v =>
+        let fd = std.os.from_raw(v.raw_fd_value)
+        let ok: bool = try {
+            std.sys.Net.set_nonblocking(fd, on)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let raw = std.os.into_raw(fd)
+        v.raw_fd_value = raw
+        ok
+    })
+}
+
+/// Tries to decode one frame from the session inbox (without
+/// touching the socket), consuming it and stamping `last_rx_ns` on
+/// success. Returns `(code, frame, error)`: code 1 = frame ready,
+/// 3 = decode error in `error`, 0 = more bytes needed.
+priv fn session_try_consume_amqp(mut s: AmqpSession) -> (i32, Option<AmqpFrame>, Option<AmqpError>) needs { std.sys.Clock } {
+    let try_result_5 = try try_decode_frame(s.inbox.view_of(), s.frame_max_state)
+    match try_result_5 {
+        .Ok(.Some(pair)) => {
+            let consumed = pair.1
+            let frame = pair.0
+            s.inbox.consume(consumed)
+            s.last_rx_ns = std.sys.Clock.now()
+            (1i32, .Some(frame), .None)
+        }
+        .Ok(.None) => (0i32, .None, .None),
+        .Err(err) => (3i32, .None, .Some(err)),
+    }
+}
+
+/// One non-blocking poll step on the session (called with the
+/// session mutex held): decode from the inbox first, enforce the
+/// heartbeat dead-peer deadline (`2 * heartbeat` with no received
+/// frame), send a proactive Heartbeat when one is due (at
+/// `heartbeat / 2` of outbound silence), otherwise read once
+/// directly into the inbox `Bytes` (no per-poll allocation).
+/// Returns `(code, frame, error)`: 1 = frame, 0 = retry (would
+/// block), anything else = terminal with `error` set. Only
+/// would-block/interrupted recv errors retry; hard I/O errors fail
+/// immediately.
+priv fn session_poll_once_amqp(mut s: AmqpSession, _deadline_ns: u64) -> (i32, Option<AmqpFrame>, Option<AmqpError>) needs { std.sys.Net, std.sys.Clock } {
+    if s.fd_closed_flag {
+        return (2i32, .None, .Some(AmqpError.Connection { message: "amqp connection is closed" }))
+    }
+    let first = session_try_consume_amqp(mut s)
+    if first.0 != 0i32 {
+        return first
+    }
+    let heartbeat = s.heartbeat_state
+    if heartbeat != 0u16 {
+        let now = std.sys.Clock.now()
+        let hb_ns = heartbeat.to_u64() * 1000000000u64
+        if s.last_rx_ns != 0u64 && now >= s.last_rx_ns && now - s.last_rx_ns > 2u64 * hb_ns {
+            return (4i32, .None, .Some(AmqpError.Connection { message: "amqp heartbeat timeout: peer silent" }))
+        }
+        if s.last_tx_ns == 0u64 {
+            s.last_tx_ns = now
+        } else if now >= s.last_tx_ns && now - s.last_tx_ns >= hb_ns / 2u64 {
+            let frame = AmqpFrame.new(FRAME_HEARTBEAT, 0u16, [])
+            let framed_result = try frame.encode_with_frame_max(s.frame_max_state)
+            match framed_result {
+                .Ok(framed) => {
+                    let fd = std.os.from_raw(s.raw_fd_value)
+                    let ok: bool = try {
+                        std.sys.Net.send(fd, framed)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    let raw = std.os.into_raw(fd)
+                    s.raw_fd_value = raw
+                    if !ok {
+                        return (5i32, .None, .Some(AmqpError.Connection { message: "amqp heartbeat send failed" }))
+                    }
+                    s.last_tx_ns = now
+                }
+                .Err(err) => return (5i32, .None, .Some(err)),
+            }
+        }
+    }
     let fd = std.os.from_raw(s.raw_fd_value)
-    let ok: bool = try {
-        std.sys.Net.set_nonblocking(fd, on)?
-        true
+    let status: i64 = try {
+        std.sys.Net.recv_upto(fd, mut s.inbox, 65536u64)?.to_i64()
     } catch {
-        std.sys.IoError { .. } => false,
+        std.sys.IoError { kind, .. } => if io_retryable_amqp(kind) { -1i64 } else { -2i64 },
     }
     let raw = std.os.into_raw(fd)
     s.raw_fd_value = raw
-    ok
+    if status == -2i64 {
+        return (6i32, .None, .Some(AmqpError.Connection { message: "amqp recv failed" }))
+    }
+    if status == 0i64 {
+        return (7i32, .None, .Some(AmqpError.Connection { message: "amqp connection closed by peer" }))
+    }
+    if status > 0i64 {
+        return session_try_consume_amqp(mut s)
+    }
+    (0i32, .None, .None)
 }
 
 /// Reads the next frame before `deadline_ns` (epoch nanoseconds on
 /// the monotonic clock), polling the socket in non-blocking mode;
 /// `.None` means the deadline passed with no complete frame. The
 /// socket is restored to blocking mode before returning. A peer
-/// close (0-byte read) fails with `Connection`.
-priv fn session_next_frame_until_amqp(mut s: AmqpSession, deadline_ns: u64) -> Option<AmqpFrame> needs { std.sys.Net, std.sys.Clock } fails { AmqpError } {
-    match session_try_frame_amqp(s)? {
-        .Some(pair) => return .Some(session_consume_frame_amqp(mut s, pair)),
-        .None => (),
-    }
-    if !session_set_nonblocking_amqp(mut s, true) {
+/// close (0-byte read), a hard I/O error, or heartbeat silence
+/// beyond `2 * heartbeat` fails with `Connection` immediately.
+priv fn session_next_frame_until_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>, deadline_ns: u64) -> Option<AmqpFrame> needs { std.sys.Net, std.sys.Clock } fails { AmqpError } {
+    if !session_set_nonblocking_amqp(s, true) {
         fail AmqpError.Connection { message: "amqp socket configuration failed" }
     }
     let frame: Option<AmqpFrame> = .None
     let decode_error: Option<AmqpError> = .None
-    let peer_closed: bool = false
     let done: bool = false
     let attempts = 0u64
     while !done && attempts < 10000000u64 {
@@ -402,52 +674,26 @@ priv fn session_next_frame_until_amqp(mut s: AmqpSession, deadline_ns: u64) -> O
         if amqp_deadline_passed(deadline_ns) {
             done = true
         } else {
-            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
-            let fd = std.os.from_raw(s.raw_fd_value)
-            let count: i64 = try {
-                std.sys.Net.recv_upto(fd, mut buf, 65536u64)?.to_i64()
-            } catch {
-                std.sys.IoError { .. } => -1i64,
-            }
-            let raw = std.os.into_raw(fd)
-            s.raw_fd_value = raw
-            if count > 0i64 {
-                let bytes = buf.view_of().to_vec()
-                for b in bytes.clone() {
-                    s.inbox.push(b)
+            let step = std.sync.Shared.with_mutex(s, { mut v => session_poll_once_amqp(mut v, deadline_ns) })
+            match step.0 {
+                1i32 => {
+                    frame = step.1
+                    done = true
                 }
-                let decoded = try session_try_frame_amqp(s)
-                match decoded {
-                    .Ok(.Some(pair)) => {
-                        frame = .Some(session_consume_frame_amqp(mut s, pair.clone()))
-                        done = true
-                    }
-                    .Ok(.None) => (),
-                    .Err(err) => {
-                        decode_error = .Some(err.clone())
-                        done = true
-                    }
+                0i32 => std.sys.Clock.sleep(std.time.millis(2)),
+                _ => {
+                    decode_error = step.2
+                    done = true
                 }
-            } else if count == 0i64 {
-                peer_closed = true
-                done = true
-            } else {
-                std.sys.Clock.sleep(std.time.millis(2))
             }
         }
     }
-    let _restored = session_set_nonblocking_amqp(mut s, false)
-    match decode_error.clone() {
-        .Some(err) => fail err.clone(),
+    let _restored = session_set_nonblocking_amqp(s, false)
+    match decode_error {
+        .Some(err) => fail err,
         .None => (),
     }
-    if peer_closed {
-        fail AmqpError.Connection { message: "amqp connection closed by peer" }
-    }
-    match frame.clone() {
-        .Some(f) => .Some(f.clone()),
-        .None => .None,
-    }
+    frame
 }
 
 /// The deadline (monotonic nanoseconds) `timeout_ms` from now,
@@ -471,9 +717,23 @@ pub fn AmqpChannel.channel_id(ch: AmqpChannel) -> u16 {
     ch.channel_id_state
 }
 
-/// Whether `close` has been called on this channel.
+/// Whether `close` has been called on this channel, the channel
+/// was poisoned by a failed/timed-out operation, or the underlying
+/// connection session is closed.
 pub fn AmqpChannel.is_closed(ch: AmqpChannel) -> bool {
-    ch.closed_flag
+    if ch.closed_flag {
+        return true
+    }
+    session_fd_closed_amqp(ch.session_state) || session_peer_closed_amqp(ch.session_state)
+}
+
+/// Releases this channel's share of the session state. Every
+/// handle obtained from `open_channel` must be released exactly
+/// once (typically `defer ch.release()` beside creation); call
+/// `close` first for a graceful `Channel.Close` handshake.
+pub fn AmqpChannel.release(move ch: AmqpChannel) {
+    let AmqpChannel { session_state, .. } = move ch
+    std.sync.Shared.release_mutex(move session_state)
 }
 
 /// Whether publisher confirms are enabled on this channel
@@ -482,9 +742,9 @@ pub fn AmqpChannel.confirm_mode(ch: AmqpChannel) -> bool {
     ch.confirm_mode_flag
 }
 
-/// Fails when the channel is closed.
+/// Fails when the channel or its connection session is closed.
 priv fn ch_check_open_amqp(ch: AmqpChannel) -> () fails { AmqpError } {
-    if ch.closed_flag {
+    if ch.closed_flag || session_fd_closed_amqp(ch.session_state) || session_peer_closed_amqp(ch.session_state) {
         fail AmqpError.Connection { message: "amqp channel is closed" }
     }
 }
@@ -492,8 +752,8 @@ priv fn ch_check_open_amqp(ch: AmqpChannel) -> () fails { AmqpError } {
 /// Frames and sends one frame on this channel, bounded by the
 /// negotiated frame max.
 priv fn ch_send_frame_amqp(mut ch: AmqpChannel, frame: AmqpFrame) -> () needs { std.sys.Net } fails { AmqpError } {
-    let framed = frame.encode_with_frame_max(ch.session_state.frame_max_state)?
-    session_send_all_amqp(mut ch.session_state, framed.clone())?
+    let framed = frame.encode_with_frame_max(session_frame_max_amqp(ch.session_state))?
+    session_send_all_amqp(ch.session_state, framed)?
 }
 
 /// Sends a Method payload on this channel.
@@ -504,8 +764,21 @@ priv fn ch_send_method_amqp(mut ch: AmqpChannel, payload: [u8]) -> () needs { st
 /// Replies to a broker Heartbeat frame with a Heartbeat frame.
 priv fn ch_reply_heartbeat_amqp(mut ch: AmqpChannel) -> () needs { std.sys.Net } fails { AmqpError } {
     let frame = AmqpFrame.new(FRAME_HEARTBEAT, 0u16, [])
-    let framed = frame.encode_with_frame_max(ch.session_state.frame_max_state)?
-    session_send_all_amqp(mut ch.session_state, framed.clone())?
+    let framed = frame.encode_with_frame_max(session_frame_max_amqp(ch.session_state))?
+    session_send_all_amqp(ch.session_state, framed)?
+}
+
+/// Pure publisher-confirm bookkeeping: given the awaiting tag and
+/// failed flag, an Ack/Nack tag/multiple pair, and whether it was a
+/// Nack, returns the next `(awaiting, failed)`. A stale confirm
+/// (tag below the awaiting tag, or no confirm outstanding) leaves
+/// both unchanged.
+priv fn confirm_outcome_amqp(awaiting: u64, failed: bool, tag: u64, multiple: bool, is_nack: bool) -> (u64, bool) {
+    if awaiting != 0u64 && (tag == awaiting || (multiple && tag >= awaiting)) {
+        (0u64, is_nack)
+    } else {
+        (awaiting, failed)
+    }
 }
 
 /// Records a publisher-confirm Ack/Nack against the awaiting tag.
@@ -515,116 +788,209 @@ priv fn ch_record_confirm_amqp(mut ch: AmqpChannel, payload: [u8], is_nack: bool
     } else {
         parse_basic_ack(payload)?
     }
-    let tag = parsed.0
-    let multiple = parsed.1
-    if ch.awaiting_confirm_state != 0u64 && (tag == ch.awaiting_confirm_state || (multiple && tag >= ch.awaiting_confirm_state)) {
-        ch.confirm_failed_state = is_nack
-        ch.awaiting_confirm_state = 0u64
-    }
+    let outcome = confirm_outcome_amqp(ch.awaiting_confirm_state, ch.confirm_failed_state, parsed.0, parsed.1, is_nack)
+    ch.awaiting_confirm_state = outcome.0
+    ch.confirm_failed_state = outcome.1
     ()
 }
 
-/// Completes the pending content into `pending_deliveries` when its
-/// header has arrived and its body is whole; returns whether it did.
-priv fn ch_complete_partial_amqp(mut ch: AmqpChannel) -> bool {
-    let completed: bool = false
-    match ch.partial_state.clone() {
+/// Routes one completed content into its dedicated queue by kind
+/// (0 = consumer delivery, 1 = `Basic.GetOk`, 2 = `Basic.Return`),
+/// enforcing the count and byte caps. Overflow fails with `Limit`
+/// (the caller clears the partial content first).
+priv fn ch_enqueue_completed_amqp(mut ch: AmqpChannel, kind: u8, move delivery: AmqpDelivery) -> () fails { AmqpError } {
+    if kind == 2u8 {
+        if ch.pending_returns.len() - ch.returns_head_state >= MAX_PENDING_RETURNS || delivery.content.len() > MAX_PENDING_RETURNS_BYTES - ch.returns_bytes_state {
+            fail AmqpError.Limit { message: "amqp returned-message buffer exceeds limit" }
+        }
+        ch.returns_bytes_state += delivery.content.len()
+        ch.pending_returns.push(move delivery)
+        return ()
+    }
+    if kind == 1u8 {
+        if ch.pending_get_ok_state.is_some() {
+            fail AmqpError.Protocol { message: "duplicate Basic.GetOk while one is pending" }
+        }
+        ch.pending_get_ok_state = .Some(delivery)
+        return ()
+    }
+    if ch.pending_deliveries.len() - ch.pending_head_state >= MAX_PENDING_DELIVERIES || delivery.content.len() > MAX_PENDING_DELIVERY_BYTES - ch.pending_bytes_state {
+        fail AmqpError.Limit { message: "amqp delivery buffer exceeds limit" }
+    }
+    ch.pending_bytes_state += delivery.content.len()
+    ch.pending_deliveries.push(move delivery)
+    ()
+}
+
+/// Completes the pending content when its header has arrived and
+/// its body is whole, routing it to the queue for its kind. The
+/// partial state is taken (moved, never cloned) so completing a
+/// large body is O(1) beyond the delivery hand-off.
+priv fn ch_complete_partial_amqp(mut ch: AmqpChannel) -> () fails { AmqpError } {
+    match std.mem.take(mut ch.partial_state) {
         .Some(p) => {
-            match p.properties_state.clone() {
+            let PendingContent { kind_state, consumer_tag, delivery_tag, redelivered, exchange, routing_key, message_count, returned_flag, reply_code, body_size_state, properties_state, body_state } = move p
+            match properties_state {
                 .Some(props) => {
-                    if p.body_state.len() >= p.body_size_state {
+                    if body_state.len() >= body_size_state {
                         let delivery = AmqpDelivery {
-                            consumer_tag: p.consumer_tag.clone(),
-                            delivery_tag: p.delivery_tag,
-                            redelivered: p.redelivered,
-                            exchange: p.exchange.clone(),
-                            routing_key: p.routing_key.clone(),
-                            message_count: p.message_count,
-                            properties: props.clone(),
-                            content: p.body_state.clone(),
-                            returned: p.returned_flag,
-                            reply_code: p.reply_code,
+                            consumer_tag,
+                            delivery_tag,
+                            redelivered,
+                            exchange,
+                            routing_key,
+                            message_count,
+                            properties: props,
+                            content: body_state,
+                            returned: returned_flag,
+                            reply_code,
                         }
-                        ch.pending_deliveries.push(delivery.clone())
-                        ch.partial_state = .None
-                        completed = true
+                        ch_enqueue_completed_amqp(mut ch, kind_state, delivery)?
+                    } else {
+                        ch.partial_state = .Some(PendingContent {
+                            kind_state,
+                            consumer_tag,
+                            delivery_tag,
+                            redelivered,
+                            exchange,
+                            routing_key,
+                            message_count,
+                            returned_flag,
+                            reply_code,
+                            body_size_state,
+                            properties_state: .Some(props),
+                            body_state,
+                        })
                     }
                 }
-                .None => (),
+                .None => {
+                    ch.partial_state = .Some(PendingContent {
+                        kind_state,
+                        consumer_tag,
+                        delivery_tag,
+                        redelivered,
+                        exchange,
+                        routing_key,
+                        message_count,
+                        returned_flag,
+                        reply_code,
+                        body_size_state,
+                        properties_state: .None,
+                        body_state,
+                    })
+                }
             }
         }
         .None => (),
     }
-    completed
 }
 
 /// Feeds a Content Header or Content Body frame into the pending
-/// content assembly. Fails when no content is pending, a header
-/// repeats, or the body overruns its declared size.
+/// content assembly. The body-size check happens *before* any byte
+/// is appended, and the partial state is cleared on any protocol
+/// error (a desynced content stream cannot be resumed). The
+/// partial is taken by move, so each chunk appends in amortized
+/// O(chunk) with no whole-body cloning.
 priv fn ch_feed_content_amqp(mut ch: AmqpChannel, frame: AmqpFrame) -> () fails { AmqpError } {
     if frame.frame_type == FRAME_HEADER {
-        match ch.partial_state.clone() {
+        match std.mem.take(mut ch.partial_state) {
             .Some(p) => {
-                match p.properties_state.clone() {
-                    .Some(_) => fail AmqpError.Protocol { message: "duplicate amqp content header" },
-                    .None => {
-                        let decoded = decode_basic_properties(frame.payload.clone())?
-                        let next = p.clone()
-                        next.properties_state = .Some(decoded.1.clone())
-                        next.body_size_state = decoded.0
-                        ch.partial_state = .Some(next)
-                        let _done = ch_complete_partial_amqp(mut ch)
-                    }
+                if p.properties_state.is_some() {
+                    fail AmqpError.Protocol { message: "duplicate amqp content header" }
                 }
+                let decoded = decode_basic_properties(frame.payload)?
+                p.properties_state = .Some(decoded.1)
+                p.body_size_state = decoded.0
+                if decoded.0 > 0u64 {
+                    p.body_state.reserve(decoded.0)
+                }
+                ch.partial_state = .Some(p)
+                ch_complete_partial_amqp(mut ch)?
             }
             .None => fail AmqpError.Protocol { message: "unexpected amqp content header frame" },
         }
     } else if frame.frame_type == FRAME_BODY {
-        match ch.partial_state.clone() {
+        match std.mem.take(mut ch.partial_state) {
             .Some(p) => {
-                match p.properties_state.clone() {
-                    .Some(_) => {
-                        let next = p.clone()
-                        for b in frame.payload.clone() {
-                            next.body_state.push(b)
-                        }
-                        if next.body_state.len() > p.body_size_state {
-                            fail AmqpError.Protocol { message: "amqp content body exceeds declared body size" }
-                        }
-                        ch.partial_state = .Some(next.clone())
-                        let _done = ch_complete_partial_amqp(mut ch)
-                    }
-                    .None => fail AmqpError.Protocol { message: "amqp content body before header" },
+                if p.properties_state.is_none() {
+                    fail AmqpError.Protocol { message: "amqp content body before header" }
                 }
+                if p.body_state.len() > p.body_size_state || frame.payload.len() > p.body_size_state - p.body_state.len() {
+                    fail AmqpError.Protocol { message: "amqp content body exceeds declared body size" }
+                }
+                p.body_state.push_bytes(frame.payload)
+                ch.partial_state = .Some(p)
+                ch_complete_partial_amqp(mut ch)?
             }
             .None => fail AmqpError.Protocol { message: "unexpected amqp content body frame" },
         }
     }
 }
 
-/// Pops the oldest buffered delivery, if any.
+/// Whether any completed consumer delivery is buffered.
+priv fn ch_has_delivery_amqp(ch: AmqpChannel) -> bool {
+    ch.pending_head_state < ch.pending_deliveries.len()
+}
+
+/// Pops the oldest buffered consumer delivery, if any, in O(1)
+/// amortized time via a head index (the tail is only compacted
+/// occasionally, never copied per pop).
 priv fn ch_pop_delivery_amqp(mut ch: AmqpChannel) -> Option<AmqpDelivery> {
-    if ch.pending_deliveries.is_empty() {
+    if !ch_has_delivery_amqp(ch) {
         return .None
     }
-    let first = ch.pending_deliveries[0u64].clone()
-    let rest = ch.pending_deliveries[1u64..ch.pending_deliveries.len()].to_vec()
-    ch.pending_deliveries = rest.clone()
-    .Some(first)
+    let delivery = ch.pending_deliveries[ch.pending_head_state].clone()
+    ch.pending_head_state += 1u64
+    ch.pending_bytes_state -= delivery.content.len()
+    if ch.pending_head_state >= ch.pending_deliveries.len() {
+        ch.pending_deliveries = []
+        ch.pending_head_state = 0u64
+        ch.pending_bytes_state = 0u64
+    } else if ch.pending_head_state >= 1024u64 && ch.pending_head_state * 2u64 >= ch.pending_deliveries.len() {
+        ch.pending_deliveries = ch.pending_deliveries[ch.pending_head_state..ch.pending_deliveries.len()].to_vec()
+        ch.pending_head_state = 0u64
+    }
+    .Some(delivery)
+}
+
+/// Drains all buffered `Basic.Return` messages (mandatory publishes
+/// the broker could not route). Returns are kept strictly separate
+/// from consumer deliveries: they carry `delivery_tag: 0` and must
+/// never be acked. The buffer is bounded (see `MAX_PENDING_RETURNS`).
+pub fn AmqpChannel.take_returns(mut ch: AmqpChannel) -> Vec<AmqpDelivery> {
+    if ch.returns_head_state >= ch.pending_returns.len() {
+        ch.pending_returns = []
+        ch.returns_head_state = 0u64
+        ch.returns_bytes_state = 0u64
+        return []
+    }
+    let out = ch.pending_returns[ch.returns_head_state..ch.pending_returns.len()].to_vec()
+    ch.pending_returns = []
+    ch.returns_head_state = 0u64
+    ch.returns_bytes_state = 0u64
+    out
 }
 
 /// The frame pump: reads frames until the wanted method arrives
-/// (returned as its payload), a stop condition fires (a delivery
-/// completed when `stop_on_delivery`, or the awaiting confirm
+/// (returned as its payload), a stop condition fires (a consumer
+/// delivery completed when `stop_on_delivery`, a `Basic.GetOk`
+/// completed when `stop_on_get_ok`, or the awaiting confirm
 /// resolved when `stop_on_confirm`), or `deadline_ns` passes
-/// (returns `.None`). Heartbeats are answered, content frames
-/// assemble into buffered deliveries, publisher confirms are
-/// recorded, and broker `Close` methods fail sanitized errors.
-priv fn pump_until_amqp(mut ch: AmqpChannel, deadline_ns: u64, want_class: u16, want_method: u16, stop_on_delivery: bool, stop_on_confirm: bool) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock } fails { AmqpError } {
+/// (returns `.None`). Heartbeats (which must be empty) are
+/// answered, content frames assemble into the queues for their
+/// kind, publisher confirms are recorded, a broker `Basic.Cancel`
+/// is remembered for `next_delivery` to surface, and broker
+/// `Close` methods fail sanitized errors (a connection `Close`
+/// also marks the session peer-closed so `close` never sends a
+/// second `Connection.Close`).
+priv fn pump_until_amqp(mut ch: AmqpChannel, deadline_ns: u64, want_class: u16, want_method: u16, stop_on_delivery: bool, stop_on_get_ok: bool, stop_on_confirm: bool) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock } fails { AmqpError } {
     let attempts = 0u64
     while attempts < 1000000u64 {
         attempts += 1u64
-        if stop_on_delivery && !ch.pending_deliveries.is_empty() {
+        if stop_on_delivery && ch_has_delivery_amqp(ch) {
+            return .None
+        }
+        if stop_on_get_ok && ch.pending_get_ok_state.is_some() {
             return .None
         }
         if stop_on_confirm && ch.awaiting_confirm_state == 0u64 {
@@ -633,11 +999,11 @@ priv fn pump_until_amqp(mut ch: AmqpChannel, deadline_ns: u64, want_class: u16, 
         if amqp_deadline_passed(deadline_ns) {
             return .None
         }
-        match session_next_frame_until_amqp(mut ch.session_state, deadline_ns)? {
+        match session_next_frame_until_amqp(ch.session_state, deadline_ns)? {
             .None => return .None,
             .Some(frame) => {
                 if frame.frame_type == FRAME_HEARTBEAT {
-                    if frame.channel != 0u16 {
+                    if frame.channel != 0u16 || !frame.payload.is_empty() {
                         fail AmqpError.Protocol { message: "malformed amqp heartbeat frame" }
                     }
                     ch_reply_heartbeat_amqp(mut ch)?
@@ -645,14 +1011,16 @@ priv fn pump_until_amqp(mut ch: AmqpChannel, deadline_ns: u64, want_class: u16, 
                     if frame.channel != ch.channel_id_state {
                         fail AmqpError.Protocol { message: "amqp frame for unexpected channel" }
                     }
-                    ch_feed_content_amqp(mut ch, frame.clone())?
+                    ch_feed_content_amqp(mut ch, frame)?
                 } else if frame.frame_type == FRAME_METHOD {
-                    let ids = read_method_id(frame.payload.clone())?
+                    let ids = read_method_id(frame.payload)?
                     if frame.channel == 0u16 {
                         if ids.0 == 10u16 && ids.1 == 50u16 {
-                            let close = parse_server_close(frame.payload.clone(), 10u16, 50u16)?
+                            let close = parse_server_close(frame.payload, 10u16, 50u16)?
                             let sent = try ch_send_frame_amqp(mut ch, AmqpFrame.new(FRAME_METHOD, 0u16, encode_connection_close_ok()))
                             let _ = sent
+                            session_mark_peer_closed_amqp(ch.session_state)
+                            ch.closed_flag = true
                             fail server_close_error("connection", close)
                         } else {
                             fail AmqpError.Protocol { message: "unexpected method on amqp connection channel" }
@@ -662,26 +1030,27 @@ priv fn pump_until_amqp(mut ch: AmqpChannel, deadline_ns: u64, want_class: u16, 
                         fail AmqpError.Protocol { message: "amqp frame for unexpected channel" }
                     }
                     if ids.0 == 20u16 && ids.1 == 40u16 {
-                        let close = parse_server_close(frame.payload.clone(), 20u16, 40u16)?
+                        let close = parse_server_close(frame.payload, 20u16, 40u16)?
                         let sent = try ch_send_frame_amqp(mut ch, AmqpFrame.new(FRAME_METHOD, ch.channel_id_state, encode_channel_close_ok()))
                         let _ = sent
                         ch.closed_flag = true
                         fail server_close_error("channel", close)
                     }
                     if want_class != 0u16 && ids.0 == want_class && ids.1 == want_method {
-                        return .Some(frame.payload.clone())
+                        return .Some(frame.payload)
                     }
                     if ids.0 == 60u16 && ids.1 == 60u16 {
                         if ch.partial_state.is_some() {
                             fail AmqpError.Protocol { message: "unexpected Basic.Deliver while content incomplete" }
                         }
-                        let deliver = parse_basic_deliver(frame.payload.clone())?
+                        let deliver = parse_basic_deliver(frame.payload)?
                         ch.partial_state = .Some(PendingContent {
-                            consumer_tag: .Some(deliver.consumer_tag.clone()),
+                            kind_state: 0u8,
+                            consumer_tag: .Some(deliver.consumer_tag),
                             delivery_tag: deliver.delivery_tag,
                             redelivered: deliver.redelivered,
-                            exchange: deliver.exchange.clone(),
-                            routing_key: deliver.routing_key.clone(),
+                            exchange: deliver.exchange,
+                            routing_key: deliver.routing_key,
                             message_count: .None,
                             returned_flag: false,
                             reply_code: .None,
@@ -693,13 +1062,14 @@ priv fn pump_until_amqp(mut ch: AmqpChannel, deadline_ns: u64, want_class: u16, 
                         if ch.partial_state.is_some() {
                             fail AmqpError.Protocol { message: "unexpected Basic.GetOk while content incomplete" }
                         }
-                        let get_ok = parse_basic_get_ok(frame.payload.clone())?
+                        let get_ok = parse_basic_get_ok(frame.payload)?
                         ch.partial_state = .Some(PendingContent {
+                            kind_state: 1u8,
                             consumer_tag: .None,
                             delivery_tag: get_ok.delivery_tag,
                             redelivered: get_ok.redelivered,
-                            exchange: get_ok.exchange.clone(),
-                            routing_key: get_ok.routing_key.clone(),
+                            exchange: get_ok.exchange,
+                            routing_key: get_ok.routing_key,
                             message_count: .Some(get_ok.message_count),
                             returned_flag: false,
                             reply_code: .None,
@@ -711,13 +1081,14 @@ priv fn pump_until_amqp(mut ch: AmqpChannel, deadline_ns: u64, want_class: u16, 
                         if ch.partial_state.is_some() {
                             fail AmqpError.Protocol { message: "unexpected Basic.Return while content incomplete" }
                         }
-                        let returned = parse_basic_return(frame.payload.clone())?
+                        let returned = parse_basic_return(frame.payload)?
                         ch.partial_state = .Some(PendingContent {
+                            kind_state: 2u8,
                             consumer_tag: .None,
                             delivery_tag: 0u64,
                             redelivered: false,
-                            exchange: returned.exchange.clone(),
-                            routing_key: returned.routing_key.clone(),
+                            exchange: returned.exchange,
+                            routing_key: returned.routing_key,
                             message_count: .None,
                             returned_flag: true,
                             reply_code: .Some(returned.reply_code),
@@ -726,12 +1097,16 @@ priv fn pump_until_amqp(mut ch: AmqpChannel, deadline_ns: u64, want_class: u16, 
                             body_state: [],
                         })
                     } else if ids.0 == 60u16 && ids.1 == 80u16 {
-                        ch_record_confirm_amqp(mut ch, frame.payload.clone(), false)?
+                        ch_record_confirm_amqp(mut ch, frame.payload, false)?
                     } else if ids.0 == 60u16 && ids.1 == 120u16 {
-                        ch_record_confirm_amqp(mut ch, frame.payload.clone(), true)?
+                        ch_record_confirm_amqp(mut ch, frame.payload, true)?
                     } else if ids.0 == 60u16 && ids.1 == 30u16 {
-                        // Broker-initiated Basic.Cancel: the consumer
-                        // is gone; buffered deliveries stay readable.
+                        // Broker-initiated Basic.Cancel: remember it so
+                        // `next_delivery` fails closed (after draining
+                        // buffered deliveries) instead of waiting out
+                        // its timeout.
+                        let cancelled = parse_basic_cancel(frame.payload)?
+                        ch.broker_cancelled_state = .Some(cancelled.0)
                     } else {
                         fail AmqpError.Protocol { message: "unexpected amqp method ${ids.0}/${ids.1} on channel" }
                     }
@@ -745,14 +1120,25 @@ priv fn pump_until_amqp(mut ch: AmqpChannel, deadline_ns: u64, want_class: u16, 
 }
 
 /// Sends `payload` and waits for the `(want_class, want_method)`
-/// reply, buffering deliveries and confirms along the way.
+/// reply, buffering deliveries and confirms along the way. On
+/// timeout (or a pump failure) the channel is poisoned (closed):
+/// a late broker reply must never desync the next RPC on a channel
+/// the caller keeps using.
 priv fn ch_rpc_amqp(mut ch: AmqpChannel, payload: [u8], want_class: u16, want_method: u16) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { AmqpError } {
     ch_check_open_amqp(ch)?
     ch_send_method_amqp(mut ch, payload)?
     let deadline = amqp_deadline_after_ms(ch.command_timeout_state)
-    match pump_until_amqp(mut ch, deadline, want_class, want_method, false, false)? {
-        .Some(reply) => reply.clone(),
-        .None => fail AmqpError.Connection { message: "timed out waiting for broker reply" },
+    let try_result_6 = try pump_until_amqp(mut ch, deadline, want_class, want_method, false, false, false)
+    match try_result_6 {
+        .Ok(.Some(reply)) => reply,
+        .Ok(.None) => {
+            ch.closed_flag = true
+            fail AmqpError.Connection { message: "timed out waiting for broker reply" }
+        }
+        .Err(err) => {
+            ch.closed_flag = true
+            fail err
+        }
     }
 }
 
@@ -766,10 +1152,10 @@ pub fn AmqpChannel.exchange_declare(mut ch: AmqpChannel, name: str, kind: str, o
     let payload = encode_exchange_declare(name, kind, options)?
     if options.nowait {
         ch_check_open_amqp(ch)?
-        ch_send_method_amqp(mut ch, payload.clone())?
+        ch_send_method_amqp(mut ch, payload)?
         return ()
     }
-    let _reply = ch_rpc_amqp(mut ch, payload.clone(), 40u16, 11u16)?
+    let _reply = ch_rpc_amqp(mut ch, payload, 40u16, 11u16)?
     ()
 }
 
@@ -779,10 +1165,10 @@ pub fn AmqpChannel.exchange_delete(mut ch: AmqpChannel, name: str, if_unused: bo
     let payload = encode_exchange_delete(name, options)?
     if nowait {
         ch_check_open_amqp(ch)?
-        ch_send_method_amqp(mut ch, payload.clone())?
+        ch_send_method_amqp(mut ch, payload)?
         return ()
     }
-    let _reply = ch_rpc_amqp(mut ch, payload.clone(), 40u16, 21u16)?
+    let _reply = ch_rpc_amqp(mut ch, payload, 40u16, 21u16)?
     ()
 }
 
@@ -794,17 +1180,17 @@ pub fn AmqpChannel.queue_declare(mut ch: AmqpChannel, name: str, options: QueueD
     let payload = encode_queue_declare(name, options)?
     if options.nowait {
         ch_check_open_amqp(ch)?
-        ch_send_method_amqp(mut ch, payload.clone())?
+        ch_send_method_amqp(mut ch, payload)?
         return QueueDeclareOk { queue: name.clone(), message_count: 0u32, consumer_count: 0u32 }
     }
-    let reply = ch_rpc_amqp(mut ch, payload.clone(), 50u16, 11u16)?
-    parse_queue_declare_ok(reply.clone())?
+    let reply = ch_rpc_amqp(mut ch, payload, 50u16, 11u16)?
+    parse_queue_declare_ok(reply)?
 }
 
 /// Binds `queue` to `exchange` with `routing_key` (`Queue.Bind`).
 pub fn AmqpChannel.queue_bind(mut ch: AmqpChannel, queue: str, exchange: str, routing_key: str, arguments: Vec<(str, AmqpFieldValue)>) -> () needs { std.sys.Net, std.sys.Clock } fails { AmqpError } {
     let payload = encode_queue_bind(queue, exchange, routing_key, arguments)?
-    let _reply = ch_rpc_amqp(mut ch, payload.clone(), 50u16, 21u16)?
+    let _reply = ch_rpc_amqp(mut ch, payload, 50u16, 21u16)?
     ()
 }
 
@@ -814,7 +1200,7 @@ pub fn AmqpChannel.queue_bind(mut ch: AmqpChannel, queue: str, exchange: str, ro
 /// symmetry but the reply is always awaited).
 pub fn AmqpChannel.queue_unbind(mut ch: AmqpChannel, queue: str, exchange: str, routing_key: str, options: QueueUnbindOptions) -> () needs { std.sys.Net, std.sys.Clock } fails { AmqpError } {
     let payload = encode_queue_unbind(queue, exchange, routing_key, options)?
-    let _reply = ch_rpc_amqp(mut ch, payload.clone(), 50u16, 51u16)?
+    let _reply = ch_rpc_amqp(mut ch, payload, 50u16, 51u16)?
     ()
 }
 
@@ -824,11 +1210,11 @@ pub fn AmqpChannel.queue_purge(mut ch: AmqpChannel, queue: str, nowait: bool) ->
     let payload = encode_queue_purge(queue, nowait)?
     if nowait {
         ch_check_open_amqp(ch)?
-        ch_send_method_amqp(mut ch, payload.clone())?
+        ch_send_method_amqp(mut ch, payload)?
         return 0u32
     }
-    let reply = ch_rpc_amqp(mut ch, payload.clone(), 50u16, 31u16)?
-    parse_queue_purge_ok(reply.clone())?
+    let reply = ch_rpc_amqp(mut ch, payload, 50u16, 31u16)?
+    parse_queue_purge_ok(reply)?
 }
 
 /// Deletes `name` (`Queue.Delete`), returning how many messages
@@ -838,27 +1224,33 @@ pub fn AmqpChannel.queue_delete(mut ch: AmqpChannel, name: str, if_unused: bool,
     let payload = encode_queue_delete(name, options)?
     if nowait {
         ch_check_open_amqp(ch)?
-        ch_send_method_amqp(mut ch, payload.clone())?
+        ch_send_method_amqp(mut ch, payload)?
         return 0u32
     }
-    let reply = ch_rpc_amqp(mut ch, payload.clone(), 50u16, 41u16)?
-    parse_queue_delete_ok(reply.clone())?
+    let reply = ch_rpc_amqp(mut ch, payload, 50u16, 41u16)?
+    parse_queue_delete_ok(reply)?
 }
 
 /// Configures QoS (`Basic.Qos`: prefetch size/count and the global
 /// flag), waiting for `Basic.QosOk`.
 pub fn AmqpChannel.basic_qos(mut ch: AmqpChannel, prefetch_size: u32, prefetch_count: u16, global: bool) -> () needs { std.sys.Net, std.sys.Clock } fails { AmqpError } {
     let payload = encode_basic_qos(prefetch_size, prefetch_count, global)
-    let _reply = ch_rpc_amqp(mut ch, payload.clone(), 60u16, 11u16)?
+    let _reply = ch_rpc_amqp(mut ch, payload, 60u16, 11u16)?
     ()
 }
 
 /// Enables publisher confirms on this channel (`Confirm.Select` ->
 /// `Confirm.SelectOk`). Subsequent `basic_publish` calls wait for
-/// the broker's `Basic.Ack`/`Basic.Nack`.
+/// the broker's `Basic.Ack`/`Basic.Nack`. Calling it again while
+/// already in confirm mode is a no-op (the broker does not reset
+/// sequence numbers, so neither does this client).
 pub fn AmqpChannel.confirm_select(mut ch: AmqpChannel) -> () needs { std.sys.Net, std.sys.Clock } fails { AmqpError } {
+    ch_check_open_amqp(ch)?
+    if ch.confirm_mode_flag {
+        return ()
+    }
     let payload = encode_confirm_select(false)
-    let _reply = ch_rpc_amqp(mut ch, payload.clone(), 85u16, 11u16)?
+    let _reply = ch_rpc_amqp(mut ch, payload, 85u16, 11u16)?
     ch.confirm_mode_flag = true
     ch.next_confirm_tag_state = 1u64
     ch.awaiting_confirm_state = 0u64
@@ -867,13 +1259,20 @@ pub fn AmqpChannel.confirm_select(mut ch: AmqpChannel) -> () needs { std.sys.Net
 }
 
 /// Publishes `body` (`Basic.Publish` + Content Header + Content
-/// Body frames). The body is chunked into Content Body frames of
-/// at most `frame_max - 8` bytes (at least 1 byte each); an empty
-/// body sends no Body frames. When confirm mode is enabled
+/// Body frames). Bodies over 16 MiB fail with `Limit` before
+/// anything is sent (the same cap the decoder enforces). The body
+/// is chunked into Content Body frames of at most
+/// `frame_max - 8` bytes (at least 1 byte each); an empty body
+/// sends no Body frames. When confirm mode is enabled
 /// (`confirm_select`), this waits for the broker's `Basic.Ack`
-/// (success) or `Basic.Nack` (fails) for this publish.
+/// (success) or `Basic.Nack` (fails with `Server`); a send failure
+/// or confirm timeout poisons the channel (a partially written
+/// publish or a late ack would desync the confirm sequence).
 pub fn AmqpChannel.basic_publish(mut ch: AmqpChannel, exchange: str, routing_key: str, mandatory: bool, immediate: bool, properties: BasicProperties, body: [u8]) -> () needs { std.sys.Net, std.sys.Clock } fails { AmqpError } {
     ch_check_open_amqp(ch)?
+    if body.len() > MAX_FRAME_BYTES {
+        fail AmqpError.Limit { message: "amqp content body exceeds 16 MiB limit" }
+    }
     let method_payload = encode_basic_publish(exchange, routing_key, mandatory, immediate)?
     let header_payload = encode_basic_properties(properties, body.len())?
     if ch.confirm_mode_flag {
@@ -882,28 +1281,61 @@ pub fn AmqpChannel.basic_publish(mut ch: AmqpChannel, exchange: str, routing_key
         ch.awaiting_confirm_state = tag
         ch.confirm_failed_state = false
     }
-    ch_send_method_amqp(mut ch, method_payload.clone())?
-    ch_send_frame_amqp(mut ch, AmqpFrame.new(FRAME_HEADER, ch.channel_id_state, header_payload))?
-    let chunk_size = max_body_chunk(ch.session_state.frame_max_state)
+    let try_result_7 = try ch_send_method_amqp(mut ch, method_payload)
+    match try_result_7 {
+        .Ok(()) => (),
+        .Err(err) => {
+            ch.closed_flag = true
+            ch.awaiting_confirm_state = 0u64
+            ch.confirm_failed_state = true
+            fail err
+        }
+    }
+    let try_result_8 = try ch_send_frame_amqp(mut ch, AmqpFrame.new(FRAME_HEADER, ch.channel_id_state, header_payload))
+    match try_result_8 {
+        .Ok(()) => (),
+        .Err(err) => {
+            ch.closed_flag = true
+            ch.awaiting_confirm_state = 0u64
+            ch.confirm_failed_state = true
+            fail err
+        }
+    }
+    let chunk_size = max_body_chunk(session_frame_max_amqp(ch.session_state))
     let offset = 0u64
     while offset < body.len() {
         let remaining = body.len() - offset
         let take = if remaining > chunk_size { chunk_size } else { remaining }
         let chunk = body[offset..offset + take].to_vec()
-        ch_send_frame_amqp(mut ch, AmqpFrame.new(FRAME_BODY, ch.channel_id_state, chunk))?
+        let try_result_9 = try ch_send_frame_amqp(mut ch, AmqpFrame.new(FRAME_BODY, ch.channel_id_state, chunk))
+        match try_result_9 {
+            .Ok(()) => (),
+            .Err(err) => {
+                ch.closed_flag = true
+                ch.awaiting_confirm_state = 0u64
+                ch.confirm_failed_state = true
+                fail err
+            }
+        }
         offset += take
     }
     if ch.confirm_mode_flag {
         let deadline = amqp_deadline_after_ms(ch.command_timeout_state)
         while ch.awaiting_confirm_state != 0u64 && !amqp_deadline_passed(deadline) {
-            let _pump = pump_until_amqp(mut ch, deadline, 0u16, 0u16, false, true)?
+            let _pump = pump_until_amqp(mut ch, deadline, 0u16, 0u16, false, false, true)?
         }
         if ch.awaiting_confirm_state != 0u64 {
+            // Record the failure *before* clearing the awaiting tag
+            // so a later `wait_for_confirm` reports false, never a
+            // false broker ack. Poison: the late ack must not be
+            // mistaken for a future publish's confirm.
+            ch.confirm_failed_state = true
             ch.awaiting_confirm_state = 0u64
+            ch.closed_flag = true
             fail AmqpError.Connection { message: "publisher confirm timed out" }
         }
         if ch.confirm_failed_state {
-            fail AmqpError.Protocol { message: "broker negatively acknowledged publish (Basic.Nack)" }
+            fail AmqpError.Server { code: 0u16, message: "broker negatively acknowledged publish (Basic.Nack)" }
         }
     }
     ()
@@ -911,17 +1343,21 @@ pub fn AmqpChannel.basic_publish(mut ch: AmqpChannel, exchange: str, routing_key
 
 /// Waits up to `timeout_ms` for the outstanding publisher confirm
 /// (if any) on this channel. Returns `true` when the broker acked
-/// (or no confirm is outstanding, e.g. `basic_publish` already
-/// waited for it), `false` on a Nack or on timeout.
+/// (or no confirm is outstanding and none failed, e.g.
+/// `basic_publish` already waited for it), `false` on a Nack or on
+/// timeout (a timeout is recorded, so later calls also return
+/// `false` instead of a false ack).
 pub fn AmqpChannel.wait_for_confirm(mut ch: AmqpChannel, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { AmqpError } {
     if ch.awaiting_confirm_state == 0u64 {
         return !ch.confirm_failed_state
     }
     let deadline = amqp_deadline_after_ms(timeout_ms)
     while ch.awaiting_confirm_state != 0u64 && !amqp_deadline_passed(deadline) {
-        let _pump = pump_until_amqp(mut ch, deadline, 0u16, 0u16, false, true)?
+        let _pump = pump_until_amqp(mut ch, deadline, 0u16, 0u16, false, false, true)?
     }
     if ch.awaiting_confirm_state != 0u64 {
+        ch.confirm_failed_state = true
+        ch.awaiting_confirm_state = 0u64
         return false
     }
     !ch.confirm_failed_state
@@ -929,25 +1365,40 @@ pub fn AmqpChannel.wait_for_confirm(mut ch: AmqpChannel, timeout_ms: u64) -> boo
 
 /// Polls one message from `queue` (`Basic.Get`): returns the
 /// message on `Basic.GetOk` (with its content header/body) or
-/// `.None` on `Basic.GetEmpty`.
+/// `.None` on `Basic.GetEmpty`. Only the `Basic.GetOk` routed to
+/// the dedicated get slot is returned — buffered consumer
+/// deliveries and `Basic.Return`s are never substituted. On
+/// timeout the channel is poisoned (a late `GetOk` must not be
+/// handed out as a future poll's result).
 pub fn AmqpChannel.basic_get(mut ch: AmqpChannel, queue: str, no_ack: bool) -> Option<AmqpDelivery> needs { std.sys.Net, std.sys.Clock } fails { AmqpError } {
     ch_check_open_amqp(ch)?
     let payload = encode_basic_get(queue, no_ack)?
-    ch_send_method_amqp(mut ch, payload.clone())?
+    let try_result_10 = try ch_send_method_amqp(mut ch, payload)
+    match try_result_10 {
+        .Ok(()) => (),
+        .Err(err) => {
+            ch.closed_flag = true
+            fail err
+        }
+    }
     let deadline = amqp_deadline_after_ms(ch.command_timeout_state)
     let attempts = 0u64
     while attempts < 1000000u64 {
         attempts += 1u64
-        match pump_until_amqp(mut ch, deadline, 60u16, 72u16, true, false)? {
+        if ch.pending_get_ok_state.is_some() {
+            return std.mem.take(mut ch.pending_get_ok_state)
+        }
+        match pump_until_amqp(mut ch, deadline, 60u16, 72u16, false, true, false)? {
             .Some(empty_payload) => {
-                validate_method(empty_payload.clone(), 60u16, 72u16)?
+                let _cluster_id = parse_basic_get_empty(empty_payload)?
                 return .None
             }
             .None => {
-                match ch_pop_delivery_amqp(mut ch) {
-                    .Some(delivery) => return .Some(delivery.clone()),
-                    .None => fail AmqpError.Connection { message: "timed out waiting for Basic.GetOk" },
+                if ch.pending_get_ok_state.is_some() {
+                    continue
                 }
+                ch.closed_flag = true
+                fail AmqpError.Connection { message: "timed out waiting for Basic.GetOk" }
             }
         }
     }
@@ -964,72 +1415,87 @@ pub fn AmqpChannel.basic_consume(mut ch: AmqpChannel, queue: str, consumer_tag: 
         ch.basic_qos(0u32, options.prefetch_count, false)?
     }
     let payload = encode_basic_consume(queue, consumer_tag, options)?
-    let reply = ch_rpc_amqp(mut ch, payload.clone(), 60u16, 21u16)?
-    parse_basic_consume_ok(reply.clone())?
+    let reply = ch_rpc_amqp(mut ch, payload, 60u16, 21u16)?
+    parse_basic_consume_ok(reply)?
 }
 
 /// Cancels a consumer (`Basic.Cancel` -> `Basic.CancelOk`).
 pub fn AmqpChannel.basic_cancel(mut ch: AmqpChannel, consumer_tag: str) -> () needs { std.sys.Net, std.sys.Clock } fails { AmqpError } {
     let payload = encode_basic_cancel(consumer_tag, false)?
-    let _reply = ch_rpc_amqp(mut ch, payload.clone(), 60u16, 31u16)?
+    let _reply = ch_rpc_amqp(mut ch, payload, 60u16, 31u16)?
     ()
 }
 
 /// Reads the next delivered message, waiting up to `timeout_ms`.
 /// Buffered deliveries (received while an RPC was in flight) come
-/// first; incoming Heartbeat frames are answered automatically.
+/// first; incoming Heartbeat frames are answered automatically,
+/// outbound heartbeats are sent proactively while waiting, and
+/// peer silence beyond `2 * heartbeat` fails with `Connection`.
 /// Returns `.None` on timeout (any partially assembled delivery is
-/// kept for the next call) and `.Some(delivery)` on
-/// `Basic.Deliver` + Content Header + Content Body.
+/// kept for the next call). If the broker cancelled the consumer
+/// (`Basic.Cancel`), buffered deliveries are drained first and the
+/// next call fails with `Server` instead of timing out.
 pub fn AmqpChannel.next_delivery(mut ch: AmqpChannel, timeout_ms: u64) -> Option<AmqpDelivery> needs { std.sys.Net, std.sys.Clock } fails { AmqpError } {
     ch_check_open_amqp(ch)?
     match ch_pop_delivery_amqp(mut ch) {
-        .Some(delivery) => return .Some(delivery.clone()),
+        .Some(delivery) => return .Some(delivery),
         .None => (),
     }
-    let deadline = amqp_deadline_after_ms(timeout_ms)
-    while ch.pending_deliveries.is_empty() && !amqp_deadline_passed(deadline) {
-        let _pump = pump_until_amqp(mut ch, deadline, 0u16, 0u16, true, false)?
+    if ch.broker_cancelled_state.is_some() {
+        fail AmqpError.Server { code: 0u16, message: "broker cancelled consumer (Basic.Cancel)" }
     }
-    ch_pop_delivery_amqp(mut ch)
+    let deadline = amqp_deadline_after_ms(timeout_ms)
+    while !ch_has_delivery_amqp(ch) && !amqp_deadline_passed(deadline) {
+        let _pump = pump_until_amqp(mut ch, deadline, 0u16, 0u16, true, false, false)?
+    }
+    match ch_pop_delivery_amqp(mut ch) {
+        .Some(delivery) => .Some(delivery),
+        .None => {
+            if ch.broker_cancelled_state.is_some() {
+                fail AmqpError.Server { code: 0u16, message: "broker cancelled consumer (Basic.Cancel)" }
+            }
+            .None
+        }
+    }
 }
 
 /// Acknowledges a delivery (`Basic.Ack`; no broker reply is read).
 pub fn AmqpChannel.basic_ack(mut ch: AmqpChannel, delivery_tag: u64, multiple: bool) -> () needs { std.sys.Net } fails { AmqpError } {
     ch_check_open_amqp(ch)?
-    ch_send_method_amqp(mut ch, encode_basic_ack(delivery_tag, multiple).clone())?
+    ch_send_method_amqp(mut ch, encode_basic_ack(delivery_tag, multiple))?
 }
 
 /// Negatively acknowledges a delivery (`Basic.Nack`; no broker
 /// reply is read).
 pub fn AmqpChannel.basic_nack(mut ch: AmqpChannel, delivery_tag: u64, multiple: bool, requeue: bool) -> () needs { std.sys.Net } fails { AmqpError } {
     ch_check_open_amqp(ch)?
-    ch_send_method_amqp(mut ch, encode_basic_nack(delivery_tag, multiple, requeue).clone())?
+    ch_send_method_amqp(mut ch, encode_basic_nack(delivery_tag, multiple, requeue))?
 }
 
 /// Rejects a single delivery (`Basic.Reject`; no broker reply is
 /// read).
 pub fn AmqpChannel.basic_reject(mut ch: AmqpChannel, delivery_tag: u64, requeue: bool) -> () needs { std.sys.Net } fails { AmqpError } {
     ch_check_open_amqp(ch)?
-    ch_send_method_amqp(mut ch, encode_basic_reject(delivery_tag, requeue).clone())?
+    ch_send_method_amqp(mut ch, encode_basic_reject(delivery_tag, requeue))?
 }
 
 /// Closes this channel (`Channel.Close` -> `Channel.CloseOk`,
 /// best-effort with a 5s budget) without closing the underlying
-/// TCP socket. Idempotent. Never fails.
+/// TCP socket or losing session inbox bytes. Idempotent. Never
+/// fails.
 pub fn AmqpChannel.close(mut ch: AmqpChannel) -> () needs { std.sys.Net, std.sys.Clock } {
     if ch.closed_flag {
         return ()
     }
     ch.closed_flag = true
-    let close_result = try encode_channel_close(200u16, "Normal shutdown")
-    match close_result {
+    let close_payload = try encode_channel_close(200u16, "Normal shutdown")
+    match close_payload {
         .Ok(payload) => {
-            let sent = try ch_send_method_amqp(mut ch, payload.clone())
+            let sent = try ch_send_method_amqp(mut ch, payload)
             match sent {
                 .Ok(()) => {
                     let deadline = amqp_deadline_after_ms(5000u64)
-                    let _pump = try pump_until_amqp(mut ch, deadline, 20u16, 41u16, false, false)
+                    let _pump = try pump_until_amqp(mut ch, deadline, 20u16, 41u16, false, false, false)
                 }
                 .Err(_) => (),
             }

@@ -110,8 +110,9 @@ let frame = decode_frame(bytes.clone())?        // exactly one frame, all bytes
 ```
 
 `try_decode_frame` validates the frame type, the `0xCE` frame-end
-sentinel, and the size against the negotiated `frame_max`
-(`0` = 16 MiB maximum). Body chunking for publishers:
+sentinel, and the size against the caller-supplied `frame_max`
+(`0` = 16 MiB maximum; values below 4096 are respected exactly,
+never silently widened). Body chunking for publishers:
 `max_body_chunk(frame_max)` is `frame_max - 8` (minimum 1) and
 `body_chunk_count(body_len, frame_max)` counts the Content Body
 frames (0 for an empty body).
@@ -135,9 +136,10 @@ let decoded = decode_field_table(bytes.clone())?
 let decoded_at = decode_field_table_at(payload, mut pos)?  // embedded in a larger payload
 ```
 
-Encoding and decoding enforce `MAX_FIELD_TABLE_DEPTH = 16` and
-`MAX_FIELD_TABLE_ELEMENTS = 4096` (cumulative across nesting) and
-fail with `AmqpError.Limit`.
+Encoding and decoding enforce `MAX_FIELD_TABLE_DEPTH = 16`
+containers, `MAX_FIELD_TABLE_ELEMENTS = 4096` (cumulative across
+nesting), and a cumulative encoded byte budget of 16 MiB, failing
+with `AmqpError.Limit`.
 
 ### BasicProperties
 
@@ -194,12 +196,20 @@ Broker `Connection.Close` replies are sanitized: access-refused
 codes (403/320) become `AmqpError.Auth`, 404 becomes a generic
 `Server` error, and the broker's reply text is never echoed.
 
-Channels are used one at a time: a channel carries a by-value copy
-of the connection session (same socket, negotiated limits), so
-close one channel before opening the next, and close the
-connection last. While any RPC waits for the broker, Heartbeat
-frames are answered automatically and `Basic.Deliver` messages
-that arrive mid-RPC are buffered for `next_delivery`.
+Channels share the connection's session state
+(`Shared<Mutex<AmqpSession>>`): buffered socket bytes survive
+channel open/close, and closing the connection makes later channel
+operations fail closed instead of touching a reused descriptor.
+Connection and channel handles are linear — `close` them gracefully
+and release each handle exactly once (`defer conn.release()` /
+`defer ch.release()` beside creation). While any RPC waits for the
+broker, Heartbeat frames are answered automatically (non-empty
+heartbeats are a protocol error), `Basic.Deliver` messages that
+arrive mid-RPC are buffered (bounded) for `next_delivery`,
+`Basic.Return` messages are buffered separately for
+`take_returns()`, and a `Basic.Get` only ever returns its own
+`Basic.GetOk`. There is no background reader: heartbeats are only
+sent/answered while a call is waiting on the broker.
 
 ### Publish, poll with Basic.Get, ack
 
@@ -229,7 +239,8 @@ match ch.basic_get("blood.q", false)? {
 
 `basic_publish` chunks the body into Content Body frames bounded
 by the negotiated `frame_max - 8` (an empty body sends no Body
-frames). `queue_unbind`, `queue_purge` (returns the purged count),
+frames); bodies over 16 MiB fail with `AmqpError.Limit` before
+anything is sent, matching the decoder cap. `queue_unbind`, `queue_purge` (returns the purged count),
 `queue_delete` (returns the held count), `exchange_delete`,
 `basic_qos(prefetch_size, prefetch_count, global)`, `basic_reject`,
 and `basic_nack` follow the same shape.
@@ -264,7 +275,11 @@ ch.basic_cancel(tag.clone())?
 
 `next_delivery(timeout_ms)` polls with a deadline (non-blocking
 recv + `std.sys.Clock`), answers Heartbeat frames as they arrive,
-and preserves a partially assembled delivery across timeouts.
+sends proactive heartbeats during long waits (peer silence beyond
+`2 * heartbeat` fails with `Connection`), preserves a partially
+assembled delivery across timeouts, and fails with `Server` after
+draining buffered deliveries if the broker cancels the consumer
+(`Basic.Cancel`).
 `ConsumeOptions` carries `no_local`, `no_ack`, `exclusive`, an
 optional `prefetch_count` (sent as `Basic.Qos` before consuming),
 and extension `arguments`.
@@ -275,7 +290,9 @@ and extension `arguments`.
 ch.confirm_select()?
 ch.basic_publish("ex", "rk", false, false, BasicProperties.new(), std.bytes.of_str("confirmed"))?
 // With confirms enabled, basic_publish waits for the broker Ack
-// (a Nack fails the call) — or poll explicitly:
+// (a Nack fails the call; a timeout fails and poisons the channel).
+// wait_for_confirm then reports the recorded outcome (false after
+// a Nack or timeout, never a false ack):
 assert ch.wait_for_confirm(5000u64)?
 ```
 
@@ -294,5 +311,5 @@ always `defer container.stop()` right after `start()`) and cover
 connect/channel open, declare/bind/unbind, publish+get+ack,
 consume+nack-requeue+ack+cancel, publisher confirms, QoS,
 purge/delete, heartbeat answering, delivery timeouts, reject,
-and clean channel/connection close. They skip cleanly when Docker
-is unavailable.
+and clean channel/connection close. When Docker is unavailable
+they assert the harness is unavailable and otherwise do not run.
