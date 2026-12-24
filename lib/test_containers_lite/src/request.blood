@@ -8,10 +8,23 @@ namespace neotales.test_containers_lite
 /// (`publish`) bind `127.0.0.1` with no host port, so the kernel picks
 /// a free port and parallel test runs never collide; read the chosen
 /// port back with `RunningContainer.mapped_port`.
+///
+/// Environment and label entries are stored as `(key, value)` pairs,
+/// never flattened to `KEY=VALUE` before validation, so a key that
+/// itself contains `=` (`.env("A=B", "v")`) can never smuggle a bogus
+/// entry past the key checks.
+///
+/// Secret hygiene: `run_command` is a pure inspector and therefore
+/// renders `--env KEY=VALUE` plaintext (its result must never be
+/// logged). `start` never uses that shape: it renders `--env KEY`
+/// only and carries the values in the `docker` child's environment,
+/// so secrets stay out of the process argv (`/proc/<pid>/cmdline`,
+/// `ps`, CI logs). Use `run_command_redacted` / `redacted_display`
+/// whenever a command must be shown or logged.
 pub struct ContainerRequest {
     priv image_value: str,
     priv name_value: str,
-    priv env_entries: Vec<str>,
+    priv env_entries: Vec<(str, str)>,
     priv ephemeral_ports: Vec<u16>,
     priv fixed_ports: Vec<(u16, u16)>,
     priv command_args: Vec<str>,
@@ -19,9 +32,10 @@ pub struct ContainerRequest {
     priv entrypoint_set: bool,
     priv privileged_value: bool,
     priv tmpfs_specs: Vec<str>,
-    priv label_entries: Vec<str>,
+    priv label_entries: Vec<(str, str)>,
     priv tcp_waits: Vec<(u16, u64)>,
     priv log_waits: Vec<(str, u64)>,
+    priv http_waits: Vec<(u16, str, u16, u64)>,
 }
 
 /// Creates a request for `image` (for example `"postgres:17-alpine"`).
@@ -40,6 +54,7 @@ pub fn ContainerRequest.new(image: str) -> ContainerRequest {
         label_entries: [],
         tcp_waits: [],
         log_waits: [],
+        http_waits: [],
     }
 }
 
@@ -52,9 +67,12 @@ pub fn ContainerRequest.name_prefix(move req: ContainerRequest, prefix: str) -> 
     req
 }
 
-/// Sets one environment variable inside the container (`-e KEY=VALUE`).
+/// Sets one environment variable inside the container.
+/// `start` passes it as `--env KEY` with the value in the `docker`
+/// child's environment (never on the argv); `run_command` renders
+/// the plaintext `KEY=VALUE` pair for inspection.
 pub fn ContainerRequest.env(move req: ContainerRequest, key: str, value: str) -> ContainerRequest {
-    req.env_entries.push("${key}=${value}")
+    req.env_entries.push((key.clone(), value.clone()))
     req
 }
 
@@ -112,12 +130,15 @@ pub fn ContainerRequest.tmpfs(move req: ContainerRequest, spec: str) -> Containe
 /// `neotales.test_containers_lite=true`, so leftovers are findable
 /// with `docker ps --filter label=neotales.test_containers_lite=true`.
 pub fn ContainerRequest.label(move req: ContainerRequest, key: str, value: str) -> ContainerRequest {
-    req.label_entries.push("${key}=${value}")
+    req.label_entries.push((key.clone(), value.clone()))
     req
 }
 
 /// Waits during `start` until a TCP connect to the mapped host port
 /// for `container_port` succeeds, giving up after `timeout_ms`.
+/// `container_port` must be published (`publish`/`publish_fixed`);
+/// `start` fails fast with `InvalidConfig` otherwise instead of
+/// polling an unmapped port for the whole budget.
 pub fn ContainerRequest.wait_tcp(move req: ContainerRequest, container_port: u16, timeout_ms: u64) -> ContainerRequest {
     req.tcp_waits.push((container_port, timeout_ms))
     req
@@ -127,6 +148,18 @@ pub fn ContainerRequest.wait_tcp(move req: ContainerRequest, container_port: u16
 /// giving up after `timeout_ms`.
 pub fn ContainerRequest.wait_log(move req: ContainerRequest, needle: str, timeout_ms: u64) -> ContainerRequest {
     req.log_waits.push((needle.clone(), timeout_ms))
+    req
+}
+
+/// Waits during `start` until an HTTP `GET path` against the mapped
+/// host port for `container_port` answers `expected_status`, giving
+/// up after `timeout_ms`. Use this when a TCP connect succeeds long
+/// before the service speaks HTTP (for example behind Docker's
+/// loopback proxy). `container_port` must be published, `path` must
+/// start with `/` and contain no whitespace or control bytes, and
+/// `expected_status` must be an HTTP status code (100–599).
+pub fn ContainerRequest.wait_http(move req: ContainerRequest, container_port: u16, path: str, expected_status: u16, timeout_ms: u64) -> ContainerRequest {
+    req.http_waits.push((container_port, path.clone(), expected_status, timeout_ms))
     req
 }
 
@@ -151,10 +184,41 @@ pub fn ContainerRequest.container_ports(req: ContainerRequest) -> Vec<u16> {
 /// Renders the exact `docker run -d --rm ...` command for this
 /// request. Pure: it needs no Docker daemon (or any service) and only
 /// fails `InvalidConfig` for a malformed request (empty image, zero
-/// or duplicated ports, empty env/label keys, zero wait budgets).
+/// or duplicated ports, bad env/label keys, NUL bytes, zero wait
+/// budgets, waits against unpublished ports).
+///
+/// Warning: the rendered argv carries environment values in
+/// plaintext (`--env KEY=VALUE`). That is the point of this pure
+/// inspector (tests pin it byte-for-byte), but the result must never
+/// be logged or handed to a logger. `start` does not use it; it
+/// renders `--env KEY` only (see `run_command_redacted`).
 pub fn ContainerRequest.run_command(req: ContainerRequest) -> neotales.exec.Command fails { ContainerError } {
     validate(req)?
-    let cmd = neotales.exec.Command.new("docker")
+    build_run_command(req, "docker", false)
+}
+
+/// Renders the `docker run` command with secret-free argv: every
+/// environment entry is `--env KEY` with no value, exactly the shape
+/// `start` executes (values ride in the child environment there).
+/// Safe to log and to show in failure messages. Pure, like
+/// `run_command`.
+pub fn ContainerRequest.run_command_redacted(req: ContainerRequest) -> neotales.exec.Command fails { ContainerError } {
+    validate(req)?
+    build_run_command(req, "docker", true)
+}
+
+/// A one-line, log-safe rendering of this request's `docker run`
+/// command: program and arguments with environment values replaced
+/// by nothing (keys only). Fails `InvalidConfig` for a malformed
+/// request, exactly like `run_command_redacted`.
+pub fn ContainerRequest.redacted_display(req: ContainerRequest) -> str fails { ContainerError } {
+    req.run_command_redacted()?.to_display_string()
+}
+
+/// Builds the `docker run` argv. Assumes `validate` already passed.
+/// With `redact_env`, env entries are emitted as bare keys.
+priv fn build_run_command(req: ContainerRequest, program: str, redact_env: bool) -> neotales.exec.Command {
+    let cmd = neotales.exec.Command.new(program)
         .arg("run")
         .arg("-d")
         .arg("--rm")
@@ -163,11 +227,15 @@ pub fn ContainerRequest.run_command(req: ContainerRequest) -> neotales.exec.Comm
     if !req.name_value.is_empty() {
         cmd = cmd.arg("--name").arg(req.name_value)
     }
-    for entry in req.label_entries {
-        cmd = cmd.arg("--label").arg(entry)
+    for pair in req.label_entries {
+        cmd = cmd.arg("--label").arg("${pair.0}=${pair.1}")
     }
-    for entry in req.env_entries {
-        cmd = cmd.arg("--env").arg(entry)
+    for pair in req.env_entries {
+        if redact_env {
+            cmd = cmd.arg("--env").arg(pair.0)
+        } else {
+            cmd = cmd.arg("--env").arg("${pair.0}=${pair.1}")
+        }
     }
     if req.privileged_value {
         cmd = cmd.arg("--privileged")
@@ -196,45 +264,127 @@ pub fn ContainerRequest.run_command(req: ContainerRequest) -> neotales.exec.Comm
 /// The first line wins, and the port is the digits after its last
 /// colon, so both `"127.0.0.1:49152\n"` and
 /// `"0.0.0.0:32768\n[::]:32768\n"` yield their host port. Returns
-/// `.None` for empty or unparseable output and for port `0`.
+/// `.None` for empty or unparseable output and for port `0`. The
+/// host part must be an IP literal (see
+/// `parse_docker_port_endpoint`); a leading `+`, whitespace, or any
+/// other non-digit byte in the port is rejected.
 pub fn parse_docker_port_output(output: str) -> Option<u16> {
+    match parse_docker_port_endpoint(output) {
+        .Some(pair) => .Some(pair.1),
+        .None => .None,
+    }
+}
+
+/// Parses `docker port` output into `(host, port)`.
+///
+/// The host is the literal Docker printed before the port: an IPv4
+/// literal (`"127.0.0.1"`, `"10.0.0.1"`) or a bracketed IPv6 literal
+/// (`"[::]"`, `"[::1]"`, brackets retained). Anything else — a bare
+/// hostname or garbage prefix, an empty host, a port with a leading
+/// `+`/space/`-`, or a port outside 1–65535 — yields `.None`.
+pub fn parse_docker_port_endpoint(output: str) -> Option<(str, u16)> {
     let trimmed = output.trim()
     if trimmed.is_empty() {
         return .None
     }
-    let lines = trimmed.lines()
-    if lines.is_empty() {
+    let line = first_line_of(trimmed)
+    let colon = match last_colon(line) {
+        .Some(at) => at,
+        .None => return .None,
+    }
+    let host = line[0u64..colon].clone()
+    if host.is_empty() {
         return .None
     }
-    let first = lines[0u64].clone()
-    let colon = last_colon(first)
-    match colon {
-        .None => .None,
-        .Some(at) => {
-            let tail = first[at + 1u64..].trim()
-            let parsed: Option<u64> = try { .Some(std.num.parse_u64(tail)?) } catch {
-                std.Malformed { .. } | std.Overflow { .. } => .None,
-            }
-            match parsed {
-                .Some(value) => {
-                    if value == 0u64 || value > 65535u64 {
-                        .None
-                    } else {
-                        .Some(value.to_u16())
-                    }
-                }
-                .None => .None,
+    let tail: view str = line[colon + 1u64..line.len()]
+    let port = match parse_port_tail(tail) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    if !is_valid_ip_host(host) {
+        return .None
+    }
+    .Some((host, port))
+}
+
+/// The port in `tail` when it is a bare decimal in 1–65535: every
+/// byte must be an ASCII digit (no `+`, no spaces), so
+/// `std.num.parse_u64`'s optional leading `+` never slips through.
+priv fn parse_port_tail(tail: str) -> Option<u16> {
+    if tail.is_empty() {
+        return .None
+    }
+    let bytes: [u8] = tail
+    let i = 0u64
+    while i < tail.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(tail)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    match parsed {
+        .Some(value) => {
+            if value == 0u64 || value > 65535u64 {
+                .None
+            } else {
+                .Some(value.to_u16())
             }
         }
+        .None => .None,
     }
+}
+
+/// Whether `host` is an IP literal as `docker port` prints it: a
+/// bare IPv4 address, or a bracketed IPv6 address.
+priv fn is_valid_ip_host(host: str) -> bool {
+    if host.starts_with("[") {
+        if !host.ends_with("]") || host.len() < 3u64 {
+            return false
+        }
+        let view: view str = host[1u64..host.len() - 1u64]
+        let parsed: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse_ip(view, 1u16)?) } catch {
+            std.Malformed { .. } => .None,
+        }
+        return parsed.is_some()
+    }
+    let parsed: Option<std.sys.Ipv4Addr> = try { .Some(std.sys.Ipv4Addr.parse(host)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    parsed.is_some()
+}
+
+/// The first line of `text` (up to `\n`), with one trailing `\r`
+/// removed so CRLF output parses exactly like LF output.
+priv fn first_line_of(text: str) -> view str {
+    let bytes: [u8] = text
+    let i = 0u64
+    let end = text.len()
+    while i < text.len() {
+        if bytes[i] == 10u8 {
+            end = i
+            i = text.len()
+        } else {
+            i = i + 1u64
+        }
+    }
+    let stop = end
+    if stop > 0u64 && bytes[stop - 1u64] == 13u8 {
+        stop = stop - 1u64
+    }
+    text[0u64..stop]
 }
 
 /// The byte index of the last `:` in `s`, if any.
 priv fn last_colon(s: str) -> Option<u64> {
+    let bytes: [u8] = s
     let found: Option<u64> = .None
     let i = 0u64
     while i < s.len() {
-        if s.byte(i) == 58u8 {
+        if bytes[i] == 58u8 {
             found = .Some(i)
         }
         i = i + 1u64
@@ -242,12 +392,14 @@ priv fn last_colon(s: str) -> Option<u64> {
     found
 }
 
-/// Whether `s` contains a space, tab, or newline byte.
+/// Whether `s` contains a space, tab, newline, carriage return,
+/// vertical tab, or form feed byte.
 priv fn has_whitespace(s: str) -> bool {
+    let bytes: [u8] = s
     let i = 0u64
     while i < s.len() {
-        let b = s.byte(i)
-        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+        let b = bytes[i]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8 {
             return true
         }
         i = i + 1u64
@@ -255,40 +407,102 @@ priv fn has_whitespace(s: str) -> bool {
     false
 }
 
-/// Whether `entry` (`KEY=VALUE`, split at the first `=`) has a usable
-/// key: non-empty, and containing no `=`-adjacent whitespace.
-priv fn entry_key_ok(entry: str) -> bool {
+/// Whether `s` contains a NUL byte. A NUL in any field would only
+/// fail later, at spawn time, with a misleading error; validation
+/// rejects it up front as `InvalidConfig` instead.
+priv fn has_nul(s: str) -> bool {
+    let bytes: [u8] = s
     let i = 0u64
-    while i < entry.len() && entry.byte(i) != 61u8 {
+    while i < s.len() {
+        if bytes[i] == 0u8 {
+            return true
+        }
         i = i + 1u64
     }
-    if i == 0u64 || i >= entry.len() {
-        return false
+    false
+}
+
+/// Whether `s` contains a control byte (below 0x20, or DEL).
+priv fn has_control(s: str) -> bool {
+    let bytes: [u8] = s
+    let i = 0u64
+    while i < s.len() {
+        let b = bytes[i]
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+        i = i + 1u64
     }
-    let key = entry[0u64..i].clone()
-    !has_whitespace(key) && !key.contains("=")
+    false
+}
+
+/// Why `key` cannot be an env/label key, or `""` when it can: keys
+/// must be non-empty and contain no `=`, whitespace, or NUL. The key
+/// is judged on its own (entries are stored as pairs), so
+/// `.env("A=B", "v")` is rejected here instead of smuggling `A=B=v`.
+priv fn key_problem(key: str) -> str {
+    if key.is_empty() {
+        return "key must not be empty"
+    }
+    if has_nul(key) {
+        return "key must not contain NUL"
+    }
+    if has_whitespace(key) {
+        return "key must not contain whitespace"
+    }
+    if key.contains("=") {
+        return "key must not contain '='"
+    }
+    ""
+}
+
+/// Whether `container_port` is among `ports`.
+priv fn port_is_published(ports: Vec<u16>, container_port: u16) -> bool {
+    for port in ports {
+        if port == container_port {
+            return true
+        }
+    }
+    false
 }
 
 /// Rejects malformed requests before any argv is built or any
-/// container is started.
+/// container is started. Messages never echo attacker-controlled
+/// field values (no raw image, key, or secret text), so an
+/// `InvalidConfig` is always safe to log.
 priv fn validate(req: ContainerRequest) -> () fails { ContainerError } {
     if req.image_value.trim().is_empty() {
         fail ContainerError.InvalidConfig("image must not be empty")
     }
+    if has_nul(req.image_value) {
+        fail ContainerError.InvalidConfig("image must not contain NUL")
+    }
     if has_whitespace(req.image_value) || req.image_value.starts_with("-") {
-        fail ContainerError.InvalidConfig("image is not a valid image reference: ${req.image_value}")
+        fail ContainerError.InvalidConfig("image is not a valid image reference")
+    }
+    if has_nul(req.name_value) {
+        fail ContainerError.InvalidConfig("container name prefix must not contain NUL")
     }
     if has_whitespace(req.name_value) {
         fail ContainerError.InvalidConfig("container name prefix must not contain whitespace")
     }
-    for entry in req.env_entries {
-        if !entry_key_ok(entry) {
-            fail ContainerError.InvalidConfig("environment entry needs a non-empty KEY=VALUE key")
+    if req.name_value.starts_with("-") {
+        fail ContainerError.InvalidConfig("container name prefix must not start with '-'")
+    }
+    for pair in req.env_entries {
+        if !key_problem(pair.0).is_empty() {
+            fail ContainerError.InvalidConfig("environment entry needs a non-empty KEY without '=', whitespace, or NUL")
+        }
+        if has_nul(pair.1) {
+            fail ContainerError.InvalidConfig("environment value must not contain NUL")
         }
     }
-    for entry in req.label_entries {
-        if !entry_key_ok(entry) {
-            fail ContainerError.InvalidConfig("label entry needs a non-empty KEY=VALUE key")
+    for pair in req.label_entries {
+        if !key_problem(pair.0).is_empty() {
+            fail ContainerError.InvalidConfig("label entry needs a non-empty key without '=', whitespace, or NUL")
+        }
+        if has_nul(pair.1) {
+            fail ContainerError.InvalidConfig("label value must not contain NUL")
         }
     }
     for port in req.ephemeral_ports {
@@ -316,9 +530,20 @@ priv fn validate(req: ContainerRequest) -> () fails { ContainerError } {
     if req.entrypoint_set && req.entrypoint_value.trim().is_empty() {
         fail ContainerError.InvalidConfig("entrypoint must not be empty")
     }
+    if req.entrypoint_set && has_nul(req.entrypoint_value) {
+        fail ContainerError.InvalidConfig("entrypoint must not contain NUL")
+    }
     for spec in req.tmpfs_specs {
         if spec.trim().is_empty() {
             fail ContainerError.InvalidConfig("tmpfs spec must not be empty")
+        }
+        if has_nul(spec) {
+            fail ContainerError.InvalidConfig("tmpfs spec must not contain NUL")
+        }
+    }
+    for a in req.command_args {
+        if has_nul(a) {
+            fail ContainerError.InvalidConfig("container argument must not contain NUL")
         }
     }
     for wait in req.tcp_waits {
@@ -328,13 +553,36 @@ priv fn validate(req: ContainerRequest) -> () fails { ContainerError } {
         if wait.1 == 0u64 {
             fail ContainerError.InvalidConfig("wait_tcp timeout must not be 0")
         }
+        if !port_is_published(ports, wait.0) {
+            fail ContainerError.InvalidConfig("wait_tcp port ${wait.0} is not published")
+        }
     }
     for wait in req.log_waits {
         if wait.0.is_empty() {
             fail ContainerError.InvalidConfig("wait_log needle must not be empty")
         }
+        if has_nul(wait.0) {
+            fail ContainerError.InvalidConfig("wait_log needle must not contain NUL")
+        }
         if wait.1 == 0u64 {
             fail ContainerError.InvalidConfig("wait_log timeout must not be 0")
+        }
+    }
+    for wait in req.http_waits {
+        if wait.0 == 0u16 {
+            fail ContainerError.InvalidConfig("wait_http container port must not be 0")
+        }
+        if wait.3 == 0u64 {
+            fail ContainerError.InvalidConfig("wait_http timeout must not be 0")
+        }
+        if wait.2 < 100u16 || wait.2 > 599u16 {
+            fail ContainerError.InvalidConfig("wait_http expected status must be between 100 and 599")
+        }
+        if wait.1.is_empty() || !wait.1.starts_with("/") || has_whitespace(wait.1) || has_control(wait.1) {
+            fail ContainerError.InvalidConfig("wait_http path must start with '/' and contain no whitespace or control bytes")
+        }
+        if !port_is_published(ports, wait.0) {
+            fail ContainerError.InvalidConfig("wait_http port ${wait.0} is not published")
         }
     }
     ()
