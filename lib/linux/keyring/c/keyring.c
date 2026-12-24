@@ -19,11 +19,33 @@
  *   - `blood_keyring_keyctl_*` return the syscall result (>= 0) on
  *     success, or `-errno`. For `keyctl_read` / `keyctl_describe` a
  *     zero-length buffer is the kernel size probe.
+ *   - `blood_keyring_keyctl_get_keyring_id(spec, create)`,
+ *     `blood_keyring_keyctl_setperm(key, perm)`, and
+ *     `blood_keyring_keyctl_link(key, keyring)` expose the
+ *     `KEYCTL_GET_KEYRING_ID` / `KEYCTL_SETPERM` / `KEYCTL_LINK`
+ *     operations the `.User` staging sequence in `src/native.blood`
+ *     needs.
+ *   - `blood_keyring_host_big_endian()` returns 1 on a big-endian
+ *     host, 0 otherwise; the Blood side uses it to decode
+ *     host-endian `key_serial_t` values from `native_list_keyring`.
  *   - String arguments (type / description / callout) travel as
  *     `(bytes, len)` pairs; the shim copies them into NUL-terminated
  *     stack buffers and rejects embedded NULs / over-long values with
  *     `-EINVAL`. No key payload or description is ever copied into a
  *     diagnostic; failures return only the numeric errno.
+ *   - Boundary guards: a `NULL` pointer with a non-zero length is
+ *     rejected with `-EINVAL` before any syscall (the kernel
+ *     silently treats `KEYCTL_READ` with `(NULL, len > 0)` as a size
+ *     probe, and `add_key` with a `NULL` payload answers `EFAULT`);
+ *     lengths above `LONG_MAX` are rejected with `-EOVERFLOW`
+ *     instead of narrowing through an implementation-defined cast;
+ *     serial results above `INT32_MAX` are `-EOVERFLOW`; an
+ *     unexpected `errno == 0` after a failed syscall is reported as
+ *     `-EIO` rather than a false success.
+ *   - Errno numbers come from `<errno.h>` at compile time on the
+ *     target, so the numeric values are the host kernel's own; the
+ *     Blood side maps the POSIX subset through `std.os` constants
+ *     (see `src/types.blood`).
  */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE 1
@@ -35,6 +57,7 @@
 #ifdef __linux__
 
 #include <errno.h>
+#include <limits.h>
 #include <string.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -54,7 +77,9 @@
 #define BLOOD_KEYCTL_GET_KEYRING_ID 0
 #define BLOOD_KEYCTL_UPDATE 2
 #define BLOOD_KEYCTL_REVOKE 3
+#define BLOOD_KEYCTL_SETPERM 5
 #define BLOOD_KEYCTL_DESCRIBE 6
+#define BLOOD_KEYCTL_LINK 8
 #define BLOOD_KEYCTL_UNLINK 9
 #define BLOOD_KEYCTL_SEARCH 10
 #define BLOOD_KEYCTL_READ 11
@@ -70,11 +95,38 @@
 #define BLOOD_KEYRING_MAX_DESC_LEN 4095u
 #define BLOOD_KEYRING_MAX_CALLOUT_LEN 4095u
 
-static long blood_keyring_do_keyctl(int cmd, long arg2, long arg3, long arg4,
-                                    long arg5) {
+/* `-errno` for a failed syscall. Guards the unexpected `errno == 0`
+ * (which would otherwise turn a `-1` failure into a `0` success) and
+ * saturates out-of-range magnitudes to `-EIO`. */
+static long blood_keyring_neg_errno_long(void) {
+    int e = errno;
+    if (e == 0 || e > INT_MAX) {
+        return -(long)EIO;
+    }
+    return -(long)e;
+}
+
+static int32_t blood_keyring_neg_errno(void) {
+    return (int32_t)blood_keyring_neg_errno_long();
+}
+
+/* Volatile zero loop: stack buffers holding type/description/callout
+ * copies are wiped before returning so they do not linger in reused
+ * stack frames. */
+static void blood_keyring_secure_zero(void *ptr, size_t len) {
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    size_t i;
+    for (i = 0; i < len; i++) {
+        p[i] = 0;
+    }
+}
+
+static long blood_keyring_do_keyctl(int cmd, unsigned long arg2,
+                                    unsigned long arg3, unsigned long arg4,
+                                    unsigned long arg5) {
     long rc = (long)syscall(SYS_keyctl, (long)cmd, arg2, arg3, arg4, arg5);
     if (rc < 0) {
-        return -(long)errno;
+        return blood_keyring_neg_errno_long();
     }
     return rc;
 }
@@ -106,13 +158,23 @@ int32_t blood_keyring_available(void) {
                                   BLOOD_KEY_SPEC_USER_KEYRING};
     size_t i;
     for (i = 0; i < sizeof(specs) / sizeof(specs[0]); i++) {
-        long rc = blood_keyring_do_keyctl(BLOOD_KEYCTL_GET_KEYRING_ID,
-                                          specs[i], 0, 0, 0);
+        long rc = blood_keyring_do_keyctl(
+            BLOOD_KEYCTL_GET_KEYRING_ID, (unsigned long)specs[i], 0UL, 0UL,
+            0UL);
         if (rc >= 0 || rc == -(long)ENOKEY) {
             return 1;
         }
     }
     return 0;
+}
+
+int32_t blood_keyring_host_big_endian(void) {
+    union {
+        uint32_t value;
+        uint8_t bytes[4];
+    } probe;
+    probe.value = 0x01020304u;
+    return probe.bytes[0] == 0x01 ? 1 : 0;
 }
 
 int32_t blood_keyring_add_key(const uint8_t *type, size_t type_len,
@@ -123,8 +185,14 @@ int32_t blood_keyring_add_key(const uint8_t *type, size_t type_len,
     char desc_buf[BLOOD_KEYRING_MAX_DESC_LEN + 1];
     const void *payload_ptr;
     long rc;
-    if (type_len == 0 ||
-        blood_keyring_copy_cstr(type_buf, sizeof(type_buf), type,
+    int32_t result;
+    if (type_len == 0 || desc_len == 0) {
+        return -(int32_t)EINVAL;
+    }
+    if (payload_len > 0 && payload == NULL) {
+        return -(int32_t)EINVAL;
+    }
+    if (blood_keyring_copy_cstr(type_buf, sizeof(type_buf), type,
                                 type_len) != 0 ||
         blood_keyring_copy_cstr(desc_buf, sizeof(desc_buf), desc,
                                 desc_len) != 0) {
@@ -133,10 +201,16 @@ int32_t blood_keyring_add_key(const uint8_t *type, size_t type_len,
     payload_ptr = payload_len > 0 ? (const void *)payload : NULL;
     rc = (long)syscall(SYS_add_key, type_buf, desc_buf, payload_ptr,
                        (unsigned long)payload_len, (long)keyring);
+    blood_keyring_secure_zero(type_buf, sizeof(type_buf));
+    blood_keyring_secure_zero(desc_buf, sizeof(desc_buf));
     if (rc < 0) {
-        return -(int32_t)errno;
+        return blood_keyring_neg_errno();
     }
-    return (int32_t)rc;
+    if (rc > (long)INT32_MAX) {
+        return -(int32_t)EOVERFLOW;
+    }
+    result = (int32_t)rc;
+    return result;
 }
 
 int32_t blood_keyring_request_key(const uint8_t *type, size_t type_len,
@@ -148,8 +222,12 @@ int32_t blood_keyring_request_key(const uint8_t *type, size_t type_len,
     char callout_buf[BLOOD_KEYRING_MAX_CALLOUT_LEN + 1];
     const char *callout_ptr = NULL;
     long rc;
-    if (type_len == 0 ||
-        blood_keyring_copy_cstr(type_buf, sizeof(type_buf), type,
+    int32_t result;
+    blood_keyring_secure_zero(callout_buf, sizeof(callout_buf));
+    if (type_len == 0 || desc_len == 0) {
+        return -(int32_t)EINVAL;
+    }
+    if (blood_keyring_copy_cstr(type_buf, sizeof(type_buf), type,
                                 type_len) != 0 ||
         blood_keyring_copy_cstr(desc_buf, sizeof(desc_buf), desc,
                                 desc_len) != 0) {
@@ -164,54 +242,100 @@ int32_t blood_keyring_request_key(const uint8_t *type, size_t type_len,
     }
     rc = (long)syscall(SYS_request_key, type_buf, desc_buf, callout_ptr,
                        (long)dest_keyring);
+    blood_keyring_secure_zero(type_buf, sizeof(type_buf));
+    blood_keyring_secure_zero(desc_buf, sizeof(desc_buf));
+    blood_keyring_secure_zero(callout_buf, sizeof(callout_buf));
     if (rc < 0) {
-        return -(int32_t)errno;
+        return blood_keyring_neg_errno();
     }
-    return (int32_t)rc;
+    if (rc > (long)INT32_MAX) {
+        return -(int32_t)EOVERFLOW;
+    }
+    result = (int32_t)rc;
+    return result;
+}
+
+int64_t blood_keyring_keyctl_get_keyring_id(int32_t spec, int32_t create) {
+    return (int64_t)blood_keyring_do_keyctl(
+        BLOOD_KEYCTL_GET_KEYRING_ID, (unsigned long)(long)spec,
+        create != 0 ? 1UL : 0UL, 0UL, 0UL);
+}
+
+int64_t blood_keyring_keyctl_setperm(int32_t key_id, uint32_t perm) {
+    return (int64_t)blood_keyring_do_keyctl(
+        BLOOD_KEYCTL_SETPERM, (unsigned long)(long)key_id,
+        (unsigned long)perm, 0UL, 0UL);
+}
+
+int64_t blood_keyring_keyctl_link(int32_t key_id, int32_t keyring_id) {
+    return (int64_t)blood_keyring_do_keyctl(
+        BLOOD_KEYCTL_LINK, (unsigned long)(long)key_id,
+        (unsigned long)(long)keyring_id, 0UL, 0UL);
 }
 
 int64_t blood_keyring_keyctl_read(int32_t key_id, uint8_t *buf,
                                   size_t buf_len) {
+    if (buf_len > 0 && buf == NULL) {
+        return -(int64_t)EINVAL;
+    }
+    if (buf_len > (size_t)LONG_MAX) {
+        return -(int64_t)EOVERFLOW;
+    }
     return (int64_t)blood_keyring_do_keyctl(
-        BLOOD_KEYCTL_READ, (long)key_id,
-        buf_len > 0 ? (long)(uintptr_t)buf : 0L, (long)buf_len, 0L);
+        BLOOD_KEYCTL_READ, (unsigned long)(long)key_id,
+        buf_len > 0 ? (unsigned long)(uintptr_t)buf : 0UL,
+        (unsigned long)buf_len, 0UL);
 }
 
 int64_t blood_keyring_keyctl_update(int32_t key_id, const uint8_t *payload,
                                     size_t payload_len) {
+    if (payload_len > 0 && payload == NULL) {
+        return -(int64_t)EINVAL;
+    }
+    if (payload_len > (size_t)LONG_MAX) {
+        return -(int64_t)EOVERFLOW;
+    }
     return (int64_t)blood_keyring_do_keyctl(
-        BLOOD_KEYCTL_UPDATE, (long)key_id,
-        payload_len > 0 ? (long)(uintptr_t)payload : 0L,
-        (long)payload_len, 0L);
+        BLOOD_KEYCTL_UPDATE, (unsigned long)(long)key_id,
+        payload_len > 0 ? (unsigned long)(uintptr_t)payload : 0UL,
+        (unsigned long)payload_len, 0UL);
 }
 
 int64_t blood_keyring_keyctl_unlink(int32_t key_id, int32_t keyring_id) {
-    return (int64_t)blood_keyring_do_keyctl(BLOOD_KEYCTL_UNLINK,
-                                            (long)key_id, (long)keyring_id,
-                                            0L, 0L);
+    return (int64_t)blood_keyring_do_keyctl(
+        BLOOD_KEYCTL_UNLINK, (unsigned long)(long)key_id,
+        (unsigned long)(long)keyring_id, 0UL, 0UL);
 }
 
 int64_t blood_keyring_keyctl_revoke(int32_t key_id) {
-    return (int64_t)blood_keyring_do_keyctl(BLOOD_KEYCTL_REVOKE,
-                                            (long)key_id, 0L, 0L, 0L);
+    return (int64_t)blood_keyring_do_keyctl(
+        BLOOD_KEYCTL_REVOKE, (unsigned long)(long)key_id, 0UL, 0UL, 0UL);
 }
 
 int64_t blood_keyring_keyctl_invalidate(int32_t key_id) {
-    return (int64_t)blood_keyring_do_keyctl(BLOOD_KEYCTL_INVALIDATE,
-                                            (long)key_id, 0L, 0L, 0L);
+    return (int64_t)blood_keyring_do_keyctl(
+        BLOOD_KEYCTL_INVALIDATE, (unsigned long)(long)key_id, 0UL, 0UL,
+        0UL);
 }
 
 int64_t blood_keyring_keyctl_set_timeout(int32_t key_id, uint32_t seconds) {
-    return (int64_t)blood_keyring_do_keyctl(BLOOD_KEYCTL_SET_TIMEOUT,
-                                            (long)key_id, (long)seconds, 0L,
-                                            0L);
+    return (int64_t)blood_keyring_do_keyctl(
+        BLOOD_KEYCTL_SET_TIMEOUT, (unsigned long)(long)key_id,
+        (unsigned long)seconds, 0UL, 0UL);
 }
 
 int64_t blood_keyring_keyctl_describe(int32_t key_id, uint8_t *buf,
                                       size_t buf_len) {
+    if (buf_len > 0 && buf == NULL) {
+        return -(int64_t)EINVAL;
+    }
+    if (buf_len > (size_t)LONG_MAX) {
+        return -(int64_t)EOVERFLOW;
+    }
     return (int64_t)blood_keyring_do_keyctl(
-        BLOOD_KEYCTL_DESCRIBE, (long)key_id,
-        buf_len > 0 ? (long)(uintptr_t)buf : 0L, (long)buf_len, 0L);
+        BLOOD_KEYCTL_DESCRIBE, (unsigned long)(long)key_id,
+        buf_len > 0 ? (unsigned long)(uintptr_t)buf : 0UL,
+        (unsigned long)buf_len, 0UL);
 }
 
 int64_t blood_keyring_keyctl_search(int32_t keyring_id, const uint8_t *type,
@@ -219,18 +343,24 @@ int64_t blood_keyring_keyctl_search(int32_t keyring_id, const uint8_t *type,
                                     size_t desc_len, int32_t dest_keyring) {
     char type_buf[BLOOD_KEYRING_MAX_TYPE_LEN + 1];
     char desc_buf[BLOOD_KEYRING_MAX_DESC_LEN + 1];
-    if (type_len == 0 ||
-        blood_keyring_copy_cstr(type_buf, sizeof(type_buf), type,
+    int64_t rc;
+    if (type_len == 0 || desc_len == 0) {
+        return -(int64_t)EINVAL;
+    }
+    if (blood_keyring_copy_cstr(type_buf, sizeof(type_buf), type,
                                 type_len) != 0 ||
         blood_keyring_copy_cstr(desc_buf, sizeof(desc_buf), desc,
                                 desc_len) != 0) {
         return -(int64_t)EINVAL;
     }
-    return (int64_t)blood_keyring_do_keyctl(BLOOD_KEYCTL_SEARCH,
-                                            (long)keyring_id,
-                                            (long)(uintptr_t)type_buf,
-                                            (long)(uintptr_t)desc_buf,
-                                            (long)dest_keyring);
+    rc = (int64_t)blood_keyring_do_keyctl(
+        BLOOD_KEYCTL_SEARCH, (unsigned long)(long)keyring_id,
+        (unsigned long)(uintptr_t)type_buf,
+        (unsigned long)(uintptr_t)desc_buf,
+        (unsigned long)(long)dest_keyring);
+    blood_keyring_secure_zero(type_buf, sizeof(type_buf));
+    blood_keyring_secure_zero(desc_buf, sizeof(desc_buf));
+    return rc;
 }
 
 #else /* !__linux__: macOS / Windows stub — report ENOSYS everywhere. */
@@ -238,6 +368,15 @@ int64_t blood_keyring_keyctl_search(int32_t keyring_id, const uint8_t *type,
 #define BLOOD_KEYRING_ENOSYS (-38)
 
 int32_t blood_keyring_available(void) { return 0; }
+
+int32_t blood_keyring_host_big_endian(void) {
+    union {
+        uint32_t value;
+        uint8_t bytes[4];
+    } probe;
+    probe.value = 0x01020304u;
+    return probe.bytes[0] == 0x01 ? 1 : 0;
+}
 
 int32_t blood_keyring_add_key(const uint8_t *type, size_t type_len,
                               const uint8_t *desc, size_t desc_len,
@@ -264,6 +403,24 @@ int32_t blood_keyring_request_key(const uint8_t *type, size_t type_len,
     (void)callout;
     (void)callout_len;
     (void)dest_keyring;
+    return BLOOD_KEYRING_ENOSYS;
+}
+
+int64_t blood_keyring_keyctl_get_keyring_id(int32_t spec, int32_t create) {
+    (void)spec;
+    (void)create;
+    return BLOOD_KEYRING_ENOSYS;
+}
+
+int64_t blood_keyring_keyctl_setperm(int32_t key_id, uint32_t perm) {
+    (void)key_id;
+    (void)perm;
+    return BLOOD_KEYRING_ENOSYS;
+}
+
+int64_t blood_keyring_keyctl_link(int32_t key_id, int32_t keyring_id) {
+    (void)key_id;
+    (void)keyring_id;
     return BLOOD_KEYRING_ENOSYS;
 }
 

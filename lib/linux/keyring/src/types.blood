@@ -27,9 +27,12 @@ pub const KEY_SPEC_USER_SESSION_KEYRING: i32 = -5i32
 /// A keyring a key can be added to, linked into, searched in, or
 /// listed: one of the kernel's special process-associated keyrings,
 /// or an existing keyring addressed by its kernel serial (`Id`).
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Show)
 pub enum KeyringSpec {
-    /// `KEY_SPEC_THREAD_KEYRING` (-1).
+    /// `KEY_SPEC_THREAD_KEYRING` (-1). Thread-local on Linux: Blood
+    /// tasks may migrate between worker threads, so a key stored here
+    /// by one task may not be visible to the same logical task later.
+    /// Prefer `.Process` unless true per-thread storage is intended.
     Thread,
     /// `KEY_SPEC_PROCESS_KEYRING` (-2).
     Process,
@@ -101,30 +104,71 @@ pub fn KeyringError.describe(err: KeyringError) -> str {
     }
 }
 
-/// Maps a negative native return (`-errno` from the C shim) to a
-/// `KeyringError`. Errno numbers are the kernel's generic ones
-/// (`ENOKEY` 126, `EKEYEXPIRED`
-/// 127, `EKEYREVOKED` 128, `EDQUOT` 122, `ENOTEMPTY` etc. fall through
-/// to `Syscall` unless listed here).
-priv fn error_of_errno(neg_errno: i64) -> KeyringError {
-    let errno = (-neg_errno).to_i32()
-    match errno {
-        38i32 => .Unsupported,
-        95i32 => .Unsupported,
-        126i32 => .NotFound,
-        2i32 => .NotFound,
-        127i32 => .Expired,
-        128i32 => .Revoked,
-        13i32 => .AccessDenied,
-        1i32 => .AccessDenied,
-        122i32 => .QuotaExceeded,
-        28i32 => .QuotaExceeded,
-        22i32 => .InvalidArgument,
-        _ => .Syscall(errno),
+impl std.Show for KeyringError {
+    fn show(x: Self, mut s: str) {
+        // `describe()` is secret-free (it never echoes payloads,
+        // descriptions, or types), so showing an error is safe.
+        s.push(x.describe())
     }
 }
 
-/// Whether `rc` (a negative native return) is the kernel's `ENOKEY`.
+/// Maps a negative native return (`-errno` from the C shim) to a
+/// `KeyringError`.
+///
+/// POSIX errnos (`ENOSYS`, `ENOTSUP`/`EOPNOTSUPP`, `ENOENT`, `EACCES`,
+/// `EPERM`, `ENOSPC`, `EINVAL`, `EIO`) are compared through the
+/// target-correct `std.os` constants, so they stay right on targets
+/// whose errno numbering differs from asm-generic. The Linux
+/// key-specific errnos have no `std.os` constants and use the
+/// asm-generic numbers (`ENOKEY` 126, `EKEYEXPIRED` 127,
+/// `EKEYREVOKED` 128, `EKEYREJECTED` 129, `EDQUOT` 122), shared by
+/// the generic-Linux targets (x86_64, arm64, riscv64, s390x, ...);
+/// on MIPS/SPARC/Alpha/PA-RISC those key-specific codes may not
+/// match and fall through to `Syscall(errno)` instead.
+///
+/// The magnitude is range-checked before negation: `-i64.MIN` would
+/// trap with `integer_overflow`, and magnitudes above `i32.MAX`
+/// cannot be represented. Out-of-range inputs (unreachable from a
+/// real Linux `syscall()` return, and including the defensive
+/// `neg_errno >= 0` case) saturate to `Syscall(EIO)` rather than
+/// trapping or truncating.
+priv fn error_of_errno(neg_errno: i64) -> KeyringError {
+    if neg_errno >= 0i64 {
+        return .Syscall(std.os.EIO)
+    }
+    if neg_errno < -2147483647i64 {
+        return .Syscall(std.os.EIO)
+    }
+    let errno = (-neg_errno).to_i32()
+    if errno == std.os.ENOSYS || errno == std.os.ENOTSUP {
+        return .Unsupported
+    }
+    if errno == std.os.ENOENT || errno == 126i32 {
+        return .NotFound
+    }
+    if errno == 127i32 {
+        return .Expired
+    }
+    if errno == 128i32 {
+        return .Revoked
+    }
+    if errno == 129i32 {
+        return .AccessDenied
+    }
+    if errno == std.os.EACCES || errno == std.os.EPERM {
+        return .AccessDenied
+    }
+    if errno == 122i32 || errno == std.os.ENOSPC {
+        return .QuotaExceeded
+    }
+    if errno == std.os.EINVAL {
+        return .InvalidArgument
+    }
+    .Syscall(errno)
+}
+
+/// Whether `rc` (a negative native return) is the kernel's `ENOKEY`
+/// (asm-generic 126; see `error_of_errno` for the arch caveat).
 priv fn is_enokey(rc: i64) -> bool {
     rc == -126i64
 }
@@ -147,13 +191,26 @@ pub struct KeyDescription {
 }
 
 /// Parses a decimal `u64`, answering `None` on malformed/overflow.
-priv fn parse_u64_or_none(s: str) -> Option<u64> {
+priv fn parse_u64_or_none(s: view str) -> Option<u64> {
     try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
 }
 
 /// Parses a hex `u64`, answering `None` on malformed/overflow.
-priv fn parse_hex_or_none(s: str) -> Option<u64> {
+priv fn parse_hex_or_none(s: view str) -> Option<u64> {
     try { .Some(std.num.parse_u64_radix(s, 16u8)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+/// Index of the next `;` byte in `bytes[from..end]`, if any. Splitting
+/// on ASCII bytes cannot split a multi-byte UTF-8 sequence.
+priv fn find_semi(bytes: [u8], from: u64, end: u64) -> Option<u64> {
+    let at = from
+    while at < end {
+        if bytes[at] == 59u8 {
+            return .Some(at)
+        }
+        at += 1u64
+    }
+    .None
 }
 
 /// Parses a `KEYCTL_DESCRIBE` string
@@ -167,71 +224,43 @@ priv fn parse_hex_or_none(s: str) -> Option<u64> {
 /// than four separators are present, the type is empty, or a numeric
 /// field is malformed or out of `u32` range.
 pub fn parse_key_description(raw: str) -> KeyDescription fails { KeyringError } {
-    let end0 = raw.len()
-    let end = end0
-    while end > 0u64 && raw.byte(end - 1u64) == 0u8 {
+    // One byte-slice view for the separator scans (no per-index
+    // `raw.byte()` revalidation), and `: view str` field slices so
+    // the only owned copies are the two `str` fields of the result.
+    let raw_bytes: [u8] = raw
+    let end = raw.len()
+    while end > 0u64 && raw_bytes[end - 1u64] == 0u8 {
         end -= 1u64
     }
-    let text: str = raw[0u64..end].clone()
-    let semi1 = 0u64
-    let at1 = 0u64
-    while at1 < text.len() {
-        if text.byte(at1) == 59u8 {
-            semi1 = at1
-            break
-        }
-        at1 += 1u64
+    let text: view str = raw[0u64..end]
+    let bytes: [u8] = text
+    let semi1 = match find_semi(bytes, 0u64, end) {
+        .Some(at) => at,
+        .None => fail .InvalidArgument,
     }
-    if at1 >= text.len() {
-        fail .InvalidArgument
+    let semi2 = match find_semi(bytes, semi1 + 1u64, end) {
+        .Some(at) => at,
+        .None => fail .InvalidArgument,
     }
-    let semi2 = 0u64
-    let at2 = semi1 + 1u64
-    while at2 < text.len() {
-        if text.byte(at2) == 59u8 {
-            semi2 = at2
-            break
-        }
-        at2 += 1u64
+    let semi3 = match find_semi(bytes, semi2 + 1u64, end) {
+        .Some(at) => at,
+        .None => fail .InvalidArgument,
     }
-    if at2 >= text.len() {
-        fail .InvalidArgument
+    let semi4 = match find_semi(bytes, semi3 + 1u64, end) {
+        .Some(at) => at,
+        .None => fail .InvalidArgument,
     }
-    let semi3 = 0u64
-    let at3 = semi2 + 1u64
-    while at3 < text.len() {
-        if text.byte(at3) == 59u8 {
-            semi3 = at3
-            break
-        }
-        at3 += 1u64
-    }
-    if at3 >= text.len() {
-        fail .InvalidArgument
-    }
-    let semi4 = 0u64
-    let at4 = semi3 + 1u64
-    while at4 < text.len() {
-        if text.byte(at4) == 59u8 {
-            semi4 = at4
-            break
-        }
-        at4 += 1u64
-    }
-    if at4 >= text.len() {
-        fail .InvalidArgument
-    }
-    let key_type: str = text[0u64..semi1].clone()
+    let key_type: view str = text[0u64..semi1]
     if key_type.is_empty() {
         fail .InvalidArgument
     }
-    let uid_text: str = text[semi1 + 1u64..semi2].clone()
-    let gid_text: str = text[semi2 + 1u64..semi3].clone()
-    let perm_text0: str = text[semi3 + 1u64..semi4].clone()
-    let perm_text: str = if perm_text0.starts_with("0x") || perm_text0.starts_with("0X") {
-        perm_text0[2u64..perm_text0.len()].clone()
+    let uid_text: view str = text[semi1 + 1u64..semi2]
+    let gid_text: view str = text[semi2 + 1u64..semi3]
+    let perm_text0: view str = text[semi3 + 1u64..semi4]
+    let perm_text: view str = if perm_text0.starts_with("0x") || perm_text0.starts_with("0X") {
+        perm_text0[2u64..perm_text0.len()]
     } else {
-        perm_text0.clone()
+        perm_text0
     }
     let uid = parse_u64_or_none(uid_text) ?? 4294967296u64
     let gid = parse_u64_or_none(gid_text) ?? 4294967296u64
@@ -240,7 +269,7 @@ pub fn parse_key_description(raw: str) -> KeyDescription fails { KeyringError } 
         fail .InvalidArgument
     }
     KeyDescription {
-        key_type,
+        key_type: key_type.to_owned(),
         uid: uid.to_u32(),
         gid: gid.to_u32(),
         perm: perm.to_u32(),
@@ -248,14 +277,50 @@ pub fn parse_key_description(raw: str) -> KeyDescription fails { KeyringError } 
     }
 }
 
+/// Maximum key-type length in bytes, matching the C shim's stack
+/// buffer (`BLOOD_KEYRING_MAX_TYPE_LEN` in `c/keyring.c`) so every
+/// layer accepts and rejects the same inputs.
+priv const MAX_TYPE_BYTES: u64 = 255u64
+
+/// Maximum key-description length in bytes, matching the C shim's
+/// stack buffer (`BLOOD_KEYRING_MAX_DESC_LEN` in `c/keyring.c`).
+priv const MAX_DESC_BYTES: u64 = 4095u64
+
+/// Maximum payload of a kernel `"user"` key in bytes. The kernel
+/// rejects empty `"user"` payloads and payloads above this cap with
+/// `EINVAL`; validating here gives every layer (including `Memory`)
+/// the same rejection, with `QuotaExceeded` for the oversized case.
+priv const MAX_USER_PAYLOAD_BYTES: u64 = 32767u64
+
 /// Validates a key type / description pair shared by every layer:
 /// the type must be non-empty, the description must be non-empty,
-/// and neither may contain NUL.
+/// neither may contain NUL, and lengths must fit the limits the
+/// native shim enforces (255-byte type, 4095-byte description).
 priv fn validate_type_desc(key_type: str, description: str) -> () fails { KeyringError } {
     if key_type.is_empty() || description.is_empty() {
         fail .InvalidArgument
     }
+    if key_type.len() > MAX_TYPE_BYTES || description.len() > MAX_DESC_BYTES {
+        fail .InvalidArgument
+    }
     if key_type.contains("\0") || description.contains("\0") {
         fail .InvalidArgument
+    }
+}
+
+/// Validates a `"user"`-key payload shared by every layer: the
+/// kernel rejects empty `"user"` payloads (`EINVAL`) and payloads
+/// over 32 767 bytes (`EINVAL` there, `QuotaExceeded` here so the
+/// oversized case reads as a quota failure on every layer). Other
+/// key types are not capped here; the kernel's per-type limits
+/// apply on `Live`.
+priv fn validate_user_payload(key_type: str, payload: [u8]) -> () fails { KeyringError } {
+    if key_type == "user" {
+        if payload.is_empty() {
+            fail .InvalidArgument
+        }
+        if payload.len() > MAX_USER_PAYLOAD_BYTES {
+            fail .QuotaExceeded
+        }
     }
 }
