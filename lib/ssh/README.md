@@ -11,7 +11,7 @@ password and public-key authentication, the `ssh-userauth` service
 request, strict-kex sequence resetting, `SSH_MSG_EXT_INFO`, global
 requests (`keepalive@openssh.com`, `hostkeys-00@openssh.com`),
 `direct-tcpip` channel opens, a basic `ssh_config` parser, session
-channels with `neotales.exec`, a high-level TCP client
+channels with `exec`, a high-level TCP client
 (`TcpSshClient`) that reuses one authenticated connection for many
 sequential channels (exec and SFTP, in any order) and can rekey the
 transport in place, an SFTP v3 codec plus in-memory server, an SCP
@@ -135,8 +135,9 @@ assert parsed.blob() == public.blob()
 ```
 
 ECDSA signers wrap workspace keys: `from_p256` / `from_p384` /
-`from_p521`; RSA is `from_rsa(move key)` and signs with
-`rsa-sha2-256`; ML-DSA is `from_mldsa(move key)` for
+`from_p521`; RSA is `from_rsa(move key)`, signs with `rsa-sha2-256`,
+and embeds the RFC 8332 key type `ssh-rsa` in its public-key blob;
+ML-DSA is `from_mldsa(move key)` for
 `ssh-mldsa-44/65/87`. Each signer exposes `algorithm_name()`,
 `public_key()`, and `sign(msg) -> signature blob`, and each public key
 exposes `verify(msg, signature_blob)`.
@@ -145,12 +146,12 @@ exposes `verify(msg, signature_blob)`.
 
 ```blood
 let mut kh = neotales.ssh.KnownHosts.new()
-kh.add_host_key("example.com", 22u64, host_key.clone(), "")
+kh.add_host_key("example.com", 22u64, host_key.clone(), "")?
 assert kh.verify("example.com", 22u64, host_key.clone()) == neotales.ssh.TrustStatus.Trusted
 assert kh.verify("example.com", 22u64, other_key.clone()) == neotales.ssh.TrustStatus.Mismatch
 assert kh.verify("missing.example", 22u64, host_key.clone()) == neotales.ssh.TrustStatus.Unknown
 
-let salt: Vec<u8> = []   // exactly 20 bytes
+let salt: [u8; 20] = [5u8; 20]   // exactly 20 bytes
 let hashed = neotales.ssh.hashed_host_token("secret.example", salt)?
 let line = "${hashed} ${host_key.to_openssh("")}"
 let parsed = neotales.ssh.KnownHosts.parse(line)?
@@ -168,7 +169,7 @@ with a different blob, else `Unknown`.
 
 `MemoryDuplex` pumps client and server transports against each other.
 The server's `exec_stdout` / `exec_stderr` / `exec_status` fields are
-the embedded handler result returned for an `neotales.exec` request; an
+the embedded handler result returned for an `exec` request; an
 embedder handling channel requests itself would replace that preset.
 
 ```blood
@@ -176,7 +177,7 @@ provide { std.sys.Random.Fixed } {
     let host_signer = neotales.ssh.HostKeySigner.from_ed25519_seed([7u8; 32])
     let host_pub = host_signer.public_key()?
     let mut kh = neotales.ssh.KnownHosts.new()
-    kh.add_host_key("example.com", 22u64, host_pub, "")
+    kh.add_host_key("example.com", 22u64, host_pub, "")?
 
     let mut scfg = neotales.ssh.ServerConfig.new(move host_signer)
     let mut policy = neotales.ssh.ServerAuthPolicy.new()
@@ -230,13 +231,22 @@ let header = neotales.ssh.scp_encode_file_header(0o644u32, 5u64, "a.txt")?
 let transfer = neotales.ssh.scp_encode_file(0o644u32, "a.txt", b"hello")?
 let decoded = neotales.ssh.scp_decode_file(transfer)?
 assert decoded.data == b"hello".to_vec()
-assert neotales.ssh.scp_upload_command("/tmp/a.txt")? == "scp -t /tmp/a.txt"
-assert neotales.ssh.scp_download_command("/tmp/a.txt")? == "scp -f /tmp/a.txt"
+assert neotales.ssh.scp_upload_command("/tmp/a.txt")? == "scp -t -- '/tmp/a.txt'"
+assert neotales.ssh.scp_download_command("/tmp/a.txt")? == "scp -f -- '/tmp/a.txt'"
 ```
 
 ### 7. Real TCP sessions and `ssh_config`
 
-`TcpSshClient` wraps `dial_tcp` plus the `SshClient` poll loop:
+`TcpSshClient` wraps `dial_tcp` plus the `SshClient` poll loop.
+
+> **Host-key warning:** `SshClientConfig.new` is fail-closed — with
+> no `known_hosts` configured it refuses every host key unless the
+> caller explicitly sets `allow_unverified_host_key = true`. The
+> `connect_password` / `connect_pubkey` helpers below explicitly opt
+> in to unverified host keys (any self-consistent exchange signature
+> is accepted), so they are exposed to man-in-the-middle attacks and
+> should only be used for tests/loopback. Prefer
+> `connect_with_config` with a populated `KnownHosts`.
 
 ```blood
 let mut tc = neotales.ssh.TcpSshClient.connect_password(
@@ -244,7 +254,7 @@ let mut tc = neotales.ssh.TcpSshClient.connect_password(
 defer neotales.ssh.TcpSshClient.close(move tc)
 let r = tc.exec("echo hello")?
 assert r.0 == 0i32
-assert r.1 == b"hello\\n".to_vec()
+assert r.1 == b"hello\n".to_vec()
 tc.sftp_write_file("/tmp/note.txt", b"payload")?
 let back = tc.sftp_read_file("/tmp/note.txt")?
 ```
@@ -297,7 +307,8 @@ and `decode_agent_sign_response(frame)?` (type 14, rejecting
 holding `HostKeySigner`s: it answers identity listing and sign
 requests (Ed25519, ECDSA, RSA — honouring the SHA-2 flags — and
 ML-DSA) with real signatures, and everything else with a framed
-failure, so agent-backed auth can be tested without a daemon:
+failure, so the agent wire codec can be tested without a daemon
+(`SshClient` has no agent-backed authentication integration yet):
 
 ```blood
 let signer = neotales.ssh.HostKeySigner.from_ed25519_seed([7u8; 32])
@@ -307,7 +318,7 @@ agent.add_key(signer.clone(), "alice@example.com")
 let answer = agent.handle_frame(neotales.ssh.encode_agent_request_identities())
 let identities = neotales.ssh.decode_agent_identities_answer(answer)?
 assert identities[0].comment == "alice@example.com"
-let req = neotales.ssh.encode_agent_sign_request(pubkey.blob(), b"data", 0u32)
+let req = neotales.ssh.encode_agent_sign_request(pubkey.blob(), b"data", 0u32)?
 let sig_blob = neotales.ssh.decode_agent_sign_response(agent.handle_frame(req))?
 assert pubkey.verify(b"data", sig_blob)
 ```
@@ -323,12 +334,13 @@ attacker-controlled bytes: `InvalidPacket`, `UnexpectedEof`,
 ## Tests
 
 `src/ssh_tests.blood` covers wire/mpint edges, host-key sign/verify
-for Ed25519, P-256/P-384/P-521, RSA-2048, and ML-DSA-44 plus SHA-256
+for Ed25519, P-256/P-384/P-521, RSA-2048 (via a counter-advancing `SeqRandom` test layer, since
+`std.sys.Random.Fixed` can no longer drive RSA key generation), and ML-DSA-44 plus SHA-256
 fingerprints, `known_hosts` parsing and decisions (plain, ports,
 wildcards, revoked, hashed, mismatch/unknown), encrypted-packet
 tamper rejection, full client/server handshakes for all three
 ciphers, ECDH-P256 exchange, password and public-key auth (including
-wrong-password and untrusted-host rejection), `neotales.exec` with
+wrong-password and untrusted-host rejection), `exec` with
 stdout/stderr/exit-status, SFTP write/read, and SCP round-trips.
 `src/parity_tests.blood` covers the OpenSSH parity surface:
 ChaCha20 keystream/Poly1305 vectors, strict-kex and ext-info
