@@ -2,13 +2,22 @@ namespace neotales.resilience
 
 /// An owned in-flight slot token handed out by a `Bulkhead`.
 ///
-/// Release it exactly once with `Bulkhead.release`; releasing an unknown or
-/// already-released token is a no-op returning `false`. The structured
-/// alternative is `Bulkhead.with_permit`, which acquires and releases
-/// around a call for you.
-@derive(Copy, Eq)
+/// The token is move-only (not `Copy`): hand it to `Bulkhead.release`
+/// exactly once, which consumes it, so a slot cannot be released twice or
+/// retained after release. Releasing a forged or unknown-id token is a
+/// no-op returning `false`. The structured alternative is
+/// `Bulkhead.with_permit`, which acquires and releases around a call for
+/// you.
+///
+/// Permits are not bound to their issuing bulkhead instance (ids restart at
+/// `0` in every instance), so never transplant a permit between bulkheads:
+/// a colliding id would release a slot it does not own.
+@derive(Eq)
 pub struct BulkheadPermit {
-    /// The unique id of this slot acquisition.
+    // Always-empty non-Copy marker (see `TokenBucket`): the permit is
+    // move-only so release consumes it exactly once.
+    priv guard: Vec<u8>,
+    /// The unique id of this slot acquisition (unique within its bulkhead).
     pub id: u64,
 }
 
@@ -16,10 +25,15 @@ pub struct BulkheadPermit {
 ///
 /// Poll it with `Bulkhead.poll_queue`: only the front of the queue may be
 /// promoted, and only when a slot is free, so admission stays FIFO and new
-/// callers cannot barge past queued ones.
-@derive(Copy, Eq)
+/// callers cannot barge past queued ones. If the caller gives up waiting,
+/// retire the place with `Bulkhead.cancel` so it cannot wedge the queue.
+/// Like permits, tickets are per-instance ids and must not be transplanted
+/// between bulkheads.
+@derive(Eq)
 pub struct BulkheadTicket {
-    /// The unique id of this queue place.
+    // Always-empty non-Copy marker (see `TokenBucket`).
+    priv guard: Vec<u8>,
+    /// The unique id of this queue place (unique within its bulkhead).
     pub id: u64,
 }
 
@@ -28,15 +42,17 @@ pub struct BulkheadTicket {
 /// Synchronous accounting model: `try_acquire` takes a free slot only when
 /// nobody is queued; `enqueue` takes a queue place up to `max_queued`;
 /// `poll_queue` promotes the queue front when a slot frees. A
-/// `max_concurrent` of `0` admits nothing (queued callers can only poll
-/// forever); pair `0` concurrency with `0` queue for immediate rejection.
-/// The bulkhead is a plain value driven with `mut` methods.
+/// `max_concurrent` of `0` admits nothing (queued callers can only poll —
+/// or `cancel` — forever); pair `0` concurrency with `0` queue for
+/// immediate rejection. The bulkhead is a plain value driven with `mut`
+/// methods. One value is one bulkhead; keep any map of bulkheads bounded
+/// yourself.
 pub struct Bulkhead {
     priv max_concurrent: u64,
     priv max_queued: u64,
     priv next_id: u64,
     priv active: Vec<u64>,
-    priv queue: Vec<u64>,
+    priv queue: std.VecDeque<u64>,
 }
 
 /// Builds a bulkhead allowing `max_concurrent` calls in flight and
@@ -47,7 +63,7 @@ pub fn Bulkhead.new(max_concurrent: u64, max_queued: u64) -> Bulkhead {
         max_queued,
         next_id: 0u64,
         active: [],
-        queue: [],
+        queue: std.VecDeque.new<u64>(),
     }
 }
 
@@ -73,7 +89,7 @@ pub fn Bulkhead.queued(b: Bulkhead) -> u64 {
 
 /// Free in-flight slots right now.
 pub fn Bulkhead.available_slots(b: Bulkhead) -> u64 {
-    sat_sub(b.max_concurrent, b.active.len())
+    b.max_concurrent.saturating_sub(b.active.len())
 }
 
 /// Takes a free slot without joining the queue.
@@ -84,9 +100,9 @@ pub fn Bulkhead.try_acquire(mut b: Bulkhead) -> Option<BulkheadPermit> {
         return .None
     }
     let id = b.next_id
-    b.next_id = sat_add(b.next_id, 1u64)
+    b.next_id = b.next_id.saturating_add(1u64)
     b.active.push(id)
-    .Some(BulkheadPermit { id })
+    .Some(BulkheadPermit { guard: [], id })
 }
 
 /// Joins the FIFO queue, returning a ticket to poll with `poll_queue`.
@@ -97,50 +113,96 @@ pub fn Bulkhead.enqueue(mut b: Bulkhead) -> Option<BulkheadTicket> {
         return .None
     }
     let id = b.next_id
-    b.next_id = sat_add(b.next_id, 1u64)
-    b.queue.push(id)
-    .Some(BulkheadTicket { id })
+    b.next_id = b.next_id.saturating_add(1u64)
+    b.queue.push_back(id)
+    .Some(BulkheadTicket { guard: [], id })
 }
 
 /// Promotes `ticket` to an in-flight slot when it reaches the queue front
 /// and a slot is free; otherwise returns `None` and keeps the place.
+///
+/// The ticket is borrowed, so a failed poll leaves it usable for the next
+/// attempt (or for `Bulkhead.cancel`).
 pub fn Bulkhead.poll_queue(mut b: Bulkhead, ticket: BulkheadTicket) -> Option<BulkheadPermit> {
     if b.active.len() >= b.max_concurrent {
         return .None
     }
-    match b.queue.get_cloned(0u64) {
+    match b.queue.front() {
         .None => .None,
         .Some(front) => {
-            if front != ticket.id {
+            if front.clone() != ticket.id {
                 return .None
             }
-            let rest = without_first(b.queue)
-            b.queue = rest
+            let _popped = b.queue.pop_front()
             b.active.push(ticket.id)
-            .Some(BulkheadPermit { id: ticket.id })
+            .Some(BulkheadPermit { guard: [], id: ticket.id })
         }
     }
 }
 
-/// Releases the slot held by `permit`. Returns `false` when the permit is
-/// unknown or was already released.
-pub fn Bulkhead.release(mut b: Bulkhead, permit: BulkheadPermit) -> bool {
-    let kept: Vec<u64> = []
+/// Retires `ticket`'s queue place without disturbing any other ticket, so
+/// an abandoned front ticket can no longer wedge the bulkhead: the next
+/// queued caller becomes promotable (and the no-barging rule applies to
+/// whoever remains queued).
+///
+/// Returns `true` when the ticket was queued and is now removed. Returns
+/// `false` when the ticket is unknown, already cancelled, or already
+/// promoted to a slot. Consumes the ticket.
+pub fn Bulkhead.cancel(mut b: Bulkhead, move ticket: BulkheadTicket) -> bool {
+    let kept: std.VecDeque<u64> = std.VecDeque.new<u64>()
     let removed = false
-    for id in b.active.clone() {
-        if id == permit.id && !removed {
-            removed = true
-        } else {
-            kept.push(id)
+    while true {
+        match b.queue.pop_front() {
+            .None => break,
+            .Some(id) => {
+                if id == ticket.id && !removed {
+                    removed = true
+                } else {
+                    kept.push_back(id)
+                }
+            }
         }
     }
-    b.active = kept
+    b.queue = kept
     removed
+}
+
+/// Releases the slot held by `permit`, consuming it. Returns `false` when
+/// the permit id is unknown to this bulkhead.
+///
+/// Removal is an in-place swap with the last active id: permit order does
+/// not matter for a bulkhead, so release is O(1) after the scan and never
+/// allocates.
+pub fn Bulkhead.release(mut b: Bulkhead, move permit: BulkheadPermit) -> bool {
+    let i = 0u64
+    while i < b.active.len() {
+        if b.active[i] == permit.id {
+            let last_index = b.active.len() - 1u64
+            let last_id = b.active[last_index]
+            b.active[i] = last_id
+            b.active.truncate(last_index)
+            return true
+        }
+        i = i + 1u64
+    }
+    false
 }
 
 /// Whether `ticket` still holds its queue place.
 pub fn Bulkhead.is_queued(b: Bulkhead, ticket: BulkheadTicket) -> bool {
-    contains_id(b.queue, ticket.id)
+    let i = 0u64
+    while i < b.queue.len() {
+        match b.queue.get(i) {
+            .Some(id) => {
+                if id.clone() == ticket.id {
+                    return true
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    false
 }
 
 /// Runs `f` holding a slot, releasing it afterwards on success or failure.
@@ -157,27 +219,4 @@ pub fn Bulkhead.with_permit<T, E>(mut b: Bulkhead, f: () -> Result<T, E>) -> Opt
             .Some(result)
         }
     }
-}
-
-/// Drops the first element of `ids`, or returns it unchanged when empty.
-priv fn without_first(ids: Vec<u64>) -> Vec<u64> {
-    let kept: Vec<u64> = []
-    let i = 0u64
-    for id in ids {
-        if i > 0u64 {
-            kept.push(id)
-        }
-        i = i + 1u64
-    }
-    kept
-}
-
-/// Whether `ids` contains `wanted`.
-priv fn contains_id(ids: Vec<u64>, wanted: u64) -> bool {
-    for id in ids {
-        if id == wanted {
-            return true
-        }
-    }
-    false
 }
