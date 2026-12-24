@@ -10,16 +10,43 @@ namespace neotales.db.mysql
 /// ```
 ///
 /// The connection is checked out of a one-slot channel per
-/// statement and returned afterwards, so a failed statement
-/// leaves the layer usable. Values, rows, results, and errors
-/// convert through `adapter.blood`; the dialect is
-/// `neotales.db.Dialect.Mysql`, so the fluent query builders
-/// compiled with `.Mysql` and
+/// statement and returned afterwards. A statement that fails
+/// with a server `ERR` reply (for example a syntax error or a
+/// constraint violation) leaves the wire stream synchronized,
+/// so the connection is returned and the layer stays usable.
+/// A statement that leaves the connection poisoned — a
+/// transport, framing, or mid-stream decode failure
+/// (`MysqlConnection.is_broken()`), a closed socket, or a
+/// still-open transaction (`MysqlConnection.in_transaction()`,
+/// e.g. a raw `BEGIN` with no matching `COMMIT`) — discards
+/// the connection instead: it is closed (rolling back any open
+/// transaction server-side) and never returned to the channel,
+/// so stale bytes can never leak into an unrelated statement.
+/// Every later statement on the layer then fails fast with
+/// `DbError.Connection` until the `provide` block is exited
+/// and a fresh layer opened; there is no transparent reconnect.
+///
+/// On connect, the session is verified before the layer opens:
+/// `SET SESSION autocommit = 1` is issued and
+/// `@@SESSION.autocommit`, the three session charsets, and
+/// `@@SESSION.sql_mode` must satisfy `session_hygiene_ok`
+/// (autocommit on, `utf8mb4` everywhere, no
+/// `NO_BACKSLASH_ESCAPES`/`ANSI_QUOTES`), failing closed with
+/// `DbError` otherwise.
+///
+/// Parameters, results, and errors convert through
+/// `adapter.blood` (owned-value `into_*` converters on the hot
+/// path, so no payload copies beyond the one the borrowing
+/// `Db` trait boundary needs). `execute` discards produced
+/// rows per the `Db.execute` contract and returns only
+/// `rows_affected` (`QueryResult.affected`); use `query` to
+/// keep rows. The dialect is `neotales.db.Dialect.Mysql`, so
+/// the fluent query builders compiled with `.Mysql` and
 /// `neotales.db.MigrationRunner.new(.Mysql)` work against it
-/// directly. The connection is closed when the `provide` block
-/// exits.
+/// directly. The connection is closed when the `provide`
+/// block exits.
 pub layer MysqlDb(config: neotales.mysql.MysqlConfig): neotales.db.Db needs { std.sys.Net, std.sys.Random } fails { neotales.db.DbError } {
-    let ch: std.sync.Channel<neotales.mysql.MysqlConnection> = layer_open_channel(config)?
+    let ch: std.sync.Channel<Option<neotales.mysql.MysqlConnection>> = layer_open_channel(config)?
     defer close_layer_channel(move ch)
     fn dialect() -> neotales.db.Dialect {
         neotales.db.Dialect.Mysql
@@ -32,96 +59,190 @@ pub layer MysqlDb(config: neotales.mysql.MysqlConfig): neotales.db.Db needs { st
     }
 }
 
-/// Opens the connection for `config` and creates the one-slot
-/// layer channel holding it. (A layer step cannot hold the
-/// connection value directly across statements, so it holds this
-/// channel instead, matching `SqliteDb`.)
-priv fn layer_open_channel(config: neotales.mysql.MysqlConfig) -> std.sync.Channel<neotales.mysql.MysqlConnection> needs { std.sys.Net, std.sys.Random } fails { neotales.db.DbError } {
-    let conn = try { neotales.mysql.MysqlConnection.connect(config)? } catch { e => fail from_mysql_error(e.clone()) }
-    layer_channel_new(move conn)
+/// Opens the connection for `config`, verifies its session
+/// hygiene, and creates the one-slot layer channel holding it.
+/// (A layer step cannot hold the connection value directly
+/// across statements, so it holds this channel instead,
+/// matching `SqliteDb`.) On any connect or verification
+/// failure the socket is closed before the error propagates,
+/// so no descriptor leaks.
+priv fn layer_open_channel(config: neotales.mysql.MysqlConfig) -> std.sync.Channel<Option<neotales.mysql.MysqlConnection>> needs { std.sys.Net, std.sys.Random } fails { neotales.db.DbError } {
+    let conn = try { neotales.mysql.MysqlConnection.connect(config)? } catch { e => fail from_mysql_error(e) }
+    let verified: Result<(), neotales.db.DbError> = try {
+        verify_session_hygiene(mut conn)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match move verified {
+        .Ok(()) => layer_channel_new(.Some(conn)),
+        .Err(err) => {
+            conn.close()
+            fail err
+        }
+    }
 }
 
-/// Creates the one-slot layer channel holding `conn`.
-priv fn layer_channel_new(move conn: neotales.mysql.MysqlConnection) -> std.sync.Channel<neotales.mysql.MysqlConnection> needs { std.sys.Net } {
-    let ch: std.sync.Channel<neotales.mysql.MysqlConnection> = std.sync.Channel.new<neotales.mysql.MysqlConnection>(1u64)
-    match move std.sync.Channel.try_send<neotales.mysql.MysqlConnection>(ch, move conn) {
-        std.Result.Ok { .. } => (),
-        std.Result.Err { error } => match move error {
-            std.sync.SendError.Full { item } => {
-                let c = item
-                c.close()
-            }
-            std.sync.SendError.Closed { item } => {
-                let c = item
-                c.close()
-            }
-        },
+/// Enforces session hygiene on the freshly connected layer
+/// connection: forces `autocommit` on for the session (so a
+/// server configured with `autocommit = 0` cannot silently
+/// defer every write), then reads back the session variables
+/// and requires `session_hygiene_ok`. Any failure (including
+/// an unexpected result shape) fails closed; the caller
+/// closes the connection.
+priv fn verify_session_hygiene(mut conn: neotales.mysql.MysqlConnection) -> () needs { std.sys.Net } fails { neotales.db.DbError } {
+    try { conn.execute("SET SESSION autocommit = 1")? } catch { e => fail from_mysql_error(e) }
+    let res = try { conn.query("SELECT @@SESSION.autocommit AS autocommit, @@SESSION.character_set_client AS charset_client, @@SESSION.character_set_connection AS charset_connection, @@SESSION.character_set_results AS charset_results, @@SESSION.sql_mode AS sql_mode")? } catch { e => fail from_mysql_error(e) }
+    if res.rows.is_empty() {
+        fail neotales.db.DbError.Connection { message: "mysql session verification returned no rows" }
     }
+    // Convert to neotales.db rows first so the getters below
+    // fail with DbError (this function's error row), not the
+    // core client's MysqlError.
+    let converted = into_db_result(res)
+    let row = converted.rows[0u64].clone()
+    let autocommit = row.get_i64("autocommit")?
+    let charset_client = row.get_str("charset_client")?
+    let charset_connection = row.get_str("charset_connection")?
+    let charset_results = row.get_str("charset_results")?
+    let sql_mode = row.get_str("sql_mode")?
+    if !session_hygiene_ok(SessionValues { autocommit, charset_client, charset_connection, charset_results, sql_mode }) {
+        fail neotales.db.DbError.UnsupportedDialect { message: "mysql session fails hygiene checks (requires autocommit = 1, utf8mb4 session charsets, and no NO_BACKSLASH_ESCAPES or ANSI_QUOTES in sql_mode)" }
+    }
+}
+
+/// Creates the one-slot layer channel holding `held` (`None`
+/// marks a discarded connection; see `layer_take`).
+priv fn layer_channel_new(move held: Option<neotales.mysql.MysqlConnection>) -> std.sync.Channel<Option<neotales.mysql.MysqlConnection>> needs { std.sys.Net } {
+    let ch: std.sync.Channel<Option<neotales.mysql.MysqlConnection>> = std.sync.Channel.new<Option<neotales.mysql.MysqlConnection>>(1u64)
+    layer_put(ch, move held)
     ch
 }
 
-/// Takes the connection out of the layer channel.
-priv fn layer_take(ch: std.sync.Channel<neotales.mysql.MysqlConnection>) -> neotales.mysql.MysqlConnection fails { neotales.db.DbError } {
-    try { std.sync.Channel.recv<neotales.mysql.MysqlConnection>(ch)? } catch {
+/// Whether a connection state must be discarded rather than
+/// returned to the channel: already closed, poisoned by a
+/// transport/framing/decode failure, or still inside a
+/// transaction (returning it would leak uncommitted writes
+/// and locks to the next statement).
+priv fn conn_must_discard(closed: bool, broken: bool, in_transaction: bool) -> bool {
+    closed || broken || in_transaction
+}
+
+/// Takes the connection out of the layer channel. A discarded
+/// slot (`None`, left behind by `layer_return` after a
+/// poisoned/in-transaction connection was closed) fails fast
+/// with `DbError.Connection` — and puts the `None` marker
+/// back so every later statement fails the same way instead
+/// of blocking on an empty channel — as does a checked-out
+/// connection found unhealthy on checkout.
+priv fn layer_take(ch: std.sync.Channel<Option<neotales.mysql.MysqlConnection>>) -> neotales.mysql.MysqlConnection needs { std.sys.Net } fails { neotales.db.DbError } {
+    let held = try { std.sync.Channel.recv<Option<neotales.mysql.MysqlConnection>>(ch)? } catch {
         std.sync.ChannelClosed { .. } => fail neotales.db.DbError.Connection { message: "mysql layer connection channel is closed" },
+    }
+    match held {
+        .Some(conn) => {
+            if conn_must_discard(conn.is_closed(), conn.is_broken(), conn.in_transaction()) {
+                let dead = conn
+                dead.close()
+                layer_put(ch, .None)
+                fail neotales.db.DbError.Connection { message: "mysql layer connection was discarded after a stream or transaction error; reopen the MysqlDb layer" }
+            }
+            conn
+        }
+        .None => {
+            layer_put(ch, .None)
+            fail neotales.db.DbError.Connection { message: "mysql layer connection was discarded after a stream or transaction error; reopen the MysqlDb layer" }
+        }
     }
 }
 
-/// Returns the connection to the layer channel, closing it if the
-/// channel cannot take it back.
-priv fn layer_put(ch: std.sync.Channel<neotales.mysql.MysqlConnection>, move conn: neotales.mysql.MysqlConnection) needs { std.sys.Net } {
-    match move std.sync.Channel.try_send<neotales.mysql.MysqlConnection>(ch, move conn) {
+/// Returns `held` to the layer channel, closing a live
+/// connection if the channel cannot take it back.
+priv fn layer_put(ch: std.sync.Channel<Option<neotales.mysql.MysqlConnection>>, move held: Option<neotales.mysql.MysqlConnection>) needs { std.sys.Net } {
+    match move std.sync.Channel.try_send<Option<neotales.mysql.MysqlConnection>>(ch, move held) {
         std.Result.Ok { .. } => (),
         std.Result.Err { error } => match move error {
-            std.sync.SendError.Full { item } => {
-                let c = item
-                c.close()
-            }
-            std.sync.SendError.Closed { item } => {
-                let c = item
-                c.close()
-            }
+            std.sync.SendError.Full { item } => close_held(item),
+            std.sync.SendError.Closed { item } => close_held(item),
         },
     }
 }
 
-/// Drains and closes the layer channel's connection (layer exit).
-priv fn close_layer_channel(move ch: std.sync.Channel<neotales.mysql.MysqlConnection>) needs { std.sys.Net } {
-    let conns = std.sync.Channel.into_vec<neotales.mysql.MysqlConnection>(move ch)
-    for conn in move conns {
-        let c = conn
-        c.close()
+/// Closes the connection inside a held slot, if any.
+priv fn close_held(move held: Option<neotales.mysql.MysqlConnection>) needs { std.sys.Net } {
+    match held {
+        .Some(conn) => {
+            let c = conn
+            c.close()
+        }
+        .None => (),
     }
 }
 
-/// Executes through the checked-out layer connection, returning
-/// the connection even when the statement fails.
-priv fn layer_execute(ch: std.sync.Channel<neotales.mysql.MysqlConnection>, sql: str, params: Vec<neotales.db.Value>) -> neotales.db.QueryResult needs { std.sys.Net } fails { neotales.db.DbError } {
+/// Returns a checked-out connection to the layer after a
+/// statement. A healthy connection (synchronized stream, not
+/// in a transaction) goes back into the channel; a closed,
+/// poisoned (`is_broken`), or in-transaction one is closed
+/// and replaced by the `None` discard marker, so it can
+/// never be reused. Closing an in-transaction connection
+/// rolls its transaction back server-side.
+priv fn layer_return(ch: std.sync.Channel<Option<neotales.mysql.MysqlConnection>>, move conn: neotales.mysql.MysqlConnection) needs { std.sys.Net } {
+    if conn_must_discard(conn.is_closed(), conn.is_broken(), conn.in_transaction()) {
+        let dead = conn
+        dead.close()
+        layer_put(ch, .None)
+        return ()
+    }
+    layer_put(ch, .Some(conn))
+}
+
+/// Drains and closes the layer channel's connection (layer
+/// exit); a discard marker holds no connection.
+priv fn close_layer_channel(move ch: std.sync.Channel<Option<neotales.mysql.MysqlConnection>>) needs { std.sys.Net } {
+    let helds = std.sync.Channel.into_vec<Option<neotales.mysql.MysqlConnection>>(move ch)
+    for held in move helds {
+        close_held(held)
+    }
+}
+
+/// Executes through the checked-out layer connection. The
+/// connection is returned via `layer_return` (discarded when
+/// poisoned/closed/in-transaction) even when the statement
+/// fails.
+priv fn layer_execute(ch: std.sync.Channel<Option<neotales.mysql.MysqlConnection>>, sql: str, params: Vec<neotales.db.Value>) -> neotales.db.QueryResult needs { std.sys.Net } fails { neotales.db.DbError } {
     let conn = layer_take(ch)?
     let res = try run_execute_conn(mut conn, sql, params.clone())
-    layer_put(ch, move conn)
+    layer_return(ch, move conn)
     res?
 }
 
 /// Queries through the checked-out layer connection, returning
-/// the connection even when the statement fails.
-priv fn layer_query(ch: std.sync.Channel<neotales.mysql.MysqlConnection>, sql: str, params: Vec<neotales.db.Value>) -> neotales.db.QueryResult needs { std.sys.Net } fails { neotales.db.DbError } {
+/// the connection via `layer_return` (discarded when
+/// poisoned/closed/in-transaction) even when the statement
+/// fails.
+priv fn layer_query(ch: std.sync.Channel<Option<neotales.mysql.MysqlConnection>>, sql: str, params: Vec<neotales.db.Value>) -> neotales.db.QueryResult needs { std.sys.Net } fails { neotales.db.DbError } {
     let conn = layer_take(ch)?
     let res = try run_query_conn(mut conn, sql, params.clone())
-    layer_put(ch, move conn)
+    layer_return(ch, move conn)
     res?
 }
 
 /// Runs an execute through a borrowed layer connection,
-/// converting parameters, result, and errors.
-priv fn run_execute_conn(mut c: neotales.mysql.MysqlConnection, sql: str, params: Vec<neotales.db.Value>) -> neotales.db.QueryResult needs { std.sys.Net } fails { neotales.db.DbError } {
-    let res = try { c.execute_params(sql.clone(), to_mysql_params(params.clone()))? } catch { e => fail from_mysql_error(e.clone()) }
-    from_mysql_result(res.clone())
+/// converting parameters (moving payloads, no copies beyond
+/// the caller's one boundary clone) and errors. Produced rows
+/// are discarded per the `Db.execute` contract: only
+/// `rows_affected` is returned, so the full row-conversion
+/// pipeline never runs for data the caller cannot see.
+priv fn run_execute_conn(mut c: neotales.mysql.MysqlConnection, sql: str, move params: Vec<neotales.db.Value>) -> neotales.db.QueryResult needs { std.sys.Net } fails { neotales.db.DbError } {
+    let res = try { c.execute_params(sql, into_mysql_params(move params))? } catch { e => fail from_mysql_error(e) }
+    neotales.db.QueryResult.affected(res.rows_affected)
 }
 
 /// Runs a query through a borrowed layer connection,
-/// converting parameters, result, and errors.
-priv fn run_query_conn(mut c: neotales.mysql.MysqlConnection, sql: str, params: Vec<neotales.db.Value>) -> neotales.db.QueryResult needs { std.sys.Net } fails { neotales.db.DbError } {
-    let res = try { c.query_params(sql.clone(), to_mysql_params(params.clone()))? } catch { e => fail from_mysql_error(e.clone()) }
-    from_mysql_result(res.clone())
+/// converting parameters, result, and errors. The result is
+/// consumed by value (`into_db_result`), so rows move across
+/// with no copies.
+priv fn run_query_conn(mut c: neotales.mysql.MysqlConnection, sql: str, move params: Vec<neotales.db.Value>) -> neotales.db.QueryResult needs { std.sys.Net } fails { neotales.db.DbError } {
+    let res = try { c.query_params(sql, into_mysql_params(move params))? } catch { e => fail from_mysql_error(e) }
+    into_db_result(res)
 }
