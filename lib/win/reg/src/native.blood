@@ -27,9 +27,23 @@ pub shareable extern service Sys {
 /// Largest output buffer a single packed retry may grow to.
 priv const MAX_PACKED_BYTES: u64 = 16777216u64
 
+/// First packed attempt size. The common case fits without a retry;
+/// larger results retry at the size the shim reports.
+priv const INITIAL_PACKED_BYTES: u64 = 4096u64
+
+/// `SystemError` code for local packed-buffer/protocol failures, and the
+/// saturation value for a Win32 code whose magnitude does not fit `i32`
+/// (`i32.MIN`, where negation would trap under `@overflow(trap)`).
+/// Always positive: `SystemError` carries a positive magnitude.
+priv const PROTOCOL_ERROR_CODE: i32 = 2147483647i32
+
 /// Maps a native status code to a `RegError`. Status `7` is handled by
-/// the retry loops and never reaches here; any other unlisted positive
-/// code surfaces as `SystemError(code)`.
+/// the retry loops and never reaches here (if it somehow does, it maps
+/// to the protocol `SystemError`, not to `SystemError(7)` which would
+/// collide with Win32 `ERROR_ARENA_TRASHED`). A negative code is negated
+/// (saturating at `i32.MIN`); any other unlisted positive code surfaces
+/// as `SystemError(code)` (the C shim clamps codes that would collide
+/// with `1..7` before they reach here).
 priv fn error_of(rc: i32) -> RegError {
     match rc {
         1i32 => .UnsupportedPlatform,
@@ -38,14 +52,24 @@ priv fn error_of(rc: i32) -> RegError {
         4i32 => .InvalidKey,
         5i32 => .InvalidValue,
         6i32 => .TypeMismatch,
-        _ => if rc < 0i32 { .SystemError(-rc) } else { .SystemError(rc) },
+        7i32 => .SystemError(PROTOCOL_ERROR_CODE),
+        _ => if rc < 0i32 {
+            if rc == -2147483647i32 - 1i32 {
+                .SystemError(PROTOCOL_ERROR_CODE)
+            } else {
+                .SystemError(-rc)
+            }
+        } else {
+            .SystemError(rc)
+        },
     }
 }
 
 /// Reads a little-endian `u32` at `at`, or `0` when out of range (the
 /// packed-buffer parsers bounds-check against the declared total first).
+/// Written as `b.len() - at >= 4` so a huge `at` cannot overflow.
 priv fn u32le(b: [u8], at: u64) -> u64 {
-    if at + 4u64 <= b.len() {
+    if at <= b.len() && b.len() - at >= 4u64 {
         b[at].to_u64() | (b[at + 1u64].to_u64() << 8u64) | (b[at + 2u64].to_u64() << 16u64) | (b[at + 3u64].to_u64() << 24u64)
     } else {
         0u64
@@ -76,21 +100,29 @@ priv fn put_u64le(mut out: Vec<u8>, v: u64) {
 }
 
 /// Takes one length-prefixed field from a packed buffer, advancing `at`.
+/// Bounds are checked against the declared `total` (which must itself
+/// fit the buffer) before any read, using subtraction form so no
+/// addition can overflow under `@overflow(trap)`.
 priv fn take_field(b: [u8], mut at: u64, total: u64) -> Vec<u8> fails { RegError } {
+    if total > b.len() || at > total || total - at < 4u64 {
+        fail .SystemError(PROTOCOL_ERROR_CODE)
+    }
     let len = u32le(b, at)
     at += 4u64
-    if at + len > total {
-        fail .SystemError(-1i32)
+    if len > total - at {
+        fail .SystemError(PROTOCOL_ERROR_CODE)
     }
     let out = b[at..at + len].to_vec()
     at += len
     out
 }
 
-/// Decodes a field as UTF-8 text. Native fields are produced as UTF-8 by
-/// the shim, so the lossy path is only a defensive fallback.
-priv fn text_of(bytes: Vec<u8>) -> str {
-    std.text.from_utf8_lossy(bytes)
+/// Decodes a field as UTF-8 text, strictly. Native fields are produced
+/// as UTF-8 by the shim with `WC_ERR_INVALID_CHARS`; invalid bytes are a
+/// protocol failure, never silently lossy-decoded (which would corrupt
+/// the key/value names handed back to callers).
+priv fn text_of(bytes: Vec<u8>) -> str fails { RegError } {
+    try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => fail .SystemError(PROTOCOL_ERROR_CODE) }
 }
 
 /// Encodes a `RegValue` as the payload blob the shim expects (see
@@ -104,15 +136,16 @@ priv fn encode_payload(val: RegValue) -> Vec<u8> {
         .ExpandSz(s) => out = std.bytes.of_str(s),
         .Dword(v) => put_u32le(mut out, v.to_u64()),
         .Qword(v) => put_u64le(mut out, v),
+        // `val` is borrowed (the public `set_value` signature is a
+        // read parameter, kept for backwards compatibility), so the
+        // Binary blob must be cloned into the owned output here.
         .Binary(bytes) => out = bytes.clone(),
         .MultiSz(items) => {
             put_u32le(mut out, items.len())
             for item in items {
                 let bytes = std.bytes.of_str(item)
                 put_u32le(mut out, bytes.len())
-                for byte in bytes {
-                    out.push(byte)
-                }
+                out.push_bytes(bytes)
             }
         }
     }
@@ -121,34 +154,37 @@ priv fn encode_payload(val: RegValue) -> Vec<u8> {
 
 /// Decodes a payload blob (as produced by `encode_payload` on the shim
 /// side) and its type code into a `RegValue`.
-priv fn decode_payload(type_code: u64, payload: Vec<u8>) -> RegValue fails { RegError } {
+priv fn decode_payload(type_code: u64, move payload: Vec<u8>) -> RegValue fails { RegError } {
     match type_code {
-        1u64 => .Sz(text_of(payload)),
-        2u64 => .ExpandSz(text_of(payload)),
+        1u64 => .Sz(text_of(payload)?),
+        2u64 => .ExpandSz(text_of(payload)?),
         3u64 => {
             if payload.len() != 4u64 {
-                fail .SystemError(-1i32)
+                fail .SystemError(PROTOCOL_ERROR_CODE)
             }
             .Dword(u32le(payload, 0u64).to_u32())
         }
         4u64 => {
             if payload.len() != 8u64 {
-                fail .SystemError(-1i32)
+                fail .SystemError(PROTOCOL_ERROR_CODE)
             }
             .Qword(u64le(payload))
         }
-        5u64 => .Binary(payload.clone()),
+        5u64 => .Binary(payload),
         6u64 => {
             if payload.len() < 4u64 {
-                fail .SystemError(-1i32)
+                fail .SystemError(PROTOCOL_ERROR_CODE)
             }
             let count = u32le(payload, 0u64)
             let at = 4u64
             let items: Vec<str> = []
             let i = 0u64
             while i < count {
-                items.push(text_of(take_field(payload, mut at, payload.len())?))
+                items.push(text_of(take_field(payload, mut at, payload.len())?)?)
                 i += 1u64
+            }
+            if at != payload.len() {
+                fail .SystemError(PROTOCOL_ERROR_CODE)
             }
             .MultiSz(items)
         }
@@ -173,7 +209,10 @@ priv fn validate_name(name: str) -> () fails { RegError } {
 }
 
 /// Validates value data before any native call: string values and
-/// `MultiSz` entries must be NUL-free.
+/// `MultiSz` entries must be NUL-free, and `MultiSz` entries must be
+/// non-empty (an empty entry would become an early double-NUL list
+/// terminator on Windows, truncating the stored list). An empty
+/// `MultiSz` list itself is allowed.
 priv fn validate_value(val: RegValue) -> () fails { RegError } {
     match val {
         .Sz(s) => {
@@ -188,7 +227,7 @@ priv fn validate_value(val: RegValue) -> () fails { RegError } {
         }
         .MultiSz(items) => {
             for item in items {
-                if item.contains("\0") {
+                if item.is_empty() || item.contains("\0") {
                     fail .InvalidValue
                 }
             }
@@ -200,51 +239,70 @@ priv fn validate_value(val: RegValue) -> () fails { RegError } {
 }
 
 /// Parses a packed `get` result (see `c/win_reg_win.c` for the layout).
+/// The fields must consume the declared total exactly: declared
+/// trailing bytes are a protocol failure. (Bytes past the declared
+/// total are the caller's zero padding and are ignored.)
 priv fn value_from_packed(b: [u8]) -> RegValue fails { RegError } {
     let total = u32le(b, 0u64)
     if total < 12u64 || total > b.len() {
-        fail .SystemError(-1i32)
+        fail .SystemError(PROTOCOL_ERROR_CODE)
     }
     let type_code = u32le(b, 4u64)
     let at = 8u64
     let payload = take_field(b, mut at, total)?
-    decode_payload(type_code, payload)?
+    if at != total {
+        fail .SystemError(PROTOCOL_ERROR_CODE)
+    }
+    decode_payload(type_code, move payload)?
 }
 
-/// Parses a packed `list_subkeys` result into names.
+/// Parses a packed `list_subkeys` result into names. The rows must
+/// consume the declared total exactly.
 priv fn subkeys_from_packed(b: [u8]) -> Vec<str> fails { RegError } {
     let total = u32le(b, 0u64)
     if total < 8u64 || total > b.len() {
-        fail .SystemError(-1i32)
+        fail .SystemError(PROTOCOL_ERROR_CODE)
     }
     let count = u32le(b, 4u64)
     let at = 8u64
     let out: Vec<str> = []
     let i = 0u64
     while i < count {
-        out.push(text_of(take_field(b, mut at, total)?))
+        out.push(text_of(take_field(b, mut at, total)?)?)
         i += 1u64
+    }
+    if at != total {
+        fail .SystemError(PROTOCOL_ERROR_CODE)
     }
     out
 }
 
-/// Parses a packed `list_values` result into `(name, value)` rows.
+/// Parses a packed `list_values` result into `(name, value)` rows. The
+/// rows must consume the declared total exactly; a truncated row
+/// header (the per-entry type code) is a protocol failure, checked in
+/// subtraction form so no addition can trap.
 priv fn values_from_packed(b: [u8]) -> Vec<(str, RegValue)> fails { RegError } {
     let total = u32le(b, 0u64)
     if total < 8u64 || total > b.len() {
-        fail .SystemError(-1i32)
+        fail .SystemError(PROTOCOL_ERROR_CODE)
     }
     let count = u32le(b, 4u64)
     let at = 8u64
     let out: Vec<(str, RegValue)> = []
     let i = 0u64
     while i < count {
-        let name = text_of(take_field(b, mut at, total)?)
+        let name = text_of(take_field(b, mut at, total)?)?
+        if at > total || total - at < 4u64 {
+            fail .SystemError(PROTOCOL_ERROR_CODE)
+        }
         let type_code = u32le(b, at)
         at += 4u64
         let payload = take_field(b, mut at, total)?
-        out.push((name, decode_payload(type_code, payload)?))
+        out.push((name, decode_payload(type_code, move payload)?))
         i += 1u64
+    }
+    if at != total {
+        fail .SystemError(PROTOCOL_ERROR_CODE)
     }
     out
 }
@@ -265,7 +323,7 @@ pub fn is_supported() -> bool needs { Sys } {
 pub fn get_value(hive: Hive, subkey: str, name: str) -> RegValue needs { Sys } fails { RegError } {
     validate_subkey(subkey)?
     validate_name(name)?
-    let cap: u64 = 65536u64
+    let cap: u64 = INITIAL_PACKED_BYTES
     let attempts = 0u64
     while attempts < 8u64 {
         attempts += 1u64
@@ -277,14 +335,14 @@ pub fn get_value(hive: Hive, subkey: str, name: str) -> RegValue needs { Sys } f
         if rc == 7i32 {
             let need = u32le(out, 0u64)
             if need == 0u64 || need > MAX_PACKED_BYTES {
-                fail .SystemError(-1i32)
+                fail .SystemError(PROTOCOL_ERROR_CODE)
             }
             cap = need + 16u64
             continue
         }
         fail error_of(rc)
     }
-    fail .SystemError(-1i32)
+    fail .SystemError(PROTOCOL_ERROR_CODE)
 }
 
 /// Writes one value natively (`RegCreateKeyExW` + `RegSetValueExW` in
@@ -332,7 +390,7 @@ pub fn delete_tree(hive: Hive, subkey: str) -> () needs { Sys } fails { RegError
 /// fail with `NotFound`. On Linux/macOS: `UnsupportedPlatform`.
 pub fn list_subkeys(hive: Hive, subkey: str) -> Vec<str> needs { Sys } fails { RegError } {
     validate_subkey(subkey)?
-    let cap: u64 = 65536u64
+    let cap: u64 = INITIAL_PACKED_BYTES
     let attempts = 0u64
     while attempts < 10u64 {
         attempts += 1u64
@@ -344,14 +402,14 @@ pub fn list_subkeys(hive: Hive, subkey: str) -> Vec<str> needs { Sys } fails { R
         if rc == 7i32 {
             let need = u32le(out, 0u64)
             if need == 0u64 || need > MAX_PACKED_BYTES {
-                fail .SystemError(-1i32)
+                fail .SystemError(PROTOCOL_ERROR_CODE)
             }
             cap = need + 16u64
             continue
         }
         fail error_of(rc)
     }
-    fail .SystemError(-1i32)
+    fail .SystemError(PROTOCOL_ERROR_CODE)
 }
 
 /// Lists every value of `subkey` natively (`RegEnumValueW` in the
@@ -361,7 +419,7 @@ pub fn list_subkeys(hive: Hive, subkey: str) -> Vec<str> needs { Sys } fails { R
 /// with `TypeMismatch`. On Linux/macOS: `UnsupportedPlatform`.
 pub fn list_values(hive: Hive, subkey: str) -> Vec<(str, RegValue)> needs { Sys } fails { RegError } {
     validate_subkey(subkey)?
-    let cap: u64 = 65536u64
+    let cap: u64 = INITIAL_PACKED_BYTES
     let attempts = 0u64
     while attempts < 10u64 {
         attempts += 1u64
@@ -373,12 +431,12 @@ pub fn list_values(hive: Hive, subkey: str) -> Vec<(str, RegValue)> needs { Sys 
         if rc == 7i32 {
             let need = u32le(out, 0u64)
             if need == 0u64 || need > MAX_PACKED_BYTES {
-                fail .SystemError(-1i32)
+                fail .SystemError(PROTOCOL_ERROR_CODE)
             }
             cap = need + 16u64
             continue
         }
         fail error_of(rc)
     }
-    fail .SystemError(-1i32)
+    fail .SystemError(PROTOCOL_ERROR_CODE)
 }

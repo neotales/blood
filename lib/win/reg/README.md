@@ -49,7 +49,8 @@ provide { neotales.win.reg.RegStore.Memory } { ... }
 The `Memory` layer never touches a real Registry. `set_value` creates
 the key path (including parents, like `RegCreateKeyExW`), and matching
 is ASCII case-insensitive with the first-stored casing preserved when
-listing — mirroring Registry semantics.
+listing (overwriting a value under different casing updates only the
+value, not the stored key/name casing) — mirroring Registry semantics.
 
 ## Examples
 
@@ -76,8 +77,14 @@ pub fn app_title() -> str needs { neotales.win.reg.RegStore } fails { neotales.w
 `RegValue` carries the six Registry types this package represents:
 `Sz(str)`, `ExpandSz(str)`, `Dword(u32)`, `Qword(u64)`,
 `Binary(Vec<u8>)`, and `MultiSz(Vec<str>)`. Strings are held without
-their NUL terminators; `ExpandSz` contents (`%VAR%` references) are
-stored verbatim, not expanded.
+NUL terminators: embedded NULs are rejected on write, and on native
+read a string stops at its first NUL (a stored `Sz`/`ExpandSz` is not
+guaranteed NUL-terminated, and a `MultiSz` trailing element without a
+terminator is preserved while the double-NUL ends the list).
+`MultiSz` entries must be non-empty on every layer (an empty entry
+would truncate the list on Windows); an empty `MultiSz` list is legal.
+`ExpandSz` contents (`%VAR%` references) are stored verbatim, not
+expanded.
 
 ```blood
 pub fn settings() -> () needs { neotales.win.reg.RegStore } fails { neotales.win.reg.RegError } {
@@ -90,10 +97,12 @@ pub fn settings() -> () needs { neotales.win.reg.RegStore } fails { neotales.win
 
 ### 3. List subkeys and values
 
-`list_subkeys` returns immediate child key names in enumeration order;
-`list_values` returns `(name, value)` rows (the default value, when
-present, has an empty name). Both fail with `NotFound` for a missing
-key.
+`list_subkeys` returns immediate child key names; `list_values`
+returns `(name, value)` rows (the default value, when present, has an
+empty name). Both fail with `NotFound` for a missing key. On the
+native layer the order is the OS enumeration order; on `Memory` it is
+insertion order, except that `delete_value` swap-removes, which can
+reorder the remaining values. Listings are capped (see Errors).
 
 ```blood
 pub fn keys() -> Vec<str> needs { neotales.win.reg.RegStore } fails { neotales.win.reg.RegError } {
@@ -132,19 +141,31 @@ pub fn probe() -> bool needs { neotales.win.reg.Sys } {
 Every failure is a `RegError` (`UnsupportedPlatform`, `NotFound`,
 `AccessDenied`, `InvalidKey`, `InvalidValue`, `TypeMismatch`,
 `SystemError(i32)`). Errors never contain subkey paths, value names,
-or value data — `SystemError` carries only the numeric Win32 code — so
-an error value is safe to log. `RegError.describe()` renders a short,
-secret-free message.
+or value data — `SystemError` carries the Win32 code as a positive
+magnitude (local protocol failures, and codes whose magnitude does
+not fit `i32`, saturate to `SystemError(2147483647)`), so an error
+value is safe to log. `RegError.describe()` renders a short,
+secret-free message, and `std.text.show` on a `RegError` delegates to
+it; `Hive` also derives `std.Show`.
 
 Validation happens before any native call on every layer: NUL bytes in
 the subkey are `InvalidKey`; NUL bytes in a value name or in a
-`Sz`/`ExpandSz`/`MultiSz` string are `InvalidValue`.
+`Sz`/`ExpandSz`/`MultiSz` string — and empty `MultiSz` entries — are
+`InvalidValue`.
 
 Values whose Registry type is none of the six represented kinds
 (`REG_NONE`, `REG_LINK`, `REG_RESOURCE_LIST`, and so on) fail reads
 and listings with `TypeMismatch` rather than being silently coerced.
+Note that a single such value aborts an entire `list_values` call,
+even if every other value on the key is representable. Malformed
+stored data (odd-length UTF-16 strings, short `REG_DWORD`/`REG_QWORD`
+payloads) is `InvalidValue`. A single value's data and a single packed
+listing are capped at 16 MiB, listings at 65,536 entries, and names at
+32,768 UTF-16 code units; exceeding a cap is `InvalidValue`.
 Hives are `Hive.Hklm`, `.Hkcu`, `.Hkcr`, `.Hku`, and `.Hkcc`; `Hive.index()`
-gives the FFI index (0–4) the shim maps back to the `HKEY_*` handles.
+gives the FFI index (0–4) the shim maps back to the `HKEY_*` handles,
+and `Hive.from_index()` maps unknown indices to `Hklm` (kept for
+backwards compatibility).
 
 Handle with care: the native layer really writes to the Registry.
 Writing under `HKEY_LOCAL_MACHINE` normally needs an administrator
@@ -160,19 +181,25 @@ blood lint lib/win/reg
 ```
 
 The suite exercises `RegStore.Memory` end to end (all six value types,
-case-insensitive matching, subkey/value listing, delete value/tree,
-validation, layer isolation) and asserts that the native surface and
-`Live` layer report `UnsupportedPlatform` off Windows. On Windows the
-native tests are read-only probes (`is_supported` and a missing-value
-read) so the suite never mutates a real Registry in CI.
+case-insensitive matching with first-stored casing preserved on
+overwrite, subkey/value listing, delete value/tree, validation
+including empty `MultiSz` items, layer isolation, `error_of`
+saturation, strict packed-buffer parsing, and `std.Show`) and asserts
+that the native surface and `Live` layer report `UnsupportedPlatform`
+off Windows. On Windows the native tests are read-only probes
+(`is_supported` and a missing-value read) so the suite never mutates a
+real Registry in CI — there is intentionally no Windows write
+round-trip coverage in CI. The C shim is compile-checked with
+`zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Wpedantic
+-Wconversion -Wshadow`.
 
 ## API summary
 
 | Symbol | Kind | Notes |
 | --- | --- | --- |
-| `RegError` | enum | `UnsupportedPlatform`, `NotFound`, `AccessDenied`, `InvalidKey`, `InvalidValue`, `TypeMismatch`, `SystemError(i32)`; `describe()` is secret-free |
-| `Hive` | enum | `Hklm`, `Hkcu`, `Hkcr`, `Hku`, `Hkcc`; `index()` / `from_index()` |
-| `RegValue` | enum | `Sz(str)`, `ExpandSz(str)`, `Dword(u32)`, `Qword(u64)`, `Binary(Vec<u8>)`, `MultiSz(Vec<str>)`; `type_code()` |
+| `RegError` | enum | `UnsupportedPlatform`, `NotFound`, `AccessDenied`, `InvalidKey`, `InvalidValue`, `TypeMismatch`, `SystemError(i32)`; `describe()` and `std.Show` are secret-free |
+| `Hive` | enum | `Hklm`, `Hkcu`, `Hkcr`, `Hku`, `Hkcc` (derives `std.Show`); `index()` / `from_index()` |
+| `RegValue` | enum | `Sz(str)`, `ExpandSz(str)`, `Dword(u32)`, `Qword(u64)`, `Binary(Vec<u8>)`, `MultiSz(Vec<str>)` (entries non-empty); `type_code()` |
 | `RegStore` | service | `is_supported`, `get_value`, `set_value`, `delete_value`, `delete_tree`, `list_subkeys`, `list_values` |
 | `RegStore.Live` | layer | Native store; needs `Sys` provided alongside |
 | `RegStore.Memory` | layer | Deterministic in-memory store (tests) |
