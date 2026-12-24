@@ -21,6 +21,8 @@ priv struct EvalState {
     priv calls: u64,
     priv max_expansions: u64,
     priv expansions: u64,
+    priv max_live_value_bytes: u64,
+    priv live_value_bytes: u64,
     priv max_depth: u64,
     priv mode: CallMode,
     priv func_names: Vec<str>,
@@ -97,6 +99,148 @@ priv fn state_append(mut state: EvalState, text: str) -> () fails { GotmplError 
     state.output.push(text)
 }
 
+/// Charges `n` constructed-value bytes against the cumulative live-value
+/// budget. Bytes are never refunded (see
+/// [`RenderOptions.max_live_value_bytes`]), which is what stops
+/// exponential unprinted growth through built-in string builders.
+priv fn state_charge_live(mut state: EvalState, n: u64) -> () fails { GotmplError } {
+    if n > state.max_live_value_bytes - state.live_value_bytes {
+        fail GotmplError.new(.ResourceLimitExceeded)
+    }
+    state.live_value_bytes = state.live_value_bytes + n
+}
+
+/// Charges a string built by a built-in (`print`, `printf`, `html`, ...):
+/// a single constructed string may not exceed the output budget either,
+/// so bounds are enforced before the value can grow any further.
+priv fn state_charge_constructed(mut state: EvalState, n: u64) -> () fails { GotmplError } {
+    if n > state.max_output_bytes {
+        fail GotmplError.new(.ResourceLimitExceeded)
+    }
+    state_charge_live(mut state, n)?
+}
+
+/// Remaining budget for one newly constructed string: the output cap and
+/// the unspent live-value budget both bound it.
+priv fn constructed_cap(state: EvalState) -> u64 {
+    let live_left = state.max_live_value_bytes - state.live_value_bytes
+    if live_left < state.max_output_bytes { live_left } else { state.max_output_bytes }
+}
+
+/// Saturating addition capped at `cap + 1`, for size estimates.
+priv fn sat_add(a: u64, b: u64, cap: u64) -> u64 {
+    let limit = cap + 1u64
+    if a >= limit || b >= limit || a > limit - b {
+        limit
+    } else {
+        a + b
+    }
+}
+
+/// Footprint of a value in bytes (string bytes, key bytes, and a per-node
+/// allowance), saturating just above the live budget. Fails
+/// `ResourceLimitExceeded` when the value nests deeper than `max_depth`,
+/// which also bounds this recursion — host values deeper than the cap
+/// are rejected at depth `max_depth + 1` without walking the rest.
+priv fn value_footprint(v: Value, depth: u64, state: EvalState) -> u64 fails { GotmplError } {
+    state_check_depth(state, depth)?
+    let cap = state.max_live_value_bytes
+    match v {
+        .Null => 8u64,
+        .Bool(_) => 8u64,
+        .Int(_) => 8u64,
+        .Float(_) => 8u64,
+        .Str(s) => sat_add(8u64, s.len(), cap),
+        .List(items) => {
+            let total = 8u64
+            for item in items {
+                total = sat_add(total, value_footprint(item, depth + 1u64, state)?, cap)
+                if total > cap {
+                    return total
+                }
+            }
+            total
+        }
+        .Map(pairs) => {
+            let total = 8u64
+            for pair in pairs {
+                total = sat_add(total, sat_add(8u64, pair.0.len(), cap), cap)
+                total = sat_add(total, value_footprint(pair.1, depth + 1u64, state)?, cap)
+                if total > cap {
+                    return total
+                }
+            }
+            total
+        }
+    }
+}
+
+/// Charges a host-dispatch result against the live-value budget (and
+/// checks its nesting depth against `max_depth`).
+priv fn charge_value_live(mut state: EvalState, v: Value) -> () fails { GotmplError } {
+    let footprint = value_footprint(v, 0u64, state)?
+    state_charge_live(mut state, footprint)?
+}
+
+/// Exact decimal display length of an integer (sign plus digits).
+priv fn int_display_len(n: i64) -> u64 {
+    let mag = if n < 0i64 { (0i64 - (n + 1i64)).to_u64() + 1u64 } else { n.to_u64() }
+    let digits = 1u64
+    let m = mag
+    while m >= 10u64 {
+        m = m / 10u64
+        digits = digits + 1u64
+    }
+    if n < 0i64 { digits + 1u64 } else { digits }
+}
+
+/// Estimates the display length of a value, saturating just above `cap`.
+/// Used to reject oversized `print`/`html`/… operands before building
+/// their display strings. Depth beyond `max_depth` estimates over-cap.
+priv fn display_len_estimate(v: Value, depth: u64, cap: u64, max_depth: u64) -> u64 {
+    if depth > max_depth {
+        return cap + 1u64
+    }
+    match v {
+        .Null => 10u64,
+        .Bool(b) => if b { 4u64 } else { 5u64 },
+        .Int(n) => int_display_len(n),
+        .Float(_) => 24u64,
+        .Str(s) => s.len(),
+        .List(items) => {
+            let total = 2u64
+            let first = true
+            for item in items {
+                if !first {
+                    total = sat_add(total, 1u64, cap)
+                }
+                first = false
+                total = sat_add(total, display_len_estimate(item, depth + 1u64, cap, max_depth), cap)
+                if total > cap {
+                    return total
+                }
+            }
+            total
+        }
+        .Map(pairs) => {
+            let total = 5u64
+            let first = true
+            for pair in effective_pairs(pairs) {
+                if !first {
+                    total = sat_add(total, 1u64, cap)
+                }
+                first = false
+                total = sat_add(total, pair.0.len() + 1u64, cap)
+                total = sat_add(total, display_len_estimate(pair.1, depth + 1u64, cap, max_depth), cap)
+                if total > cap {
+                    return total
+                }
+            }
+            total
+        }
+    }
+}
+
 /// The dispatch used when no custom functions are supplied: every name is
 /// unknown, so built-ins (and only built-ins) resolve.
 priv fn no_custom(name: str, args: Vec<Value>) -> Result<Value, GotmplError> {
@@ -148,9 +292,52 @@ priv fn find_definition(defs: Vec<(str, Vec<Node>)>, name: str) -> Option<Vec<No
 }
 
 priv fn sorted_pairs(pairs: Vec<(str, Value)>) -> Vec<(str, Value)> {
-    let sorted = pairs.clone()
+    let sorted = effective_pairs(pairs)
     sorted.sort_by({ (a: (str, Value), b: (str, Value)) -> std.Ordering => a.0.cmp(b.0) })
     sorted
+}
+
+/// Streams the display form of `v` straight into the output state,
+/// charging a step and the output budget per piece and enforcing
+/// `max_depth` against the render depth (not a hardcoded cap). This is
+/// the render-time counterpart of `Value.to_display_string`, which
+/// builds a string for callers outside a render.
+priv fn render_value(v: Value, mut state: EvalState, depth: u64) -> () fails { GotmplError } {
+    state_check_depth(state, depth)?
+    state_tick(mut state)?
+    match v {
+        .Null => state_append(mut state, "<no value>")?,
+        .Bool(b) => state_append(mut state, if b { "true" } else { "false" })?,
+        .Int(n) => state_append(mut state, i64_text(n))?,
+        .Float(f) => state_append(mut state, format_float(f))?,
+        .Str(s) => state_append(mut state, s)?,
+        .List(items) => {
+            state_append(mut state, "[")?
+            let first = true
+            for item in items {
+                if !first {
+                    state_append(mut state, " ")?
+                }
+                first = false
+                render_value(item, mut state, depth + 1u64)?
+            }
+            state_append(mut state, "]")?
+        }
+        .Map(pairs) => {
+            state_append(mut state, "map[")?
+            let first = true
+            for pair in sorted_pairs(pairs) {
+                if !first {
+                    state_append(mut state, " ")?
+                }
+                first = false
+                state_append(mut state, pair.0)?
+                state_append(mut state, ":")?
+                render_value(pair.1, mut state, depth + 1u64)?
+            }
+            state_append(mut state, "]")?
+        }
+    }
 }
 
 /// Renders a node list with the given dot, root, and variable stack.
@@ -179,7 +366,7 @@ priv fn render_node(node: Node, dot: Value, root: Value, mut vars: Vec<(str, Val
         }
         .Expr(expr) => {
             let value = eval_expr(expr, dot, root, vars, mut state, depth, dispatch)?
-            state_append(mut state, value.to_display_string())?
+            render_value(value, mut state, depth)?
             .Normal
         }
         .Assign { name, value, reassign } => {
@@ -197,14 +384,22 @@ priv fn render_node(node: Node, dot: Value, root: Value, mut vars: Vec<(str, Val
             }
             render_parts(els, dot, root, mut vars, mut state, defs, depth + 1u64, dispatch)?
         }
-        .With { value, body, empty } => {
+        .With { value, body, empty, decl_name, decl_reassign } => {
             state_check_depth(state, depth + 1u64)?
             let evaluated = eval_expr(value, dot, root, vars, mut state, depth + 1u64, dispatch)?
-            if evaluated.is_truthy() {
+            // An inline declaration binds in both branches, scoped to
+            // this with block: truncate it away on exit.
+            let saved_with = vars.len()
+            if !decl_name.is_empty() {
+                bind_var(mut vars, decl_name, evaluated, decl_reassign)?
+            }
+            let flow = if evaluated.is_truthy() {
                 render_parts(body, evaluated, root, mut vars, mut state, defs, depth + 1u64, dispatch)?
             } else {
                 render_parts(empty, dot, root, mut vars, mut state, defs, depth + 1u64, dispatch)?
             }
+            truncate_vars(mut vars, saved_with)
+            flow
         }
         .Range { decl, value, body, empty, reassign } => {
             state_check_depth(state, depth + 1u64)?
@@ -297,12 +492,15 @@ priv fn missing_result(state: EvalState, path: str) -> Value fails { GotmplError
 }
 
 /// Walks a dotted path from `base`, applying the missing-key policy.
-priv fn lookup_path(base: Value, path: str, state: EvalState) -> Value fails { GotmplError } {
+/// Each segment is charged a step, so long paths cannot bypass
+/// `max_steps`.
+priv fn lookup_path(base: Value, path: str, mut state: EvalState) -> Value fails { GotmplError } {
     if path.is_empty() {
         return base.clone()
     }
     let current = base.clone()
     for segment in path.split(".") {
+        state_tick(mut state)?
         match current.get_field(segment) {
             .Some(found) => {
                 current = found.clone()
@@ -317,19 +515,19 @@ priv fn eval_arg(arg: Arg, dot: Value, root: Value, vars: Vec<(str, Value)>, mut
     state_tick(mut state)?
     match arg.clone() {
         .Literal(value) => value.clone(),
-        .Path(path) => lookup_path(dot, path, state)?,
+        .Path(path) => lookup_path(dot, path, mut state)?,
         .Variable { name, path } => {
             let base = if name.is_empty() {
                 root.clone()
             } else {
                 lookup_var(vars, name)?
             }
-            lookup_path(base, path, state)?
+            lookup_path(base, path, mut state)?
         }
         .Group { expr, path } => {
             state_check_depth(state, depth + 1u64)?
             let inner = eval_expr(expr.get(), dot, root, vars, mut state, depth + 1u64, dispatch)?
-            lookup_path(inner, path, state)?
+            lookup_path(inner, path, mut state)?
         }
     }
 }
@@ -350,10 +548,14 @@ priv fn eval_invocation(inv: Invocation, piped: Option<Value>, dot: Value, root:
             if inv.args.is_empty() && piped.is_none() {
                 return receiver
             }
-            match receiver.clone() {
-                .Str(name) => dispatch_call(name, inv.args, piped, dot, root, vars, mut state, depth, dispatch)?,
-                _ => fail unsupported("value is not callable"),
-            }
+            // A value from the data is never callable: in particular a
+            // string supplied by the data must not be dispatched as a
+            // function name (Go and the Rust engine only dispatch
+            // explicit function names and method values, and this engine
+            // has no method values). `call "name" ...` remains the way to
+            // dispatch by a template-authored string literal.
+            let _ = receiver
+            fail unsupported("value is not callable")
         }
     }
 }
@@ -374,7 +576,7 @@ priv fn eval_expr(expr: Expr, dot: Value, root: Value, vars: Vec<(str, Value)>, 
 /// Reports whether `name` is overridden by the registered-name registry.
 priv fn is_registered(state: EvalState, name: str) -> bool {
     if state.mode is .Registered {
-        for registered in state.func_names.clone() {
+        for registered in state.func_names {
             if registered == name {
                 return true
             }
@@ -394,19 +596,42 @@ priv fn dispatch_call(name: str, args: Vec<Arg>, piped: Option<Value>, dot: Valu
             .Some(v) => values.push(v.clone()),
             .None => {}
         }
-        return match dispatch(name.clone(), values.clone()) {
+        let result = match dispatch(name.clone(), values.clone()) {
             .Ok(v) => v,
             .Err(e) => fail e,
         }
+        charge_value_live(mut state, result.clone())?
+        return result
     }
     if state.mode is .CustomFirst {
+        if name == "and" || name == "or" {
+            // Probe with no arguments first: a dispatcher that answers
+            // `UnknownFunction` does not override the lazy built-in, so
+            // its short-circuit must survive even when later operands
+            // would fail to evaluate. Any other answer means the caller
+            // overrides `and`/`or`; overrides evaluate eagerly (with the
+            // probe result discarded and the real call made below).
+            let probe_known = match dispatch(name.clone(), []) {
+                .Ok(_) => true,
+                .Err(e) => match e.kind() {
+                    .UnknownFunction { .. } => false,
+                    _ => true,
+                },
+            }
+            if !probe_known {
+                return builtin_lazy(name, args, piped, dot, root, vars, mut state, depth, dispatch)?
+            }
+        }
         let values = eval_args_all(args, dot, root, vars, mut state, depth, dispatch)?
         match piped.clone() {
             .Some(v) => values.push(v.clone()),
             .None => {}
         }
         match dispatch(name.clone(), values.clone()) {
-            .Ok(v) => return v,
+            .Ok(v) => {
+                charge_value_live(mut state, v.clone())?
+                return v
+            }
             .Err(e) => {
                 let known = match e.kind() {
                     .UnknownFunction { .. } => true,
@@ -446,7 +671,7 @@ priv fn builtin_eager_args(name: str, args: Vec<Arg>, piped: Option<Value>, dot:
         .Some(v) => values.push(v.clone()),
         .None => {}
     }
-    builtin_values(name, values, mut state, dispatch)?
+    builtin_values(name, values, mut state, depth, dispatch)?
 }
 
 /// The lazy built-ins: `and` and `or` short-circuit and return an operand.
@@ -484,16 +709,24 @@ priv fn builtin_lazy(name: str, args: Vec<Arg>, piped: Option<Value>, dot: Value
 }
 
 /// Dispatches an already-evaluated call (used by the `call` built-in).
-priv fn dispatch_values(name: str, values: Vec<Value>, mut state: EvalState, dispatch: (str, Vec<Value>) -> Result<Value, GotmplError>) -> Value fails { GotmplError } {
+/// `depth` is charged by the `call` arm before recursing here, so a
+/// `call "call" "call" ...` chain is bounded by `max_depth` instead of
+/// overflowing the stack.
+priv fn dispatch_values(name: str, values: Vec<Value>, mut state: EvalState, depth: u64, dispatch: (str, Vec<Value>) -> Result<Value, GotmplError>) -> Value fails { GotmplError } {
     if is_registered(state, name) {
-        return match dispatch(name.clone(), values.clone()) {
+        let result = match dispatch(name.clone(), values.clone()) {
             .Ok(v) => v,
             .Err(e) => fail e,
         }
+        charge_value_live(mut state, result.clone())?
+        return result
     }
     if state.mode is .CustomFirst {
         match dispatch(name.clone(), values.clone()) {
-            .Ok(v) => return v,
+            .Ok(v) => {
+                charge_value_live(mut state, v.clone())?
+                return v
+            }
             .Err(e) => {
                 let known = match e.kind() {
                     .UnknownFunction { .. } => true,
@@ -505,7 +738,7 @@ priv fn dispatch_values(name: str, values: Vec<Value>, mut state: EvalState, dis
             }
         }
     }
-    builtin_values(name, values, mut state, dispatch)?
+    builtin_values(name, values, mut state, depth, dispatch)?
 }
 
 priv fn need_count(name: str, values: Vec<Value>, exact: Option<u64>, at_least: u64) -> () fails { GotmplError } {
@@ -525,7 +758,7 @@ priv fn need_count(name: str, values: Vec<Value>, exact: Option<u64>, at_least: 
 
 /// The eager built-in table over evaluated values. `and`/`or` here are the
 /// eager forms used when `call` or an override forces evaluation.
-priv fn builtin_values(name: str, values: Vec<Value>, mut state: EvalState, dispatch: (str, Vec<Value>) -> Result<Value, GotmplError>) -> Value fails { GotmplError } {
+priv fn builtin_values(name: str, values: Vec<Value>, mut state: EvalState, depth: u64, dispatch: (str, Vec<Value>) -> Result<Value, GotmplError>) -> Value fails { GotmplError } {
     if name == "and" || name == "or" {
         if values.is_empty() {
             fail arg_count_error(name, 0u64)
@@ -549,7 +782,7 @@ priv fn builtin_values(name: str, values: Vec<Value>, mut state: EvalState, disp
         return .Int(len_of(values[0u64].clone())?.to_i64())
     }
     if name == "index" {
-        need_count(name, values, .None, 2u64)?
+        need_count(name, values, .None, 1u64)?
         let current = values[0u64].clone()
         let i = 1u64
         while i < values.len() {
@@ -567,21 +800,25 @@ priv fn builtin_values(name: str, values: Vec<Value>, mut state: EvalState, disp
             idxs.push(values[i].clone())
             i = i + 1u64
         }
-        return slice_value(values[0u64].clone(), idxs)?
+        let sliced = slice_value(values[0u64].clone(), idxs)?
+        charge_value_live(mut state, sliced)?
+        return sliced
     }
     if name == "eq" {
         need_count(name, values, .None, 2u64)?
         let first = values[0u64].clone()
         let i = 1u64
-        let matched = false
+        // Arguments are all evaluated (by the eager caller), but
+        // comparison stops at the first match: later operands are not
+        // compared, so a type mismatch there cannot fail the call.
         while i < values.len() {
-            let code = compare_code(first, values[i].clone(), true)?
+            let code = compare_code(first, values[i], true)?
             if code == .Some(0i64) {
-                matched = true
+                return .Bool(true)
             }
             i = i + 1u64
         }
-        return .Bool(matched)
+        return .Bool(false)
     }
     if name == "ne" || name == "lt" || name == "le" || name == "gt" || name == "ge" {
         need_count(name, values, .Some(2u64), 0u64)?
@@ -600,10 +837,14 @@ priv fn builtin_values(name: str, values: Vec<Value>, mut state: EvalState, disp
         return .Bool(result)
     }
     if name == "print" {
-        return .Str(sprint_values(values, false))
+        let text = sprint_values(values, false, state)?
+        state_charge_constructed(mut state, text.len())?
+        return .Str(text)
     }
     if name == "println" {
-        return .Str(sprint_values(values, true))
+        let text = sprint_values(values, true, state)?
+        state_charge_constructed(mut state, text.len())?
+        return .Str(text)
     }
     if name == "printf" {
         need_count(name, values, .None, 1u64)?
@@ -617,19 +858,27 @@ priv fn builtin_values(name: str, values: Vec<Value>, mut state: EvalState, disp
             rest.push(values[i].clone())
             i = i + 1u64
         }
-        return .Str(go_printf(fmt, rest))
+        let text = go_printf(fmt, rest, state)?
+        state_charge_constructed(mut state, text.len())?
+        return .Str(text)
     }
     if name == "html" {
         need_count(name, values, .Some(1u64), 0u64)?
-        return .Str(html_escape(values[0u64].to_display_string()))
+        let text = html_escape(display_text_bounded(values[0u64].clone(), state)?, state)?
+        state_charge_constructed(mut state, text.len())?
+        return .Str(text)
     }
     if name == "js" {
         need_count(name, values, .Some(1u64), 0u64)?
-        return .Str(js_escape(values[0u64].to_display_string()))
+        let text = js_escape(display_text_bounded(values[0u64].clone(), state)?, state)?
+        state_charge_constructed(mut state, text.len())?
+        return .Str(text)
     }
     if name == "urlquery" {
         need_count(name, values, .Some(1u64), 0u64)?
-        return .Str(url_query_escape(values[0u64].to_display_string()))
+        let text = url_query_escape(display_text_bounded(values[0u64].clone(), state)?, state)?
+        state_charge_constructed(mut state, text.len())?
+        return .Str(text)
     }
     if name == "call" {
         need_count(name, values, .None, 1u64)?
@@ -644,7 +893,8 @@ priv fn builtin_values(name: str, values: Vec<Value>, mut state: EvalState, disp
             i = i + 1u64
         }
         state_charge_call(mut state)?
-        return dispatch_values(target, rest, mut state, dispatch)?
+        state_check_depth(state, depth + 1u64)?
+        return dispatch_values(target, rest, mut state, depth + 1u64, dispatch)?
     }
     fail GotmplError.new(.UnknownFunction { name: name.clone() })
 }
@@ -653,7 +903,7 @@ priv fn len_of(v: Value) -> u64 fails { GotmplError } {
     match v.clone() {
         .Str(s) => s.len(),
         .List(items) => items.len(),
-        .Map(pairs) => pairs.len(),
+        .Map(pairs) => effective_pairs(pairs).len(),
         _ => fail unsupported(join2("len does not accept ", v.kind_name())),
     }
 }
@@ -698,7 +948,14 @@ priv fn index_value(container: Value, key: Value, state: EvalState) -> Value fai
             }
             match Value.Map(pairs.clone()).get_field(key_text) {
                 .Some(found) => found.clone(),
-                .None => missing_result(state, key_text)?,
+                // The key came from runtime data: never echo it in an
+                // error (it may be a secret). The missing-key policy
+                // still applies, but the Error diagnostic is static.
+                .None => match state.missing {
+                    .Default => .Null,
+                    .Zero => .Str(""),
+                    .Error => fail unsupported("index key not found"),
+                },
             }
         }
         _ => fail unsupported(join2("cannot index ", container.kind_name())),
@@ -713,40 +970,65 @@ priv fn int_arg(v: Value, what: str) -> i64 fails { GotmplError } {
 }
 
 priv fn slice_value(v: Value, idxs: Vec<Value>) -> Value fails { GotmplError } {
+    if idxs.len() > 3u64 {
+        fail unsupported("slice takes at most three indices")
+    }
     let nums: Vec<i64> = []
     for idx in idxs.clone() {
         nums.push(int_arg(idx, "slice index")?)
     }
     match v.clone() {
         .List(items) => {
-            let bounds = slice_bounds(items.len(), nums)?
+            let bounds = slice_bounds(items.len(), nums, true)?
             .List(items.slice(bounds.0, bounds.1))
         }
         .Str(s) => {
-            let chars: Vec<u32> = []
-            for c in s.chars() {
-                chars.push(c + 0u32)
+            // String slice indices are byte offsets, consistent with
+            // `len` and `index` on strings (Go semantics). A three-index
+            // slice is rejected, as in Go, and byte offsets that split a
+            // multi-byte character are rejected instead of producing
+            // invalid UTF-8.
+            if nums.len() == 3u64 {
+                fail unsupported("slice on a string takes at most two indices")
             }
-            let bounds = slice_bounds(chars.len(), nums)?
-            let out = ""
+            let bytes = std.bytes.of_str(s)
+            let bounds = slice_bounds(bytes.len(), nums, false)?
+            let view: [u8] = bytes.view_of()
+            if !is_char_boundary(view, bounds.0) || !is_char_boundary(view, bounds.1) {
+                fail unsupported("slice index splits a multi-byte character")
+            }
+            let sliced: Vec<u8> = []
             let i = bounds.0
             while i < bounds.1 {
-                out.push_scalar(chars[i])
+                sliced.push_byte(view[i])
                 i = i + 1u64
             }
-            .Str(out)
+            let text: Option<str> = try { .Some(sliced.to_str()?) } catch { std.Malformed { .. } => .None }
+            match text {
+                .Some(t) => .Str(t),
+                .None => fail unsupported("slice index splits a multi-byte character"),
+            }
         }
         _ => fail unsupported(join2("cannot slice ", v.kind_name())),
     }
+}
+
+/// Reports whether byte offset `at` is a UTF-8 character boundary:
+/// either the end of the bytes or a non-continuation byte.
+priv fn is_char_boundary(bytes: [u8], at: u64) -> bool {
+    at >= bytes.len() || (bytes[at] < 128u8 || bytes[at] >= 192u8)
 }
 
 priv fn adjust_index(n: i64, length: i64) -> i64 {
     if n < 0i64 { n + length } else { n }
 }
 
-/// Normalises slice indices (negatives count from the end) to a
-/// `low..high` pair, validating the range.
-priv fn slice_bounds(length: u64, nums: Vec<i64>) -> (u64, u64) fails { GotmplError } {
+/// Normalises slice indices (negatives count from the end — a Blood
+/// extension retained for compatibility; Go rejects negative indices)
+/// to a `low..high` pair, validating the range. With three indices the
+/// third is a capacity bound: `low <= high <= cap <= length` must hold
+/// (it is otherwise ignored, as values here carry no capacity).
+priv fn slice_bounds(length: u64, nums: Vec<i64>, allow_three: bool) -> (u64, u64) fails { GotmplError } {
     let len_i = length.to_i64()
     let low: i64 = 0i64
     let high: i64 = len_i
@@ -756,19 +1038,56 @@ priv fn slice_bounds(length: u64, nums: Vec<i64>) -> (u64, u64) fails { GotmplEr
     if nums.len() >= 2u64 {
         high = adjust_index(nums[1u64], len_i)
     }
-    if nums.len() > 3u64 {
-        fail unsupported("slice takes at most three indices")
-    }
     if low < 0i64 || high < low || high > len_i {
         fail unsupported("slice index out of range")
+    }
+    if nums.len() == 3u64 {
+        if !allow_three {
+            fail unsupported("slice on a string takes at most two indices")
+        }
+        let cap = adjust_index(nums[2u64], len_i)
+        if cap < high || cap > len_i {
+            fail unsupported("slice index out of range")
+        }
     }
     (low.to_u64(), high.to_u64())
 }
 
+/// The display text of a value for `html`/`js`/`urlquery`, rejected
+/// with `ResourceLimitExceeded` before allocation when its estimated
+/// display length exceeds the constructed-string cap.
+priv fn display_text_bounded(v: Value, state: EvalState) -> str fails { GotmplError } {
+    let cap = constructed_cap(state)
+    if display_len_estimate(v, 0u64, cap, state.max_depth) > cap {
+        fail GotmplError.new(.ResourceLimitExceeded)
+    }
+    v.to_display_string()
+}
+
 /// Go `fmt.Sprint` spacing: a space is inserted between operands when
 /// neither adjacent operand is a string. `println` always spaces and ends
-/// with a newline.
-priv fn sprint_values(values: Vec<Value>, spaces_always: bool) -> str {
+/// with a newline. The total display length is estimated first and
+/// rejected over the constructed-string cap before anything is built.
+priv fn sprint_values(values: Vec<Value>, spaces_always: bool, state: EvalState) -> str fails { GotmplError } {
+    let cap = constructed_cap(state)
+    let estimated = 0u64
+    let first_est = true
+    let prev_string_est = false
+    for value in values.clone() {
+        let is_string = value is .Str(_)
+        if !first_est && (spaces_always || (!is_string && !prev_string_est)) {
+            estimated = sat_add(estimated, 1u64, cap)
+        }
+        first_est = false
+        prev_string_est = is_string
+        estimated = sat_add(estimated, display_len_estimate(value, 0u64, cap, state.max_depth), cap)
+        if estimated > cap {
+            fail GotmplError.new(.ResourceLimitExceeded)
+        }
+    }
+    if spaces_always && estimated >= cap {
+        fail GotmplError.new(.ResourceLimitExceeded)
+    }
     let out = ""
     let first = true
     let prev_string = false
@@ -907,10 +1226,18 @@ priv fn compare_int_float(i: i64, f: f64) -> Option<i64> {
     .Some(0i64)
 }
 
-/// Escapes text the way Go's `html` template function does.
-priv fn html_escape(s: str) -> str {
+/// Escapes text the way Go's `html` template function does, failing
+/// `ResourceLimitExceeded` once the result would pass the cap.
+priv fn html_escape(s: str, state: EvalState) -> str fails { GotmplError } {
+    let cap = constructed_cap(state)
+    if s.len() > cap {
+        fail GotmplError.new(.ResourceLimitExceeded)
+    }
     let out = ""
     for c in s.chars() {
+        if out.len() > cap {
+            fail GotmplError.new(.ResourceLimitExceeded)
+        }
         if c == 38u32 {
             out.push("&amp;")
         } else if c == 60u32 {
@@ -946,10 +1273,18 @@ priv fn hex_upper_2(v: u64) -> str {
     out
 }
 
-/// Escapes text the way Go's `js` template function does.
-priv fn js_escape(s: str) -> str {
+/// Escapes text the way Go's `js` template function does, failing
+/// `ResourceLimitExceeded` once the result would pass the cap.
+priv fn js_escape(s: str, state: EvalState) -> str fails { GotmplError } {
+    let cap = constructed_cap(state)
+    if s.len() > cap {
+        fail GotmplError.new(.ResourceLimitExceeded)
+    }
     let out = ""
     for c in s.chars() {
+        if out.len() > cap {
+            fail GotmplError.new(.ResourceLimitExceeded)
+        }
         if c == 92u32 {
             out.push("\\\\")
         } else if c == 39u32 {
@@ -986,9 +1321,17 @@ priv fn js_escape(s: str) -> str {
 
 /// Escapes text the way Go's `urlquery` template function does: space is
 /// `+`, unreserved bytes pass through, everything else is `%XX`.
-priv fn url_query_escape(s: str) -> str {
+/// Fails `ResourceLimitExceeded` once the result would pass the cap.
+priv fn url_query_escape(s: str, state: EvalState) -> str fails { GotmplError } {
+    let cap = constructed_cap(state)
+    if s.len() > cap {
+        fail GotmplError.new(.ResourceLimitExceeded)
+    }
     let out = ""
     for byte in std.bytes.of_str(s) {
+        if out.len() > cap {
+            fail GotmplError.new(.ResourceLimitExceeded)
+        }
         let b = byte.to_u64()
         let unreserved = (b >= 65u64 && b <= 90u64)
             || (b >= 97u64 && b <= 122u64)
@@ -1052,8 +1395,46 @@ priv fn quote_char_escape(c: u32) -> str {
         out.push(hex_lower_2(c.to_u64()))
         return out
     }
+    // Non-printable Unicode that Go's strconv.Quote escapes: C1 controls,
+    // NBSP and other no-break/space separators, format and line/paragraph
+    // separators, and the specials block. (Surrogates cannot occur in a
+    // valid `str`; `%q` on an integer surrogate is handled by the caller.)
+    let nonprint = (c >= 128u32 && c <= 159u32)
+        || c == 160u32
+        || c == 173u32
+        || (c >= 0x2000u32 && c <= 0x200Fu32 && c != 0x2007u32 && c != 0x202Fu32)
+        || c == 0x2028u32
+        || c == 0x2029u32
+        || (c >= 0x202Au32 && c <= 0x202Eu32)
+        || (c >= 0x2060u32 && c <= 0x2064u32)
+        || (c >= 0x2066u32 && c <= 0x206Fu32)
+        || c == 0xFEFFu32
+        || (c >= 0xFFF0u32 && c <= 0xFFFFu32)
+    if nonprint {
+        if c <= 65535u32 {
+            let out = "\\u"
+            out.push(hex_pad(c.to_u64(), 4u64))
+            return out
+        }
+        let out = "\\U"
+        out.push(hex_pad(c.to_u64(), 8u64))
+        return out
+    }
     let out = ""
     out.push_scalar(c)
+    out
+}
+
+/// Lowercase hex of `v` zero-padded to `width` digits.
+priv fn hex_pad(v: u64, width: u64) -> str {
+    let digits = hex_text_u64(v, false)
+    let out = ""
+    let i = digits.len()
+    while i < width {
+        out.push("0")
+        i = i + 1u64
+    }
+    out.push(digits)
     out
 }
 
@@ -1075,18 +1456,12 @@ priv fn go_quote_rune(c: u32) -> str {
     out
 }
 
-priv fn pow10(n: u64) -> f64 {
-    let result = 1.0f64
-    let i = 0u64
-    while i < n {
-        result = result * 10.0f64
-        i = i + 1u64
-    }
-    result
-}
-
-/// Formats `f` in decimal with exactly `prec` fractional digits, rounding
-/// half away from zero on the decimal scaling.
+/// Formats `f` in decimal with exactly `prec` fractional digits,
+/// rounding half to even (Go's `%f` rule) on the next digit. Digits are
+/// generated one at a time by repeated multiplication by ten, so any
+/// precision is safe: `pow10(prec)` never overflows to infinity (the
+/// old scaling corrupted values at `prec >= 309`), trailing digits past
+/// the exact binary expansion are zeros, and the cost is O(prec).
 priv fn format_fixed(f: f64, prec: u64) -> str {
     if f.is_nan() {
         return "NaN"
@@ -1101,11 +1476,31 @@ priv fn format_fixed(f: f64, prec: u64) -> str {
     let a = f.abs()
     let whole = a.trunc()
     let frac = a - whole
-    let scale = pow10(prec)
-    let scaled = (frac * scale + 0.5f64).trunc()
-    if scaled >= scale {
-        scaled = 0.0f64
-        whole = whole + 1.0f64
+    let digits: Vec<u8> = []
+    let i = 0u64
+    while i < prec {
+        frac = frac * 10.0f64
+        let digit = frac.trunc()
+        digits.push(digit.to_i64().to_u8())
+        frac = frac - digit
+        i = i + 1u64
+    }
+    // The next digit (and whether anything nonzero follows it) decides
+    // rounding: >5 up, <5 down, exactly 5 (half) to even.
+    frac = frac * 10.0f64
+    let next = frac.trunc()
+    let rest_nonzero = (frac - next) > 0.0f64
+    let last_kept: u64 = if prec > 0u64 {
+        digits[prec - 1u64].to_u64()
+    } else {
+        (whole - (whole / 10.0f64).trunc() * 10.0f64).to_i64().to_u64()
+    }
+    let round_up = next > 5.0f64 || (next == 5.0f64 && (rest_nonzero || last_kept % 2u64 == 1u64))
+    if round_up {
+        let carry = increment_digits(mut digits, prec)
+        if carry {
+            whole = whole + 1.0f64
+        }
     }
     let whole_text = if whole < 9223372036854775808.0f64 {
         i64_text(whole.to_i64())
@@ -1115,26 +1510,34 @@ priv fn format_fixed(f: f64, prec: u64) -> str {
     let out = if neg { "-" } else { "" }
     out.push(whole_text)
     if prec > 0u64 {
-        let frac_text = frac_digits_text(mut scaled, prec)
         out.push(".")
-        out.push(frac_text)
+        let j = 0u64
+        while j < prec {
+            out.push_scalar(48u32 + digits[j].to_u32())
+            j = j + 1u64
+        }
     }
     out
 }
 
-/// Extracts exactly `prec` decimal digits from a scaled fraction in
-/// `[0, 10^prec)`, most significant first.
-priv fn frac_digits_text(mut scaled: f64, prec: u64) -> str {
-    let out = ""
-    let pos = prec
-    while pos > 0u64 {
-        pos = pos - 1u64
-        let place = pow10(pos)
-        let digit = (scaled / place).trunc()
-        scaled = scaled - digit * place
-        out.push_scalar(48u32 + digit.to_i64().to_u32())
+/// Increments a decimal digit vector in place (least significant last).
+/// Returns true when the increment carried out of the most significant
+/// kept digit (including the prec == 0 case, where the kept digit is
+/// the units digit of the whole part).
+priv fn increment_digits(mut digits: Vec<u8>, prec: u64) -> bool {
+    if prec == 0u64 {
+        return true
     }
-    out
+    let i = prec
+    while i > 0u64 {
+        i = i - 1u64
+        if digits[i] < 9u8 {
+            digits[i] = digits[i] + 1u8
+            return false
+        }
+        digits[i] = 0u8
+    }
+    true
 }
 
 /// Strips trailing fractional zeros (and a bare trailing dot) from a plain
@@ -1143,18 +1546,19 @@ priv fn strip_frac_zeros(s: str) -> str {
     if s.contains("e") || s.contains("E") {
         return s.clone()
     }
-    let out = s.clone()
-    if !out.contains(".") {
-        return out
+    if !s.contains(".") {
+        return s.clone()
     }
-    let trimmed = out.clone()
-    while trimmed.len() > 0u64 && trimmed.byte(trimmed.len() - 1u64) == 48u8 {
-        trimmed = trimmed[0u64..trimmed.len() - 1u64].clone()
+    // Compute the trimmed end once, then slice a single time (the old
+    // shrink-by-one-byte loop was O(n^2)).
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 48u8 {
+        end = end - 1u64
     }
-    if trimmed.len() > 0u64 && trimmed.byte(trimmed.len() - 1u64) == 46u8 {
-        trimmed = trimmed[0u64..trimmed.len() - 1u64].clone()
+    if end > 0u64 && s.byte(end - 1u64) == 46u8 {
+        end = end - 1u64
     }
-    trimmed
+    s[0u64..end].clone()
 }
 
 /// The decimal exponent of a nonzero finite float (floor log10 of its
@@ -1250,26 +1654,18 @@ priv fn hex_text_u64(v: u64, upper: bool) -> str {
         return "0"
     }
     let digits = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
-    let chars: Vec<u32> = []
-    for c in digits.chars() {
-        chars.push(c + 0u32)
-    }
-    let rev = ""
+    // Collect least-significant digits as bytes, then emit reversed.
+    let rev: Vec<u8> = []
     let n = v
     while n > 0u64 {
-        rev.push_scalar(chars[n % 16u64])
+        rev.push_byte(digits.byte(n % 16u64))
         n = n / 16u64
     }
     let out = ""
     let i = rev.len()
-    // rev holds ASCII digits; byte indexing is safe.
-    let rev_chars: Vec<u32> = []
-    for c in rev.chars() {
-        rev_chars.push(c + 0u32)
-    }
     while i > 0u64 {
         i = i - 1u64
-        out.push_scalar(rev_chars[i])
+        out.push_scalar(rev[i].to_u32())
     }
     out
 }
@@ -1285,6 +1681,50 @@ priv fn sign_prefix(neg: bool, plus: bool, space: bool) -> str {
         return " "
     }
     ""
+}
+
+/// Magnitude of an integer as `u64` (sign-magnitude, as Go formats).
+priv fn int_mag(n: i64) -> u64 {
+    if n < 0i64 { (0i64 - (n + 1i64)).to_u64() + 1u64 } else { n.to_u64() }
+}
+
+/// Unsigned digits of `mag` in `radix` (8 or 2; 10 goes through
+/// `hex_or_dec_abs`, 16 through `hex_text_u64`).
+priv fn radix_text_u64(mag: u64, radix: u64) -> str {
+    if mag == 0u64 {
+        return "0"
+    }
+    let rev: Vec<u8> = []
+    let n = mag
+    while n > 0u64 {
+        let d = n % radix
+        rev.push_byte((48u64 + d).to_u8())
+        n = n / radix
+    }
+    let out = ""
+    let i = rev.len()
+    while i > 0u64 {
+        i = i - 1u64
+        out.push_scalar(rev[i].to_u32())
+    }
+    out
+}
+
+/// Applies integer precision: zero-pad `digits` to at least `prec`
+/// digits, after `prefix` (sign and any `0x`/`0o` marker). Built in one
+/// pass — no per-digit string rebuilding.
+priv fn pad_int_digits(prefix: str, digits: str, has_prec: bool, prec: u64) -> str {
+    let out = prefix.clone()
+    if has_prec && digits.len() < prec {
+        let zeros = prec - digits.len()
+        let i = 0u64
+        while i < zeros {
+            out.push("0")
+            i = i + 1u64
+        }
+    }
+    out.push(digits)
+    out
 }
 
 /// Formats one printf verb body (before width padding), plus whether
@@ -1303,7 +1743,17 @@ priv fn format_verb(verb: u32, arg: Option<Value>, has_prec: bool, prec: u64, pl
 
 priv fn format_verb_value(verb: u32, value: Value, has_prec: bool, prec: u64, plus: bool, space: bool, sharp: bool) -> (str, bool) {
     if verb == 118u32 {
-        // %v
+        // %v, %+v (same for these scalar types), %#v (Go-syntax form:
+        // strings are quoted, null is `nil`).
+        if sharp {
+            let text = match value.clone() {
+                .Str(s) => go_quote(s),
+                .Null => "nil",
+                .Float(f) => format_float_go(f),
+                _ => value.to_display_string(),
+            }
+            return (text, false)
+        }
         let text = match value.clone() {
             .Float(f) => format_float_go(f),
             .Str(s) => s.clone(),
@@ -1336,7 +1786,26 @@ priv fn format_verb_value(verb: u32, value: Value, has_prec: bool, prec: u64, pl
     if verb == 100u32 {
         // %d
         match value.as_i64() {
-            .Some(n) => (join2(sign_prefix(n < 0i64, plus, space), hex_or_dec_abs(n)), true),
+            .Some(n) => (pad_int_digits(sign_prefix(n < 0i64, plus, space), hex_or_dec_abs(n), has_prec, prec), !has_prec),
+            .None => (bad_verb(verb, value), false),
+        }
+    } else if verb == 111u32 {
+        // %o
+        match value.as_i64() {
+            .Some(n) => {
+                let sign = sign_prefix(n < 0i64, plus, space && !sharp)
+                let prefix = if sharp { join2(sign, "0o") } else { sign }
+                (pad_int_digits(prefix, radix_text_u64(int_mag(n), 8u64), has_prec, prec), !has_prec)
+            }
+            .None => (bad_verb(verb, value), false),
+        }
+    } else if verb == 98u32 {
+        // %b
+        match value.as_i64() {
+            .Some(n) => {
+                let sign = sign_prefix(n < 0i64, plus, space)
+                (pad_int_digits(sign, radix_text_u64(int_mag(n), 2u64), has_prec, prec), !has_prec)
+            }
             .None => (bad_verb(verb, value), false),
         }
     } else if verb == 116u32 {
@@ -1411,10 +1880,11 @@ priv fn format_verb_value(verb: u32, value: Value, has_prec: bool, prec: u64, pl
         match value.clone() {
             .Str(s) => (go_quote(s), false),
             .Int(n) => {
-                if n >= 0i64 && n <= 1114111i64 {
+                if n >= 0i64 && n <= 1114111i64 && !(n >= 55296i64 && n <= 57343i64) {
                     (go_quote_rune(n.to_u64().to_u32()), false)
                 } else {
-                    (bad_verb(verb, value), false)
+                    // Surrogates and out-of-range values quote as U+FFFD.
+                    (go_quote_rune(65533u32), false)
                 }
             }
             _ => (bad_verb(verb, value), false),
@@ -1424,23 +1894,17 @@ priv fn format_verb_value(verb: u32, value: Value, has_prec: bool, prec: u64, pl
         let upper = verb == 88u32
         match value.clone() {
             .Int(n) => {
-                let mag = if n < 0i64 { (0i64 - (n + 1i64)).to_u64() + 1u64 } else { n.to_u64() }
+                let mag = int_mag(n)
                 let body = hex_text_u64(mag, upper)
-                if has_prec {
-                    while body.len() < prec {
-                        let padded = "0"
-                        padded.push(body.clone())
-                        body = padded
-                    }
-                }
                 let sign = sign_prefix(n < 0i64, plus, space && !sharp)
-                let prefix = if sharp {
+                // Go `%#x` of zero is `0` with no `0x` prefix.
+                let marker = if sharp && mag != 0u64 {
                     if upper { "0X" } else { "0x" }
                 } else {
                     ""
                 }
-                let out = join3(sign, prefix, body)
-                (out, true)
+                let out = pad_int_digits(join2(sign, marker), body, has_prec, prec)
+                (out, !has_prec)
             }
             .Str(s) => {
                 let out = ""
@@ -1557,9 +2021,11 @@ priv fn rune_count(s: str) -> u64 {
     n
 }
 
-/// Applies printf width padding: spaces (or zeros after a sign for numeric
-/// zero-padded bodies), or trailing spaces when left-justified.
-priv fn pad_text(text: str, width: u64, has_width: bool, left: bool, zero: bool) -> str {
+/// Applies printf width padding: spaces (or zeros after a sign and any
+/// `0x`/`0o` marker for numeric zero-padded bodies), or trailing spaces
+/// when left-justified. Fails `ResourceLimitExceeded` before allocating
+/// when the padding would pass `remaining` bytes.
+priv fn pad_text(text: str, width: u64, has_width: bool, left: bool, zero: bool, remaining: u64) -> str fails { GotmplError } {
     if !has_width {
         return text.clone()
     }
@@ -1568,6 +2034,9 @@ priv fn pad_text(text: str, width: u64, has_width: bool, left: bool, zero: bool)
         return text.clone()
     }
     let pad = width - len
+    if pad > remaining {
+        fail GotmplError.new(.ResourceLimitExceeded)
+    }
     let out = ""
     if left {
         out.push(text)
@@ -1579,10 +2048,14 @@ priv fn pad_text(text: str, width: u64, has_width: bool, left: bool, zero: bool)
         return out
     }
     if zero {
-        // Insert zeros after an optional sign.
+        // Insert zeros after an optional sign and 0x/0X/0o marker, so
+        // `%#05x` of 1 is `0x001` (Go), not `000x1`.
         let idx = 0u64
         if text.starts_with("-") || text.starts_with("+") || text.starts_with(" ") {
             idx = 1u64
+        }
+        if starts_with_at(text, "0x", idx) || starts_with_at(text, "0X", idx) || starts_with_at(text, "0o", idx) {
+            idx = idx + 2u64
         }
         out.push(text[0u64..idx].clone())
         let i = 0u64
@@ -1603,7 +2076,15 @@ priv fn pad_text(text: str, width: u64, has_width: bool, left: bool, zero: bool)
 }
 
 /// The Go `fmt` formatting subset used by the `printf` built-in.
-priv fn go_printf(fmt_text: str, args: Vec<Value>) -> str {
+/// Widths and precisions saturate just above the constructed-string cap
+/// (`min(max_output_bytes, remaining live budget)`) while parsing, and
+/// every allocation path — literal text, verb bodies, and padding —
+/// fails `ResourceLimitExceeded` before exceeding that cap, so a format
+/// like `%999999s` under a tiny `max_output_bytes` cannot allocate
+/// gigabytes. Supports `%[n]verb` explicit indexes and `%*s`/`%.*f`
+/// star width/precision.
+priv fn go_printf(fmt_text: str, args: Vec<Value>, state: EvalState) -> str fails { GotmplError } {
+    let cap = constructed_cap(state)
     let fmt_chars: Vec<u32> = []
     for c in fmt_text.chars() {
         fmt_chars.push(c + 0u32)
@@ -1615,6 +2096,9 @@ priv fn go_printf(fmt_text: str, args: Vec<Value>) -> str {
         let c = fmt_chars[i]
         if c != 37u32 {
             out.push_scalar(c)
+            if out.len() > cap {
+                fail GotmplError.new(.ResourceLimitExceeded)
+            }
             i = i + 1u64
             continue
         }
@@ -1627,6 +2111,18 @@ priv fn go_printf(fmt_text: str, args: Vec<Value>) -> str {
             out.push("%")
             i = i + 1u64
             continue
+        }
+        // Optional explicit argument index `%[n]verb` (also accepted
+        // after the flags below, as Go allows).
+        let explicit: Option<u64> = .None
+        let explicit_bad = false
+        if i < fmt_chars.len() && fmt_chars[i] == 91u32 {
+            let parsed = parse_bracket_index(fmt_chars.view_of(), i, cap)
+            i = parsed.1
+            match parsed.0 {
+                .Some(n) => explicit = .Some(n),
+                .None => explicit_bad = true,
+            }
         }
         let left = false
         let zero = false
@@ -1650,28 +2146,73 @@ priv fn go_printf(fmt_text: str, args: Vec<Value>) -> str {
             }
             i = i + 1u64
         }
+        if i < fmt_chars.len() && fmt_chars[i] == 91u32 {
+            let parsed = parse_bracket_index(fmt_chars.view_of(), i, cap)
+            i = parsed.1
+            match parsed.0 {
+                .Some(n) => explicit = .Some(n),
+                .None => explicit_bad = true,
+            }
+        }
         let width = 0u64
         let has_width = false
-        while i < fmt_chars.len() && fmt_chars[i] >= 48u32 && fmt_chars[i] <= 57u32 {
-            has_width = true
-            if width < 100000u64 {
-                width = width * 10u64 + (fmt_chars[i] - 48u32).to_u64()
-            }
+        if i < fmt_chars.len() && fmt_chars[i] == 42u32 {
+            // `%*verb`: width from the next implicit argument.
             i = i + 1u64
+            has_width = true
+            if argi < args.len() {
+                let warg = args[argi].clone()
+                argi = argi + 1u64
+                match warg.as_i64() {
+                    .Some(w) => {
+                        if w < 0i64 {
+                            left = true
+                            width = saturating_abs(w, cap)
+                        } else {
+                            width = if w.to_u64() > cap { cap + 1u64 } else { w.to_u64() }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        } else {
+            while i < fmt_chars.len() && fmt_chars[i] >= 48u32 && fmt_chars[i] <= 57u32 {
+                has_width = true
+                width = saturating_dec(width, (fmt_chars[i] - 48u32).to_u64(), cap)
+                i = i + 1u64
+            }
         }
         let prec = 0u64
         let has_prec = false
         if i < fmt_chars.len() && fmt_chars[i] == 46u32 {
             has_prec = true
             i = i + 1u64
-            let p = 0u64
-            while i < fmt_chars.len() && fmt_chars[i] >= 48u32 && fmt_chars[i] <= 57u32 {
-                if p < 1000u64 {
-                    p = p * 10u64 + (fmt_chars[i] - 48u32).to_u64()
-                }
+            if i < fmt_chars.len() && fmt_chars[i] == 42u32 {
+                // `%.*verb`: precision from the next implicit argument;
+                // a negative precision is treated as omitted (Go rule).
                 i = i + 1u64
+                has_prec = false
+                if argi < args.len() {
+                    let parg = args[argi].clone()
+                    argi = argi + 1u64
+                    match parg.as_i64() {
+                        .Some(w) => {
+                            if w >= 0i64 {
+                                has_prec = true
+                                prec = if w.to_u64() > cap { cap + 1u64 } else { w.to_u64() }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            } else {
+                let p = 0u64
+                while i < fmt_chars.len() && fmt_chars[i] >= 48u32 && fmt_chars[i] <= 57u32 {
+                    p = saturating_dec(p, (fmt_chars[i] - 48u32).to_u64(), cap)
+                    i = i + 1u64
+                }
+                prec = p
             }
-            prec = p
         }
         if i >= fmt_chars.len() {
             out.push("%!(NOVERB)")
@@ -1679,21 +2220,75 @@ priv fn go_printf(fmt_text: str, args: Vec<Value>) -> str {
         }
         let verb = fmt_chars[i]
         i = i + 1u64
-        let arg: Option<Value> = if argi < args.len() {
-            let picked = args[argi].clone()
-            argi = argi + 1u64
-            .Some(picked)
-        } else {
-            .None
+        // Precision-driven bodies allocate up to `prec` digits; reject
+        // over-cap precisions for them before formatting anything.
+        let prec_expands = verb == 102u32 || verb == 70u32 || verb == 101u32 || verb == 69u32
+            || verb == 103u32 || verb == 71u32 || verb == 120u32 || verb == 88u32
+            || verb == 100u32 || verb == 111u32 || verb == 98u32
+        if has_prec && prec_expands && prec > cap {
+            fail GotmplError.new(.ResourceLimitExceeded)
+        }
+        if explicit_bad {
+            out.push("%!")
+            out.push_scalar(verb)
+            out.push("(BADINDEX)")
+            argi = args.len()
+            continue
+        }
+        let arg: Option<Value> = .None
+        let bad_index = false
+        match explicit {
+            .Some(n) => {
+                argi = n
+                if n >= 1u64 && n <= args.len() {
+                    arg = .Some(args[n - 1u64].clone())
+                } else {
+                    bad_index = true
+                }
+            }
+            .None => {
+                if argi < args.len() {
+                    arg = .Some(args[argi].clone())
+                    argi = argi + 1u64
+                }
+            }
+        }
+        if bad_index {
+            out.push("%!")
+            out.push_scalar(verb)
+            out.push("(BADINDEX)")
+            if out.len() > cap {
+                fail GotmplError.new(.ResourceLimitExceeded)
+            }
+            continue
+        }
+        // String bodies are at least as long as their input (hex twice
+        // as long); reject over-cap inputs before formatting.
+        match arg.clone() {
+            .Some(.Str(s)) => {
+                let limit = if verb == 120u32 || verb == 88u32 { cap / 2u64 } else { cap }
+                if (verb == 115u32 || verb == 113u32 || verb == 118u32 || verb == 120u32 || verb == 88u32) && s.len() > limit {
+                    fail GotmplError.new(.ResourceLimitExceeded)
+                }
+            }
+            _ => {}
         }
         let formatted = format_verb(verb, arg, has_prec, prec, plus, space, sharp)
         let zero_ok = zero && formatted.1 && !left
-        out.push(pad_text(formatted.0, width, has_width, left, zero_ok))
+        let remaining = if out.len() >= cap { 0u64 } else { cap - out.len() }
+        let padded = pad_text(formatted.0, width, has_width, left, zero_ok, remaining)?
+        if padded.len() > remaining {
+            fail GotmplError.new(.ResourceLimitExceeded)
+        }
+        out.push(padded)
     }
     if argi < args.len() {
         out.push("%!(EXTRA ")
         let first = true
         while argi < args.len() {
+            if out.len() > cap {
+                fail GotmplError.new(.ResourceLimitExceeded)
+            }
             if !first {
                 out.push(", ")
             }
@@ -1707,5 +2302,49 @@ priv fn go_printf(fmt_text: str, args: Vec<Value>) -> str {
         }
         out.push(")")
     }
+    if out.len() > cap {
+        fail GotmplError.new(.ResourceLimitExceeded)
+    }
     out
+}
+
+/// Saturating decimal accumulation: `value * 10 + digit`, pinned at
+/// `cap + 1` once it would pass `cap` (computed without overflowing).
+priv fn saturating_dec(value: u64, digit: u64, cap: u64) -> u64 {
+    if value > cap {
+        return cap + 1u64
+    }
+    if value > cap / 10u64 {
+        return cap + 1u64
+    }
+    let next = value * 10u64 + digit
+    if next > cap { cap + 1u64 } else { next }
+}
+
+/// Absolute value of an `i64` width, saturated just above `cap`.
+priv fn saturating_abs(w: i64, cap: u64) -> u64 {
+    let mag = int_mag(w)
+    if mag > cap { cap + 1u64 } else { mag }
+}
+
+/// Parses a `%[n]` explicit index at `i` (which points at `[`),
+/// advancing `i` past `]`. Returns the 1-based index, saturating above
+/// the argument count, or `.None` when malformed. `cap` bounds the
+/// accumulation.
+priv fn parse_bracket_index(chars: [u32], start: u64, cap: u64) -> (Option<u64>, u64) {
+    let i = start
+    // chars[i] is '['.
+    i = i + 1u64
+    let value = 0u64
+    let any = false
+    while i < chars.len() && chars[i] >= 48u32 && chars[i] <= 57u32 {
+        any = true
+        value = saturating_dec(value, (chars[i] - 48u32).to_u64(), cap)
+        i = i + 1u64
+    }
+    if !any || i >= chars.len() || chars[i] != 93u32 {
+        return (.None, i)
+    }
+    i = i + 1u64
+    (.Some(value), i)
 }

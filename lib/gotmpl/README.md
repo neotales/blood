@@ -5,10 +5,23 @@ parser, and renderer with dynamic values, resource limits, and an
 extensible function registry. Zero dependencies, no I/O.
 
 This is the Blood counterpart of the Rust `neotales-gotmpl` engine
-(`rs/gotmpl`), extended to the full Go surface brief: custom delimiters,
-`else if`, variable reassignment, `break`/`continue`, `block`, and the
+(`rs/gotmpl`): the core Go `text/template` surface (custom delimiters,
+`if`/`else if`, `with`, `range` with `break`/`continue`, variable
+declaration and reassignment including inline `if $x := …` /
+`with $x := …`, `define`/`template`/`block`, pipelines) plus the
 escaping/printing built-ins (`print`, `printf`, `println`, `html`, `js`,
-`urlquery`, `call`, `slice`).
+`urlquery`, `call`, `slice`). Known gaps and deliberate deviations are
+listed under [Deviations](#deviations-from-go-and-from-the-rust-reference);
+in particular there is no `else with`, no unsigned-integer or method
+values, and `call` dispatches by template-authored name only.
+
+> **Security:** like Go's `text/template` (not `html/template`), this
+> engine performs **no automatic escaping** — output is raw unless the
+> template explicitly calls `html`, `js`, or `urlquery`. Do not feed
+> untrusted text into a template rendered as HTML. Values taken from the
+> data are never callable: a string in the data cannot be dispatched as
+> a function name (use a literal `{{ call "name" … }}` instead), which
+> keeps template data from becoming code.
 
 ## Install
 
@@ -64,7 +77,11 @@ first position, last value).
 - Control flow: `if` / `else if` / `else`, `range` (lists and maps —
   maps iterate in sorted key order — with `{{range $i, $v := ...}}`,
   `{{range $v = ...}}`, `break`, `continue`, and an `else` empty branch),
-  and `with` / `else` with correct dot restoration.
+  and `with` / `else` with correct dot restoration. `if` and `with`
+  accept an inline declaration (`{{if $x := ...}}`, `{{with $x := ...}}`)
+  scoped to the block and its `else` branch; `else with` is not supported.
+  A bare `nil` is not a command (`{{ nil }}` is a parse error), though
+  `nil` remains a value in argument position.
 - Named templates: `define`, `template` (with or without an argument;
   no argument means a null dot), and `block` (define + invoke). Duplicate
   definitions and cyclic template graphs are parse errors.
@@ -78,12 +95,20 @@ assert Template.parse(src)?.render(data)? == "0=a;1=b;"
 ## Built-in functions
 
 `and`, `or` (lazy, short-circuiting, return an operand), `not`, `len`,
-`index` (chained; strings index to a byte), `slice` (lists and strings,
-negative indices count from the end), `eq` (first operand compared
-against each remaining one), `ne`, `lt`, `le`, `gt`, `ge`, `print`,
-`println`, `printf` (Go verbs `%v %s %d %f %e %g %t %q %x %X %c %U %%`
-with flags, width, and precision), `html`, `js`, `urlquery`, and `call`
-(dispatch by name: `{{ call "len" .items }}`).
+`index` (chained; strings index to a byte; a single argument returns
+the value unchanged), `slice` (lists and strings; string indices are
+byte offsets, consistent with `len`/`index`, and must land on character
+boundaries; a third index is validated as a capacity bound for lists
+and rejected for strings; negative indices count from the end — a
+Blood extension retained for compatibility, Go rejects them), `eq`
+(first operand compared against each remaining one, stopping at the
+first match), `ne`, `lt`, `le`, `gt`, `ge`, `print`, `println`,
+`printf` (Go verbs `%v %+v %#v %s %d %o %b %f %e %g %t %q %x %X %c %U %%`
+with flags, width, precision, `%[n]` explicit argument indexes, and
+`%*`/`%.*` star width/precision; `%f` rounds half to even), `html`,
+`js`, `urlquery`, and `call` (dispatch by template-authored name:
+`{{ call "len" .items }}` — the name must be a literal, never a value
+from the data).
 
 Mixed int/float comparisons are exact (the float is truncated toward
 zero inside the `i64` range before comparing), matching the Rust
@@ -110,8 +135,17 @@ makes it eager, like any other callback. Unknown names are
 For a helper library with one `call(name, args)` dispatcher, use
 custom-first mode: the dispatcher is consulted for every call, and a
 name it answers with `UnknownFunction` falls back to the built-ins.
-(Probing evaluates arguments eagerly, so lazy `and`/`or` short-circuit
-only applies to names the dispatcher does not handle.)
+For built-in `and`/`or` the dispatcher is first probed with no
+arguments: only a dispatcher that answers anything other than
+`UnknownFunction` overrides them (overrides evaluate eagerly, like
+registered names); a dispatcher that answers `UnknownFunction` — the
+Sprig shape — keeps the lazy short-circuit. Use
+`render_custom_with_options` to combine custom-first dispatch with
+explicit `RenderOptions`:
+
+```blood
+let out = template.render_custom_with_options(data, RenderOptions.new(), sprig_call)?
+```
 
 ```blood
 let template = Template.parse("{{ .name | shout }}")?
@@ -141,10 +175,18 @@ assert lenient.render(Value.Map([]))? == "local"
 
 `ParseOptions` caps source bytes (1 MiB) and nesting depth (100).
 `RenderOptions` caps output bytes (`max_output_bytes`, 4 MiB), evaluation
-steps (`max_steps`, 1,000,000), nesting depth (`max_depth`, 100), range
-iterations (`max_range_iterations`, 100,000), function calls, and
-template expansions. All defaults are nonzero, and every cap is enforced
-during evaluation. Exceeding any cap is `ResourceLimitExceeded`. Set the
+steps (`max_steps`, 1,000,000 — charged per node, argument, lookup
+segment, index, and displayed value), nesting depth (`max_depth`, 100 —
+enforced for blocks, pipelines, `call` chains, host-callback results,
+and nested values being displayed), range iterations
+(`max_range_iterations`, 100,000), function calls, template expansions,
+and constructed-value bytes (`max_live_value_bytes`, 16 MiB — a
+cumulative budget for strings built by `print`/`printf`/`html`/`js`/
+`urlquery`/`slice` and for values returned by host callbacks, never
+refunded, which stops exponential unprinted growth such as repeated
+`{{ $a = print $a $a }}`). `printf` widths/precisions are bounded by
+these caps before any padded text is allocated. All defaults are
+nonzero. Exceeding any cap is `ResourceLimitExceeded`. Set the
 template's policy with `with_missing_key`, or per render with
 `render_with_options`:
 
@@ -179,7 +221,11 @@ Everything failing parse or render is a `GotmplError` wrapping a
 `DuplicateTemplate`, `RecursiveTemplate`, `UnexpectedControl`,
 `UnknownFunction`, `Function`, `ResourceLimitExceeded`.
 `GotmplErrorKind.describe` renders a one-line diagnostic; template
-source text is never echoed.
+source text and runtime data are never echoed in diagnostics.
+`UnsupportedAction.action` carries only a static reason code, and a
+missing `index` map key reports the static `index key not found`
+(because the key came from the data and may be a secret), while
+`MissingValue.path` carries the template's own field path.
 
 ```blood
 let kind = try { Template.parse("{{ .name")?; .None } catch { GotmplError { kind } => .Some(kind.clone()) }
@@ -194,8 +240,9 @@ Documented, deliberate differences:
   integer literals above `i64::MAX` are parse errors.
 - **Float printing follows the Rust engine**: whole floats print with
   `.0` (`{{ 3.0 }}` → `3.0`) and scientific notation kicks in outside
-  exponent −4..6. Go's `%v`/`%g` verbs inside `printf` use Go rules
-  (`3` and exponent 21) instead.
+  exponent −4..6. Go's `%v`/`%g` verbs inside `printf` use Go's default
+  rules instead (`3` for `3.0`, `1e+06` for `1000000.0`, and `%.0f`
+  rounding half to even — `2.5` → `2`).
 - **`index` on a missing map key follows `MissingKey`**; the Rust
   engine always errors there. Out-of-range list/string indexes always
   error.
@@ -204,6 +251,17 @@ Documented, deliberate differences:
 - **Rune literals** are supported (the Rust engine rejects them).
 - **`printf` `%s` on a list** is an error form (`%!s(...)`), not Go's
   byte-slice rendering.
+- **Negative `slice` indices count from the end** (retained for
+  compatibility); Go rejects negative indices. String `slice` indices
+  are byte offsets and must land on character boundaries.
+- **`MissingKey.Default`/`Zero` forgive missing parents** (a lookup
+  through a missing field yields the policy value); the Rust reference
+  rejects missing parents even in its null mode.
+- **`printf` `%p` is not supported** (values have no addresses; it
+  formats as a bad verb), and there is no `else with` form.
+- **Raw `Value.Map` pairs may contain duplicate keys** if built
+  directly; equality, display, `len`, and `range` use the effective
+  last-wins pairs (the `Value.map_of` rule) rather than the raw list.
 
 ## Licence
 
