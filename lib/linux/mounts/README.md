@@ -9,8 +9,8 @@ Windows — only the `Live` layer needs Linux at runtime.
 
 | Layer | Behavior |
 | --- | --- |
-| `Mounts.Live` | Reads `/proc/self/mountinfo` via `std.sys.Fs` on Linux; fails with `MountError.Unsupported` on macOS/Windows |
-| `Mounts.Memory(entries)` | Fixed in-memory snapshot (cloned per call); identical semantics on every platform |
+| `Mounts.Live` | Reads `/proc/self/mountinfo` via `std.sys.Fs` on Linux (bounded at 8 MiB); fails with `MountError.Unsupported` on macOS/Windows |
+| `Mounts.Memory(entries)` | Fixed in-memory snapshot (lookups run inside the lock and clone only their results); identical semantics on every platform |
 
 ## Install
 
@@ -19,8 +19,10 @@ This package lives at `lib/linux/mounts` in the `neotales/blood` workspace
 Consume it from another Blood project with:
 
 ```sh
-blood pkg add github:neotales/blood@v0.1.0 --path lib/linux/mounts
+blood pkg add github:neotales/blood --path lib/linux/mounts
 ```
+
+Pin a release tag (`@vX.Y.Z`) once one is published.
 
 All symbols live in the `neotales.linux.mounts` namespace. Examples below
 are written as a consumer in another namespace would write them.
@@ -116,17 +118,25 @@ pub fn read_only_points(entries: Vec<neotales.linux.mounts.MountEntry>) -> Vec<s
     }
     out
 }
-// read_only_points(parsed)? includes "/proc" and "/sys" on a typical host.
+// read_only_points(parsed) includes "/proc" and "/sys" on a typical host.
 ```
 
 ### 5. Parse mountinfo text directly (no service needed)
 
 The parsers are pure Blood and fail with `MountError.Parse` on the first
-malformed line. `parse_mountinfo` accepts any number of optional fields
-before the `-` separator — zero, one (`shared:1`), or several
+malformed line. `parse_mountinfo` splits fields on single spaces exactly
+as the kernel emits them (never collapsing runs), so an empty source
+(double space, `... - tmpfs  rw`) and an empty trailing super-options
+field parse as empty, while an empty mount point is malformed; an
+embedded `\r` is field content, not a separator (only CRLF line endings
+lose their `\r`). It accepts up to `MAX_OPTIONAL_FIELDS` (128) optional
+fields before the `-` separator — zero, one (`shared:1`), or several
 (`shared:1 master:2 propagate:1`) — and octal-unescapes fields, so a
 mount point with a space (`/mnt/with\040space` in the kernel text)
-arrives as `"/mnt/with space"`.
+arrives as `"/mnt/with space"`. All parsers reject input over
+`MAX_MOUNTINFO_BYTES` (8 MiB), more than `MAX_MOUNT_ENTRIES` (16384)
+entries, more than `MAX_MOUNT_OPTIONS` (256) options in one field, or a
+literal/octal-decoded (`\000`) NUL byte in any field.
 
 ```blood
 pub fn parse_sample() -> neotales.linux.mounts.MountEntry fails { neotales.linux.mounts.MountError } {
@@ -152,14 +162,14 @@ defaults the optional `dump`/`pass` columns to `0`.
 pub fn proc_mounts_sample() -> Vec<neotales.linux.mounts.MountEntry> fails { neotales.linux.mounts.MountError } {
     neotales.linux.mounts.parse_proc_mounts(
         "/dev/sda1 / ext4 rw,relatime 0 1\nproc /proc proc ro,nosuid 0 0\n"
-    )
+    )?
 }
 // proc_mounts_sample()?[1].is_read_only() == true
 
 pub fn fstab_sample() -> Vec<neotales.linux.mounts.FstabEntry> fails { neotales.linux.mounts.MountError } {
     neotales.linux.mounts.parse_fstab(
         "# root filesystem\n/dev/sda1 / ext4 errors=remount-ro 0 1\n/dev/sda2 none swap sw\n"
-    )
+    )?
 }
 // fstab_sample()?[0].pass == 1u32
 // fstab_sample()?[1].dump == 0u32   (absent columns default to 0)
@@ -176,7 +186,8 @@ pub fn unescape_sample() -> bool {
 
 A backslash not followed by three octal digits (or by a value above
 `\377`) is left literal. Decoding is byte-wise, so escaped multi-byte
-UTF-8 reassembles correctly.
+UTF-8 reassembles correctly; invalid UTF-8 produced by decoding (say
+`\377` on its own) becomes U+FFFD replacement characters.
 
 ### 8. Lookups over a pre-parsed list (no service)
 
@@ -205,23 +216,40 @@ function, prefer `?` so malformed input surfaces as an error.
 
 - **`find_mount(path)`** — longest mount point that equals `path` or is
   a `/`-boundary prefix of it (`/boot` covers `/boot/grub` but not
-  `/bootfoo`); `/` covers every absolute path. Trailing slashes on both
-  the path and mount points are ignored (`/boot/` ≡ `/boot`). Stacked
-  mounts (same mount point twice): the **last** entry wins. Empty or
+  `/bootfoo`); `/` covers every absolute path. Both the path and mount
+  points are lexically normalized first: trailing slashes are ignored
+  (`/boot/` ≡ `/boot`), and repeated slashes, `.`, and `..` components
+  are folded (`//boot/efi`, `/boot/./efi`, and `/boot/grub/../efi` all
+  resolve like `/boot/efi`; a `..` at the root stays at the root).
+  Stacked mounts (same mount point twice): the **last** entry wins.
+  Empty paths, NUL-bearing paths (the service `find_mount` fails with
+  `MountError.Parse`; the pure helpers return `None`/`false`), and
   relative paths with no absolute match yield `None`.
-- **`is_mounted(path)`** — exact mount-point membership after
-  trailing-slash normalization (`/boot/efi/file` under `/boot` is
-  `false`).
+- **`is_mounted(path)`** — exact mount-point membership after the same
+  lexical normalization (`/boot/efi/file` under `/boot` is `false`).
 - **`find_by_fstype` / `find_by_source`** — exact matches, in
   mount-table order.
-- **`Mounts.Live`** re-reads `/proc/self/mountinfo` on every call, so
-  recent mounts/unmounts are reflected; it does not canonicalize paths
-  or stat devices (unlike a `statx`-based resolver, this is a pure
-  mount-table substring lookup — symlink resolution is the caller's job).
+- **`Mounts.Live`** re-reads `/proc/self/mountinfo` on every call
+  (bounded at 8 MiB), so recent mounts/unmounts are reflected.
+  `find_mount` first canonicalizes the path with `Fs.resolve` when
+  that succeeds — expanding symlinks against the real filesystem —
+  then verifies the winner's device against `stat`, so a mount hidden
+  under a later overmount does not shadow the covering mount (the
+  snapshot is retried once on a race); when canonicalization or
+  `stat` cannot verify, the lexical result stands. The pure
+  `find_mount_in` helper remains lexical only, so it can still name a
+  hidden mount under an overmount. Limitation: Blood's `Stat` exposes
+  no `STATX_MNT_ID`, so mounts sharing one device (bind mounts, btrfs
+  subvolumes) are not disambiguated beyond the device check.
 
 ## Errors
 
 Every failure is a `MountError` (`Unsupported`, `Io`, `Parse`).
+`Parse` covers malformed lines, invalid UTF-8 in the live mountinfo
+text, exceeded caps (`MAX_MOUNTINFO_BYTES`, `MAX_MOUNT_ENTRIES`,
+`MAX_OPTIONAL_FIELDS`, `MAX_MOUNT_OPTIONS`), literal or octal-decoded
+NUL bytes in parsed fields, and a NUL byte in a service `find_mount`
+path; `Io` is reserved for failing to read `/proc/self/mountinfo`.
 Absence is reported as `None`/`false`/`[]` by the lookups, never as a
 failure. Errors carry no payloads — no file contents, paths, or other
 input — so they are safe to log. `describe()` renders a short message:
@@ -233,18 +261,24 @@ input — so they are safe to log. `describe()` renders a short message:
 ## Testing
 
 ```sh
-blood test lib/linux/mounts   # 19 tests, all platforms
+blood test lib/linux/mounts   # 25 tests, all platforms
 blood check
 blood lint lib/linux/mounts
 ```
 
-The suite covers octal unescaping (including literal fallbacks),
-mountinfo with 0/1/many optional fields, escaped spaces and backslashes,
-stacked mounts, malformed-line `Parse` failures, `/proc/mounts` mapping,
-fstab comments/blanks/tabs and optional `dump`/`pass` columns,
-longest-prefix and boundary matching, exact `is_mounted`, read-only /
-`has_option` helpers, fstype/source filters, and `Mounts.Memory`
-end-to-end (including provide-scope isolation and an empty snapshot).
+The suite covers octal unescaping (including literal fallbacks, escapes
+inside options, escaped commas, multi-byte UTF-8 reassembly, and invalid
+UTF-8 becoming U+FFFD), mountinfo with 0/1/many optional fields, exact
+single-space field parsing (empty source/super-options, empty mount
+point, embedded CR, CRLF), escaped spaces and backslashes, stacked
+mounts, malformed-line `Parse` failures, literal and octal NUL rejection
+in every field, the `MAX_*` caps (bytes, entries, optional fields,
+options), `/proc/mounts` mapping, fstab comments/blanks/tabs and optional
+`dump`/`pass` columns, longest-prefix and boundary matching, lexical
+normalization of `//`, `.`, and `..` in the pure lookups, exact
+`is_mounted`, read-only / `has_option` helpers, fstype/source filters,
+the `st_dev` encoding, and `Mounts.Memory` end-to-end (including
+provide-scope isolation and an empty snapshot).
 The live test is gated on `std.os.linux()`: on Linux it provides
 `std.sys.Host` + `Mounts.Live` and asserts the real mountinfo lists
 mounts and resolves `/`; elsewhere it asserts `MountError.Unsupported`.
@@ -255,12 +289,13 @@ mounts and resolves `/`; elsewhere it asserts `MountError.Unsupported`.
 | --- | --- | --- |
 | `MountEntry` | struct | mountinfo fields; `is_read_only()`, `has_option(name)` |
 | `FstabEntry` | struct | `source`, `mount_point`, `fs_type`, `options`, `dump`, `pass` |
-| `MountError` | enum | `Unsupported`, `Io`, `Parse`; `describe()` is input-free |
+| `MountError` | enum | `Unsupported`, `Io`, `Parse` (malformed input, caps, NULs); `describe()` is input-free |
+| `MAX_MOUNTINFO_BYTES` / `MAX_MOUNT_ENTRIES` / `MAX_OPTIONAL_FIELDS` / `MAX_MOUNT_OPTIONS` | consts | 8 MiB input, 16384 entries, 128 optional fields, 256 options per field |
 | `unescape_octal(s)` | fn | decodes kernel `\NNN` octal escapes |
 | `parse_mountinfo(content)` | fn | fails `{ MountError }` (`Parse`) on malformed lines |
 | `parse_proc_mounts(content)` | fn | 6-column format mapped onto `MountEntry` |
 | `parse_fstab(content)` | fn | skips comments/blanks; `dump`/`pass` optional |
 | `Mounts` | service | `is_available`, `list_mounts`, `find_mount`, `is_mounted`, `find_by_fstype`, `find_by_source` (plus free `needs { Mounts }` helpers of the same names) |
-| `Mounts.Live` | layer | `/proc/self/mountinfo` via `std.sys.Fs`; `Unsupported` off Linux |
-| `Mounts.Memory(entries)` | layer | deterministic snapshot; same semantics everywhere |
+| `Mounts.Live` | layer | bounded `/proc/self/mountinfo` read via `std.sys.Fs`; `find_mount` canonicalizes via `Fs.resolve` and verifies `stat` device; `Unsupported` off Linux |
+| `Mounts.Memory(entries)` | layer | deterministic snapshot, lookups inside the lock; same semantics everywhere |
 | `find_mount_in` / `is_mounted_in` / `find_by_fstype_in` / `find_by_source_in` | fns | pure lookups over a pre-parsed entry list |
