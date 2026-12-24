@@ -3,7 +3,11 @@
 Split, display, parse, and build command-line arguments with zero
 dependencies. A Blood port of
 [`neotales-args`](https://github.com/neotales/rs-args) with matching
-semantics; pure in-memory (no I/O, no shell expansion or execution).
+semantics, with one deliberate divergence: `keep_double_dash` defaults to
+`true` here (the `--` tail is stored separately in `extra()`/`trailing()`),
+whereas `rs-args` defaults to merging it into `positional()`; call
+`keep_double_dash(false)` for the `rs-args` behaviour. Pure in-memory
+(no I/O, no shell expansion or execution).
 
 ## Install
 
@@ -40,14 +44,20 @@ shell command line, and it is not the inverse of `split`.
 ```blood
 let unix = neotales.args.unix_join(["echo", "", "$$HOME", "two words"])
 // unix == "echo \"\" \"\\$$HOME\" \"two words\""
+// (the $$HOME above is one runtime $; $$ is Blood's escape for a literal $)
 
 let windows = neotales.args.windows_join(["C:\\Program Files\\app", "plain"])
 // windows == "\"C:\\Program Files\\app\" plain"
 ```
 
 **Edit an argument vector in place, or rebuild it by value.**
-`push`/`append`/`prepend`/`insert`/`remove` mutate; the `*ed` forms and
-`without` consume and return a new `Args`.
+`push`/`append`/`prepend`/`insert`/`remove` mutate in place (no copying of
+the surviving arguments); the `*ed` forms and `without` consume and return
+the vector. `from_vec` consumes its `Vec<str>` without copying it, while
+`from_items` copies a borrowed slice. Builder methods on `ParseOptions`,
+`SplatOptions`, and `SplatObject` likewise consume (`move`) and return the
+value: chain them, or reassign (`opts = opts.boolean([...])`) — a bare
+statement call discards the updated value.
 
 ```blood
 pub fn editable() -> neotales.args.Args {
@@ -179,11 +189,14 @@ let round_trip = neotales.args.parse_with(tokens, neotales.args.ParseOptions.new
 
 ### `Args`
 
-Owned `Vec<str>` wrapper: `new`, `from_items`, `from_vec`; in place —
+Owned `Vec<str>` wrapper: `new`, `from_items` (copies a slice),
+`from_vec` (consumes a `Vec<str>`); in place —
 `push`, `append`, `prepend`, `insert` (→ `bool`), `remove`/`pop`
-(→ `Option<str>`), `clear`; by value — `appended`, `prepended`,
-`without`, `into_vec`; reads — `get`, `len`, `is_empty`,
-`as_slice`/`items`, `to_unix_string`, `to_windows_string`;
+(→ `Option<str>`), `extend`, `reserve`, `clear`; by value — `appended`,
+`prepended`, `without`, `into_vec`; reads — `get`, `len`, `is_empty`,
+`to_vec` (and `as_slice`/`items`, its Rust-parity aliases — all three
+allocate owned copies; none borrows), `to_unix_string`,
+`to_windows_string`;
 raw byte conversion — `to_bytes_vec`/`into_bytes_vec`
 (→ `Vec<std.bytes.Bytes>`, each argument's bytes verbatim,
 for `std.sys.RawCommand.new(...)` raw OS `argv` handoff).
@@ -191,24 +204,35 @@ for `std.sys.RawCommand.new(...)` raw OS `argv` handoff).
 ### Parsing
 
 - `parse(arguments: [str]) -> ParsedArgs`,
-  `parse_with(arguments: [str], opts: ParseOptions) -> ParsedArgs`.
+  `parse_with(arguments: [str], opts: ParseOptions) -> ParsedArgs`, and
+  the strict `try_parse` / `try_parse_with(...) -> ParsedArgs fails
+  { ParseError }` forms. `ParseOptions.unknown(false)` makes the strict
+  forms fail with `ParseError { kind: .UnknownOption, name }` (see
+  `ParseError.message()`) at the first option not declared anywhere —
+  directly, via `boolean_all`, or through an alias group — while
+  `parse_with` drops such options instead of storing them.
   Inference recognises `true`/`false`, exact `i64`/`u64` integers
   (through `i64::MIN`/`u64::MAX`, plus radix literals) and finite
   floats; out-of-range integers stay strings. Repeated values collect
   into `ArgValue.Array`; `-abc` groups short flags; `--name=value` and
   `--no-name` negation work as shown above.
-- `ParseOptions` (fluent, each returns the options): `boolean`/`string`/
-  `number` (plus `add_boolean`/`add_string`/`add_number`), `boolean_all`,
+- `ParseOptions` (fluent builders consume and return the options):
+  `boolean`/`string`/`number` (plus `add_boolean`/`add_string`/`add_number`;
+  `number` values are trimmed of Unicode whitespace before coercion, and
+  keep their original text on failure), `boolean_all`,
   `collect` (always array-collect these names), `alias(canonical,
   aliases)` (transitive groups; values are stored once under the
   canonical name and every spelling resolves in `get`),
   `default_val`/`default_value(name, ArgValue)`, `negatable(names)` to
-  restrict `--no-` negation, `stop_early(bool)`, `keep_double_dash(bool)`.
+  restrict `--no-` negation, `stop_early(bool)`, `keep_double_dash(bool)`
+  (default `true` here; `rs-args` defaults to merging the `--` tail into
+  positionals), `unknown(bool)` / `allows_unknown()`.
 - `ArgValue`: `Bool(bool)`, `Int(i64)`, `Uint(u64)`, `Float(f64)`,
   `Str(str)`, `Array(Vec<ArgValue>)`, with `as_bool`/`as_i64`/`as_u64`/
   `as_f64`/`as_str`/`as_array` accessors.
 - `ParsedArgs`: `positional`, `extra` (after `--`; merged into
   positionals when `keep_double_dash(false)`), `trailing`, `get`,
+  `values`, `into_entries` (consuming),
   `get_bool`, `get_str`, `get_i64`, `get_u64`, `get_f64`, `get_array`,
   `contains_key`, `keys`, `entries`, `len`, `is_empty`, plus
   alias-resolving `insert`/`remove`.
@@ -227,7 +251,14 @@ for `std.sys.RawCommand.new(...)` raw OS `argv` handoff).
   `Str`, `Array` (repeated per item); `to_arg_value`/`from_arg_value`
   convert to and from `ArgValue`.
 - `splat(obj)`, `splat_with(obj, opts)`: names are dasherized by default
-  (`dasherize(false)` or `preserve_case(true)` keeps them);
+  (`dasherize(false)` or `preserve_case(true)` keeps them; the two write
+  the same setting, so the last call wins and explicit `splat_with`
+  options override embedded ones per field). Dasherizing uses Blood's
+  simple 1:1 Unicode case mappings (std has no full mappings or
+  `is_uppercase`/`is_lowercase`): `ß`-style lowercase letters without a
+  simple uppercase are still recognised, titlecase letters count as
+  uppercase, and `İ` emits its full `i` + combining-dot lowercase — other
+  full-mapping corner cases remain a divergence from `rs-args`;
   single-character keys use short flags (`short_flags(bool)`, custom
   `short_prefix`); `false` emits a negative flag via the
   `no_flag_prefix` modifier; arrays repeat the option; `Null` emits
