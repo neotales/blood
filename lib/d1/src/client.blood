@@ -5,10 +5,14 @@ namespace neotales.d1
 /// Provide `D1Transport.Fixture(responses)` in tests for a
 /// deterministic scripted transport, or `D1Transport.Tcp(address)`
 /// for a plain-TCP endpoint such as the local emulator
-/// (`127.0.0.1:<port>`). The live TCP convenience methods on
-/// `D1Client` (`*_tcp`) dial `std.sys.Net` directly and fail closed
-/// on `https://` endpoints (Blood has no TLS transport yet) — they
-/// never silently downgrade to plaintext.
+/// (`127.0.0.1:<port>`; IP literals only, no DNS resolution).
+/// `D1Transport.Tcp` sends bearer tokens in plaintext, so prefer
+/// `D1Transport.TcpForConfig(address, config)`, which fails
+/// closed on `https://` configs and applies the config timeout.
+/// The live TCP convenience methods on `D1Client` (`*_tcp`) dial
+/// `std.sys.Net` directly and fail closed on `https://`
+/// endpoints (Blood has no TLS transport yet) — they never
+/// silently downgrade to plaintext.
 pub service D1Transport {
     /// Sends one request and returns the parsed response.
     fn round_trip(request: D1HttpRequest) -> D1HttpResponse fails { D1Error }
@@ -25,25 +29,24 @@ pub struct FixtureState {
     priv requests: Vec<D1HttpRequest>,
 }
 
+/// Reverses scripted responses so the fixture queue pops from
+/// the end in O(1) (no O(n²) rebuild per response).
+priv fn reversed_queue(move responses: Vec<D1HttpResponse>) -> Vec<D1HttpResponse> {
+    responses.reverse()
+    responses
+}
+
 /// Creates fixture state from scripted `responses`, in order.
 pub fn FixtureState.new(move responses: Vec<D1HttpResponse>) -> FixtureState {
-    FixtureState { queue: responses, requests: [] }
+    FixtureState { queue: reversed_queue(move responses), requests: [] }
 }
 
 priv fn fixture_next(mut state: FixtureState, request: D1HttpRequest) -> D1HttpResponse fails { D1Error } {
     state.requests.push(request.clone())
-    if state.queue.is_empty() {
-        fail D1Error.Connection { message: "no scripted d1 fixture response" }
+    match state.queue.try_pop() {
+        .Some(first) => first,
+        .None => fail D1Error.Connection { message: "no scripted d1 fixture response" },
     }
-    let first = state.queue[0u64].clone()
-    let rest: Vec<D1HttpResponse> = []
-    let i = 1u64
-    while i < state.queue.len() {
-        rest.push(state.queue[i].clone())
-        i = i + 1u64
-    }
-    state.queue = rest
-    first
 }
 
 priv fn fixture_recorded(state: FixtureState) -> Vec<D1HttpRequest> {
@@ -51,7 +54,7 @@ priv fn fixture_recorded(state: FixtureState) -> Vec<D1HttpRequest> {
 }
 
 priv fn fixture_shared(move responses: Vec<D1HttpResponse>) -> std.sync.Shared<std.sync.Mutex<FixtureState>> {
-    std.sync.Shared.new_mutex(FixtureState { queue: responses, requests: [] })
+    std.sync.Shared.new_mutex(FixtureState { queue: reversed_queue(move responses), requests: [] })
 }
 
 /// The deterministic fixture layer: each `round_trip` records the
@@ -67,33 +70,187 @@ pub layer D1Transport.Fixture(move responses: Vec<D1HttpResponse>): D1Transport 
     }
 }
 
-/// Dials `address` (`"127.0.0.1:2375"`-style), writes the request,
-/// reads until the peer closes, and parses one HTTP/1.1 response.
-priv fn tcp_round_trip(address: str, request: D1HttpRequest) -> D1HttpResponse needs { std.sys.Net } fails { D1Error } {
+/// Whether an I/O error is transient (would-block or
+/// interrupted) and a non-blocking send/recv should retry.
+priv fn io_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        std.sys.IoKind.WouldBlock => true,
+        std.sys.IoKind.Other { code } => code == std.os.EINTR,
+        _ => err.kind.is_interrupted(),
+    }
+}
+
+/// Number of non-blocking progress polls budgeted for
+/// `timeout_ms` milliseconds of waiting. Each poll is one
+/// `send_from`/`recv_upto` syscall pair (roughly a microsecond),
+/// so the budget approximates the timeout.
+priv fn timeout_poll_budget(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0u64 {
+        DEFAULT_TIMEOUT_MS * 1000u64
+    } else if timeout_ms > 18446744073709551615u64 / 1000u64 {
+        18446744073709551615u64
+    } else {
+        timeout_ms * 1000u64
+    }
+}
+
+/// Whether `[u8]` contains the CRLF head terminator (the early
+/// head-size check in `tcp_round_trip`).
+priv fn head_terminated(bytes: [u8]) -> bool {
+    let i = 0u64
+    while i + 4u64 <= bytes.len() {
+        if bytes[i] == 13u8 && bytes[i + 1u64] == 10u8 && bytes[i + 2u64] == 13u8 && bytes[i + 3u64] == 10u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Dials `address` (`"127.0.0.1:2375"`-style; IP literals only —
+/// no DNS resolution), writes the request, reads until the peer
+/// closes, and parses one HTTP/1.1 response.
+///
+/// `timeout_ms` is enforced on connect exactly (passed to
+/// `Net.connect` as a `Timespec`) and bounds the total
+/// non-blocking send/read waiting: the socket is switched to
+/// non-blocking and would-block polls share one budget of
+/// `timeout_ms * 1000` polls (see `timeout_poll_budget`), after
+/// which the call fails with `Connection` instead of hanging on
+/// a stalled peer. The poll-based design (rather than
+/// `std.sys.Poll`/`std.time.Timer`) keeps this function's
+/// `needs { std.sys.Net }` signature, which `neotales.db.d1`
+/// depends on; widening the service set would break that
+/// adapter. Reads are clamped to
+/// `min(64 KiB, MAX_RESPONSE_BYTES - received + 1)` so the
+/// response cap cannot be overshot by a full chunk, and a head
+/// that grows past `MAX_HEAD_BYTES` without its terminator
+/// fails immediately.
+priv fn tcp_round_trip(address: str, request: D1HttpRequest, timeout_ms: u64) -> D1HttpResponse needs { std.sys.Net } fails { D1Error } {
+    request.validate()?
     let addr = try { std.sys.SocketAddr.parse(address)? } catch { std.Malformed { .. } => fail D1Error.Connection { message: "invalid d1 tcp address" } }
-    let fd = try { std.sys.Net.connect(addr, .None)? } catch { std.sys.IoError { .. } => fail D1Error.Connection { message: "could not connect to d1 endpoint" } }
+    let timeout: Option<std.os.Timespec> = if timeout_ms == 0u64 {
+        .None
+    } else {
+        let sec_ms = timeout_ms / 1000u64
+        let sec = if sec_ms > 9223372036854775807u64 { 9223372036854775807i64 } else { sec_ms.to_i64() }
+        .Some(std.os.Timespec { sec, nsec: ((timeout_ms % 1000u64) * 1000000u64).to_i64() })
+    }
+    let fd = try { std.sys.Net.connect(addr, timeout)? } catch { std.sys.IoError { .. } => fail D1Error.Connection { message: "could not connect to d1 endpoint within timeout" } }
     defer std.sys.Net.close_quiet(move fd)
-    try { std.sys.Net.send(fd, request.to_bytes())? } catch { std.sys.IoError { .. } => fail D1Error.Connection { message: "could not send d1 request" } }
+    let tx = std.bytes.Bytes.from_vec(request.to_bytes())
+    let nb: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    match nb {
+        .Some(_) => fail D1Error.Connection { message: "could not configure d1 tcp socket" },
+        .None => (),
+    }
+    let budget = timeout_poll_budget(timeout_ms)
+    let polls = 0u64
+    let sent = 0u64
+    while sent < tx.len() {
+        let step: Option<u64> = try { .Some(std.sys.Net.send_from(fd, tx, sent)?) } catch {
+            err => {
+                if io_retryable(err) {
+                    .None
+                } else {
+                    fail D1Error.Connection { message: "could not send d1 request" }
+                }
+            }
+        }
+        match step {
+            .Some(n) => {
+                if n == 0u64 {
+                    polls += 1u64
+                    if polls > budget {
+                        fail D1Error.Connection { message: "d1 tcp send timed out" }
+                    }
+                } else {
+                    sent += n
+                }
+            }
+            .None => {
+                polls += 1u64
+                if polls > budget {
+                    fail D1Error.Connection { message: "d1 tcp send timed out" }
+                }
+            }
+        }
+    }
     let buf = std.bytes.Bytes.new()
     loop (total: u64 = 0u64) {
-        let got = try { std.sys.Net.recv_upto(fd, mut buf, 65536u64)? } catch { std.sys.IoError { .. } => fail D1Error.Connection { message: "could not read d1 response" } }
-        if got == 0u64 {
-            break total
+        let want: u64 = if total >= MAX_RESPONSE_BYTES {
+            1u64
+        } else {
+            let left = MAX_RESPONSE_BYTES - total + 1u64
+            if left > 65536u64 { 65536u64 } else { left }
         }
-        if total + got > MAX_RESPONSE_BYTES {
-            fail D1Error.Protocol { message: "d1 response exceeds maximum size" }
+        let step: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut buf, want)?) } catch {
+            err => {
+                if io_retryable(err) {
+                    .None
+                } else {
+                    fail D1Error.Connection { message: "could not read d1 response" }
+                }
+            }
         }
-        continue(total + got)
+        match step {
+            .None => {
+                polls += 1u64
+                if polls > budget {
+                    fail D1Error.Connection { message: "d1 tcp read timed out" }
+                }
+                continue(total)
+            }
+            .Some(0u64) => break total,
+            .Some(got) => {
+                if total + got > MAX_RESPONSE_BYTES {
+                    fail D1Error.Protocol { message: "d1 response exceeds maximum size" }
+                }
+                if total + got > MAX_HEAD_BYTES && !head_terminated(buf.view_of()) {
+                    fail D1Error.Protocol { message: "d1 response head exceeds maximum size" }
+                }
+                continue(total + got)
+            }
+        }
     }
     parse_response(buf.view_of())?
 }
 
 /// The plain-TCP layer: one short-lived connection per request,
 /// which matches the `Connection: close` framing the request
-/// encoder emits.
+/// encoder emits. Uses `DEFAULT_TIMEOUT_MS`.
+///
+/// Warning: this layer speaks plaintext HTTP and cannot see the
+/// client's configured scheme. Pairing it with a client whose
+/// endpoint is `https://` sends the bearer token unencrypted to
+/// `address` — prefer `D1Transport.TcpForConfig` (which refuses
+/// `https://` configs) or an `http://` endpoint in front of a
+/// TLS-terminating proxy.
 pub layer D1Transport.Tcp(move address: str): D1Transport needs { std.sys.Net } {
     fn round_trip(request: D1HttpRequest) -> D1HttpResponse fails { D1Error } {
-        tcp_round_trip(address, request)?
+        tcp_round_trip(address, request, DEFAULT_TIMEOUT_MS)?
+    }
+    fn recorded() -> Vec<D1HttpRequest> {
+        []
+    }
+}
+
+/// The plain-TCP layer bound to a `D1Config`: uses the config's
+/// `timeout_ms` and fails closed with `Connection` on an
+/// `https://` endpoint (never sending the bearer token in
+/// plaintext), exactly like the `*_tcp` client methods.
+pub layer D1Transport.TcpForConfig(move address: str, config: D1Config): D1Transport needs { std.sys.Net } {
+    fn round_trip(request: D1HttpRequest) -> D1HttpResponse fails { D1Error } {
+        let ep = config.parsed_endpoint()?
+        if ep.is_https() {
+            fail D1Error.Connection { message: "d1 endpoint uses https:// but blood has no TLS transport yet; use an http:// endpoint or a D1Transport" }
+        }
+        tcp_round_trip(address, request, config.timeout_ms)?
     }
     fn recorded() -> Vec<D1HttpRequest> {
         []
@@ -133,6 +290,14 @@ pub fn D1Client.with_bookmark(move c: D1Client, bookmark: D1Bookmark) -> D1Clien
     c
 }
 
+/// Returns the client with no tracked session (the next response
+/// bookmark starts a fresh one). Pooled clients are cleared on
+/// release by default so bookmarks never bleed across requests.
+pub fn D1Client.clear_session(move c: D1Client) -> D1Client {
+    c.session_state = .None
+    c
+}
+
 /// The configuration this client was built with.
 pub fn D1Client.config(c: D1Client) -> D1Config {
     c.config_state.clone()
@@ -160,10 +325,16 @@ pub fn D1Client.describe(c: D1Client) -> str {
 }
 
 /// Advances the tracked session from a response bookmark string.
-priv fn advance_bookmark(mut c: D1Client, bookmark: Option<str>) {
-    match bookmark.clone() {
+/// A bookmark containing whitespace, control characters, or
+/// non-ASCII bytes fails with `Protocol` (second-order header
+/// injection through `meta.bookmark` must fail closed).
+priv fn advance_bookmark(mut c: D1Client, bookmark: Option<str>) -> () fails { D1Error } {
+    match bookmark {
         .Some(s) => {
             if !s.is_empty() {
+                if !is_bookmark_safe(s) {
+                    fail D1Error.Protocol { message: "d1 response bookmark contains invalid characters" }
+                }
                 match c.session_state.clone() {
                     .Some(session) => {
                         let next = session.clone()
@@ -173,6 +344,7 @@ priv fn advance_bookmark(mut c: D1Client, bookmark: Option<str>) {
                     .None => c.session_state = .Some(D1Session.from_bookmark(D1Bookmark.Opaque(s.clone()))),
                 }
             }
+            ()
         }
         .None => (),
     }
@@ -192,15 +364,42 @@ priv fn rebuild_error(err: D1Error, message: str) -> D1Error {
     }
 }
 
-/// Replaces any occurrence of the API token in `err`'s message with
-/// `<redacted>` (defense in depth: server text is never trusted to
-/// be credential-free).
+/// Percent-encodes `token` (unreserved bytes kept, everything
+/// else as uppercase `%XX`) — the form a server might echo the
+/// token back in inside a URL.
+priv fn percent_encoded(token: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let buf = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < token.len() {
+        let b = token.byte(i)
+        let unreserved = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+        if unreserved {
+            buf.push_byte(b)
+        } else {
+            buf.push_byte(37u8)
+            buf.push_byte(digits.byte((b / 16u8).to_u64()))
+            buf.push_byte(digits.byte((b % 16u8).to_u64()))
+        }
+        i += 1u64
+    }
+    buf.into_str_lossy()
+}
+
+/// Replaces any occurrence of the API token in `err`'s message
+/// with `<redacted>` (defense in depth: server text is never
+/// trusted to be credential-free), including the token's
+/// percent-encoded form.
 priv fn scrub_error(err: D1Error, token: str) -> D1Error {
     if token.is_empty() {
         return err.clone()
     }
     let message = err.message()
-    let clean = if message.contains(token) { message.clone().replace(token, "<redacted>") } else { message.clone() }
+    let clean = message.replace(token, "<redacted>")
+    let encoded = percent_encoded(token)
+    if encoded != token {
+        clean = clean.replace(encoded, "<redacted>")
+    }
     rebuild_error(err, clean)
 }
 
@@ -210,10 +409,10 @@ priv fn build_request(c: D1Client, path: str, body: str) -> D1HttpRequest fails 
     let host: str = c.config_state.parsed_endpoint()?.host_header()
     let req = D1HttpRequest.post(path)
         .with_host(host)
-        .with_authorization(c.config_state.api_token.clone())
+        .with_authorization(c.config_state.api_token)
         .with_json(body)
     match c.session_state.clone() {
-        .Some(session) => req.with_session(session.clone()),
+        .Some(session) => req.with_session(session),
         .None => req,
     }
 }
@@ -223,7 +422,7 @@ priv fn exchange(c: D1Client, req: D1HttpRequest) -> D1HttpResponse needs { D1Tr
     let result: Result<D1HttpResponse, D1Error> = try {
         .Ok(D1Transport.round_trip(req)?)
     } catch {
-        e => .Err(scrub_error(e, c.config_state.api_token.clone())),
+        e => .Err(scrub_error(e, c.config_state.api_token)),
     }
     match result {
         .Ok(resp) => resp,
@@ -231,31 +430,30 @@ priv fn exchange(c: D1Client, req: D1HttpRequest) -> D1HttpResponse needs { D1Tr
     }
 }
 
-/// The rows of the first query result (empty when there are none).
-priv fn first_rows(results: Vec<D1QueryResult>) -> Vec<D1Row> {
+/// The rows of the first query result. An empty `result` on a
+/// single-statement call is a protocol failure, not an empty
+/// success (zero rows still arrive as one result with `[]`).
+priv fn first_rows(results: Vec<D1QueryResult>) -> Vec<D1Row> fails { D1Error } {
     if results.is_empty() {
-        []
-    } else {
-        results[0].clone().rows.clone()
+        fail D1Error.Protocol { message: "d1 response has no result" }
     }
+    results[0].rows.clone()
 }
 
-/// The first query result, or an empty success when there are none.
-priv fn first_result(results: Vec<D1QueryResult>) -> D1QueryResult {
+/// The first query result; fails with `Protocol` when there are none.
+priv fn first_result(results: Vec<D1QueryResult>) -> D1QueryResult fails { D1Error } {
     if results.is_empty() {
-        D1QueryResult.empty()
-    } else {
-        results[0].clone()
+        fail D1Error.Protocol { message: "d1 response has no result" }
     }
+    results[0].clone()
 }
 
-/// The first raw result, or an empty success when there are none.
-priv fn first_raw_result(results: Vec<D1RawResult>) -> D1RawResult {
+/// The first raw result; fails with `Protocol` when there are none.
+priv fn first_raw_result(results: Vec<D1RawResult>) -> D1RawResult fails { D1Error } {
     if results.is_empty() {
-        D1RawResult.empty()
-    } else {
-        results[0].clone()
+        fail D1Error.Protocol { message: "d1 response has no result" }
     }
+    results[0].clone()
 }
 
 /// The last query result's meta bookmark, if any result exists.
@@ -263,7 +461,7 @@ priv fn last_query_bookmark(results: Vec<D1QueryResult>) -> Option<str> {
     if results.is_empty() {
         .None
     } else {
-        results[results.len() - 1u64].clone().meta.bookmark.clone()
+        results[results.len() - 1u64].meta.bookmark.clone()
     }
 }
 
@@ -272,14 +470,14 @@ priv fn last_raw_bookmark(results: Vec<D1RawResult>) -> Option<str> {
     if results.is_empty() {
         .None
     } else {
-        results[results.len() - 1u64].clone().meta.bookmark.clone()
+        results[results.len() - 1u64].meta.bookmark.clone()
     }
 }
 
 /// Decodes a `/query` response, scrubbing the token from any error.
 priv fn decode_query_scrubbed(c: D1Client, resp: D1HttpResponse) -> Vec<D1QueryResult> fails { D1Error } {
     let body = resp.body_text()
-    let decoded: Result<Vec<D1QueryResult>, D1Error> = try { .Ok(decode_query_response_status(resp.status, body)?) } catch { e => .Err(scrub_error(e, c.config_state.api_token.clone())) }
+    let decoded: Result<Vec<D1QueryResult>, D1Error> = try { .Ok(decode_query_response_status(resp.status, body)?) } catch { e => .Err(scrub_error(e, c.config_state.api_token)) }
     match decoded {
         .Ok(results) => results,
         .Err(err) => fail err,
@@ -289,69 +487,98 @@ priv fn decode_query_scrubbed(c: D1Client, resp: D1HttpResponse) -> Vec<D1QueryR
 /// Decodes a `/raw` response, scrubbing the token from any error.
 priv fn decode_raw_scrubbed(c: D1Client, resp: D1HttpResponse) -> Vec<D1RawResult> fails { D1Error } {
     let body = resp.body_text()
-    let decoded: Result<Vec<D1RawResult>, D1Error> = try { .Ok(decode_raw_response_status(resp.status, body)?) } catch { e => .Err(scrub_error(e, c.config_state.api_token.clone())) }
+    let decoded: Result<Vec<D1RawResult>, D1Error> = try { .Ok(decode_raw_response_status(resp.status, body)?) } catch { e => .Err(scrub_error(e, c.config_state.api_token)) }
     match decoded {
         .Ok(results) => results,
         .Err(err) => fail err,
     }
 }
 
+/// Shared post-exchange step for `/query`: decode (scrubbed) and
+/// advance the session bookmark.
+priv fn finish_query(mut c: D1Client, resp: D1HttpResponse) -> Vec<D1QueryResult> fails { D1Error } {
+    let results = decode_query_scrubbed(c, resp)?
+    advance_bookmark(mut c, last_query_bookmark(results))?
+    results
+}
+
+/// Shared post-exchange step for `/raw`.
+priv fn finish_raw(mut c: D1Client, resp: D1HttpResponse) -> Vec<D1RawResult> fails { D1Error } {
+    let results = decode_raw_scrubbed(c, resp)?
+    advance_bookmark(mut c, last_raw_bookmark(results))?
+    results
+}
+
+/// Requires the batch response to carry exactly one result per
+/// statement; a count mismatch is a protocol failure (never a
+/// silently truncated or padded batch), and an empty batch is
+/// rejected before anything is sent.
+priv fn require_batch_count(statements: Vec<D1Statement>, results_len: u64) -> () fails { D1Error } {
+    if statements.is_empty() {
+        fail D1Error.InvalidConfig { message: "d1 batch requires at least one statement" }
+    }
+    if results_len != statements.len() {
+        fail D1Error.Protocol { message: "d1 batch result count does not match statement count" }
+    }
+    ()
+}
+
 /// Shared single-statement transport path (`/query`).
 priv fn client_query_results(mut c: D1Client, sql: str, params: Vec<D1Value>) -> Vec<D1QueryResult> needs { D1Transport } fails { D1Error } {
     let path = c.config_state.query_path()?
-    let body = encode_query(sql, params.clone())
+    let body = encode_query(sql, params)?
     let req = build_request(c, path, body)?
     let resp = exchange(c, req)?
-    let results = decode_query_scrubbed(c, resp)?
-    advance_bookmark(mut c, last_query_bookmark(results.clone()))
-    results
+    finish_query(mut c, resp)?
 }
 
 /// Shared single-statement transport path (`/raw`).
 priv fn client_raw_results(mut c: D1Client, sql: str, params: Vec<D1Value>) -> Vec<D1RawResult> needs { D1Transport } fails { D1Error } {
     let path = c.config_state.raw_path()?
-    let body = encode_query(sql, params.clone())
+    let body = encode_query(sql, params)?
     let req = build_request(c, path, body)?
     let resp = exchange(c, req)?
-    let results = decode_raw_scrubbed(c, resp)?
-    advance_bookmark(mut c, last_raw_bookmark(results.clone()))
-    results
+    finish_raw(mut c, resp)?
 }
 
 /// Runs one statement over the transport and returns its full
 /// result (rows + meta), advancing the session bookmark.
 pub fn D1Client.execute_with_meta(mut c: D1Client, sql: str, params: Vec<D1Value>) -> D1QueryResult needs { D1Transport } fails { D1Error } {
-    let results = client_query_results(mut c, sql, params.clone())?
-    first_result(results)
+    let results = client_query_results(mut c, sql, params)?
+    first_result(results)?
 }
 
 /// Runs a statement over the transport; returns rows affected
 /// (`meta.changes`).
 pub fn D1Client.execute(mut c: D1Client, sql: str, params: Vec<D1Value>) -> u64 needs { D1Transport } fails { D1Error } {
-    let result = c.execute_with_meta(sql, params.clone())?
+    let result = c.execute_with_meta(sql, params)?
     result.meta.changes
 }
 
 /// Queries over the transport (`/query`); returns the rows.
 pub fn D1Client.query(mut c: D1Client, sql: str, params: Vec<D1Value>) -> Vec<D1Row> needs { D1Transport } fails { D1Error } {
-    first_rows(client_query_results(mut c, sql, params.clone())?)
+    first_rows(client_query_results(mut c, sql, params)?)?
 }
 
 /// Queries over the transport (`/raw`); returns the raw result
 /// (`columns` + positional `rows`; call `.to_rows()` for `D1Row`s).
 pub fn D1Client.query_raw(mut c: D1Client, sql: str, params: Vec<D1Value>) -> D1RawResult needs { D1Transport } fails { D1Error } {
-    first_raw_result(client_raw_results(mut c, sql, params.clone())?)
+    first_raw_result(client_raw_results(mut c, sql, params)?)?
 }
 
 /// Runs `statements` as one batch request over the transport;
-/// returns one result per statement, in order.
+/// returns one result per statement, in order. An empty batch
+/// fails, as does a response whose result count differs.
 pub fn D1Client.batch(mut c: D1Client, statements: Vec<D1Statement>) -> Vec<D1QueryResult> needs { D1Transport } fails { D1Error } {
+    if statements.is_empty() {
+        fail D1Error.InvalidConfig { message: "d1 batch requires at least one statement" }
+    }
     let path = c.config_state.query_path()?
-    let body = encode_batch(statements.clone())
+    let body = encode_batch(statements)?
     let req = build_request(c, path, body)?
     let resp = exchange(c, req)?
-    let results = decode_query_scrubbed(c, resp)?
-    advance_bookmark(mut c, last_query_bookmark(results.clone()))
+    let results = finish_query(mut c, resp)?
+    require_batch_count(statements, results.len())?
     results
 }
 
@@ -364,14 +591,15 @@ priv fn require_plain_http(c: D1Client) -> () fails { D1Error } {
     }
 }
 
-/// One live-TCP round trip for `req`, failing closed on HTTPS.
+/// One live-TCP round trip for `req`, failing closed on HTTPS and
+/// applying the config timeout.
 priv fn exchange_tcp(c: D1Client, req: D1HttpRequest) -> D1HttpResponse needs { std.sys.Net } fails { D1Error } {
     require_plain_http(c)?
     let ep = c.config_state.parsed_endpoint()?
     let result: Result<D1HttpResponse, D1Error> = try {
-        .Ok(tcp_round_trip(ep.address(), req)?)
+        .Ok(tcp_round_trip(ep.address(), req, c.config_state.timeout_ms)?)
     } catch {
-        e => .Err(scrub_error(e, c.config_state.api_token.clone())),
+        e => .Err(scrub_error(e, c.config_state.api_token)),
     }
     match result {
         .Ok(resp) => resp,
@@ -382,54 +610,53 @@ priv fn exchange_tcp(c: D1Client, req: D1HttpRequest) -> D1HttpResponse needs { 
 /// Shared live-TCP single-statement path (`/query`).
 priv fn client_query_results_tcp(mut c: D1Client, sql: str, params: Vec<D1Value>) -> Vec<D1QueryResult> needs { std.sys.Net } fails { D1Error } {
     let path = c.config_state.query_path()?
-    let body = encode_query(sql, params.clone())
+    let body = encode_query(sql, params)?
     let req = build_request(c, path, body)?
     let resp = exchange_tcp(c, req)?
-    let results = decode_query_scrubbed(c, resp)?
-    advance_bookmark(mut c, last_query_bookmark(results.clone()))
-    results
+    finish_query(mut c, resp)?
 }
 
 /// Shared live-TCP single-statement path (`/raw`).
 priv fn client_raw_results_tcp(mut c: D1Client, sql: str, params: Vec<D1Value>) -> Vec<D1RawResult> needs { std.sys.Net } fails { D1Error } {
     let path = c.config_state.raw_path()?
-    let body = encode_query(sql, params.clone())
+    let body = encode_query(sql, params)?
     let req = build_request(c, path, body)?
     let resp = exchange_tcp(c, req)?
-    let results = decode_raw_scrubbed(c, resp)?
-    advance_bookmark(mut c, last_raw_bookmark(results.clone()))
-    results
+    finish_raw(mut c, resp)?
 }
 
 /// Runs one statement over live TCP and returns its full result.
 pub fn D1Client.execute_with_meta_tcp(mut c: D1Client, sql: str, params: Vec<D1Value>) -> D1QueryResult needs { std.sys.Net } fails { D1Error } {
-    let results = client_query_results_tcp(mut c, sql, params.clone())?
-    first_result(results)
+    let results = client_query_results_tcp(mut c, sql, params)?
+    first_result(results)?
 }
 
 /// Runs a statement over live TCP; returns rows affected.
 pub fn D1Client.execute_tcp(mut c: D1Client, sql: str, params: Vec<D1Value>) -> u64 needs { std.sys.Net } fails { D1Error } {
-    let result = c.execute_with_meta_tcp(sql, params.clone())?
+    let result = c.execute_with_meta_tcp(sql, params)?
     result.meta.changes
 }
 
 /// Queries over live TCP (`/query`); returns the rows.
 pub fn D1Client.query_tcp(mut c: D1Client, sql: str, params: Vec<D1Value>) -> Vec<D1Row> needs { std.sys.Net } fails { D1Error } {
-    first_rows(client_query_results_tcp(mut c, sql, params.clone())?)
+    first_rows(client_query_results_tcp(mut c, sql, params)?)?
 }
 
 /// Queries over live TCP (`/raw`); returns the raw result.
 pub fn D1Client.query_raw_tcp(mut c: D1Client, sql: str, params: Vec<D1Value>) -> D1RawResult needs { std.sys.Net } fails { D1Error } {
-    first_raw_result(client_raw_results_tcp(mut c, sql, params.clone())?)
+    first_raw_result(client_raw_results_tcp(mut c, sql, params)?)?
 }
 
 /// Runs `statements` as one batch over live TCP.
 pub fn D1Client.batch_tcp(mut c: D1Client, statements: Vec<D1Statement>) -> Vec<D1QueryResult> needs { std.sys.Net } fails { D1Error } {
+    if statements.is_empty() {
+        fail D1Error.InvalidConfig { message: "d1 batch requires at least one statement" }
+    }
     let path = c.config_state.query_path()?
-    let body = encode_batch(statements.clone())
+    let body = encode_batch(statements)?
     let req = build_request(c, path, body)?
     let resp = exchange_tcp(c, req)?
-    let results = decode_query_scrubbed(c, resp)?
-    advance_bookmark(mut c, last_query_bookmark(results.clone()))
+    let results = finish_query(mut c, resp)?
+    require_batch_count(statements, results.len())?
     results
 }
