@@ -40,6 +40,12 @@ export interface LockedDep {
 
 export type AffectedMode = "all" | "packages" | "none";
 
+export interface Shard {
+  name: string;
+  targets: string;
+  run_tests: boolean;
+}
+
 export interface AffectedResult {
   mode: AffectedMode;
   targets: string[];
@@ -47,6 +53,7 @@ export interface AffectedResult {
   reason: string;
   changedFiles: string[];
   changedExternalDeps: string[];
+  shards: Shard[];
 }
 
 export interface ComputeOptions {
@@ -57,6 +64,11 @@ export interface ComputeOptions {
   // False when the base ref is empty, all-zeros, or unreachable in git.
   baseValid?: boolean;
   baseRef?: string;
+  // Force mode "all" (the `--all` CLI flag); ignores the diff.
+  forceAll?: boolean;
+  // Maximum number of parallel test shards (the `--shards` CLI flag).
+  // Defaults to 1 when omitted.
+  maxShards?: number;
 }
 
 const GLOBAL_FILES = [
@@ -330,9 +342,86 @@ function deepestPackage(packages: WorkspacePackage[], file: string): WorkspacePa
   return best;
 }
 
+// Validate a `--shards` value: an integer >= 1. Pure (throws) so the
+// self-test can exercise it; the CLI layer converts the throw to fail().
+export function parseShardCount(raw: string): number {
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) {
+    throw new Error(`--shards must be an integer >= 1, got '${raw}'`);
+  }
+  const value = Number.parseInt(trimmed, 10);
+  if (!Number.isInteger(value) || value < 1) {
+    throw new Error(`--shards must be an integer >= 1, got '${raw}'`);
+  }
+  return value;
+}
+
+function roundRobinShards(dirs: string[], shardCount: number): Shard[] {
+  const buckets: string[][] = Array.from({ length: shardCount }, () => []);
+  dirs.forEach((dir, i) => {
+    (buckets[i % shardCount] ?? []).push(dir);
+  });
+  return buckets.map((bucket, i) => ({
+    name: `group-${i + 1}/${shardCount}`,
+    targets: bucket.join(" "),
+    run_tests: true,
+  }));
+}
+
+// Partition the affected targets (mode "packages") or every workspace
+// package (mode "all") into balanced round-robin shards for parallel
+// GitHub Actions matrix jobs. Mode "none" still emits one check-only
+// shard so the matrix is never empty and `blood check` runs once per OS.
+// `allDirs` must be the sorted dirs of every discovered package.
+export function computeShards(
+  mode: AffectedMode,
+  targets: string[],
+  allDirs: string[],
+  maxShards: number,
+): Shard[] {
+  if (!Number.isInteger(maxShards) || maxShards < 1) {
+    throw new Error(`maxShards must be an integer >= 1, got '${maxShards}'`);
+  }
+  if (mode === "none") {
+    return [{ name: "check-only", targets: "", run_tests: false }];
+  }
+  if (mode === "packages") {
+    if (targets.length <= 4 || maxShards <= 1) {
+      return [{ name: "affected", targets: targets.join(" "), run_tests: true }];
+    }
+    const shardCount = Math.min(maxShards, Math.ceil(targets.length / 4));
+    return roundRobinShards([...targets].sort(), shardCount);
+  }
+  // mode === "all": shard the whole workspace explicitly so each matrix
+  // job runs `blood test <its targets>` instead of the full workspace.
+  const sortedAll = [...allDirs].sort();
+  if (sortedAll.length === 0) {
+    // Degenerate empty workspace: keep the matrix non-empty.
+    return [{ name: "group-1/1", targets: "", run_tests: true }];
+  }
+  const shardCount = Math.min(maxShards, sortedAll.length);
+  return roundRobinShards(sortedAll, shardCount);
+}
+
 export function computeAffected(opts: ComputeOptions): AffectedResult {
   const { packages } = opts;
   const changedFiles = opts.changedFiles.map(normalizeFile).filter((f) => f.length > 0);
+  const maxShards = opts.maxShards ?? 1;
+  const allDirs = packages.map((p) => p.dir).sort();
+  const shardsFor = (mode: AffectedMode, targets: string[]): Shard[] =>
+    computeShards(mode, targets, allDirs, maxShards);
+
+  if (opts.forceAll) {
+    return {
+      mode: "all",
+      targets: [],
+      direct: [],
+      reason: "--all requested; running the full workspace (sharded)",
+      changedFiles,
+      changedExternalDeps: [],
+      shards: shardsFor("all", []),
+    };
+  }
 
   if (opts.baseValid === false) {
     return {
@@ -342,6 +431,7 @@ export function computeAffected(opts: ComputeOptions): AffectedResult {
       reason: `base ref '${opts.baseRef ?? ""}' is empty, all-zeros, or unreachable; running the full workspace`,
       changedFiles,
       changedExternalDeps: [],
+      shards: shardsFor("all", []),
     };
   }
 
@@ -354,6 +444,7 @@ export function computeAffected(opts: ComputeOptions): AffectedResult {
         reason: `global build/CI file changed: ${global}`,
         changedFiles,
         changedExternalDeps: [],
+        shards: shardsFor("all", []),
       };
     }
   }
@@ -415,6 +506,7 @@ export function computeAffected(opts: ComputeOptions): AffectedResult {
       reason: `no Blood packages affected by changed files: ${changedFiles.join(", ") || "(none)"}`,
       changedFiles,
       changedExternalDeps,
+      shards: shardsFor("none", []),
     };
   }
 
@@ -428,6 +520,7 @@ export function computeAffected(opts: ComputeOptions): AffectedResult {
     reason: parts.join("; "),
     changedFiles,
     changedExternalDeps,
+    shards: shardsFor("packages", targets),
   };
 }
 
@@ -645,6 +738,125 @@ function runSelfTest(root: string, packages: WorkspacePackage[]): void {
   });
   check("extra. unreachable/all-zeros base -> mode all", rBad.mode === "all");
 
+  // 7-10. Sharding (--shards 4): parallel GitHub Actions matrix groups.
+  const allDirs = packages.map((p) => p.dir).sort();
+  const shardTargetList = (shards: Shard[]): string[] =>
+    shards.flatMap((s) => (s.targets ? s.targets.split(" ").filter((t) => t.length > 0) : []));
+  const shardUnionSorted = (shards: Shard[]): string[] => [...shardTargetList(shards)].sort();
+  const shardsBalanced = (shards: Shard[]): boolean => {
+    const sizes = shards.map((s) => (s.targets ? s.targets.split(" ").filter(Boolean).length : 0));
+    return sizes.length > 0 && Math.max(...sizes) - Math.min(...sizes) <= 1;
+  };
+  const shardsHaveNoDuplicates = (shards: Shard[]): boolean => {
+    const list = shardTargetList(shards);
+    return new Set(list).size === list.length;
+  };
+
+  // 7. Docs-only (mode none) with --shards 4 -> one check-only shard, so
+  // the GitHub Actions matrix is never empty and `blood check` still
+  // runs once per OS.
+  const rNone4 = computeAffected({ packages, changedFiles: ["README.md"], maxShards: 4 });
+  check(
+    "7. mode none + --shards 4 -> 1 check-only shard {check-only,\"\",false}",
+    rNone4.mode === "none" &&
+      rNone4.shards.length === 1 &&
+      rNone4.shards[0]?.name === "check-only" &&
+      rNone4.shards[0]?.targets === "" &&
+      rNone4.shards[0]?.run_tests === false,
+    `mode=${rNone4.mode} shards=${JSON.stringify(rNone4.shards)}`,
+  );
+
+  // 8. Small affected set (1 package) with --shards 4 -> one affected shard.
+  const leafForShard = packages.find((p) => p.reverse_deps.length === 0);
+  check("8a. leaf package exists for small-shard test", !!leafForShard);
+  if (leafForShard) {
+    const rSmall4 = computeAffected({
+      packages,
+      changedFiles: [`${leafForShard.dir}/src/leaf.blood`],
+      maxShards: 4,
+    });
+    check(
+      `8. small affected set (${leafForShard.dir}, 1 package) + --shards 4 -> 1 affected shard, run_tests=true`,
+      rSmall4.mode === "packages" &&
+        rSmall4.targets.length >= 1 &&
+        rSmall4.targets.length <= 4 &&
+        rSmall4.shards.length === 1 &&
+        rSmall4.shards[0]?.name === "affected" &&
+        rSmall4.shards[0]?.targets === rSmall4.targets.join(" ") &&
+        rSmall4.shards[0]?.run_tests === true,
+      `mode=${rSmall4.mode} targets=${rSmall4.targets.join(",")} shards=${JSON.stringify(rSmall4.shards)}`,
+    );
+  }
+
+  // 9. Mode all with --shards 4 -> 4 balanced shards whose union is
+  // exactly ALL discovered workspace packages (78), no dupes/missing.
+  const rAll4 = computeAffected({ packages, changedFiles: [], forceAll: true, maxShards: 4 });
+  const expectedAllShardCount = Math.min(4, allDirs.length);
+  check(
+    "9. mode all + --shards 4 -> 4 balanced shards covering ALL 78 workspace packages exactly once",
+    rAll4.mode === "all" &&
+      allDirs.length === 78 &&
+      rAll4.shards.length === expectedAllShardCount &&
+      rAll4.shards.length === 4 &&
+      rAll4.shards.every((s, i) => s.name === `group-${i + 1}/4` && s.run_tests === true && s.targets.length > 0) &&
+      shardsHaveNoDuplicates(rAll4.shards) &&
+      eq(shardUnionSorted(rAll4.shards), allDirs) &&
+      shardsBalanced(rAll4.shards),
+    `mode=${rAll4.mode} packages=${allDirs.length} shards=${rAll4.shards.map((s) => `${s.name}:${s.targets.split(" ").filter(Boolean).length}`).join(",")} union=${shardTargetList(rAll4.shards).length}`,
+  );
+
+  // 10. Large affected set (lib/db/api closure, >4 packages) with
+  // --shards 4 -> multiple balanced shards unioning to the exact set.
+  const rLarge4 = computeAffected({
+    packages,
+    changedFiles: ["lib/db/api/src/types.blood"],
+    maxShards: 4,
+  });
+  const expectedLargeShardCount =
+    rLarge4.targets.length <= 4 ? 1 : Math.min(4, Math.ceil(rLarge4.targets.length / 4));
+  check(
+    "10. large affected set (lib/db/api) + --shards 4 -> multiple balanced shards covering the exact affected set",
+    rLarge4.mode === "packages" &&
+      rLarge4.targets.length > 4 &&
+      rLarge4.shards.length === expectedLargeShardCount &&
+      rLarge4.shards.length > 1 &&
+      rLarge4.shards.length <= 4 &&
+      rLarge4.shards.every(
+        (s, i) => s.name === `group-${i + 1}/${rLarge4.shards.length}` && s.run_tests === true,
+      ) &&
+      shardsHaveNoDuplicates(rLarge4.shards) &&
+      eq(shardUnionSorted(rLarge4.shards), [...rLarge4.targets].sort()) &&
+      shardsBalanced(rLarge4.shards),
+    `mode=${rLarge4.mode} targets=${rLarge4.targets.join(",")} shards=${JSON.stringify(rLarge4.shards)}`,
+  );
+
+  // 11. --shards validation: integer >= 1 only.
+  const shardParseOk = (raw: string, expected: number): boolean => {
+    try {
+      return parseShardCount(raw) === expected;
+    } catch {
+      return false;
+    }
+  };
+  const shardParseFails = (raw: string): boolean => {
+    try {
+      parseShardCount(raw);
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  check(
+    "11. parseShardCount accepts '4'/'1' and rejects '0','-1','2.5','abc',''",
+    shardParseOk("4", 4) &&
+      shardParseOk("1", 1) &&
+      shardParseFails("0") &&
+      shardParseFails("-1") &&
+      shardParseFails("2.5") &&
+      shardParseFails("abc") &&
+      shardParseFails(""),
+  );
+
   if (failures > 0) fail(`self-test failed (${failures}/${checks} check(s))`);
   console.log(`self-test OK (${checks} checks, ${packages.length} packages discovered)`);
 }
@@ -662,6 +874,9 @@ interface CliOptions {
   run: boolean;
   selfTest: boolean;
   githubOutput?: string;
+  all: boolean;
+  // 1 when --shards is omitted; 4 when --shards is passed without a number.
+  shards: number;
 }
 
 function usage(): void {
@@ -680,8 +895,14 @@ options:
                           running git diff (pure mode, for unit testing;
                           repeatable). For a package.lock entry, pair with
                           --base/--head so both lockfiles can be read.
-  --json                  Emit {"mode","targets","direct","reason"} JSON
-  --github-output <path>  Append mode=/targets= lines to a GitHub output file
+  --all                   Force mode=all (full workspace), sharded by --shards
+  --shards [<N>]          Max parallel test shards for the GitHub Actions
+                          matrix: an integer >= 1. Bare --shards means 4;
+                          omitting the flag means 1 (no sharding). Mode
+                          "none" always emits one check-only shard.
+  --json                  Emit {"mode","targets","direct","reason","shards"} JSON
+  --github-output <path>  Append mode=/targets=/shards_json= lines to a
+                          GitHub output file (shards_json is compact JSON)
   --graph                 Emit the workspace dependency graph as JSON
   --run                   Run \`blood test\` on the affected targets
                           (full workspace for mode=all, skip for mode=none)
@@ -700,8 +921,24 @@ function valueArg(argv: string[], i: number, flag: string): string {
   return value;
 }
 
+function shardCountOrFail(raw: string): number {
+  try {
+    return parseShardCount(raw);
+  } catch (error) {
+    fail(error instanceof Error ? error.message : String(error));
+  }
+}
+
 function parseArgs(argv: string[]): CliOptions {
-  const opts: CliOptions = { head: "HEAD", json: false, graph: false, run: false, selfTest: false };
+  const opts: CliOptions = {
+    head: "HEAD",
+    json: false,
+    graph: false,
+    run: false,
+    selfTest: false,
+    all: false,
+    shards: 1,
+  };
   const changed: string[] = [];
 
   for (let i = 0; i < argv.length; i++) {
@@ -731,6 +968,25 @@ function parseArgs(argv: string[]): CliOptions {
         for (const part of raw.split(/[,\n]/)) {
           const trimmed = part.trim();
           if (trimmed) changed.push(trimmed);
+        }
+        break;
+      }
+      case "--all":
+        opts.all = true;
+        break;
+      case "--shards": {
+        if (inlineValue !== undefined) {
+          // `--shards=4` or bare `--shards=` (no number -> default 4).
+          opts.shards = inlineValue === "" ? 4 : shardCountOrFail(inlineValue);
+        } else {
+          const next = argv[i + 1];
+          if (next === undefined || next.startsWith("--") || next === "-h") {
+            // Bare `--shards` with no number -> default 4; do not consume
+            // the following flag.
+            opts.shards = 4;
+          } else {
+            opts.shards = shardCountOrFail(valueArg(argv, ++i, flag));
+          }
         }
         break;
       }
@@ -783,7 +1039,14 @@ function main(): void {
   const head = opts.head;
 
   let result: AffectedResult;
-  if (opts.changedFiles) {
+  if (opts.all) {
+    result = computeAffected({
+      packages,
+      changedFiles: opts.changedFiles ?? [],
+      forceAll: true,
+      maxShards: opts.shards,
+    });
+  } else if (opts.changedFiles) {
     // Pure mode: take changed files from the caller. Lockfile texts are
     // still read from git when the refs resolve, so pass --base/--head
     // alongside --changed-files when package.lock is among the files.
@@ -799,6 +1062,7 @@ function main(): void {
       changedFiles: opts.changedFiles,
       baseLockText,
       headLockText,
+      maxShards: opts.shards,
     });
   } else {
     const base = opts.base ?? "HEAD~1";
@@ -808,6 +1072,7 @@ function main(): void {
         changedFiles: [],
         baseValid: false,
         baseRef: base,
+        maxShards: opts.shards,
       });
     } else {
       const files = gitChangedFiles(root, base, head);
@@ -817,6 +1082,7 @@ function main(): void {
           changedFiles: [],
           baseValid: false,
           baseRef: base,
+          maxShards: opts.shards,
         });
       } else {
         result = computeAffected({
@@ -824,6 +1090,7 @@ function main(): void {
           changedFiles: files,
           baseLockText: gitShow(root, base, "package.lock"),
           headLockText: gitShow(root, head, "package.lock") ?? readWorkingTree(root, "package.lock"),
+          maxShards: opts.shards,
         });
       }
     }
@@ -833,7 +1100,7 @@ function main(): void {
     const outPath = path.resolve(opts.githubOutput);
     fs.appendFileSync(
       outPath,
-      `mode=${result.mode}\ntargets=${result.targets.join(" ")}\n`,
+      `mode=${result.mode}\ntargets=${result.targets.join(" ")}\nshards_json=${JSON.stringify(result.shards)}\n`,
       "utf8",
     );
   }
@@ -841,7 +1108,13 @@ function main(): void {
   if (opts.json) {
     console.log(
       JSON.stringify(
-        { mode: result.mode, targets: result.targets, direct: result.direct, reason: result.reason },
+        {
+          mode: result.mode,
+          targets: result.targets,
+          direct: result.direct,
+          reason: result.reason,
+          shards: result.shards,
+        },
         null,
         2,
       ),
@@ -856,6 +1129,11 @@ function main(): void {
       console.log("targets: (none)");
     } else {
       console.log("targets: (full workspace)");
+    }
+    for (const shard of result.shards) {
+      console.log(
+        `shard ${shard.name} (run_tests=${shard.run_tests}): ${shard.targets || "(none)"}`,
+      );
     }
   }
 
