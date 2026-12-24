@@ -14,23 +14,110 @@ pub enum WinInstaller {
     InnoSetup,
 }
 
-/// Returns whether `path` is safe to hand to an installer command.
-///
-/// Strict by design: non-empty, no control characters, and none of `"`, `'`,
-/// `;`, `$`, backtick, or `*`/`?`/`[`/`]` wildcard characters. That keeps the
-/// MSIX PowerShell single-quoted literal unbreakable and keeps every other
-/// kind free of batch-wrapper metacharacters.
-pub fn WinInstaller.is_valid_path(path: str) -> bool {
-    if path.is_empty() {
-        return false
-    }
-    let bad = false
-    for c in path.chars() {
-        if c < 32u32 || c == 127u32 || c == 34u32 || c == 39u32 || c == 59u32 || c == 36u32 || c == 96u32 || c == 42u32 || c == 63u32 || c == 91u32 || c == 93u32 {
-            bad = true
+/// Strips a Windows verbatim drive prefix (`\\?\C:\`) so PowerShell
+/// appx cmdlets receive a normal drive path; other verbatim forms
+/// are left untouched. Returns a clone unchanged otherwise.
+priv fn normalize_verbatim_drive_prefix(path: str) -> str {
+    if path.starts_with("\\\\?\\") && path.len() >= 6u64 {
+        let rest = path[4u64..path.len()].clone()
+        if rest.len() >= 3u64 && is_ascii_letter_byte(rest.byte(0u64)) && rest.byte(1u64) == 58u8 && rest.byte(2u64) == 92u8 {
+            return rest
         }
     }
-    !bad
+    path.clone()
+}
+
+/// Returns whether `path` is safe to hand to an installer command.
+///
+/// Strict and conservative: non-empty, no leading `-`/`/` (switch
+/// injection, e.g. `msiexec /i /qn`), not whitespace-only and no
+/// leading/trailing Unicode whitespace, no C0/C1 controls, no
+/// bidi/format characters, no PowerShell smart quotes
+/// (U+2018..U+201B, U+201C..U+201D), and none of the `.cmd`/
+/// PowerShell metacharacters `& | < > ^ % ! ( ) { } , " ; $ \``
+/// plus the wildcards `* ? [ ]`. A verbatim drive prefix
+/// (`\\?\C:\`) is normalized before the wildcard check, matching
+/// the Rust backend. An ASCII apostrophe is allowed: the MSIX
+/// path is Base64-encoded (never interpolated), and every other
+/// kind reaches its program as a structured argv element, so a
+/// legitimate path such as `C:\Users\O'Brien\app.msix` is safe.
+/// Paths containing any rejected character are refused outright
+/// rather than quoted around.
+pub fn WinInstaller.is_valid_path(path: str) -> bool {
+    let effective = normalize_verbatim_drive_prefix(path)
+    if effective.is_empty() {
+        return false
+    }
+    let first_byte = effective.byte(0u64)
+    if first_byte == 45u8 || first_byte == 47u8 {
+        return false
+    }
+    let first: std.text.Char = 0u32
+    let last: std.text.Char = 0u32
+    let seen = false
+    for c in effective.chars() {
+        if !seen {
+            first = c
+            seen = true
+        }
+        last = c
+        if c < 32u32
+            || (c >= 127u32 && c <= 159u32)
+            || is_bidi_or_format(c)
+            || is_smart_quote(c)
+            || c == 38u32
+            || c == 124u32
+            || c == 60u32
+            || c == 62u32
+            || c == 94u32
+            || c == 37u32
+            || c == 33u32
+            || c == 40u32
+            || c == 41u32
+            || c == 123u32
+            || c == 125u32
+            || c == 44u32
+            || c == 34u32
+            || c == 59u32
+            || c == 36u32
+            || c == 96u32
+            || c == 42u32
+            || c == 63u32
+            || c == 91u32
+            || c == 93u32 {
+            return false
+        }
+    }
+    if std.text.is_whitespace(first) || std.text.is_whitespace(last) {
+        return false
+    }
+    true
+}
+
+/// Whether `text` ends with `suffix` under ASCII case folding
+/// (byte-wise; never slices, so it cannot trap on a boundary or
+/// allocate a lowercased copy of the whole path).
+priv fn has_suffix_ignore_ascii_case(text: str, suffix: str) -> bool {
+    if text.len() < suffix.len() {
+        return false
+    }
+    let offset = text.len() - suffix.len()
+    let i = 0u64
+    while i < suffix.len() {
+        let x = text.byte(offset + i)
+        let y = suffix.byte(i)
+        if x >= 65u8 && x <= 90u8 {
+            x = x + 32u8
+        }
+        if y >= 65u8 && y <= 90u8 {
+            y = y + 32u8
+        }
+        if x != y {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
 }
 
 /// Detects an unambiguous installer kind from `path`'s extension.
@@ -39,48 +126,122 @@ pub fn WinInstaller.is_valid_path(path: str) -> bool {
 /// `.exe` is intentionally ambiguous (NSIS vs Inno Setup vs others), so it
 /// returns `.None` and the caller must choose a `WinInstaller` explicitly.
 pub fn WinInstaller.from_extension(path: str) -> Option<WinInstaller> {
-    let lower = lower_ascii(path)
-    if lower.ends_with(".msi") {
+    if has_suffix_ignore_ascii_case(path, ".msi") {
         return .Some(.Msi)
     }
-    if lower.ends_with(".msix") || lower.ends_with(".msixbundle") || lower.ends_with(".appx") || lower.ends_with(".appxbundle") {
+    if has_suffix_ignore_ascii_case(path, ".msix") || has_suffix_ignore_ascii_case(path, ".msixbundle") || has_suffix_ignore_ascii_case(path, ".appx") || has_suffix_ignore_ascii_case(path, ".appxbundle") {
         return .Some(.Msix)
     }
     .None
 }
 
-/// Builds the silent install command for `kind` and installer at `path`.
+/// Whether `root` (a `%SystemRoot%`/`%WINDIR%` value) is a plausible
+/// Windows root to resolve System32 executables under: rooted or
+/// drive-rooted (`C:\…`/`C:/…`), and free of quotes, controls, and
+/// bidi/format characters.
+priv fn system_root_is_plausible(root: str) -> bool {
+    if root.is_empty() || root.contains("\"") {
+        return false
+    }
+    for c in root.chars() {
+        if c < 32u32 || (c >= 127u32 && c <= 159u32) || is_bidi_or_format(c) || is_smart_quote(c) {
+            return false
+        }
+    }
+    let rooted = root.starts_with("\\") || root.starts_with("/")
+    let drive = root.len() >= 3u64 && is_ascii_letter_byte(root.byte(0u64)) && root.byte(1u64) == 58u8 && (root.byte(2u64) == 92u8 || root.byte(2u64) == 47u8)
+    rooted || drive
+}
+
+/// Resolves `relative` under `<root>\System32\` when `root` is a
+/// plausible Windows root, else returns the bare `fallback` name
+/// (PATH lookup). Preferring System32 over PATH keeps a writable
+/// PATH/CWD-shadowed copy of `msiexec`/`powershell.exe` from being
+/// picked up by an (often elevated) installer invocation.
+priv fn system_executable_from_root(root: str, relative: str, fallback: str) -> str {
+    if !system_root_is_plausible(root) {
+        return fallback.clone()
+    }
+    let last = root.byte(root.len() - 1u64)
+    if last == 92u8 || last == 47u8 {
+        "${root}System32\\${relative}"
+    } else {
+        "${root}\\System32\\${relative}"
+    }
+}
+
+/// The `msiexec` program for `root`: `<root>\System32\msiexec.exe`
+/// when plausible, else bare `"msiexec"`.
+priv fn msiexec_path_from_root(root: str) -> str {
+    system_executable_from_root(root, "msiexec.exe", "msiexec")
+}
+
+/// The PowerShell program for `root`:
+/// `<root>\System32\WindowsPowerShell\v1.0\powershell.exe` when
+/// plausible, else bare `"powershell.exe"`.
+priv fn powershell_path_from_root(root: str) -> str {
+    system_executable_from_root(root, "WindowsPowerShell\\v1.0\\powershell.exe", "powershell.exe")
+}
+
+/// Builds the silent install command for `kind` and installer at
+/// `path`, resolving Windows system executables under `root`
+/// (a `%SystemRoot%` value; `""` or an implausible root falls back
+/// to bare program names). The default installer timeout
+/// (`DEFAULT_INSTALLER_TIMEOUT_MS`) is applied.
 ///
-/// - `Msi`: `msiexec /i <path> /qn /norestart`
-/// - `Msix`: `powershell.exe -NoProfile -NonInteractive -Command
-///   "Add-AppxPackage -Path '<path>' -ForceApplicationShutdown"` (the path
-///   is single-quoted after strict validation rejects quotes, `$`, backtick,
-///   `;`, and wildcards, so the literal cannot break out)
+/// - `Msi`: `<root>\System32\msiexec.exe /i <path> /qn /norestart`
+/// - `Msix`: `<root>\System32\WindowsPowerShell\v1.0\powershell.exe
+///   -NoProfile -NonInteractive -Command "Add-AppxPackage -Path
+///   ([System.Text.Encoding]::UTF8.GetString([System.Convert]::
+///   FromBase64String('<base64-of-path>'))) -ForceApplicationShutdown"`.
+///   The path is Base64-encoded, never interpolated into the
+///   PowerShell string, so no quote in it can break out (a
+///   verbatim `\\?\C:\` prefix is normalized first).
 /// - `Nsis`: `<path> /S`
 /// - `InnoSetup`: `<path> /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-`
 ///
 /// Fails with `OspmError.InvalidPackageName` when `path` fails
-/// `WinInstaller.is_valid_path` (the core error vocabulary has no generic
-/// invalid-input variant; the path is the operand being rejected).
-pub fn WinInstaller.installer_command(kind: WinInstaller, path: str) -> neotales.exec.Command fails { neotales.ospm.core.OspmError } {
+/// `WinInstaller.is_valid_path` (the core error vocabulary has no
+/// generic invalid-input variant; the path is the operand being rejected).
+pub fn WinInstaller.installer_command_with_root(kind: WinInstaller, path: str, root: str) -> neotales.exec.Command fails { neotales.ospm.core.OspmError } {
     if !WinInstaller.is_valid_path(path) {
         fail .InvalidPackageName
     }
-    match kind {
-        .Msi => neotales.exec.Command.new("msiexec").args(["/i"]).arg(path).args(["/qn", "/norestart"]),
-        .Msix => neotales.exec.Command.new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command"]).arg("Add-AppxPackage -Path '${path}' -ForceApplicationShutdown"),
+    let cmd = match kind {
+        .Msi => neotales.exec.Command.new(msiexec_path_from_root(root)).args(["/i"]).arg(path).args(["/qn", "/norestart"]),
+        .Msix => {
+            let normalized = normalize_verbatim_drive_prefix(path)
+            let encoded = std.enc.base64_str(std.bytes.of_str(normalized), std.enc.Base64.Standard)
+            neotales.exec.Command.new(powershell_path_from_root(root)).args(["-NoProfile", "-NonInteractive", "-Command"]).arg("Add-AppxPackage -Path ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${encoded}'))) -ForceApplicationShutdown")
+        }
         .Nsis => neotales.exec.Command.new(path).arg("/S"),
         .InnoSetup => neotales.exec.Command.new(path).args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"]),
     }
+    cmd.timeout_ms(DEFAULT_INSTALLER_TIMEOUT_MS)
+}
+
+/// Builds the silent install command for `kind` and installer at
+/// `path`, resolving `msiexec`/`powershell.exe` under
+/// `%SystemRoot%` (then `%WINDIR%`, then `%SYSTEMROOT%`) System32
+/// when plausible, else by bare name. See
+/// `WinInstaller.installer_command_with_root` for the exact argv
+/// and path rules.
+pub fn WinInstaller.installer_command(kind: WinInstaller, path: str) -> neotales.exec.Command needs { std.sys.Env } fails { neotales.ospm.core.OspmError } {
+    let root = match std.sys.Env.var("SystemRoot") {
+        .Some(r) => r,
+        .None => match std.sys.Env.var("WINDIR") {
+            .Some(r) => r,
+            .None => match std.sys.Env.var("SYSTEMROOT") {
+                .Some(r) => r,
+                .None => "",
+            },
+        },
+    }
+    WinInstaller.installer_command_with_root(kind, path, root)?
 }
 
 /// Runs `WinInstaller.installer_command`, failing with a sanitized core
 /// error on a non-zero installer exit.
-pub fn WinInstaller.install(kind: WinInstaller, path: str) -> () needs { std.sys.Process } fails { neotales.ospm.core.OspmError } {
+pub fn WinInstaller.install(kind: WinInstaller, path: str) -> () needs { std.sys.Process, std.sys.Env } fails { neotales.ospm.core.OspmError } {
     run_checked(WinInstaller.installer_command(kind, path)?)?
-}
-
-/// ASCII-lowercases `text` for extension checks.
-priv fn lower_ascii(text: str) -> str {
-    std.text.ascii_lower_str(text)
 }
