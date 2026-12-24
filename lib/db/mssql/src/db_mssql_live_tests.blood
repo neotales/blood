@@ -4,6 +4,32 @@ priv fn adapter_m1() -> neotales.db.Migration {
     neotales.db.Migration.new(neotales.db.MigrationParts { version: "0001", name: "create_mig_items", up_sql: "CREATE TABLE [mig_items] ([id] INT PRIMARY KEY, [name] NVARCHAR(100) NOT NULL);", down_sql: "DROP TABLE [mig_items];" })
 }
 
+/// Probes `cfg` with raw connects until the just-started
+/// SQL Server container finishes booting (the container recipe
+/// waits for the ready log line and TCP, but the first login
+/// can still race server startup). The probe connection is
+/// closed immediately; the layer under test opens its own.
+priv fn adapter_connect_when_ready(cfg: neotales.mssql.MssqlConfig) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let ready = false
+    let tries = 0u64
+    while !ready && tries < 150u64 {
+        tries += 1u64
+        let attempt: Result<neotales.mssql.MssqlConnection, neotales.mssql.MssqlError> = try {
+            .Ok(neotales.mssql.MssqlConnection.connect(cfg)?)
+        } catch {
+            e => .Err(e.clone()),
+        }
+        match attempt {
+            .Ok(conn) => {
+                conn.close()
+                ready = true
+            }
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(200)),
+        }
+    }
+    ready
+}
+
 priv fn adapter_m2() -> neotales.db.Migration {
     neotales.db.Migration.new(neotales.db.MigrationParts { version: "0002", name: "add_note", up_sql: "ALTER TABLE [mig_items] ADD [note] NVARCHAR(100) NULL;", down_sql: "ALTER TABLE [mig_items] DROP COLUMN [note];" })
 }
@@ -17,6 +43,7 @@ test "live db mssql adapter end to end" {
             assert host_port != 0u16
             let cfg = neotales.mssql.MssqlConfig.for_database("sa", container.host(), host_port.to_u64(), "master")
                 .with_password("BloodTest123!")
+            assert adapter_connect_when_ready(cfg)
             provide { neotales.db.mssql.Db.Mssql(cfg) } {
                 assert neotales.db.Db.dialect() == .Mssql
 
@@ -82,6 +109,84 @@ test "live db mssql adapter end to end" {
                 }
                 assert tag == "query"
                 assert neotales.db.query("SELECT 42 AS answer", [])?.rows[0u64].clone().get_i64("answer")? == 42i64
+
+                // 515 (NULL into a NOT NULL column) maps to
+                // ConstraintViolation, and the layer stays usable.
+                let nn_tag = try {
+                    neotales.db.execute("INSERT INTO items (id, name, active) VALUES (@p1, @p2, @p3)", [
+                        neotales.db.Value.int(9i64),
+                        neotales.db.Value.Null,
+                        neotales.db.Value.bool(true),
+                    ])?
+                    "ran"
+                } catch {
+                    neotales.db.DbError.ConstraintViolation { message } => {
+                        assert message == "sql server error 515"
+                        "constraint"
+                    }
+                    _ => ?,
+                }
+                assert nn_tag == "constraint"
+                assert neotales.db.query("SELECT 515 AS code", [])?.rows[0u64].clone().get_i64("code")? == 515i64
+
+                // Null binds as NVARCHAR(MAX): into VARBINARY(MAX)
+                // the server rejects it (257) as a plain Query
+                // error, and the layer stays usable afterwards.
+                let null_tag = try {
+                    neotales.db.execute("INSERT INTO items (id, name, active, payload) VALUES (@p1, @p2, @p3, @p4)", [
+                        neotales.db.Value.int(10i64),
+                        neotales.db.Value.text("nullpayload"),
+                        neotales.db.Value.bool(false),
+                        neotales.db.Value.Null,
+                    ])?
+                    "ran"
+                } catch {
+                    neotales.db.DbError.Query { .. } => "query",
+                    _ => ?,
+                }
+                assert null_tag == "query"
+                assert neotales.db.query("SELECT 257 AS code", [])?.rows[0u64].clone().get_i64("code")? == 257i64
+
+                // execute() discards produced rows; @P1 (uppercase)
+                // is normalised to the declared @p1 and resolves.
+                let exec_sel = neotales.db.execute("SELECT id FROM items WHERE id = @p1", [neotales.db.Value.int(1i64)])?
+                assert exec_sel.rows.is_empty()
+                assert neotales.db.query("SELECT @P1 AS v", [neotales.db.Value.int(7i64)])?.rows[0u64].clone().get_i64("v")? == 7i64
+
+                // Clean validation failures never touch the wire:
+                // non-finite floats are TypeMismatch, arity drift
+                // is InvalidConfig, and the layer keeps working.
+                let float_tag = try {
+                    neotales.db.query("SELECT @p1 AS v", [neotales.db.Value.float(std.f64.NAN)])?
+                    "ran"
+                } catch {
+                    neotales.db.DbError.TypeMismatch { .. } => "type",
+                    _ => ?,
+                }
+                assert float_tag == "type"
+                let arity_tag = try {
+                    neotales.db.query("SELECT @p1 AS v", [])?
+                    "ran"
+                } catch {
+                    neotales.db.DbError.InvalidConfig { .. } => "invalid",
+                    _ => ?,
+                }
+                assert arity_tag == "invalid"
+                assert neotales.db.query("SELECT 42 AS answer", [])?.rows[0u64].clone().get_i64("answer")? == 42i64
+
+                // A manual BEGIN is not a transaction API here:
+                // the in-transaction connection is discarded (the
+                // close rolls it back) and the next statement runs
+                // on a fresh autocommit connection — no deadlock,
+                // no inherited transaction.
+                let _begun = neotales.db.execute("BEGIN TRANSACTION", [])?
+                assert neotales.db.query("SELECT 1 AS one", [])?.rows[0u64].clone().get_i64("one")? == 1i64
+                let after_tx = neotales.db.execute("INSERT INTO items (id, name, active) VALUES (@p1, @p2, @p3)", [
+                    neotales.db.Value.int(11i64),
+                    neotales.db.Value.text("after-tx"),
+                    neotales.db.Value.bool(true),
+                ])?
+                assert after_tx.rows_affected == 1u64
 
                 // MigrationRunner.new(.Mssql) through the layer:
                 // apply (out of order), verify, idempotent re-run,
