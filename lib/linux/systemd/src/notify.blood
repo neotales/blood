@@ -4,11 +4,20 @@ namespace neotales.linux.systemd
 // validation are pure Blood (every OS); delivery needs Linux and a
 // helper program, because Blood's standard library exposes no Unix
 // datagram send. The live helper prefers `systemd-notify` (shipped
-// with systemd ≥ 256) and falls back to a short `python3` socket
-// program on older hosts.
+// since systemd 246 with `--no-block`, which this package always
+// passes) and falls back to a short `python3` socket program when
+// `systemd-notify` is absent. Both helpers run hardened under a
+// 2 s timeout (see `systemctl.blood`).
 
 // Maximum accepted `sd_notify` datagram payload size (64 KiB).
 priv const MAX_NOTIFY_BYTES: u64 = 65536u64
+
+/// Bounded timeout (ms) for one `sd_notify` delivery attempt.
+priv const NOTIFY_TIMEOUT_MS: u64 = 2000u64
+
+/// Default trusted location of `systemd-notify` used by the
+/// builder (the runner re-resolves trusted paths at run time).
+priv const SYSTEMD_NOTIFY: str = "/usr/bin/systemd-notify"
 
 /// One `sd_notify` state assignment to build a payload from.
 @derive(Eq)
@@ -107,13 +116,14 @@ pub fn validate_notify_state(state: str) -> () fails { SystemdError } {
 
 /// Validates a `NOTIFY_SOCKET` address: a non-empty filesystem path
 /// (`/…`, at most 107 bytes — the `sockaddr_un.sun_path` limit
-/// including its NUL) or a non-empty abstract name (`@…`).
+/// including its NUL) or a non-empty abstract name (`@…`, at most
+/// 108 bytes total: the leading `\0` byte plus ≤ 107 name bytes).
 priv fn validate_notify_socket(addr: str) -> () fails { SystemdError } {
     if addr.is_empty() || addr.contains("\0") || has_control(addr) {
         fail .InvalidNotifyState
     }
     if addr.starts_with("@") {
-        if addr.len() < 2u64 {
+        if addr.len() < 2u64 || addr.len() > 108u64 {
             fail .InvalidNotifyState
         }
         return ()
@@ -127,47 +137,87 @@ priv fn validate_notify_socket(addr: str) -> () fails { SystemdError } {
     fail .InvalidNotifyState
 }
 
+/// Whether `addr` passes `validate_notify_socket` (for env
+/// forwarding decisions that must not fail the whole run).
+priv fn notify_socket_is_valid(addr: str) -> bool {
+    let ok: Result<(), SystemdError> = try {
+        validate_notify_socket(addr)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match ok {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Classifies a failed notify-helper run by its stderr (first
+/// 64 KiB, ASCII-folded): permission problems are `AccessDenied`;
+/// socket/bus problems are `Unavailable` (never unit `NotFound` —
+/// a dead `NOTIFY_SOCKET` says nothing about any unit); anything
+/// else is `CommandFailed` naming the helper and exit code.
+priv fn classify_notify_failure(out: neotales.exec.Output, helper: str) -> SystemdError {
+    let text = fold_ascii_capped(out.error_text(), MAX_CLASSIFY_BYTES)
+    if text.contains("access denied") || text.contains("permission denied") || text.contains("not authorized") {
+        return .AccessDenied
+    }
+    if text.contains("connection refused") || text.contains("no such file") || text.contains("not found") || text.contains("failed to connect") || text.contains("transport endpoint is not connected") || text.contains("no such") {
+        return .Unavailable
+    }
+    .CommandFailed("${helper} exited with code ${out.code}")
+}
+
 /// The fallback delivery program (see the file header): reads the
 /// socket address and payload lines from argv and sends one
 /// datagram. Kept deliberately tiny and argv-only (no shell).
 priv const NOTIFY_FALLBACK_PROGRAM: str = "import socket,sys\naddr=sys.argv[1]\npayload='\\n'.join(sys.argv[2:]).encode()\ntarget=('\\0'+addr[1:]) if addr.startswith('@') else addr\nsocket.socket(socket.AF_UNIX,socket.SOCK_DGRAM).sendto(payload,target)\n"
 
 /// Delivers `payload` (already validated, one assignment per argv
-/// element) to the sockets at `addr` via `systemd-notify`, falling
-/// back to `python3` when that program is absent. A missing
-/// fallback is `CommandFailed`; a failed helper is classified like
-/// any other tool run.
-priv fn deliver_notify(addr: str, payload: str) -> () needs { std.sys.Process } fails { SystemdError } {
+/// element) to the socket at `addr` via `systemd-notify`, falling
+/// back to the `python3` socket program when `systemd-notify` is
+/// absent (typed `Missing` outcome or exit `127`, never string
+/// matching on error text). `--no-block` is always passed: without
+/// it, systemd ≥ 246 waits on the notify barrier and exits `1`
+/// with `Failed to invoke barrier` after delivering. Each attempt
+/// is hardened and bounded by `NOTIFY_TIMEOUT_MS`.
+priv fn deliver_notify(addr: str, payload: str) -> () needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { SystemdError } {
     let lines = payload.split("\n")
-    let cmd = neotales.exec.Command.new("systemd-notify").args(lines)
-    let attempt: Result<neotales.exec.Output, SystemdError> = try {
-        .Ok(cmd.output()?)
-    } catch {
-        neotales.exec.ExecError.NotFound { .. } => .Err(.CommandFailed("no sd_notify delivery helper available")),
-        _ => .Err(.CommandFailed("sd_notify delivery failed")),
+    let argv: Vec<str> = ["--no-block"]
+    for line in lines.clone() {
+        argv.push(line.clone())
     }
-    let missing_helper = match attempt {
+    let cmd = neotales.exec.Command.new(SYSTEMD_NOTIFY).args(argv).timeout_ms(NOTIFY_TIMEOUT_MS)
+    let missing_helper = match run_tool_typed(cmd, NOTIFY_TIMEOUT_MS) {
         .Ok(out) => {
             if out.is_ok() {
                 return ()
             }
             // A missing `systemd-notify` can also surface as exit
             // 127 from some Process layers; every other failure is
-            // a delivery failure.
-            out.code == 127i32
-        },
-        .Err(e) => {
-            let msg = e.describe()
-            if !msg.contains("no sd_notify delivery helper") {
-                fail e
+            // a delivery failure classified from its stderr.
+            if out.code == 127i32 {
+                true
+            } else {
+                fail classify_notify_failure(out, "systemd-notify")
             }
-            true
         },
+        .Err(.Missing) => true,
+        .Err(.TimedOut) => fail .Timeout,
+        .Err(.Failed(e)) => fail e,
     }
     if missing_helper {
-        let py = neotales.exec.Command.new("python3").args(["-c", NOTIFY_FALLBACK_PROGRAM, addr.clone()])
-        let out = run_tool(py.args(lines))?
-        check_output(out)?
+        let py = neotales.exec.Command.new("python3").args(["-c", NOTIFY_FALLBACK_PROGRAM, addr.clone()]).args(lines).timeout_ms(NOTIFY_TIMEOUT_MS)
+        match run_tool_typed(py, NOTIFY_TIMEOUT_MS) {
+            .Ok(out) => {
+                if !out.is_ok() {
+                    fail classify_notify_failure(out, "python3")
+                }
+            },
+            .Err(.Missing) => fail .CommandFailed("no sd_notify delivery helper available"),
+            .Err(.TimedOut) => fail .Timeout,
+            .Err(.Failed(e)) => fail e,
+        }
     }
 }
 
@@ -180,7 +230,7 @@ priv fn deliver_notify(addr: str, payload: str) -> () needs { std.sys.Process } 
 /// validated with `validate_notify_state` before anything else;
 /// an invalid payload or socket address fails with
 /// `InvalidNotifyState`.
-pub fn sd_notify_raw(payload: str) -> bool needs { std.sys.Env, std.sys.Process } fails { SystemdError } {
+pub fn sd_notify_raw(payload: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { SystemdError } {
     validate_notify_state(payload)?
     if !std.os.linux() {
         return false
@@ -196,46 +246,47 @@ pub fn sd_notify_raw(payload: str) -> bool needs { std.sys.Env, std.sys.Process 
 
 /// Sends the one-line payload for `kind` (see `sd_notify_payload`)
 /// to `$NOTIFY_SOCKET`. Same return contract as `sd_notify_raw`.
-pub fn sd_notify(kind: NotifyKind) -> bool needs { std.sys.Env, std.sys.Process } fails { SystemdError } {
+pub fn sd_notify(kind: NotifyKind) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { SystemdError } {
     let payload = sd_notify_payload(kind)?
     sd_notify_raw(payload)?
 }
 
 /// Sends `"READY=1"`. See `sd_notify` for the return contract.
-pub fn sd_notify_ready() -> bool needs { std.sys.Env, std.sys.Process } fails { SystemdError } {
+pub fn sd_notify_ready() -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { SystemdError } {
     sd_notify(.Ready)?
 }
 
 /// Sends `"WATCHDOG=1"`. See `sd_notify` for the return contract.
-pub fn sd_notify_watchdog() -> bool needs { std.sys.Env, std.sys.Process } fails { SystemdError } {
+pub fn sd_notify_watchdog() -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { SystemdError } {
     sd_notify(.Watchdog)?
 }
 
 /// Sends `"RELOADING=1"`. See `sd_notify` for the return contract.
-pub fn sd_notify_reloading() -> bool needs { std.sys.Env, std.sys.Process } fails { SystemdError } {
+pub fn sd_notify_reloading() -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { SystemdError } {
     sd_notify(.Reloading)?
 }
 
 /// Sends `"STOPPING=1"`. See `sd_notify` for the return contract.
-pub fn sd_notify_stopping() -> bool needs { std.sys.Env, std.sys.Process } fails { SystemdError } {
+pub fn sd_notify_stopping() -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { SystemdError } {
     sd_notify(.Stopping)?
 }
 
 /// Sends `"STATUS=<text>"`. See `sd_notify` for the return
 /// contract; a `text` with a newline or control character fails
 /// with `InvalidNotifyState`.
-pub fn sd_notify_status(text: str) -> bool needs { std.sys.Env, std.sys.Process } fails { SystemdError } {
+pub fn sd_notify_status(text: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { SystemdError } {
     sd_notify(.Status(text.clone()))?
 }
 
-/// Reads the systemd watchdog interval from `$WATCHDOG_USEC`.
-/// `WATCHDOG_PID` is not verified here (Blood exposes no portable
-/// own-pid read to this package); callers that need the binding
-/// parse the environment themselves with `parse_watchdog_usec`.
+/// Reads the systemd watchdog interval from `$WATCHDOG_USEC`,
+/// honoring `$WATCHDOG_PID`: when the variable is set, the
+/// interval is this process's only when the pid equals
+/// `std.os.current_pid()`, so a child inheriting a parent daemon's
+/// watchdog environment does not mistake the pings for its own.
 /// Answers `None` off Linux, when unset, or when unparseable.
 pub fn watchdog_usec() -> Option<u64> needs { std.sys.Env } {
     if !std.os.linux() {
         return .None
     }
-    parse_watchdog_usec(std.sys.Env.var("WATCHDOG_USEC") ?? "", "", 0u64)
+    parse_watchdog_usec(std.sys.Env.var("WATCHDOG_USEC") ?? "", std.sys.Env.var("WATCHDOG_PID") ?? "", std.os.current_pid().to_u64())
 }
