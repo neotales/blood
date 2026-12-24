@@ -13,8 +13,9 @@
 //   packages -> run them only on the listed `lib/...` targets
 //   none     -> nothing affected (e.g. docs-only); skip test/lint
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 
@@ -369,9 +370,12 @@ function roundRobinShards(dirs: string[], shardCount: number): Shard[] {
 }
 
 // Partition the affected targets (mode "packages") or every workspace
-// package (mode "all") into balanced round-robin shards for parallel
-// GitHub Actions matrix jobs. Mode "none" still emits one check-only
-// shard so the matrix is never empty and `blood check` runs once per OS.
+// package (mode "all") into balanced round-robin shards. CI runs one
+// job per OS and executes these shards in parallel inside its single
+// `blood test` step (each with an isolated `--db` store); locally,
+// `--run --shards <N>` does the same (see runShardsParallel below).
+// Mode "none" still emits one check-only shard so the shard list is
+// never empty and `blood check` runs once per OS.
 // `allDirs` must be the sorted dirs of every discovered package.
 export function computeShards(
   mode: AffectedMode,
@@ -896,16 +900,24 @@ options:
                           repeatable). For a package.lock entry, pair with
                           --base/--head so both lockfiles can be read.
   --all                   Force mode=all (full workspace), sharded by --shards
-  --shards [<N>]          Max parallel test shards for the GitHub Actions
-                          matrix: an integer >= 1. Bare --shards means 4;
-                          omitting the flag means 1 (no sharding). Mode
-                          "none" always emits one check-only shard.
+  --shards [<N>]          Max parallel test shards: an integer >= 1.
+                          Bare --shards means 4; omitting the flag means
+                          1 (no sharding). CI runs the shards in parallel
+                          inside its single per-OS blood test step;
+                          locally, --run with --shards <N> (N > 1) runs
+                          them concurrently, each with its own --db
+                          store. Mode "none" always emits one
+                          check-only shard.
   --json                  Emit {"mode","targets","direct","reason","shards"} JSON
   --github-output <path>  Append mode=/targets=/shards_json= lines to a
                           GitHub output file (shards_json is compact JSON)
   --graph                 Emit the workspace dependency graph as JSON
   --run                   Run \`blood test\` on the affected targets
-                          (full workspace for mode=all, skip for mode=none)
+                          (full workspace for mode=all, skip for
+                          mode=none). Combined with --shards <N> (N > 1)
+                          and >1 runnable shard, shards run concurrently
+                          with isolated --db stores (sequential fallback
+                          when async spawn is unavailable)
   --self-test             Run built-in deterministic unit tests
   -h, --help              Show this help`);
 }
@@ -1012,6 +1024,126 @@ function parseArgs(argv: string[]): CliOptions {
 
   if (changed.length) opts.changedFiles = changed;
   return opts;
+}
+
+// ---------------------------------------------------------------------------
+// `--run` shard execution: concurrent (async spawn) with a sequential
+// fallback. Parallel shards must never share Blood's default store, so
+// each shard gets an isolated `--db <tmp-dir>`; temp dirs are removed
+// afterwards. VaelJS alpha.18 compatibility: `spawn` is feature-detected
+// (`typeof spawn === "function"`) rather than assumed — alpha.18 is only
+// required to support the long-used `spawnSync`, so when async spawn is
+// unavailable (sync-only runtime) the shards run sequentially with the
+// same --db isolation and aggregated exit code. Output is captured via
+// pipes (numeric file descriptors are not supported by VaelJS stdio)
+// and printed cleanly, in shard order, after every shard finishes.
+// ---------------------------------------------------------------------------
+
+interface ShardRunResult {
+  name: string;
+  code: number;
+  output: string;
+}
+
+function shardTargets(shard: Shard): string[] {
+  return shard.targets ? shard.targets.split(" ").filter((t) => t.length > 0) : [];
+}
+
+function removeDirRecursive(dir: string): void {
+  // Deliberately avoids fs.rmSync (newer-Node/VaelJS surface): plain
+  // readdir/unlink/rmdir keeps this working on alpha.18-era runtimes.
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) removeDirRecursive(full);
+    else {
+      try {
+        fs.unlinkSync(full);
+      } catch {
+        // Best-effort cleanup of a temp dir; never mask the test result.
+      }
+    }
+  }
+  try {
+    fs.rmdirSync(dir);
+  } catch {
+    // Best-effort cleanup of a temp dir; never mask the test result.
+  }
+}
+
+function spawnShard(
+  root: string,
+  shard: Shard,
+  dbDir: string,
+): Promise<ShardRunResult> {
+  return new Promise<ShardRunResult>((resolve) => {
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn("blood", ["test", "--db", dbDir, ...shardTargets(shard)], {
+        cwd: root,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
+      resolve({ name: shard.name, code: 1, output: String(error) });
+      return;
+    }
+    let output = "";
+    child.stdout?.on("data", (chunk: unknown) => {
+      output += String(chunk);
+    });
+    child.stderr?.on("data", (chunk: unknown) => {
+      output += String(chunk);
+    });
+    child.on("error", (error: Error) => {
+      resolve({ name: shard.name, code: 1, output: output + String(error) });
+    });
+    child.on("close", (code: number | null) => {
+      resolve({ name: shard.name, code: code ?? 1, output });
+    });
+  });
+}
+
+function runShardsParallel(root: string, shards: Shard[]): Promise<number> {
+  const dbDirs: string[] = [];
+  const jobs = shards.map((shard, i) => {
+    const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), `blood-shard-${i}-db-`));
+    dbDirs.push(dbDir);
+    return spawnShard(root, shard, dbDir);
+  });
+  return Promise.all(jobs).then((results) => {
+    let overall = 0;
+    for (const result of results) {
+      console.log(`=== ${result.name} (exit ${result.code}) ===`);
+      if (result.output) console.log(result.output);
+      if (result.code !== 0) overall = 1;
+    }
+    for (const dbDir of dbDirs) removeDirRecursive(dbDir);
+    return overall;
+  });
+}
+
+function runShardsSequential(root: string, shards: Shard[]): number {
+  let overall = 0;
+  for (let i = 0; i < shards.length; i++) {
+    const shard = shards[i];
+    if (!shard) continue;
+    const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), `blood-shard-${i}-db-`));
+    console.log(`=== ${shard.name} ===`);
+    const runResult = spawnSync(
+      "blood",
+      ["test", "--db", dbDir, ...shardTargets(shard)],
+      { stdio: "inherit", cwd: root },
+    );
+    removeDirRecursive(dbDir);
+    if (runResult.error) fail(`failed to run blood: ${runResult.error.message}`);
+    if ((runResult.status ?? 1) !== 0) overall = 1;
+  }
+  return overall;
 }
 
 function repoRoot(): string {
@@ -1138,9 +1270,29 @@ function main(): void {
   }
 
   if (opts.run) {
-    if (result.mode === "none") {
+    const runnable = result.shards.filter((s) => s.run_tests);
+    if (result.mode === "none" || runnable.length === 0) {
       console.log("No Blood packages affected; skipping blood test.");
       return;
+    }
+    if (runnable.length > 1) {
+      // --run combined with --shards <N> (N > 1) produced >1 runnable
+      // shard: run them concurrently, each with an isolated --db store.
+      // Feature-detect async spawn for alpha.18 compatibility: if this
+      // runtime is sync-only, fall back to clean sequential execution
+      // (same --db isolation, aggregated exit code) instead of breaking.
+      if (typeof spawn === "function") {
+        // The pending child processes/promise keep the event loop alive
+        // until every shard finishes; then print/cleanup/exit happens
+        // in runShardsParallel's continuation below.
+        runShardsParallel(root, runnable).then(
+          (code) => process.exit(code),
+          (error: unknown) => fail(`failed to run blood shards: ${String(error)}`),
+        );
+        return;
+      }
+      console.log("async spawn unavailable; running shards sequentially.");
+      process.exit(runShardsSequential(root, runnable));
     }
     const args = result.mode === "all" ? ["test"] : ["test", ...result.targets];
     const runResult = spawnSync("blood", args, { stdio: "inherit", cwd: root });

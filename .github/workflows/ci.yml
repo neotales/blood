@@ -181,15 +181,16 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
           echo "Affected packages summary above (mode/targets drive the blood jobs)."
   ci:
-    name: blood (${{ matrix.platform }} · ${{ matrix.shard.name }})
+    name: blood (${{ matrix.platform }})
     strategy:
       fail-fast: false
-      # Cartesian product: (linux-x86_64, macos-arm64) x shards. `platform`
+      # One job per OS; the (up to 4) affected test shards from the
+      # `affected` job run in parallel inside the single `blood test`
+      # step below, each with its own isolated `--db` store. `platform`
       # is mapped to a runner below; Windows runs as the separate
       # blood-windows job (temporary neotales/blood-lang binary).
       matrix:
         platform: [linux-x86_64, macos-arm64]
-        shard: ${{ fromJson(needs.affected.outputs.shards_json) }}
     needs: [affected]
     runs-on: ${{ matrix.platform == 'linux-x86_64' && 'ubuntu-24.04' || 'macos-15' }}
     timeout-minutes: 20
@@ -259,42 +260,115 @@ jobs:
           set -euo pipefail
           blood check
       - name: blood test
-        if: ${{ matrix.shard.run_tests == true }}
         shell: bash
         env:
-          SHARD_NAME: ${{ matrix.shard.name }}
-          SHARD_TARGETS: ${{ matrix.shard.targets }}
+          SHARDS_JSON: ${{ needs.affected.outputs.shards_json }}
         run: |
           set -euo pipefail
-          echo "Running blood test for shard $SHARD_NAME"
-          if [ -z "$SHARD_TARGETS" ]; then
-            blood test
-          else
-            read -r -a targets <<< "$SHARD_TARGETS"
-            blood test "${targets[@]}"
+          # Parse SHARDS_JSON with python3 (safe against quoting/escaping)
+          # into tab-separated lines: <idx>\t<name>\t<run_tests>\t<targets>.
+          parsed="$(python3 - "$SHARDS_JSON" <<'PY'
+          import json, sys
+          shards = json.loads(sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else "[]")
+          for idx, shard in enumerate(shards):
+              run_tests = "true" if shard.get("run_tests") else "false"
+              print(f"{idx}\t{shard.get('name', '')}\t{run_tests}\t{shard.get('targets', '')}")
+          PY
+          )"
+          idxs=()
+          names=()
+          shard_targets=()
+          while IFS=$'\t' read -r idx name run_tests targets; do
+            [ -n "${idx:-}" ] || continue
+            if [ "$run_tests" = "true" ]; then
+              idxs+=("$idx")
+              names+=("$name")
+              shard_targets+=("${targets:-}")
+            fi
+          done <<< "$parsed"
+          if [ "${#idxs[@]}" -eq 0 ]; then
+            echo "No Blood packages affected; skipping blood test."
+            exit 0
           fi
+          if [ "${#idxs[@]}" -eq 1 ]; then
+            echo "Running blood test for shard ${names[0]}"
+            if [ -z "${shard_targets[0]}" ]; then
+              blood test
+            else
+              read -r -a targets <<< "${shard_targets[0]}"
+              blood test "${targets[@]}"
+            fi
+            exit 0
+          fi
+          # >1 runnable shard: run concurrently in the background, each
+          # with an isolated --db store so parallel `blood test`
+          # processes never share the default store.
+          pids=()
+          pid_positions=()
+          for pos in "${!idxs[@]}"; do
+            idx="${idxs[$pos]}"
+            name="${names[$pos]}"
+            tstr="${shard_targets[$pos]}"
+            echo "Starting shard $name in background (db: $RUNNER_TEMP/blood-db-$idx)"
+            if [ -z "$tstr" ]; then
+              blood test --db "$RUNNER_TEMP/blood-db-$idx" >"$RUNNER_TEMP/blood-shard-$idx.log" 2>&1 &
+            else
+              read -r -a targets <<< "$tstr"
+              blood test --db "$RUNNER_TEMP/blood-db-$idx" "${targets[@]}" >"$RUNNER_TEMP/blood-shard-$idx.log" 2>&1 &
+            fi
+            pids+=($!)
+            pid_positions+=("$pos")
+          done
+          codes=()
+          overall=0
+          for k in "${!pids[@]}"; do
+            pos="${pid_positions[$k]}"
+            code=0
+            wait "${pids[$k]}" || code=$?
+            codes[$pos]=$code
+            if [ "$code" -ne 0 ]; then
+              overall=1
+            fi
+          done
+          # Print each shard's log cleanly in order (no interleaving).
+          for pos in "${!idxs[@]}"; do
+            idx="${idxs[$pos]}"
+            name="${names[$pos]}"
+            echo "=== $name (exit ${codes[$pos]}) ==="
+            cat "$RUNNER_TEMP/blood-shard-$idx.log"
+          done
+          rm -rf "$RUNNER_TEMP"/blood-db-*
+          rm -f "$RUNNER_TEMP"/blood-shard-*.log
+          if [ "$overall" -ne 0 ]; then
+            echo "blood test failed for one or more shards."
+            exit 1
+          fi
+          echo "All ${#idxs[@]} blood test shards passed."
       - name: blood lint
-        if: ${{ matrix.shard.run_tests == true }}
         shell: bash
         env:
-          SHARD_NAME: ${{ matrix.shard.name }}
-          SHARD_TARGETS: ${{ matrix.shard.targets }}
+          MODE: ${{ needs.affected.outputs.mode }}
+          AFFECTED_TARGETS: ${{ needs.affected.outputs.targets }}
         run: |
           set -euo pipefail
-          echo "Running blood lint for shard $SHARD_NAME"
-          if [ -z "$SHARD_TARGETS" ]; then
-            blood lint
-          else
-            read -r -a targets <<< "$SHARD_TARGETS"
+          if [ "${MODE:-}" = "none" ]; then
+            echo "No Blood packages affected; skipping blood lint."
+            exit 0
+          fi
+          if [ "${MODE:-}" = "packages" ] && [ -n "${AFFECTED_TARGETS:-}" ]; then
+            echo "Running blood lint on affected targets: $AFFECTED_TARGETS"
+            read -r -a targets <<< "$AFFECTED_TARGETS"
             blood lint "${targets[@]}"
+          else
+            echo "Running blood lint on the full workspace."
+            blood lint
           fi
   # Temporary: pulls Blood v0.0.19 Windows binary from neotales/blood-lang until anomalyco/blood publishes official Windows releases.
   blood-windows:
-    name: blood-windows (${{ matrix.shard.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ${{ fromJson(needs.affected.outputs.shards_json) }}
+    # Single job (no shard matrix); the (up to 4) affected test shards
+    # run in parallel inside the single `blood test` step below via
+    # ForEach-Object -Parallel, each with its own isolated `--db` store.
+    name: blood-windows
     needs: [affected]
     runs-on: windows-2025
     timeout-minutes: 20
@@ -483,36 +557,98 @@ jobs:
           & blood check
           if ($LASTEXITCODE -ne 0) { throw "blood check failed with exit code $LASTEXITCODE." }
       - name: blood test
-        if: ${{ matrix.shard.run_tests == true }}
         shell: pwsh
         env:
-          SHARD_NAME: ${{ matrix.shard.name }}
-          SHARD_TARGETS: ${{ matrix.shard.targets }}
+          SHARDS_JSON: ${{ needs.affected.outputs.shards_json }}
         run: |
           $ErrorActionPreference = "Stop"
-          Write-Host "Running blood test for shard $env:SHARD_NAME"
-          if ([string]::IsNullOrWhiteSpace($env:SHARD_TARGETS)) {
-            & blood test
-            if ($LASTEXITCODE -ne 0) { throw "blood test failed with exit code $LASTEXITCODE." }
+          if ([string]::IsNullOrWhiteSpace($env:SHARDS_JSON)) {
+            $shards = @()
           } else {
-            $targets = @($env:SHARD_TARGETS -split ' ' | Where-Object { $_ -ne "" })
-            & blood test @targets
-            if ($LASTEXITCODE -ne 0) { throw "blood test failed with exit code $LASTEXITCODE." }
+            $shards = @($env:SHARDS_JSON | ConvertFrom-Json)
+          }
+          $runnable = @($shards | Where-Object { $_.run_tests -eq $true })
+          if ($runnable.Count -eq 0) {
+            Write-Host "No Blood packages affected; skipping blood test."
+          } elseif ($runnable.Count -eq 1) {
+            Write-Host "Running blood test for shard $($runnable[0].name)"
+            $targets = @("$($runnable[0].targets)" -split ' ' | Where-Object { $_ -ne "" })
+            if ($targets.Count -eq 0) {
+              & blood test
+              if ($LASTEXITCODE -ne 0) { throw "blood test failed with exit code $LASTEXITCODE." }
+            } else {
+              & blood test @targets
+              if ($LASTEXITCODE -ne 0) { throw "blood test failed with exit code $LASTEXITCODE." }
+            }
+          } else {
+            # >1 runnable shard: run concurrently. ForEach-Object
+            # -Parallel (built into pwsh 7) inherits the process
+            # environment (PATH, BLOOD_CC, INCLUDE/LIB/LIBPATH,
+            # BLOOD_PKG_OFFICIAL_REPO, RUNNER_TEMP, ...) automatically;
+            # each shard gets its own isolated --db store so parallel
+            # `blood test` processes never share the default store.
+            # The workspace path is passed explicitly via $using: because
+            # parallel runspaces do not inherit the caller's location.
+            for ($i = 0; $i -lt $runnable.Count; $i++) {
+              $runnable[$i] | Add-Member -NotePropertyName Idx -NotePropertyValue $i -Force
+            }
+            $rootPath = $PWD.Path
+            $results = @($runnable | ForEach-Object -Parallel -ThrottleLimit 4 {
+              $ErrorActionPreference = "Continue"
+              $PSNativeCommandUseErrorActionPreference = $false
+              Set-Location -LiteralPath $using:rootPath
+              $shard = $_
+              $idx = $shard.Idx
+              $targets = @("$($shard.targets)" -split ' ' | Where-Object { $_ -ne "" })
+              $dbDir = Join-Path $env:RUNNER_TEMP "blood-db-$idx"
+              $code = 1
+              $output = @()
+              try {
+                if ($targets.Count -eq 0) {
+                  $output = @(& blood test --db $dbDir 2>&1 | ForEach-Object { "$_" })
+                } else {
+                  $output = @(& blood test --db $dbDir @targets 2>&1 | ForEach-Object { "$_" })
+                }
+                $code = $LASTEXITCODE
+              } catch {
+                $output = @($_.Exception.Message)
+                $code = 1
+              }
+              [pscustomobject]@{
+                Idx = $idx
+                Name = $shard.name
+                ExitCode = $code
+                Output = ($output -join "`n")
+              }
+            })
+            $results = @($results | Sort-Object Idx)
+            foreach ($result in $results) {
+              Write-Host "=== $($result.Name) (exit $($result.ExitCode)) ==="
+              Write-Host $result.Output
+            }
+            $dbGlob = Join-Path $env:RUNNER_TEMP "blood-db-*"
+            Remove-Item -Path $dbGlob -Recurse -Force -ErrorAction SilentlyContinue
+            if (@($results | Where-Object { $_.ExitCode -ne 0 }).Count -gt 0) {
+              throw "blood test failed for one or more shards."
+            }
+            Write-Host "All $($results.Count) blood test shards passed."
           }
       - name: blood lint
-        if: ${{ matrix.shard.run_tests == true }}
         shell: pwsh
         env:
-          SHARD_NAME: ${{ matrix.shard.name }}
-          SHARD_TARGETS: ${{ matrix.shard.targets }}
+          MODE: ${{ needs.affected.outputs.mode }}
+          AFFECTED_TARGETS: ${{ needs.affected.outputs.targets }}
         run: |
           $ErrorActionPreference = "Stop"
-          Write-Host "Running blood lint for shard $env:SHARD_NAME"
-          if ([string]::IsNullOrWhiteSpace($env:SHARD_TARGETS)) {
-            & blood lint
+          if ($env:MODE -eq "none") {
+            Write-Host "No Blood packages affected; skipping blood lint."
+          } elseif ($env:MODE -eq "packages" -and -not [string]::IsNullOrWhiteSpace($env:AFFECTED_TARGETS)) {
+            Write-Host "Running blood lint on affected targets: $env:AFFECTED_TARGETS"
+            $targets = @($env:AFFECTED_TARGETS -split ' ' | Where-Object { $_ -ne "" })
+            & blood lint @targets
             if ($LASTEXITCODE -ne 0) { throw "blood lint failed with exit code $LASTEXITCODE." }
           } else {
-            $targets = @($env:SHARD_TARGETS -split ' ' | Where-Object { $_ -ne "" })
-            & blood lint @targets
+            Write-Host "Running blood lint on the full workspace."
+            & blood lint
             if ($LASTEXITCODE -ne 0) { throw "blood lint failed with exit code $LASTEXITCODE." }
           }
