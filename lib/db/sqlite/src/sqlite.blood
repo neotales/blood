@@ -7,7 +7,12 @@ pub enum JournalMode {
     Delete,
     /// Write-ahead log: `WAL` (recommended for concurrent readers).
     Wal,
-    /// Journal kept in memory: `MEMORY`.
+    /// Journal kept in memory: `MEMORY`. Valid only for `:memory:`
+    /// databases: `bsqlite` accepts just `WAL` and `DELETE` on files
+    /// (any other `PRAGMA journal_mode` fails `Unsupported`), and it
+    /// ignores the setting entirely for a private-memory volume.
+    /// `SqliteConfig.validate` rejects `.Memory` on file configs and
+    /// `pragma_statements` never emits it.
     Memory,
 }
 
@@ -43,22 +48,29 @@ pub struct SqliteConfig {
     pub journal_mode: JournalMode,
     /// Whether `PRAGMA foreign_keys = ON` is applied.
     pub foreign_keys: bool,
-    /// `PRAGMA busy_timeout` in milliseconds.
+    /// `PRAGMA busy_timeout` in milliseconds (1..=2147483647).
     pub busy_timeout_ms: u64,
-    /// Whether to open the file read-only (existing file only;
-    /// writes fail). Ignored for `:memory:` configs.
+    /// Whether to open the database read-only (existing file only;
+    /// writes fail). For `:memory:` the file-backed reader does not
+    /// apply, but the wrapper still refuses writes on the connection.
     pub read_only: bool,
+    /// Optional per-connection SipHash key for `bsqlite`'s keyed hash
+    /// tables (HashDoS protection on untrusted data). `None` keeps
+    /// the backward-compatible all-zero key of the plain `open*`
+    /// constructors; set it (see `SqliteConnection.open_with_key`)
+    /// whenever queries run over attacker-controlled rows.
+    pub hash_key: Option<std.crypto.SipKey>,
 }
 
 /// Configures a file-backed database at `path` with WAL journaling,
 /// foreign keys on, and a 5 second busy timeout.
 pub fn SqliteConfig.new(path: str) -> SqliteConfig {
-    SqliteConfig { path: path.clone(), journal_mode: .Wal, foreign_keys: true, busy_timeout_ms: 5000u64, read_only: false }
+    SqliteConfig { path: path.clone(), journal_mode: .Wal, foreign_keys: true, busy_timeout_ms: 5000u64, read_only: false, hash_key: .None }
 }
 
 /// Configures a private in-memory database (`:memory:`).
 pub fn SqliteConfig.in_memory() -> SqliteConfig {
-    SqliteConfig { path: ":memory:", journal_mode: .Memory, foreign_keys: true, busy_timeout_ms: 5000u64, read_only: false }
+    SqliteConfig { path: ":memory:", journal_mode: .Memory, foreign_keys: true, busy_timeout_ms: 5000u64, read_only: false, hash_key: .None }
 }
 
 /// Returns the config with journal mode `mode`.
@@ -80,9 +92,17 @@ pub fn SqliteConfig.with_busy_timeout(move c: SqliteConfig, ms: u64) -> SqliteCo
 }
 
 /// Returns the config with read-only mode set to `on` (file-backed
-/// configs only; the file must already exist).
+/// configs require the file to already exist; a `:memory:` config
+/// opens a private volume whose writes this wrapper then refuses).
 pub fn SqliteConfig.with_read_only(move c: SqliteConfig, on: bool) -> SqliteConfig {
     c.read_only = on
+    c
+}
+
+/// Returns the config using SipHash `key` for `bsqlite`'s keyed
+/// query hash tables (HashDoS protection on untrusted data).
+pub fn SqliteConfig.with_hash_key(move c: SqliteConfig, key: std.crypto.SipKey) -> SqliteConfig {
+    c.hash_key = .Some(key)
     c
 }
 
@@ -91,28 +111,88 @@ pub fn SqliteConfig.is_memory(c: SqliteConfig) -> bool {
     c.path == ":memory:"
 }
 
-/// Validates the config: the path must be non-empty.
+/// Validates the config, failing fast with `InvalidConfig`:
+///
+/// - the path is non-empty and free of NUL and ASCII control
+///   characters (which would otherwise fail late inside the engine
+///   as a connection error);
+/// - the path is not a `file:` URI, not any other `scheme://` URL,
+///   and not a `sqlite:` URL (use `SqliteUrl.parse` for URLs);
+/// - the path does not end in a path separator;
+/// - `busy_timeout_ms` is within `1..=2147483647` (SQLite's
+///   `PRAGMA busy_timeout` is an `i32` millisecond count);
+/// - `JournalMode.Memory` is used only for `:memory:` configs
+///   (`bsqlite` rejects `MEMORY` on file-backed databases).
 pub fn SqliteConfig.validate(c: SqliteConfig) -> () fails { neotales.db.DbError } {
     if c.path.is_empty() {
         fail neotales.db.DbError.InvalidConfig { message: "sqlite path is empty" }
     }
+    let bytes = std.bytes.of_str(c.path)
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 0u8 || b < 32u8 || b == 127u8 {
+            fail neotales.db.DbError.InvalidConfig { message: "sqlite path contains NUL or control characters" }
+        }
+        i += 1u64
+    }
+    if starts_with_ci(c.path, "file:") {
+        fail neotales.db.DbError.InvalidConfig { message: "sqlite file: URIs are not supported; pass a plain path or a sqlite: URL" }
+    }
+    if starts_with_ci(c.path, "sqlite:") {
+        fail neotales.db.DbError.InvalidConfig { message: "sqlite: URLs must go through SqliteUrl.parse, not SqliteConfig.new" }
+    }
+    if contains_substr(c.path, "://") {
+        fail neotales.db.DbError.InvalidConfig { message: "sqlite path must not be a scheme URL; pass a plain path or a sqlite: URL" }
+    }
+    let last = bytes[bytes.len() - 1u64]
+    if is_memory_path(c.path) {
+        // `:memory:` is the only sanctioned separator-free spelling;
+        // it cannot end in a separator, so nothing more to check.
+    } else if last == 47u8 || last == 92u8 {
+        fail neotales.db.DbError.InvalidConfig { message: "sqlite path must name a database file, not end in a path separator" }
+    }
+    if c.busy_timeout_ms == 0u64 || c.busy_timeout_ms > 2147483647u64 {
+        fail neotales.db.DbError.InvalidConfig { message: "sqlite busy_timeout_ms must be within 1..=2147483647" }
+    }
+    if c.journal_mode == .Memory && !c.is_memory() {
+        fail neotales.db.DbError.InvalidConfig { message: "journal_mode MEMORY is only valid for :memory: databases (bsqlite supports WAL/DELETE on files)" }
+    }
 }
 
-/// A setup description safe to log: path, journal mode, foreign
-/// keys, and busy timeout (no secrets exist in a SQLite path).
+/// Whether `path` is the in-memory spelling.
+priv fn is_memory_path(path: str) -> bool {
+    path == ":memory:"
+}
+
+/// A setup description safe to log: the path is redacted (a
+/// misconfigured secret-bearing URL must never reach logs verbatim),
+/// plus journal mode, foreign keys, and busy timeout.
 pub fn SqliteConfig.describe(c: SqliteConfig) -> str {
-    "sqlite:${c.path} journal=${c.journal_mode.name()} foreign_keys=${c.foreign_keys} busy_timeout_ms=${c.busy_timeout_ms} read_only=${c.read_only}"
+    let shown = if c.is_memory() { ":memory:" } else { "[redacted]" }
+    "sqlite:${shown} journal=${c.journal_mode.name()} foreign_keys=${c.foreign_keys} busy_timeout_ms=${c.busy_timeout_ms} read_only=${c.read_only}"
+}
+
+/// A maximally redacted one-line description for trust boundaries:
+/// only the path length in bytes, never the path itself.
+pub fn SqliteConfig.describe_redacted(c: SqliteConfig) -> str {
+    "sqlite config (redacted, path ${c.path.len()} bytes, journal=${c.journal_mode.name()})"
 }
 
 /// The `PRAGMA` statements a real SQLite connection must run first,
-/// in order, each terminated with `;`.
+/// in order, each terminated with `;`. The journal-mode statement
+/// is omitted for `:memory:` configs and for `JournalMode.Memory`:
+/// `bsqlite` ignores it for in-memory volumes and rejects `MEMORY`
+/// on files, so emitting it could only fail.
 pub fn pragma_statements(c: SqliteConfig) -> Vec<str> {
     let fk = if c.foreign_keys { "ON" } else { "OFF" }
-    [
-        "PRAGMA journal_mode = ${c.journal_mode.name()};",
-        "PRAGMA foreign_keys = ${fk};",
-        "PRAGMA busy_timeout = ${c.busy_timeout_ms};",
-    ]
+    let out: Vec<str> = []
+    if !c.is_memory() && c.journal_mode != .Memory {
+        out.push("PRAGMA journal_mode = ${c.journal_mode.name()};")
+    }
+    out.push("PRAGMA foreign_keys = ${fk};")
+    out.push("PRAGMA busy_timeout = ${c.busy_timeout_ms};")
+    out
 }
 
 /// The pragmas as one script (each statement on its own line).
@@ -131,47 +211,127 @@ pub struct SqliteUrl {
     pub path: str,
     /// Whether this URL names an in-memory database.
     pub memory: bool,
-    /// The `mode` query parameter (`"rwc"`, `"ro"`, ...), if any.
+    /// The normalized (lowercase) `mode` query parameter
+    /// (`"ro"`, `"rw"`, `"rwc"`, `"wal"`, `"delete"`, `"memory"`),
+    /// if any. `SqliteUrl.parse` rejects every other value.
     pub mode: Option<str>,
 }
 
-/// Parses `url`. Accepted spellings:
+/// Parses `url`, failing closed with `InvalidConfig` on anything
+/// ambiguous. Accepted spellings:
 ///
-/// - `sqlite://path/to/file.db`, `sqlite:///absolute/path.db`
-/// - `sqlite:path/to/file.db?mode=rwc`
-/// - `sqlite://:memory:`, `sqlite::memory:`, `:memory:`
-/// - a bare path such as `app.db`
+/// - `sqlite:///absolute/path.db` (empty host) and the legacy
+///   `sqlite://:memory:`
+/// - `sqlite:path/to/file.db?mode=ro` (`ro`, `rw`, `rwc`, `wal`,
+///   `delete`, `rollback`, or `memory` — matched case-insensitively;
+///   `memory` requires a `:memory:` path)
+/// - `sqlite::memory:`, `:memory:`
+/// - a bare path such as `app.db` (a file literally named `memory`
+///   stays a file named `memory`)
 ///
-/// A query string is split off; only `mode=` is retained.
+/// Rejected: `#` fragments anywhere, `file:` URIs (any case), any
+/// non-`sqlite:` scheme (including `postgres://…`), a non-empty
+/// host on `sqlite://…` (`sqlite://localhost/var/app.db`), unknown
+/// or duplicate query parameters (only a single `mode=` is kept),
+/// and unknown `mode=` values — historically these were silently
+/// dropped, which could turn a requested read-only open read-write.
 pub fn SqliteUrl.parse(url: str) -> SqliteUrl fails { neotales.db.DbError } {
     if url.is_empty() {
         fail neotales.db.DbError.InvalidConfig { message: "empty sqlite url" }
     }
-    let rest: str = url.clone()
-    if rest.starts_with("sqlite://") {
-        rest = url[9u64..].clone()
-    } else if rest.starts_with("sqlite:") {
-        rest = url[7u64..].clone()
+    if contains_byte(url, 35u8) {
+        fail neotales.db.DbError.InvalidConfig { message: "sqlite url must not contain a # fragment" }
     }
-    // Split off the query string.
-    let mode: Option<str> = .None
-    let path_part: str = rest.clone()
-    match find_byte_index(rest, 63u8) {
+    if starts_with_ci(url, "file:") {
+        fail neotales.db.DbError.InvalidConfig { message: "sqlite file: URIs are not supported; use sqlite:path or a bare path" }
+    }
+    // Split off the query string at the first '?'.
+    let before_query: str = url.clone()
+    let query: Option<str> = .None
+    match find_byte_index(url, 63u8) {
         .Some(at) => {
-            path_part = rest[0u64..at].clone()
-            let query = rest[at + 1u64..].clone()
-            for pair in query.split("&") {
-                if pair.starts_with("mode=") {
-                    mode = .Some(pair[5u64..].clone())
+            before_query = url[0u64..at].clone()
+            query = .Some(url[at + 1u64..].clone())
+        }
+        .None => (),
+    }
+    let path_part: str = before_query.clone()
+    let memory = false
+    if starts_with_ci(before_query, "sqlite://") {
+        let rest = before_query[9u64..].clone()
+        if rest == ":memory:" {
+            path_part = ":memory:"
+            memory = true
+        } else if rest.starts_with("/") {
+            path_part = rest.clone()
+        } else if rest.is_empty() {
+            fail neotales.db.DbError.InvalidConfig { message: "sqlite url has no path" }
+        } else {
+            fail neotales.db.DbError.InvalidConfig { message: "sqlite:// urls must have an empty host (use sqlite:///absolute/path.db or sqlite:relative/path.db)" }
+        }
+    } else if starts_with_ci(before_query, "sqlite:") {
+        let rest = before_query[7u64..].clone()
+        if rest.is_empty() {
+            fail neotales.db.DbError.InvalidConfig { message: "sqlite url has no path" }
+        }
+        path_part = rest.clone()
+        memory = rest == ":memory:"
+    } else if before_query == ":memory:" {
+        path_part = ":memory:"
+        memory = true
+    } else {
+        if contains_substr(before_query, "://") {
+            fail neotales.db.DbError.InvalidConfig { message: "unsupported sqlite url scheme; use sqlite:, :memory:, or a bare path" }
+        }
+        if has_scheme_prefix(before_query) {
+            fail neotales.db.DbError.InvalidConfig { message: "unsupported sqlite url scheme; use sqlite:, :memory:, or a bare path" }
+        }
+        path_part = before_query.clone()
+    }
+    if path_part.is_empty() {
+        fail neotales.db.DbError.InvalidConfig { message: "sqlite url has no path" }
+    }
+    // The query string, when present, is exactly one `mode=` pair.
+    let mode: Option<str> = .None
+    match query {
+        .Some(q) => {
+            if q.is_empty() {
+                fail neotales.db.DbError.InvalidConfig { message: "sqlite url has an empty query string" }
+            }
+            for pair in q.split("&") {
+                if pair.is_empty() {
+                    fail neotales.db.DbError.InvalidConfig { message: "sqlite url query contains an empty parameter" }
+                }
+                match find_byte_index(pair, 61u8) {
+                    .Some(eq) => {
+                        let key = pair[0u64..eq].clone()
+                        let value = pair[eq + 1u64..].clone()
+                        if key.lower() != "mode" {
+                            fail neotales.db.DbError.InvalidConfig { message: "unsupported sqlite url query parameter (only mode= is supported)" }
+                        }
+                        if mode is .Some(_) {
+                            fail neotales.db.DbError.InvalidConfig { message: "duplicate mode= parameter in sqlite url" }
+                        }
+                        if value.is_empty() {
+                            fail neotales.db.DbError.InvalidConfig { message: "empty mode= value in sqlite url" }
+                        }
+                        let lower = value.lower()
+                        let known = lower == "ro" || lower == "rw" || lower == "rwc" || lower == "wal" || lower == "delete" || lower == "rollback" || lower == "memory"
+                        if !known {
+                            fail neotales.db.DbError.InvalidConfig { message: "unsupported mode= value in sqlite url (expected ro, rw, rwc, wal, delete, or memory)" }
+                        }
+                        mode = .Some(lower)
+                    }
+                    .None => fail neotales.db.DbError.InvalidConfig { message: "sqlite url query parameters must be key=value (only mode= is supported)" },
                 }
             }
         }
         .None => (),
     }
-    if path_part.is_empty() {
-        fail neotales.db.DbError.InvalidConfig { message: "sqlite url has no path" }
+    if mode == .Some("memory") && !memory {
+        fail neotales.db.DbError.InvalidConfig { message: "mode=memory requires a :memory: path" }
     }
-    if path_part == ":memory:" || path_part == "memory" {
+    if memory {
         return SqliteUrl { path: ":memory:", memory: true, mode }
     }
     SqliteUrl { path: path_part.clone(), memory: false, mode }
@@ -179,34 +339,55 @@ pub fn SqliteUrl.parse(url: str) -> SqliteUrl fails { neotales.db.DbError } {
 
 /// Builds the `SqliteConfig` for a parsed URL: an in-memory config
 /// for `:memory:`, otherwise the file config with the journal mode
-/// from `?mode=` when it names one (`wal`).
+/// from `?mode=` when it names one (`wal`/`delete`) and read-only
+/// for `?mode=ro` (any case). `SqliteUrl.parse` is the fail-closed
+/// gatekeeper; a hand-built `SqliteUrl` with an unrecognized mode
+/// keeps the base config here (and `validate` still checks the
+/// resulting path and journal mode at open time).
 pub fn SqliteUrl.config(u: SqliteUrl) -> SqliteConfig {
     let base = if u.memory { SqliteConfig.in_memory() } else { SqliteConfig.new(u.path) }
-    let with_mode = match u.mode {
-        .Some(mode) => match JournalMode.from_name(mode) {
-            .Some(jm) => base.with_journal_mode(jm),
-            .None => base,
-        },
-        .None => base,
-    }
     match u.mode {
         .Some(mode) => {
-            if mode == "ro" {
-                with_mode.with_read_only(true)
+            let lower = mode.lower()
+            if lower == "ro" {
+                base.with_read_only(true)
+            } else if lower == "wal" {
+                base.with_journal_mode(.Wal)
+            } else if lower == "delete" || lower == "rollback" {
+                base.with_journal_mode(.Delete)
+            } else if lower == "memory" {
+                base.with_journal_mode(.Memory)
             } else {
-                with_mode
+                base
             }
         }
-        .None => with_mode,
+        .None => base,
     }
 }
 
-/// A redacted one-line description of the URL (path and mode only).
+/// A redacted one-line description of the URL, safe to log: the
+/// path is never echoed (except the literal `:memory:`) and the
+/// mode is echoed only when it is a recognized normalized value.
 pub fn SqliteUrl.describe(u: SqliteUrl) -> str {
+    let shown_path = if u.memory { ":memory:" } else { "[redacted]" }
     match u.mode {
-        .Some(mode) => "sqlite:${u.path} mode=${mode}",
-        .None => "sqlite:${u.path}",
+        .Some(mode) => {
+            let lower = mode.lower()
+            let known = lower == "ro" || lower == "rw" || lower == "rwc" || lower == "wal" || lower == "delete" || lower == "rollback" || lower == "memory"
+            if known {
+                "sqlite:${shown_path} mode=${lower}"
+            } else {
+                "sqlite:${shown_path} mode=[redacted]"
+            }
+        }
+        .None => "sqlite:${shown_path}",
     }
+}
+
+/// A maximally redacted one-line description for trust boundaries:
+/// only the path length in bytes, never the path itself.
+pub fn SqliteUrl.describe_redacted(u: SqliteUrl) -> str {
+    "sqlite url (redacted, path ${u.path.len()} bytes)"
 }
 
 /// The byte index of the first `needle` in `s`, if any.
@@ -220,6 +401,86 @@ priv fn find_byte_index(s: str, needle: u8) -> Option<u64> {
         i += 1u64
     }
     .None
+}
+
+/// Whether `s` contains byte `needle`.
+priv fn contains_byte(s: str, needle: u8) -> bool {
+    find_byte_index(s, needle) is .Some(_)
+}
+
+/// Whether `s` contains substring `needle` (ASCII needles only in
+/// practice: the checks above pass `"://"`).
+priv fn contains_substr(s: str, needle: str) -> bool {
+    let hay = std.bytes.of_str(s)
+    let ndl = std.bytes.of_str(needle)
+    if ndl.is_empty() {
+        return true
+    }
+    if ndl.len() > hay.len() {
+        return false
+    }
+    let i = 0u64
+    while i + ndl.len() <= hay.len() {
+        let j = 0u64
+        let matched = true
+        while j < ndl.len() {
+            if hay[i + j] != ndl[j] {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Whether `s` starts with `prefix`, case-insensitively (`prefix`
+/// is ASCII; both sides are compared byte-wise after lowering the
+/// same-length head of `s`, which is safe because the prefix bytes
+/// are ASCII and a multibyte head simply fails to match).
+priv fn starts_with_ci(s: str, prefix: str) -> bool {
+    let sbytes = std.bytes.of_str(s)
+    let pbytes = std.bytes.of_str(prefix)
+    if pbytes.len() > sbytes.len() {
+        return false
+    }
+    let i = 0u64
+    while i < pbytes.len() {
+        let sb = sbytes[i]
+        let pb = pbytes[i]
+        let sb_lower = if sb >= 65u8 && sb <= 90u8 { sb + 32u8 } else { sb }
+        let pb_lower = if pb >= 65u8 && pb <= 90u8 { pb + 32u8 } else { pb }
+        if sb_lower != pb_lower {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Whether `s` begins with a scheme-like prefix
+/// (`word:` where `word` is two or more scheme characters before
+/// any `/`). A single letter before the colon is left alone so
+/// Windows drive paths (`C:\app.db`, `C:/app.db`) stay bare paths.
+priv fn has_scheme_prefix(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 58u8 {
+            return i > 1u64
+        }
+        let is_scheme = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 43u8 || b == 45u8 || b == 46u8
+        if !is_scheme {
+            return false
+        }
+        i += 1u64
+    }
+    false
 }
 
 /// The migration bookkeeping table DDL for SQLite.
