@@ -53,7 +53,10 @@ pub fn SinkRule.matches(r: SinkRule, ev: AlertEvent) -> bool {
 /// A trailing dot on the prefix is treated as already-delimited.
 priv fn category_matches(prefix: str, category: str) -> bool {
     if prefix.is_empty() {
-        return true
+        // An empty prefix matches nothing: the match-all case is an
+        // empty prefix *list*, and a stray `""` entry must not
+        // silently widen a configured filter to every category.
+        return false
     }
     if category == prefix {
         return true
@@ -68,9 +71,16 @@ priv fn category_matches(prefix: str, category: str) -> bool {
 ///
 /// Deduplication applies per rule and only to events carrying an
 /// explicit `dedupe_key`. Keys longer than `max_key_bytes` are stored
-/// as a bounded prefix plus a SHA-256 fingerprint, so the map never
-/// holds unbounded key material (and distinct long keys stay
-/// collision-resistant).
+/// as a bounded prefix plus the first 8 bytes of their SHA-256
+/// fingerprint (16 hex chars, 64 bits), so the map never holds
+/// unbounded key material (and distinct long keys stay
+/// collision-resistant). A delivery is recorded only after it
+/// succeeds (or ends `Uncertain`, where a recipient may already
+/// have received it): a total failure leaves the key unsuppressed
+/// for the next attempt. Recording is per severity, so a higher
+/// severity is never suppressed by an earlier lower-severity
+/// delivery of the same key (escalation), while an equal or lower
+/// severity within the window is.
 @derive(Copy, Eq)
 pub struct DedupeConfig {
     /// Suppression window in seconds (`0` disables deduplication).
@@ -115,28 +125,39 @@ pub fn DedupeConfig.is_enabled(c: DedupeConfig) -> bool {
 }
 
 /// Validates the bounds: `window_secs <= 31_536_000` (365 days),
-/// `max_entries >= 1` and `max_key_bytes >= 16` when enabled.
+/// `max_entries >= 1`, and `max_key_bytes >= 16`. The entry/key
+/// bounds are checked even when `window_secs == 0` (dedupe
+/// disabled): a config validated while disabled must stay valid
+/// when the window is later re-enabled.
 pub fn DedupeConfig.validate(c: DedupeConfig) -> () fails { NotificationError } {
     if c.window_secs > 31536000u64 {
         fail .InvalidConfig { message: "dedupe window_secs must not exceed 365 days" }
     }
-    if c.is_enabled() {
-        if c.max_entries == 0u64 {
-            fail .InvalidConfig { message: "dedupe max_entries must be at least 1" }
-        }
-        if c.max_key_bytes < 16u64 {
-            fail .InvalidConfig { message: "dedupe max_key_bytes must be at least 16" }
-        }
+    if c.max_entries == 0u64 {
+        fail .InvalidConfig { message: "dedupe max_entries must be at least 1" }
+    }
+    if c.max_key_bytes < 16u64 {
+        fail .InvalidConfig { message: "dedupe max_key_bytes must be at least 16" }
     }
     ()
 }
 
-/// Deterministic SipHash key for the dedupe map (process-latched seed
-/// mixed with a monotonic id; same pattern as `neotales.dotenv`).
+/// SipHash key for the dedupe map, derived purely from a monotonic
+/// unique id (same pattern as `neotales.dotenv`'s pure path).
+/// This NEVER calls `std.sync.latch_process_seed`: latching the
+/// process seed with a hardcoded literal on first use would
+/// permanently poison the runtime root's seed with a public value
+/// and block every later caller from latching real OS entropy —
+/// and a predictable latched seed would defeat `SecureMap`'s
+/// HashDoS defense anyway. The trade-off of the pure path is that
+/// the key sequence is predictable (unique ids are sequential), so
+/// it is not HashDoS-resistant against offline collision
+/// precomputation; use `AlertRouter.new_seeded()` (OS entropy via
+/// `std.sys.Random`) where dedupe keys are attacker-controlled.
 @overflow(wrap)
 priv fn dedupe_sip_key() -> std.crypto.SipKey {
-    let seed = std.sync.latch_process_seed(12401236934845016255u64)
     let unique = std.sync.next_unique_id()
+    let seed = unique * 11400714819323198485u64 + 7046029288634856823u64
     let k0 = seed ^ (unique * 11400714819323198485u64)
     let k1 = (seed ^ (unique + 7046029288634856823u64)) * 2685821657736338717u64
     let bytes: [u8; 16] = [0u8; 16]
@@ -147,6 +168,64 @@ priv fn dedupe_sip_key() -> std.crypto.SipKey {
         i = i + 1u64
     }
     std.crypto.SipKey.from_bytes(bytes)
+}
+
+/// Jitter PRNG seed for the pure `AlertRouter.new()` path, derived
+/// from a fresh monotonic unique id so distinct routers in one
+/// process do not share one hardcoded backoff sequence (which
+/// would synchronise their retry storms). Predictable across
+/// processes like `dedupe_sip_key`; use
+/// `AlertRouter.new_seeded()` or `with_rng_seed` for OS-seeded or
+/// explicitly seeded jitter.
+@overflow(wrap)
+priv fn fresh_rng_seed() -> u64 {
+    let unique = std.sync.next_unique_id()
+    let x = unique * 11400714819323198485u64 + 7046029288634856823u64
+    let x = x ^ (x >> 33u64)
+    let x = x * 2685821657736338717u64
+    x ^ (x >> 29u64)
+}
+
+/// Saturating `u64` addition (router arithmetic must never trap on
+/// `@overflow(trap)` for extreme configured caps or timestamps).
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if a > 18446744073709551615u64 - b {
+        18446744073709551615u64
+    } else {
+        a + b
+    }
+}
+
+/// Saturating `a * 1000` (seconds-to-milliseconds for retry caps).
+priv fn sat_mul_1000(a: u64) -> u64 {
+    if a > 18446744073709551u64 {
+        18446744073709551615u64
+    } else {
+        a * 1000u64
+    }
+}
+
+/// Numeric rank of a severity for dedupe escalation keys
+/// (`Debug`=0 .. `Critical`=4, matching the declared order).
+priv fn severity_rank(s: Severity) -> u64 {
+    match s {
+        .Debug => 0u64,
+        .Info => 1u64,
+        .Warn => 2u64,
+        .Error => 3u64,
+        .Critical => 4u64,
+    }
+}
+
+/// Severity of the given dedupe rank (inverse of `severity_rank`).
+priv fn severity_of_rank(rank: u64) -> Severity {
+    match rank {
+        4u64 => .Critical,
+        3u64 => .Error,
+        2u64 => .Warn,
+        1u64 => .Info,
+        _ => .Debug,
+    }
 }
 
 /// Bounds a dedupe key to `max_bytes`: short keys pass through; long
@@ -220,11 +299,49 @@ pub struct AlertRouter {
 /// Router with no rules, default dedupe (60 s), queue capacity 256,
 /// and retries: 2 after the first attempt, decorrelated jitter
 /// 250 ms..30 s, `Retry-After` capped at 120 s.
+///
+/// Effect-free and infallible: the dedupe map key and the jitter
+/// PRNG are seeded purely (see `dedupe_sip_key`/`fresh_rng_seed`),
+/// which keeps this constructor's historical signature. The pure
+/// seeds are predictable across processes; where dedupe keys are
+/// attacker-controlled or retry synchronisation matters, prefer
+/// `AlertRouter.new_seeded()` (OS entropy) instead.
 pub fn AlertRouter.new() -> AlertRouter {
+    make_router(move std.SecureMap.with_key(dedupe_sip_key()), neotales.retry.Prng.new(fresh_rng_seed()))
+}
+
+/// Router like `AlertRouter.new()`, but the dedupe `SipHash` key
+/// (`std.SecureMap.new()`) and the retry-jitter PRNG seed both come
+/// from OS entropy (`std.sys.Random`): HashDoS-resistant dedupe
+/// and jitter sequences that no other process can predict or
+/// synchronise with. Fails when the OS random source does.
+pub fn AlertRouter.new_seeded() -> AlertRouter needs { std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let map = std.SecureMap.new()?
+    let bytes = std.sys.Random.bytes(8u64)?
+    let seed = rng_seed_from_bytes(bytes)
+    make_router(move map, neotales.retry.Prng.new(seed))
+}
+
+/// Folds random bytes into a PRNG seed, mixing in a monotonic id so
+/// even a degenerate all-zero draw does not yield seed `0`.
+@overflow(wrap)
+priv fn rng_seed_from_bytes(bytes: Vec<u8>) -> u64 {
+    let seed = std.sync.next_unique_id() * 11400714819323198485u64
+    let i = 0u64
+    while i < bytes.len() {
+        seed = seed ^ ((bytes[i].to_u64() + 1u64) * 1099511628211u64)
+        seed = seed * 2685821657736338717u64
+        i = i + 1u64
+    }
+    if seed == 0u64 { 7046029288634856823u64 } else { seed }
+}
+
+/// Shared `AlertRouter` construction for `new()`/`new_seeded()`.
+priv fn make_router(move map: std.SecureMap<str, u64>, rng: neotales.retry.Prng) -> AlertRouter {
     AlertRouter {
         rules: [],
         dedupe: DedupeConfig.new(),
-        dedupe_expiry: std.SecureMap.with_key(dedupe_sip_key()),
+        dedupe_expiry: map,
         dedupe_order: [],
         suppressed_total: 0u64,
         evicted_total: 0u64,
@@ -236,8 +353,15 @@ pub fn AlertRouter.new() -> AlertRouter {
         max_delay_ms: 30000u64,
         max_retry_after_secs: 120u64,
         attempt_budget_ms: 0u64,
-        rng: neotales.retry.Prng.new(88172645463325252u64),
+        rng,
     }
+}
+
+/// Returns a copy whose retry-jitter PRNG is seeded with `seed`
+/// (deterministic jitter sequences for tests and replay).
+pub fn AlertRouter.with_rng_seed(move r: AlertRouter, seed: u64) -> AlertRouter {
+    r.rng = neotales.retry.Prng.new(seed)
+    r
 }
 
 /// Returns a copy with `rule` appended.
@@ -333,87 +457,145 @@ pub fn AlertRouter.try_enqueue(mut r: AlertRouter, ev: AlertEvent) -> () fails {
     ()
 }
 
-/// Validates the router configuration (dedupe bounds, retry shape).
+/// Maximum accepted `max_retries` (retries after the first
+/// attempt). Larger values are rejected as `InvalidConfig` rather
+/// than overflowing attempt accounting or looping unboundedly.
+pub const MAX_ROUTER_RETRIES: u64 = 100u64;
+
+/// Maximum accepted `Retry-After` cap in seconds
+/// (`u64::MAX / 1000`, so the cap's millisecond form cannot
+/// overflow when multiplied during dispatch).
+pub const MAX_RETRY_AFTER_CAP_SECS: u64 = 18446744073709551u64;
+
+/// Validates the router configuration (dedupe bounds, queue
+/// capacity, retry shape and caps). `dispatch_now` runs this
+/// check before delivering; the `with_*` builders deliberately
+/// stay infallible, so an invalid combination is reported here
+/// (or by `dispatch_now`) instead of trapping mid-dispatch.
 pub fn AlertRouter.validate(r: AlertRouter) -> () fails { NotificationError } {
     r.dedupe.validate()?
+    if r.queue_capacity == 0u64 {
+        fail .InvalidConfig { message: "alert router queue_capacity must be at least 1" }
+    }
+    if r.max_retries > MAX_ROUTER_RETRIES {
+        fail .InvalidConfig { message: "alert router max_retries must not exceed ${MAX_ROUTER_RETRIES}" }
+    }
     if r.max_delay_ms < r.base_delay_ms {
         fail .InvalidConfig { message: "retry max_delay_ms must not be below base_delay_ms" }
+    }
+    if r.max_retry_after_secs > MAX_RETRY_AFTER_CAP_SECS {
+        fail .InvalidConfig { message: "alert router retry_after_cap_secs is too large" }
     }
     ()
 }
 
-/// Drops expired dedupe entries (by `now_unix`) from map and order.
+/// Drops expired dedupe entries (by `now_unix`) from map and
+/// order in a single filter pass over the FIFO order queue: kept
+/// keys are collected once and the map is pruned alongside, so a
+/// purge costs O(entries) with no per-key queue rebuilds.
 priv fn AlertRouter.purge_expired(mut r: AlertRouter, now_unix: u64) {
     if !r.dedupe.is_enabled() {
         return
     }
-    let order = r.dedupe_order.clone()
+    let order = std.mem.take(mut r.dedupe_order)
+    let kept: Vec<str> = Vec.with_capacity(order.len())
     for key in move order {
-        let expiry = r.dedupe_expiry.get_cloned_str(key.clone())
+        let expiry = r.dedupe_expiry.get_cloned_str(key)
         match expiry {
             .Some(exp) => {
                 if exp <= now_unix {
                     r.dedupe_expiry.remove(key) ?? 0u64
-                    remove_from_order(mut r.dedupe_order, key.clone())
+                } else {
+                    kept.push(key)
                 }
             }
-            .None => {
-                remove_from_order(mut r.dedupe_order, key.clone())
-            }
+            .None => {}
         }
     }
+    r.dedupe_order = move kept
 }
 
-/// Removes the first occurrence of `key` from `order`, if present.
-priv fn remove_from_order(mut order: Vec<str>, key: str) {
-    let kept: Vec<str> = std.mem.take(mut order)
-    let out: Vec<str> = []
-    let dropped = false
-    for k in move kept {
-        if !dropped && k == key {
-            dropped = true
-        } else {
-            out.push(k)
-        }
-    }
-    order = move out
+/// Composite dedupe storage key for one (rule, severity, raw key).
+priv fn dedupe_composite_key(rule_idx: u64, sev: Severity, raw_key: str, max_key_bytes: u64) -> str {
+    "${rule_idx}:${severity_rank(sev)}:${bound_dedupe_key(raw_key, max_key_bytes)}"
 }
 
-/// Reservations/eviction bookkeeping for one (rule, event) delivery.
-/// Returns `true` when the delivery is suppressed by dedupe.
+/// Whether a live dedupe entry at severity `>= ev.severity`
+/// suppresses this delivery: an equal- or higher-severity delivery
+/// inside the window suppresses, but a higher-severity event is
+/// never suppressed by a lower-severity entry, so escalations
+/// always go through. Callers purge expired entries first
+/// (`dispatch_event` does), so any hit is live. Does not record
+/// anything: recording happens in `dedupe_record` only after
+/// delivery, so total failures never suppress retries.
 priv fn AlertRouter.dedupe_suppresses(mut r: AlertRouter, rule_idx: u64, ev: AlertEvent, now_unix: u64) -> bool {
     if !r.dedupe.is_enabled() {
         return false
     }
     let raw_key = match ev.dedupe_key {
-        .Some(k) => k.clone(),
+        .Some(k) => k,
         .None => return false,
     }
     if raw_key.is_empty() {
         return false
     }
-    r.purge_expired(now_unix)
-    let composite = "${rule_idx}:${bound_dedupe_key(raw_key, r.dedupe.max_key_bytes)}"
-    let existing = r.dedupe_expiry.get_cloned_str(composite.clone())
-    match existing {
-        .Some(exp) => {
-            if exp > now_unix {
-                r.suppressed_total = r.suppressed_total + 1u64
-                return true
+    let rank = severity_rank(ev.severity)
+    let sev_rank = rank
+    while sev_rank <= 4u64 {
+        let composite = dedupe_composite_key(rule_idx, severity_of_rank(sev_rank), raw_key, r.dedupe.max_key_bytes)
+        match r.dedupe_expiry.get_cloned_str(composite) {
+            .Some(exp) => {
+                if exp > now_unix {
+                    r.suppressed_total = sat_add(r.suppressed_total, 1u64)
+                    return true
+                }
             }
+            .None => {}
         }
-        .None => {}
+        sev_rank = sev_rank + 1u64
     }
-    if r.dedupe_expiry.len() >= r.dedupe.max_entries {
-        let oldest = r.dedupe_order[0u64].clone()
-        r.dedupe_expiry.remove(oldest.clone()) ?? 0u64
-        remove_from_order(mut r.dedupe_order, oldest.clone())
-        r.evicted_total = r.evicted_total + 1u64
-    }
-    let expiry = now_unix + r.dedupe.window_secs
-    r.dedupe_expiry.insert(composite.clone(), expiry)
-    r.dedupe_order.push(composite)
     false
+}
+
+/// Records a delivered (rule, event) dedupe entry after delivery:
+/// inserts the (rule, severity) expiry, evicting oldest FIFO
+/// entries while at capacity. A no-op when dedupe is disabled or
+/// the event carries no (non-empty) key. Must only be called for
+/// deliveries whose outcome is success or `Uncertain` — never on
+/// total failure (that is the rollback: nothing was recorded).
+priv fn AlertRouter.dedupe_record(mut r: AlertRouter, rule_idx: u64, ev: AlertEvent, now_unix: u64) {
+    if !r.dedupe.is_enabled() || r.dedupe.max_entries == 0u64 {
+        return
+    }
+    let raw_key = match ev.dedupe_key {
+        .Some(k) => k,
+        .None => return,
+    }
+    if raw_key.is_empty() {
+        return
+    }
+    let composite = dedupe_composite_key(rule_idx, ev.severity, raw_key, r.dedupe.max_key_bytes)
+    if r.dedupe_expiry.get_cloned_str(composite.clone()) is .Some(_) {
+        // Already tracked (e.g. a re-record after escalation):
+        // refresh the expiry in place without duplicating the
+        // FIFO order entry.
+        r.dedupe_expiry.insert(composite, sat_add(now_unix, r.dedupe.window_secs))
+        return
+    }
+    while r.dedupe_expiry.len() >= r.dedupe.max_entries {
+        if r.dedupe_order.is_empty() {
+            break
+        }
+        let oldest = r.dedupe_order[0u64].clone()
+        r.dedupe_order.try_remove(0u64) ?? ""
+        r.dedupe_expiry.remove(oldest) ?? 0u64
+        r.evicted_total = sat_add(r.evicted_total, 1u64)
+    }
+    if r.dedupe_expiry.len() < r.dedupe.max_entries {
+        let expiry = sat_add(now_unix, r.dedupe.window_secs)
+        r.dedupe_expiry.insert(composite.clone(), expiry)
+        r.dedupe_order.push(composite)
+    }
 }
 
 /// Delivers one event to one rule with retries; updates `report`.
@@ -421,74 +603,92 @@ priv fn AlertRouter.dedupe_suppresses(mut r: AlertRouter, rule_idx: u64, ev: Ale
 /// sink forbids it (converted to `Uncertain`), with decorrelated
 /// jitter waits (recorded in the report, `Retry-After` honored as a
 /// floor and capped) and the optional summed-wait budget enforced
-/// via `neotales.resilience.TimeoutPolicy`.
+/// via `neotales.resilience.TimeoutPolicy`. All counter/cap
+/// arithmetic saturates, so extreme configured caps cannot trap.
+///
+/// Returns whether the delivery may have reached a recipient
+/// (success, or an `Uncertain` outcome): the caller records a
+/// dedupe entry only in that case, rolling back (never recording)
+/// on total failure.
 priv fn AlertRouter.deliver_to_rule(
     mut r: AlertRouter,
     rule_idx: u64,
     ev: AlertEvent,
     mut report: DispatchReport,
-) -> () needs { http.Client, std.Log, EmailTransport } {
+) -> bool needs { http.Client, std.Log, EmailTransport } {
     let caps = r.rules[rule_idx].sink.capabilities()
     let sink_name = r.rules[rule_idx].sink.name()
-    let attempts_cap = r.max_retries + 1u64
+    // `dispatch_now` rejects `max_retries > MAX_ROUTER_RETRIES`
+    // via `validate()`, but `flush`/`shutdown` cannot fail; clamp
+    // here too so an unvalidated router degrades to bounded
+    // retries instead of looping (or trapping) on absurd caps.
+    let attempts_cap = sat_add(r.max_retries, 1u64)
+    if attempts_cap > MAX_ROUTER_RETRIES + 1u64 {
+        attempts_cap = MAX_ROUTER_RETRIES + 1u64
+    }
     let backoff = neotales.retry.Backoff.decorrelated_jitter(r.base_delay_ms, r.max_delay_ms)
     let seq = neotales.retry.DelaySequence.new(backoff)
     let budget = neotales.resilience.TimeoutPolicy.new(r.attempt_budget_ms)
     let elapsed_ms = 0u64
     let attempt = 0u64
     loop {
-        attempt = attempt + 1u64
-        report.attempts = report.attempts + 1u64
+        attempt = sat_add(attempt, 1u64)
+        report.attempts = sat_add(report.attempts, 1u64)
         let result: Result<(), NotificationError> = try {
             r.rules[rule_idx].sink.send_to(ev)?;
             .Ok(())
         } catch { err => .Err(err) }
         match result {
             .Ok(()) => {
-                report.delivered = report.delivered + 1u64
-                return
+                report.delivered = sat_add(report.delivered, 1u64)
+                return true
             }
             .Err(e) => {
                 let is_timeout = e is .Timeout { .. }
+                let is_uncertain = e is .Uncertain { .. }
                 if is_timeout && !caps.retry_on_timeout {
-                    report.failed = report.failed + 1u64
+                    report.failed = sat_add(report.failed, 1u64)
                     report.errors.push(.Uncertain { message: "sink '${sink_name}' timed out; outcome uncertain and not retried (${e.describe()})" })
-                    return
+                    return true
                 }
                 if !e.is_retryable() || attempt >= attempts_cap {
-                    report.failed = report.failed + 1u64
+                    report.failed = sat_add(report.failed, 1u64)
                     report.errors.push(e)
-                    return
+                    return is_uncertain
                 }
                 let delay = seq.next_delay(mut r.rng)
                 let floor = match e.retry_after_secs() {
                     .Some(secs) => {
                         let capped = if secs > r.max_retry_after_secs { r.max_retry_after_secs } else { secs }
-                        capped * 1000u64
+                        sat_mul_1000(capped)
                     }
                     .None => 0u64,
                 }
                 if floor > delay {
                     delay = floor
                 }
-                if r.attempt_budget_ms > 0u64 && budget.is_expired(0u64, elapsed_ms + delay) {
-                    report.failed = report.failed + 1u64
+                let next_elapsed = sat_add(elapsed_ms, delay)
+                if r.attempt_budget_ms > 0u64 && budget.is_expired(0u64, next_elapsed) {
+                    report.failed = sat_add(report.failed, 1u64)
                     report.errors.push(e)
-                    return
+                    return false
                 }
-                elapsed_ms = elapsed_ms + delay
+                elapsed_ms = next_elapsed
                 report.waits_ms.push(delay)
             }
         }
         if attempt >= attempts_cap {
-            return
+            return false
         }
     }
 }
 
 /// Routes `ev` to every matching rule now (subject to dedupe and
 /// retries) and returns the combined report. `now_unix` drives the
-/// dedupe window. Fails `Closed` after `shutdown`.
+/// dedupe window. Fails `Closed` after `shutdown`, and
+/// `InvalidConfig` when the router configuration is invalid
+/// (`validate()` — e.g. `max_entries == 0` or an absurd retry cap
+/// assembled via the infallible `with_*` builders).
 pub fn AlertRouter.dispatch_now(
     mut r: AlertRouter,
     ev: AlertEvent,
@@ -497,12 +697,20 @@ pub fn AlertRouter.dispatch_now(
     if r.closed {
         fail .Closed { message: "alert router is shut down" }
     }
+    r.validate()?
     let report = DispatchReport.new()
     r.dispatch_event(ev, now_unix, mut report)
     report
 }
 
-/// Shared fan-out for `dispatch_now`/`flush`/`shutdown`.
+/// Shared fan-out for `dispatch_now`/`flush`/`shutdown`. Expired
+/// dedupe entries are purged once per event here (the per-rule
+/// dedupe check never re-purges). A dedupe entry is recorded only
+/// after a delivery that succeeded or ended `Uncertain`; total
+/// failures record nothing, so the next dispatch retries the
+/// alert instead of being suppressed by its own failure — and a
+/// failed severity escalation likewise leaves the lower-severity
+/// entry (and the escalation path) intact.
 priv fn AlertRouter.dispatch_event(
     mut r: AlertRouter,
     ev: AlertEvent,
@@ -514,9 +722,9 @@ priv fn AlertRouter.dispatch_event(
     while idx < r.rules.len() {
         if r.rules[idx].matches(ev) {
             if r.dedupe_suppresses(idx, ev, now_unix) {
-                report.suppressed = report.suppressed + 1u64
-            } else {
-                r.deliver_to_rule(idx, ev, mut report)
+                report.suppressed = sat_add(report.suppressed, 1u64)
+            } else if r.deliver_to_rule(idx, ev, mut report) {
+                r.dedupe_record(idx, ev, now_unix)
             }
         }
         idx = idx + 1u64
