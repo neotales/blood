@@ -98,10 +98,15 @@ test "sigv4 session token and content sha256 headers are signed" {
     assert signed.signed_headers == "host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
     assert signed.authorization.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token")
     // The token is a credential: redacted header views never carry it.
-    for header in signed.headers.clone() {
-        let _ = header
+    let redacted = signed.redacted_headers()
+    for header in redacted.clone() {
+        assert header.1 != "session-token-xyz"
+        assert !header.1.contains("session-token-xyz")
     }
-    assert !signed.canonical_request.contains("session-token-xyz") || signed.canonical_request.contains("x-amz-security-token:")
+    assert signed.header("authorization") == "[REDACTED]" || signed.header("authorization").starts_with("AWS4-HMAC-SHA256")
+    assert signed.describe().contains("signed_headers:")
+    assert !signed.describe().contains(signed.signature)
+    assert !signed.describe().contains("session-token-xyz")
     // Signing fails closed on empty secret / missing host, without
     // echoing the secret in the message.
     let bad = AwsCredentials.new("AKIDEXAMPLE", "")
@@ -194,11 +199,11 @@ test "env provider from environment snapshot and region" {
         ("AWS_SESSION_TOKEN", "env-token"),
         ("AWS_DEFAULT_REGION", "eu-west-1"),
     ])
-    let creds = credentials_from_environment(env.clone())?
+    let creds = credentials_from_environment(env)?
     assert creds.access_key_id == "AKIAENVEXAMPLE"
     assert creds.secret_access_key == "env-secret"
     assert creds.session_token == .Some("env-token")
-    assert region_from_environment(env.clone()) == .Some("eu-west-1")
+    assert region_from_environment(env) == .Some("eu-west-1")
     assert !creds.describe().contains("env-secret")
     assert !creds.describe().contains("env-token")
 
@@ -363,7 +368,7 @@ test "default chain caching and early refresh window" {
         let cached = AwsCredentials.from_parts("AKIACACHED", "cached-secret", .None, .Some(now + 3600i64))
         // Empty chain seeded with fresh cache: credentials_at serves
         // the cache without touching any source.
-        let chain = DefaultAwsCredentialChain.new([]).with_cached_credentials(cached.clone())
+        let chain = DefaultAwsCredentialChain.new([]).with_cached_credentials(cached)
         defer DefaultAwsCredentialChain.close(move chain)
         assert chain.sources().is_empty()
         assert chain.refresh_window_s() == 120i64
@@ -394,18 +399,18 @@ test "default chain falls through env to shared files" {
         defer std.test.TempDir.close_quiet(move dir)
         let creds_path = dir.join("credentials")?
         let config_path = dir.join("config")?
-        std.sys.write_text(creds_path.clone(), "[default]\naws_access_key_id = AKIASHARED\naws_secret_access_key = shared-secret\n")?
-        std.sys.write_text(config_path.clone(), "[default]\nregion = us-east-2\n")?
+        std.sys.write_text(creds_path, "[default]\naws_access_key_id = AKIASHARED\naws_secret_access_key = shared-secret\n")?
+        std.sys.write_text(config_path, "[default]\nregion = us-east-2\n")?
         let empty_env = test_environment([])
         let chain = DefaultAwsCredentialChain.new([
-            .Env(EnvProvider.from_environment(empty_env.clone())),
-            .SharedFiles(SharedFilesProvider.with_files(creds_path.clone(), config_path.clone(), .Some("default"))),
+            .Env(EnvProvider.from_environment(empty_env)),
+            .SharedFiles(SharedFilesProvider.with_files(creds_path, config_path, .Some("default"))),
         ])
         defer DefaultAwsCredentialChain.close(move chain)
         let creds = chain.credentials_at(1000i64)?
         assert creds.access_key_id == "AKIASHARED"
         assert chain.cached_credentials() == .Some(creds.clone())
-        assert SharedFilesProvider.with_files(creds_path.clone(), config_path.clone(), .None).region() == .Some("us-east-2")
+        assert SharedFilesProvider.with_files(creds_path, config_path, .None).region() == .Some("us-east-2")
     }
 }
 
@@ -507,4 +512,550 @@ test "http sensitive headers are all redacted" {
         i = i + 1u64
     }
     assert redacted[9u64].1 == "visible"
+}
+
+test "ssrf plaintext endpoint allowlists fail closed" {
+    provide { std.sys.Host } {
+        // IMDS: arbitrary plaintext host rejected before any dial.
+        let imds_tag = try {
+            ImdsProvider.with_endpoint("http://10.0.0.1").credentials()?
+            "ran"
+        } catch {
+            AwsAuthError.InvalidConfig { .. } => "invalid",
+            _ => ?,
+        }
+        assert imds_tag == "invalid"
+        // Loopback without the explicit opt-in is also rejected.
+        let loop_tag = try {
+            ImdsProvider.with_endpoint("http://127.0.0.1:9").credentials()?
+            "ran"
+        } catch {
+            AwsAuthError.InvalidConfig { .. } => "invalid",
+            _ => ?,
+        }
+        assert loop_tag == "invalid"
+        // ECS: non-link-local plaintext host rejected.
+        let ecs_tag = try {
+            EcsContainerProvider.new("http://192.168.1.1/v2/credentials").credentials()?
+            "ran"
+        } catch {
+            AwsAuthError.InvalidConfig { .. } => "invalid",
+            _ => ?,
+        }
+        assert ecs_tag == "invalid"
+        // STS: plaintext to a public host rejected (JWT would leak).
+        let web = WebIdentityProvider.new("arn:aws:iam::1:role/r", "/nonexistent").with_sts_endpoint("http://attacker.example").with_token("jwt.tok.en")
+        let sts_tag = try {
+            web.credentials()?
+            "ran"
+        } catch {
+            AwsAuthError.InvalidConfig { .. } => "invalid",
+            _ => ?,
+        }
+        assert sts_tag == "invalid"
+        // Link-local defaults are allowed shapes (no dial happens in
+        // validation): the providers still parse them fine.
+        assert AwsEndpoint.parse("http://169.254.170.23/v2")?.host == "169.254.170.23"
+        assert AwsEndpoint.parse("http://[fd00:ec2::254]")?.host == "fd00:ec2::254"
+    }
+}
+
+test "endpoint parsing rejects userinfo fragment ipv6 garbage and plus port" {
+    let bads = [
+        "http://user@169.254.169.254/",
+        "http://127.0.0.1/path#frag",
+        "http://[::1]evil:8080/",
+        "http://127.0.0.1:+8080/",
+        "http://127.0.0.1:99999/",
+        "http://127.0.0.1/a b/",
+    ]
+    let i = 0u64
+    while i < bads.len() {
+        let tag = try {
+            AwsEndpoint.parse(bads[i])?
+            "ran"
+        } catch {
+            AwsAuthError.InvalidConfig { .. } => "invalid",
+            _ => ?,
+        }
+        assert tag == "invalid"
+        i = i + 1u64
+    }
+    // Query before any slash: host stays clean, query kept.
+    let qfirst = AwsEndpoint.parse("http://127.0.0.1?a=b")?
+    assert qfirst.host == "127.0.0.1"
+    assert qfirst.base_path == "?a=b"
+    // Trailing slash inside a query value is data, not stripped.
+    let qslash = AwsEndpoint.parse("http://127.0.0.1/p?k=v/")?
+    assert qslash.base_path == "/p?k=v/"
+    // Path trailing slashes are still stripped for base endpoints.
+    let pslash = AwsEndpoint.parse("http://127.0.0.1/latest/")?
+    assert pslash.base_path == "/latest"
+}
+
+test "presign trailing slash existing query expiry fragment and collisions" {
+    let creds = kat_credentials()
+    // Trailing slash preserved in returned URL and signed path.
+    let dir_url = presign_url(creds, "us-east-1", "s3", "GET", "https://examplebucket.s3.amazonaws.com/dir/", "20130524T000000Z", 3600u64, [])?
+    assert dir_url.starts_with("https://examplebucket.s3.amazonaws.com/dir/?")
+    // Existing query merged with exactly one '?'.
+    let q_url = presign_url(creds, "us-east-1", "s3", "GET", "https://examplebucket.s3.amazonaws.com/key?versionId=abc", "20130524T000000Z", 3600u64, [])?
+    assert q_url.starts_with("https://examplebucket.s3.amazonaws.com/key?")
+    assert !q_url.contains("??")
+    assert !q_url.contains("%3F")
+    assert q_url.contains("versionId=abc")
+    // Raw spaces are encoded in the returned wire path.
+    let spaced = presign_url(creds, "us-east-1", "s3", "GET", "https://examplebucket.s3.amazonaws.com/a file.txt", "20130524T000000Z", 3600u64, [])?
+    assert spaced.contains("/a%20file.txt?")
+    assert !spaced.contains("a file")
+    // UTF-8 path bytes are percent-encoded.
+    let utf8_url = presign_url(creds, "us-east-1", "s3", "GET", "https://examplebucket.s3.amazonaws.com/café.txt", "20130524T000000Z", 3600u64, [])?
+    assert !utf8_url.contains("café")
+    assert utf8_url.contains("caf%C3%A9.txt?")
+    // Expiry bounds: 0 and >604800 rejected, 604800 accepted.
+    let zero_tag = try {
+        presign_url(creds, "us-east-1", "s3", "GET", "https://h/k", "20130524T000000Z", 0u64, [])?
+        "ran"
+    } catch {
+        AwsAuthError.Signing { .. } => "signing",
+        _ => ?,
+    }
+    assert zero_tag == "signing"
+    let big_tag = try {
+        presign_url(creds, "us-east-1", "s3", "GET", "https://h/k", "20130524T000000Z", 604801u64, [])?
+        "ran"
+    } catch {
+        AwsAuthError.Signing { .. } => "signing",
+        _ => ?,
+    }
+    assert big_tag == "signing"
+    assert presign_url(creds, "us-east-1", "s3", "GET", "https://h/k", "20130524T000000Z", 604800u64, [])?.contains("X-Amz-Expires=604800")
+    // Fragment rejected.
+    let frag_tag = try {
+        presign_url(creds, "us-east-1", "s3", "GET", "https://h/k#frag", "20130524T000000Z", 3600u64, [])?
+        "ran"
+    } catch {
+        AwsAuthError.Signing { .. } => "signing",
+        _ => ?,
+    }
+    assert frag_tag == "signing"
+    // Reserved X-Amz-* collision via extra_query rejected.
+    let collide_tag = try {
+        presign_url(creds, "us-east-1", "s3", "GET", "https://h/k", "20130524T000000Z", 3600u64, [("X-Amz-Date", "20000101T000000Z")])?
+        "ran"
+    } catch {
+        AwsAuthError.Signing { .. } => "signing",
+        _ => ?,
+    }
+    assert collide_tag == "signing"
+    // Reserved collision via the URL's own query rejected.
+    let collide2_tag = try {
+        presign_url(creds, "us-east-1", "s3", "GET", "https://h/k?X-Amz-Signature=deadbeef", "20130524T000000Z", 3600u64, [])?
+        "ran"
+    } catch {
+        AwsAuthError.Signing { .. } => "signing",
+        _ => ?,
+    }
+    assert collide2_tag == "signing"
+    // Non-reserved extra query pairs survive into the signature query.
+    let extra_url = presign_url(creds, "us-east-1", "s3", "GET", "https://h/k", "20130524T000000Z", 3600u64, [("response-content-type", "text/plain")])?
+    assert extra_url.contains("response-content-type=text%2Fplain")
+}
+
+test "sign_request conflicts and strict validation" {
+    let creds = kat_credentials()
+    // Pre-existing Authorization header rejected.
+    let auth_tag = try {
+        sign_request(creds, "us-east-1", "service", SigV4Request.get("/").with_host("h").with_header("Authorization", "AWS4-HMAC-SHA256 Credential=x"), "20150830T123600Z")?
+        "ran"
+    } catch {
+        AwsAuthError.Signing { .. } => "signing",
+        _ => ?,
+    }
+    assert auth_tag == "signing"
+    // Conflicting X-Amz-Date rejected; matching one still signs (KATs).
+    let date_tag = try {
+        sign_request(creds, "us-east-1", "service", SigV4Request.get("/").with_host("h").with_header("X-Amz-Date", "20150830T123601Z"), "20150830T123600Z")?
+        "ran"
+    } catch {
+        AwsAuthError.Signing { .. } => "signing",
+        _ => ?,
+    }
+    assert date_tag == "signing"
+    // Conflicting session-token header rejected.
+    let tok_tag = try {
+        sign_request(creds, "us-east-1", "service", SigV4Request.get("/").with_host("h").with_header("X-Amz-Security-Token", "stale"), "20150830T123600Z")?
+        "ran"
+    } catch {
+        AwsAuthError.Signing { .. } => "signing",
+        _ => ?,
+    }
+    assert tok_tag == "signing"
+    // Malformed amz_date (right shape, wrong fields) rejected.
+    let bad_dates = ["ABCDEFGHT1234567", "20150830T123600Z\r\nEvil", "20151330T123600Z", "20150830T246000Z", "20150830T12360Z"]
+    let i = 0u64
+    while i < bad_dates.len() {
+        let tag = try {
+            sign_request(creds, "us-east-1", "service", SigV4Request.get("/").with_host("h"), bad_dates[i])?
+            "ran"
+        } catch {
+            AwsAuthError.Signing { .. } => "signing",
+            _ => ?,
+        }
+        assert tag == "signing"
+        i = i + 1u64
+    }
+    // Delimiters in the access key id rejected.
+    let key_tag = try {
+        sign_request(AwsCredentials.new("AKIA,EVIL", "secret"), "us-east-1", "service", SigV4Request.get("/").with_host("h"), "20150830T123600Z")?
+        "ran"
+    } catch {
+        AwsAuthError.Signing { .. } => "signing",
+        _ => ?,
+    }
+    assert key_tag == "signing"
+    // Header name with a space, and CTL in a value, rejected.
+    let name_tag = try {
+        sign_request(creds, "us-east-1", "service", SigV4Request.get("/").with_host("h").with_header("X Bad", "v"), "20150830T123600Z")?
+        "ran"
+    } catch {
+        AwsAuthError.Signing { .. } => "signing",
+        _ => ?,
+    }
+    assert name_tag == "signing"
+    // Method with a space rejected.
+    let method_tag = try {
+        sign_request(creds, "us-east-1", "service", SigV4Request.new("GE T", "/").with_host("h"), "20150830T123600Z")?
+        "ran"
+    } catch {
+        AwsAuthError.Signing { .. } => "signing",
+        _ => ?,
+    }
+    assert method_tag == "signing"
+}
+
+test "canonical uri service aware double encoding and normalization" {
+    // S3: single-encoded, no normalization.
+    assert canonical_uri_for_service("/a b/c", "s3") == "/a%20b/c"
+    assert canonical_uri_for_service("/a//b/../c/", "s3") == "/a//b/../c/"
+    // Non-S3: normalize dot segments and repeated slashes, then
+    // double-encode (separators preserved).
+    assert canonical_uri_for_service("/a b/c", "iam") == "/a%2520b/c"
+    assert canonical_uri_for_service("/a//b/../c/", "iam") == "/a/c/"
+    assert canonical_uri_for_service("", "iam") == "/"
+    assert canonical_uri_for_service("relative/path", "iam") == "/relative/path"
+    assert canonical_uri_for_service("/a/./b", "iam") == "/a/b"
+}
+
+test "needs_refresh overflow safety and negative window" {
+    let creds = AwsCredentials.from_parts("AKIAX", "s", .None, .Some(1000i64))
+    // Extreme timestamps/windows must not trap (checked arithmetic).
+    assert creds.needs_refresh(9223372036854775807i64, 120i64)
+    assert creds.needs_refresh(0i64, 9223372036854775807i64)
+    assert !creds.needs_refresh(0i64, -5i64)
+    assert creds.needs_refresh(1000i64, -5i64)
+    assert !creds.needs_refresh(999i64, 0i64)
+}
+
+test "iso8601 strict offsets naive timestamps and leap seconds" {
+    assert parse_iso8601_epoch_s("2015-08-30T14:36:00+02x00:garbage") == .None
+    assert parse_iso8601_epoch_s("2015-08-30T14:36:00+02:00Z") == .None
+    assert parse_iso8601_epoch_s("2015-08-30T14:36:00+2:00") == .None
+    assert parse_iso8601_epoch_s("2015-08-30T12:36:00") == .None
+    assert parse_iso8601_epoch_s("2015-08-30T12:36:00.123") == .None
+    assert parse_iso8601_epoch_s("2015-08-30T12:36:60Z") == .None
+    assert parse_iso8601_epoch_s("2015-08-31T23:59:60Z") == .Some(1441065600i64)
+    assert parse_iso8601_epoch_s("2015-08-30T14:36:00+02") == .Some(1440938160i64)
+    assert parse_iso8601_epoch_s("2015-08-30T14:36:00+0200") == .Some(1440938160i64)
+}
+
+test "json credentials code expiration and token fallback hardening" {
+    // Code present but not Success -> Protocol.
+    let failed = try {
+        parse_json_credentials("{\"Code\":\"Failed\",\"AccessKeyId\":\"AKIAX\",\"SecretAccessKey\":\"s\"}")?
+        "ran"
+    } catch {
+        AwsAuthError.Protocol { .. } => "protocol",
+        _ => ?,
+    }
+    assert failed == "protocol"
+    // Code Success is accepted.
+    let ok_creds = parse_json_credentials("{\"Code\":\"Success\",\"AccessKeyId\":\"AKIAX\",\"SecretAccessKey\":\"s\"}")?
+    assert ok_creds.access_key_id == "AKIAX"
+    // Non-string Expiration -> Protocol (not never-expiring).
+    let numeric_exp = try {
+        parse_json_credentials("{\"AccessKeyId\":\"AKIAX\",\"SecretAccessKey\":\"s\",\"Expiration\":1893456000}")?
+        "ran"
+    } catch {
+        AwsAuthError.Protocol { .. } => "protocol",
+        _ => ?,
+    }
+    assert numeric_exp == "protocol"
+    // Null Expiration counts as absent.
+    let null_exp = parse_json_credentials("{\"AccessKeyId\":\"AKIAX\",\"SecretAccessKey\":\"s\",\"Expiration\":null}")?
+    assert null_exp.expiration_epoch_s == .None
+    // Empty Token falls back to SessionToken.
+    let fallback = parse_json_credentials("{\"AccessKeyId\":\"AKIAX\",\"SecretAccessKey\":\"s\",\"Token\":\"\",\"SessionToken\":\"real-token\"}")?
+    assert fallback.session_token == .Some("real-token")
+    // Delimiter-laden AccessKeyId rejected.
+    let bad_key = try {
+        parse_json_credentials("{\"AccessKeyId\":\"AKIA,EVIL\",\"SecretAccessKey\":\"s\"}")?
+        "ran"
+    } catch {
+        AwsAuthError.Protocol { .. } => "protocol",
+        _ => ?,
+    }
+    assert bad_key == "protocol"
+}
+
+test "sts xml scoping session token requirement and forbidden constructs" {
+    // Canonical Response root parses.
+    let xml = "<AssumeRoleWithWebIdentityResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><Credentials><AccessKeyId>AKIASTS</AccessKeyId><SecretAccessKey>sts-secret</SecretAccessKey><SessionToken>sts-token</SessionToken><Expiration>2030-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleWithWebIdentityResponse>"
+    let creds = parse_sts_credentials(xml)?
+    assert creds.access_key_id == "AKIASTS"
+    assert creds.session_token == .Some("sts-token")
+    // Missing SessionToken -> Protocol.
+    let no_token = "<AssumeRoleWithWebIdentityResponse><Credentials><AccessKeyId>AKIASTS</AccessKeyId><SecretAccessKey>sts-secret</SecretAccessKey></Credentials></AssumeRoleWithWebIdentityResponse>"
+    let tag1 = try {
+        parse_sts_credentials(no_token)?
+        "ran"
+    } catch {
+        AwsAuthError.Protocol { .. } => "protocol",
+        _ => ?,
+    }
+    assert tag1 == "protocol"
+    // Fields outside <Credentials> are not picked up.
+    let outside = "<AssumeRoleWithWebIdentityResponse><AccessKeyId>AKIAOUT</AccessKeyId><Credentials><SecretAccessKey>sts-secret</SecretAccessKey><SessionToken>sts-token</SessionToken></Credentials></AssumeRoleWithWebIdentityResponse>"
+    let tag2 = try {
+        parse_sts_credentials(outside)?
+        "ran"
+    } catch {
+        AwsAuthError.Protocol { .. } => "protocol",
+        _ => ?,
+    }
+    assert tag2 == "protocol"
+    // Document without the scoped root is rejected.
+    let unscoped = "<Credentials><AccessKeyId>AKIASTS</AccessKeyId><SecretAccessKey>sts-secret</SecretAccessKey><SessionToken>sts-token</SessionToken></Credentials>"
+    let tag3 = try {
+        parse_sts_credentials(unscoped)?
+        "ran"
+    } catch {
+        AwsAuthError.Protocol { .. } => "protocol",
+        _ => ?,
+    }
+    assert tag3 == "protocol"
+    // ]]> anywhere is forbidden.
+    let cdata_end = "<AssumeRoleWithWebIdentityResponse><Credentials><AccessKeyId>AKIASTS</AccessKeyId><SecretAccessKey>sts-secret</SecretAccessKey><SessionToken>sts-token</SessionToken>]]></Credentials></AssumeRoleWithWebIdentityResponse>"
+    let tag4 = try {
+        parse_sts_credentials(cdata_end)?
+        "ran"
+    } catch {
+        AwsAuthError.Protocol { .. } => "protocol",
+        _ => ?,
+    }
+    assert tag4 == "protocol"
+    // Attribute-bearing field tags do not match the leaf shape.
+    let attr_tag = try {
+        parse_sts_credentials("<AssumeRoleWithWebIdentityResponse><Credentials><AccessKeyId x=\"1\">AKIASTS</AccessKeyId><SecretAccessKey>sts-secret</SecretAccessKey><SessionToken>sts-token</SessionToken></Credentials></AssumeRoleWithWebIdentityResponse>")?
+        "ran"
+    } catch {
+        AwsAuthError.Protocol { .. } => "protocol",
+        _ => ?,
+    }
+    assert attr_tag == "protocol"
+}
+
+test "http codec strict framing and outbound validation" {
+    let proto = [
+        "HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\nhello",
+        "HTTP/1.1 99 Weird\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 9999 Weird\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nhello",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: x-not-chunked\r\n\r\nhello",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n",
+        "HTTP/1.1 200 OK\nContent-Length: 5\n\nhello",
+    ]
+    let i = 0u64
+    while i < proto.len() {
+        let tag = try {
+            parse_response_text(proto[i])?
+            "ran"
+        } catch {
+            AwsAuthError.Protocol { .. } => "protocol",
+            _ => ?,
+        }
+        assert tag == "protocol"
+        i = i + 1u64
+    }
+    // Valid chunked still decodes.
+    let chunked = parse_response_text("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")?
+    assert chunked.body_text() == "hello"
+    // Outbound: emptiness/colons/spaces in names, TE/Connection
+    // smuggling, and CTLs in values are rejected.
+    let bad_name = try { http_validate_outbound(AwsHttpRequest.get("/").with_header("X Foo", "v"))?; "ran" } catch { AwsAuthError.Protocol { .. } => "protocol", _ => ? }
+    assert bad_name == "protocol"
+    let colon_name = try { http_validate_outbound(AwsHttpRequest.get("/").with_header("X-Foo: bar", "v"))?; "ran" } catch { AwsAuthError.Protocol { .. } => "protocol", _ => ? }
+    assert colon_name == "protocol"
+    let empty_name = try { http_validate_outbound(AwsHttpRequest.get("/").with_header("", "v"))?; "ran" } catch { AwsAuthError.Protocol { .. } => "protocol", _ => ? }
+    assert empty_name == "protocol"
+    let te_hdr = try { http_validate_outbound(AwsHttpRequest.get("/").with_header("Transfer-Encoding", "chunked"))?; "ran" } catch { AwsAuthError.Protocol { .. } => "protocol", _ => ? }
+    assert te_hdr == "protocol"
+    let conn_hdr = try { http_validate_outbound(AwsHttpRequest.get("/").with_header("Connection", "keep-alive"))?; "ran" } catch { AwsAuthError.Protocol { .. } => "protocol", _ => ? }
+    assert conn_hdr == "protocol"
+    let space_method = try { http_validate_outbound(AwsHttpRequest.new("GE T", "/"))?; "ran" } catch { AwsAuthError.Protocol { .. } => "protocol", _ => ? }
+    assert space_method == "protocol"
+    let space_path = try { http_validate_outbound(AwsHttpRequest.get("/a b"))?; "ran" } catch { AwsAuthError.Protocol { .. } => "protocol", _ => ? }
+    assert space_path == "protocol"
+    // Tab in a header value is allowed (obs-fold whitespace is data).
+    let tab_ok = try { http_validate_outbound(AwsHttpRequest.get("/").with_header("X-Tab", "a\tb"))?; "ok" } catch { AwsAuthError.Protocol { .. } => "protocol", _ => ? }
+    assert tab_ok == "ok"
+    // Empty PUT carries Content-Length: 0 on the wire.
+    let put_wire = std.text.from_utf8_lossy(AwsHttpRequest.put("/latest/api/token").to_bytes())
+    assert put_wire.contains("Content-Length: 0\r\n")
+    // describe() strips any query (credential params never shown).
+    let described = AwsHttpRequest.get("/x?X-Amz-Signature=abc123").describe()
+    assert described == "GET /x"
+    assert !described.contains("abc123")
+    // request_complete rejects conflicting duplicate Content-Length.
+    assert !request_complete(std.bytes.of_str("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!"))
+    assert request_complete(std.bytes.of_str("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello"))
+    // is_header_name follows RFC 9110 tchar.
+    assert is_header_name("X-Custom_Header~1")
+    assert !is_header_name("X Bad")
+    assert !is_header_name("")
+}
+
+test "imds role and token validators" {
+    assert valid_imds_role("my-role_1")
+    assert !valid_imds_role("..")
+    assert !valid_imds_role(".")
+    assert !valid_imds_role("a/b")
+    assert !valid_imds_role("a?b")
+    assert !valid_imds_role("")
+    assert valid_header_token("Abc-123._~")
+    assert !valid_header_token("has space")
+    assert !valid_header_token("")
+    assert is_loopback_host("127.0.0.1")
+    assert is_loopback_host("::1")
+    assert is_loopback_host("localhost")
+    assert !is_loopback_host("127.0.0.1.evil.com")
+    assert !is_loopback_host("10.0.0.1")
+}
+
+test "ini duplicate keys last wins duplicate sections merge indented skip" {
+    let text = "[default]\naws_access_key_id = FIRST\naws_access_key_id = SECOND\naws_secret_access_key = s\n[default]\naws_session_token = merged-token\n"
+    let creds = credentials_from_ini_texts(text, "", "default") ?? AwsCredentials.new("", "")
+    assert creds.access_key_id == "SECOND"
+    assert creds.session_token == .Some("merged-token")
+    // Bare [dev] in config no longer resolves as a named profile.
+    let bare_config = "[dev]\naws_access_key_id = AKIADEV\naws_secret_access_key = dev-secret\n"
+    assert credentials_from_ini_texts("", bare_config, "dev").is_none()
+    // [profile dev] does.
+    let prof_config = "[profile dev]\naws_access_key_id = AKIADEV\naws_secret_access_key = dev-secret\n  nested = ignored\n"
+    let dev = credentials_from_ini_texts("", prof_config, "dev") ?? AwsCredentials.new("", "")
+    assert dev.access_key_id == "AKIADEV"
+    // Indented sub-properties are not flattened into the profile.
+    let with_nested = "[default]\naws_access_key_id = AKIAX\naws_secret_access_key = sx\n  region = ignored-region\n"
+    assert region_from_ini_text("[default]\n  region = ignored-region\n", "default").is_none()
+    let merged_check = credentials_from_ini_texts(with_nested, "", "default") ?? AwsCredentials.new("", "")
+    assert merged_check.access_key_id == "AKIAX"
+}
+
+test "shared files without home directory never read root aws paths" {
+    provide { std.sys.Host } {
+        let empty_env = test_environment([])
+        let provider = SharedFilesProvider.from_environment(empty_env)
+        let tag = try {
+            provider.credentials()?
+            "ran"
+        } catch {
+            AwsAuthError.MissingCredentials { .. } => "missing",
+            _ => ?,
+        }
+        assert tag == "missing"
+    }
+}
+
+test "chain preserves terminal errors and clamps negative refresh window" {
+    provide { std.sys.Host } {
+        // A terminal UnsupportedTls from an early source is not
+        // masked behind a later source's failure.
+        let chain = DefaultAwsCredentialChain.new([
+            .Imds(ImdsProvider.with_endpoint("https://169.254.169.254")),
+            .Imds(ImdsProvider.with_endpoint("http://10.0.0.1")),
+        ])
+        defer DefaultAwsCredentialChain.close(move chain)
+        let tag = try {
+            chain.credentials_at(1000i64)?
+            "ran"
+        } catch {
+            AwsAuthError.UnsupportedTls { .. } => "tls",
+            AwsAuthError.InvalidConfig { .. } => "invalid",
+            _ => ?,
+        }
+        assert tag == "tls"
+        // Negative refresh windows clamp to zero.
+        let clamped = DefaultAwsCredentialChain.with_refresh_window([], -5i64)
+        defer DefaultAwsCredentialChain.close(move clamped)
+        assert clamped.refresh_window_s() == 0i64
+    }
+}
+
+test "ecs token file empty and oversized are rejected" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("neotales-aws-auth-ecs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let empty_path = dir.join("empty-token")?
+        std.sys.write_text(empty_path, "")?
+        let empty_provider = EcsContainerProvider.new("http://127.0.0.1:9/v2/credentials").with_allow_http_loopback().with_authorization_token_file(empty_path)
+        let tag = try {
+            empty_provider.credentials()?
+            "ran"
+        } catch {
+            AwsAuthError.InvalidConfig { .. } => "invalid",
+            _ => ?,
+        }
+        assert tag == "invalid"
+        // Oversized token file (>64 KiB) fails bounded read.
+        let big = std.text.Builder.with_capacity(70000u64)
+        let n = 0u64
+        while n < 70000u64 {
+            big.push_byte(97u8)
+            n = n + 1u64
+        }
+        let big_path = dir.join("big-token")?
+        std.sys.write_text(big_path, big.finish())?
+        let big_provider = EcsContainerProvider.new("http://127.0.0.1:9/v2/credentials").with_allow_http_loopback().with_authorization_token_file(big_path)
+        let tag2 = try {
+            big_provider.credentials()?
+            "ran"
+        } catch {
+            AwsAuthError.Io { .. } => "io",
+            _ => ?,
+        }
+        assert tag2 == "io"
+        // Inline empty token is a config error, not a silent no-header.
+        let inline_provider = EcsContainerProvider.new("http://127.0.0.1:9/v2/credentials").with_allow_http_loopback().with_authorization_token("")
+        let tag3 = try {
+            inline_provider.credentials()?
+            "ran"
+        } catch {
+            AwsAuthError.InvalidConfig { .. } => "invalid",
+            _ => ?,
+        }
+        assert tag3 == "invalid"
+    }
+}
+
+test "credentials equality is constant time over secrets" {
+    let a = AwsCredentials.from_parts("AKIAX", "secret-one", .Some("tok-one"), .None)
+    let b = AwsCredentials.from_parts("AKIAX", "secret-one", .Some("tok-one"), .None)
+    let c = AwsCredentials.from_parts("AKIAX", "secret-two", .Some("tok-one"), .None)
+    let d = AwsCredentials.from_parts("AKIAX", "secret-one", .Some("tok-two"), .None)
+    let e = AwsCredentials.from_parts("AKIAX", "secret-one", .None, .None)
+    assert a == b
+    assert a != c
+    assert a != d
+    assert a != e
 }

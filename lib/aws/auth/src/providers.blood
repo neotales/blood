@@ -7,18 +7,46 @@ namespace neotales.aws.auth
 // credentials, then EC2 IMDSv2. Every error message is built from
 // fixed text and statuses only — secrets and tokens are never
 // echoed (see `error.blood`).
+//
+// Plaintext `http://` credential endpoints are accepted only for
+// the well-known link-local metadata/container addresses or, when a
+// provider was explicitly built with `with_allow_http_loopback()`,
+// literal loopback hosts (for local mocks). Any other plaintext
+// endpoint fails closed, because IMDS tokens, container
+// `Authorization` headers, and OIDC JWTs would otherwise be sent
+// in cleartext to arbitrary hosts (SSRF guard). `https://`
+// endpoints fail closed with `UnsupportedTls` (this package ships
+// no TLS transport; Blood's bundled TLS is pre-alpha/unautidited).
 
 /// The early-refresh window for the default chain, in seconds:
 /// cached credentials are refreshed this long before expiration.
 pub const DEFAULT_REFRESH_WINDOW_S: i64 = 120i64
 
-/// Builds a `neotales.os.env.Environment` snapshot of the process
-/// environment, skipping entries that cannot be stored.
-priv fn process_environment_snapshot() -> neotales.os.env.Environment needs { std.sys.Env } {
+/// Maximum size of a shared credentials/config file read (1 MiB).
+pub const MAX_SHARED_FILE_BYTES: u64 = 1048576u64
+
+/// Maximum size of a container/OIDC token file read (64 KiB).
+pub const MAX_TOKEN_FILE_BYTES: u64 = 65536u64
+
+/// Maximum size of an IMDS token or role-name response (64 KiB).
+pub const MAX_METADATA_RESPONSE_BYTES: u64 = 65536u64
+
+/// Maximum size of a JSON credentials or STS XML response (1 MiB).
+pub const MAX_CREDENTIALS_RESPONSE_BYTES: u64 = 1048576u64
+
+/// Builds a `neotales.os.env.Environment` snapshot holding only
+/// `keys` from the process environment (avoids copying every
+/// process variable, including unrelated secrets, on each call).
+priv fn env_snapshot_for_keys(keys: Vec<str>) -> neotales.os.env.Environment needs { std.sys.Env } {
     let env = neotales.os.env.Environment.new(neotales.os.env.Platform.host())
-    for pair in std.sys.Env.vars() {
-        let inserted = env.insert(pair.0, pair.1) ?? .None
-        let _ = inserted
+    for key in keys.clone() {
+        match std.sys.Env.var(key) {
+            .Some(value) => {
+                let inserted = env.insert(key, value) ?? .None
+                let _ = inserted
+            }
+            .None => (),
+        }
     }
     env
 }
@@ -121,21 +149,43 @@ pub fn EnvProvider.describe(p: EnvProvider) -> str {
 }
 
 /// Resolves credentials: from the snapshot when one is held, else
-/// from the process environment (`AWS_ACCESS_KEY_ID`,
-/// `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`).
+/// by reading just the three AWS variables from the process env.
 pub fn EnvProvider.credentials(p: EnvProvider) -> AwsCredentials needs { std.sys.Env } fails { AwsAuthError } {
-    match p.environment.clone() {
+    match p.environment {
         .Some(env) => credentials_from_environment(env)?,
-        .None => credentials_from_environment(process_environment_snapshot())?,
+        .None => {
+            let access_key_id: str = std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? ""
+            let secret: str = std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? ""
+            if access_key_id.is_empty() || secret.is_empty() {
+                fail AwsAuthError.MissingCredentials { message: "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are not set in the environment" }
+            }
+            let creds = AwsCredentials.new(access_key_id, secret)
+            match std.sys.Env.var("AWS_SESSION_TOKEN") {
+                .Some(token) => {
+                    if !token.is_empty() {
+                        creds = creds.with_session_token(token)
+                    }
+                }
+                .None => (),
+            }
+            creds
+        }
     }
 }
 
 /// Resolves the region: `AWS_REGION`, else `AWS_DEFAULT_REGION`,
 /// from the snapshot or the process environment.
 pub fn EnvProvider.region(p: EnvProvider) -> Option<str> needs { std.sys.Env } {
-    match p.environment.clone() {
+    match p.environment {
         .Some(env) => region_from_environment(env),
-        .None => region_from_environment(process_environment_snapshot()),
+        .None => {
+            match std.sys.Env.var("AWS_REGION") {
+                .Some(v) => {
+                    if v.is_empty() { std.sys.Env.var("AWS_DEFAULT_REGION") } else { .Some(v.clone()) }
+                }
+                .None => std.sys.Env.var("AWS_DEFAULT_REGION"),
+            }
+        }
     }
 }
 
@@ -152,58 +202,61 @@ pub struct IniSection {
 }
 
 /// The value of `key` in this section (case-insensitive key match),
-/// if present.
+/// if present. Duplicate keys are last-wins, matching the AWS SDKs.
 pub fn IniSection.get(section: IniSection, key: str) -> Option<str> {
+    let wanted = lower_ascii(key)
+    let found: Option<str> = .None
     for entry in section.entries.clone() {
-        if lower_ascii(entry.0) == lower_ascii(key) {
-            return .Some(entry.1.clone())
+        if lower_ascii(entry.0) == wanted {
+            found = .Some(entry.1.clone())
         }
     }
-    .None
+    found
 }
 
 /// Parses INI `text` into sections. Handles `[section]` headers,
 /// `key = value` / `key=value` lines, `#`/`;` full-line comments,
 /// blank lines, and surrounding whitespace. Lines before the first
-/// header and malformed lines without `=` are ignored. Inline
-/// comments are not stripped (values may contain `#`/`;`).
+/// header and malformed lines without `=` are ignored. Indented
+/// lines are treated as nested sub-properties of the preceding key
+/// (AWS config form) and skipped, never flattened into the profile.
+/// Inline comments are not stripped (values may contain `#`/`;`).
 pub fn parse_ini(text: str) -> Vec<IniSection> {
     let sections: Vec<IniSection> = []
-    let current: Option<IniSection> = .None
+    let current_name: str = ""
+    let current_entries: Vec<(str, str)> = []
+    let has_current: bool = false
     for raw_line in text.lines() {
+        if raw_line.starts_with(" ") || raw_line.starts_with("\t") {
+            continue
+        }
         let line = raw_line.trim().clone()
         if line.is_empty() || line.starts_with("#") || line.starts_with(";") {
             continue
         }
         if line.starts_with("[") && line.ends_with("]") && line.len() >= 2u64 {
-            match current.clone() {
-                .Some(section) => sections.push(section),
-                .None => (),
+            if has_current {
+                sections.push(IniSection { name: current_name.clone(), entries: std.mem.take(mut current_entries) })
             }
-            let name: str = line[1u64..line.len() - 1u64].trim().clone()
-            current = .Some(IniSection { name, entries: [] })
+            current_name = line[1u64..line.len() - 1u64].trim().clone()
+            has_current = true
             continue
         }
-        match current.clone() {
-            .Some(section) => {
-                match find_byte_in_ini(line, 61u8) {
-                    .Some(at) => {
-                        let key: str = line[0u64..at].trim().clone()
-                        let value: str = line[at + 1u64..line.len()].trim().clone()
-                        if !key.is_empty() {
-                            section.entries.push((key, value))
-                            current = .Some(section)
-                        }
+        if has_current {
+            match find_byte_in_ini(line, 61u8) {
+                .Some(at) => {
+                    let key: str = line[0u64..at].trim().clone()
+                    let value: str = line[at + 1u64..line.len()].trim().clone()
+                    if !key.is_empty() {
+                        current_entries.push((key, value))
                     }
-                    .None => (),
                 }
+                .None => (),
             }
-            .None => (),
         }
     }
-    match current.clone() {
-        .Some(section) => sections.push(section),
-        .None => (),
+    if has_current {
+        sections.push(IniSection { name: current_name.clone(), entries: current_entries.clone() })
     }
     sections
 }
@@ -221,22 +274,32 @@ priv fn find_byte_in_ini(s: str, needle: u8) -> Option<u64> {
     .None
 }
 
-/// The named section of `sections`, if present.
+/// The named section of `sections`, if present. Repeated sections
+/// with the same name are merged in file order (AWS SDK behavior).
 pub fn ini_section(sections: Vec<IniSection>, name: str) -> Option<IniSection> {
+    let merged: Vec<(str, str)> = []
+    let found: bool = false
     for section in sections.clone() {
         if section.name == name {
-            return .Some(section.clone())
+            found = true
+            for entry in section.entries.clone() {
+                merged.push(entry.clone())
+            }
         }
     }
-    .None
+    if found {
+        .Some(IniSection { name: name.clone(), entries: merged })
+    } else {
+        .None
+    }
 }
 
 /// The credentials held by profile `profile` in a shared
 /// credentials/config text pair, if any: the credentials file is
 /// consulted first under `[<profile>]`, then the config file under
-/// `[<profile>]` (or `[profile <profile>]` in config), matching
-/// AWS CLI conventions. Either text may be empty (file absent).
-/// Returns `.None` when the profile or its key pair is missing.
+/// `[default]`/`[profile <name>]`, matching AWS CLI conventions.
+/// Either text may be empty (file absent). Returns `.None` when
+/// the profile or its key pair is missing.
 pub fn credentials_from_ini_texts(credentials_text: str, config_text: str, profile: str) -> Option<AwsCredentials> {
     match ini_credentials_in(parse_ini(credentials_text), profile) {
         .Some(creds) => .Some(creds),
@@ -252,15 +315,20 @@ priv fn ini_credentials_in(sections: Vec<IniSection>, profile: str) -> Option<Aw
     }
 }
 
-/// Credentials for `profile` from a config-file section list
-/// (`[profile <name>]`, or `[default]` for the default profile).
-priv fn ini_credentials_in_config(sections: Vec<IniSection>, profile: str) -> Option<AwsCredentials> {
-    let names: Vec<str> = if profile == "default" {
+/// The config-file section names for `profile`: `[default]` (or the
+/// legacy `[profile default]`) for the default profile, and
+/// `[profile <name>]` for named profiles.
+priv fn config_section_names(profile: str) -> Vec<str> {
+    if profile == "default" {
         ["default", "profile default"]
     } else {
-        ["profile ${profile}", profile.clone()]
+        ["profile ${profile}"]
     }
-    for name in names.clone() {
+}
+
+/// Credentials for `profile` from a config-file section list.
+priv fn ini_credentials_in_config(sections: Vec<IniSection>, profile: str) -> Option<AwsCredentials> {
+    for name in config_section_names(profile) {
         match ini_section(sections, name) {
             .Some(section) => {
                 match section_credentials(section) {
@@ -283,22 +351,16 @@ priv fn section_credentials(section: IniSection) -> Option<AwsCredentials> {
         return .None
     }
     let creds = AwsCredentials.new(access_key_id, secret)
-    let token: str = section.get("aws_session_token") ?? section.get("session_token") ?? ""
+    let token: str = section.get("aws_session_token") ?? ""
     if !token.is_empty() {
         creds = creds.with_session_token(token)
     }
     .Some(creds)
 }
 
-/// The `region` of `profile` from a config text, if set.
-pub fn region_from_ini_text(config_text: str, profile: str) -> Option<str> {
-    let sections = parse_ini(config_text)
-    let names: Vec<str> = if profile == "default" {
-        ["default", "profile default"]
-    } else {
-        ["profile ${profile}", profile.clone()]
-    }
-    for name in names.clone() {
+/// The `region` of `profile` from already-parsed config sections.
+priv fn region_from_ini_sections(sections: Vec<IniSection>, profile: str) -> Option<str> {
+    for name in config_section_names(profile) {
         match ini_section(sections, name) {
             .Some(section) => {
                 match section.get("region") {
@@ -316,6 +378,11 @@ pub fn region_from_ini_text(config_text: str, profile: str) -> Option<str> {
     .None
 }
 
+/// The `region` of `profile` from a config text, if set.
+pub fn region_from_ini_text(config_text: str, profile: str) -> Option<str> {
+    region_from_ini_sections(parse_ini(config_text), profile)
+}
+
 /// A resolved shared-files profile: credentials plus optional
 /// region from the config file.
 pub struct SharedFilesProfile {
@@ -327,10 +394,18 @@ pub struct SharedFilesProfile {
 
 /// Resolves a shared-files profile from file texts: credentials
 /// (credentials file first, then config) plus the config `region`.
+/// Each text is parsed once.
 pub fn resolve_shared_profile(credentials_text: str, config_text: str, profile: str) -> Option<SharedFilesProfile> {
-    match credentials_from_ini_texts(credentials_text, config_text, profile) {
-        .Some(creds) => .Some(SharedFilesProfile { credentials: creds, region_name: region_from_ini_text(config_text, profile) }),
-        .None => .None,
+    let config_sections = parse_ini(config_text)
+    let region_name = region_from_ini_sections(config_sections, profile)
+    match ini_credentials_in(parse_ini(credentials_text), profile) {
+        .Some(creds) => .Some(SharedFilesProfile { credentials: creds, region_name }),
+        .None => {
+            match ini_credentials_in_config(config_sections, profile) {
+                .Some(creds) => .Some(SharedFilesProfile { credentials: creds, region_name }),
+                .None => .None,
+            }
+        }
     }
 }
 
@@ -384,61 +459,113 @@ priv fn shared_profile_name(p: SharedFilesProvider) -> str needs { std.sys.Env }
         .Some(name) => {
             if name.is_empty() { "default" } else { name.clone() }
         }
-        .None => env_lookup_first(p.environment.clone(), ["AWS_PROFILE", "AWS_DEFAULT_PROFILE"]) ?? "default",
+        .None => env_lookup_first(p.environment, ["AWS_PROFILE", "AWS_DEFAULT_PROFILE"]) ?? "default",
     }
 }
 
 /// The home directory from the snapshot/process env (`HOME`, else
-/// `USERPROFILE`), or "" when neither is set.
-priv fn shared_home_dir(p: SharedFilesProvider) -> str needs { std.sys.Env } {
-    env_lookup_first(p.environment.clone(), ["HOME", "USERPROFILE"]) ?? ""
+/// `USERPROFILE`), or `.None` when neither is set (callers must
+/// never fall back to a root-relative `/.aws/` path).
+priv fn shared_home_dir(p: SharedFilesProvider) -> Option<str> needs { std.sys.Env } {
+    env_lookup_first(p.environment, ["HOME", "USERPROFILE"])
 }
 
-/// The effective credentials-file path for this provider.
-priv fn shared_credentials_path(p: SharedFilesProvider) -> str needs { std.sys.Env } {
+/// The effective credentials-file path: an explicit field, else
+/// `AWS_SHARED_CREDENTIALS_FILE`, else `$HOME/.aws/credentials`;
+/// `.None` when no home directory is known and nothing was set.
+priv fn shared_credentials_path(p: SharedFilesProvider) -> Option<str> needs { std.sys.Env } {
     match p.credentials_file.clone() {
-        .Some(path) => path.clone(),
-        .None => match env_lookup(p.environment.clone(), "AWS_SHARED_CREDENTIALS_FILE") {
-            .Some(path) => {
-                if path.is_empty() { "${shared_home_dir(p.clone())}/.aws/credentials" } else { path.clone() }
+        .Some(path) => .Some(path.clone()),
+        .None => {
+            match env_lookup(p.environment, "AWS_SHARED_CREDENTIALS_FILE") {
+                .Some(path) => {
+                    if path.is_empty() {
+                        match shared_home_dir(p) {
+                            .Some(home) => .Some("${home}/.aws/credentials"),
+                            .None => .None,
+                        }
+                    } else {
+                        .Some(path.clone())
+                    }
+                }
+                .None => {
+                    match shared_home_dir(p) {
+                        .Some(home) => .Some("${home}/.aws/credentials"),
+                        .None => .None,
+                    }
+                }
             }
-            .None => "${shared_home_dir(p.clone())}/.aws/credentials",
-        },
+        }
     }
 }
 
-/// The effective config-file path for this provider.
-priv fn shared_config_path(p: SharedFilesProvider) -> str needs { std.sys.Env } {
+/// The effective config-file path (see `shared_credentials_path`).
+priv fn shared_config_path(p: SharedFilesProvider) -> Option<str> needs { std.sys.Env } {
     match p.config_file.clone() {
-        .Some(path) => path.clone(),
-        .None => match env_lookup(p.environment.clone(), "AWS_CONFIG_FILE") {
-            .Some(path) => {
-                if path.is_empty() { "${shared_home_dir(p.clone())}/.aws/config" } else { path.clone() }
+        .Some(path) => .Some(path.clone()),
+        .None => {
+            match env_lookup(p.environment, "AWS_CONFIG_FILE") {
+                .Some(path) => {
+                    if path.is_empty() {
+                        match shared_home_dir(p) {
+                            .Some(home) => .Some("${home}/.aws/config"),
+                            .None => .None,
+                        }
+                    } else {
+                        .Some(path.clone())
+                    }
+                }
+                .None => {
+                    match shared_home_dir(p) {
+                        .Some(home) => .Some("${home}/.aws/config"),
+                        .None => .None,
+                    }
+                }
             }
-            .None => "${shared_home_dir(p.clone())}/.aws/config",
-        },
+        }
     }
 }
 
-/// Reads `path` as text, or `.None` when it cannot be read
-/// (a missing shared file is an expected chain condition, not an
-/// I/O error here; callers treat `.None` as empty text).
+/// Converts bounded-read `bytes` to text (strict UTF-8), zeroizing
+/// the buffer afterwards on both paths.
+priv fn bytes_to_text(move bytes: std.bytes.Bytes) -> Option<str> {
+    let text: Option<str> = try { .Some(std.text.from_utf8_slice(bytes.view_of())?) } catch { std.Malformed { .. } => .None }
+    bytes.zeroize()
+    text
+}
+
+/// Reads `path` as a bounded regular file (symlinks followed —
+/// dotfiles are commonly symlinked — capped at
+/// `MAX_SHARED_FILE_BYTES`, so FIFOs/devices never hang or OOM),
+/// or `.None` when it cannot be read (a missing shared file is an
+/// expected chain condition, not an error here).
 priv fn read_text_optional(path: str) -> Option<str> needs { std.sys.Fs } {
     if path.is_empty() {
         .None
     } else {
-        try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+        let got: Option<std.bytes.Bytes> = try { .Some(std.sys.Fs.read_regular_bounded(path, MAX_SHARED_FILE_BYTES)?) } catch { std.sys.IoError { .. } => .None }
+        match got {
+            .Some(bytes) => bytes_to_text(move bytes),
+            .None => .None,
+        }
     }
 }
 
 /// Resolves the full shared-files profile (credentials + region)
 /// from disk. Fails with `MissingCredentials` when no profile
-/// credentials are found in either file.
+/// credentials are found in either file (including when no home
+/// directory is known and no explicit paths were configured).
 pub fn SharedFilesProvider.resolve_profile(p: SharedFilesProvider) -> SharedFilesProfile needs { std.sys.Env, std.sys.Fs } fails { AwsAuthError } {
-    let profile = shared_profile_name(p.clone())
-    let credentials_text = read_text_optional(shared_credentials_path(p.clone())) ?? ""
-    let config_text = read_text_optional(shared_config_path(p.clone())) ?? ""
-    match resolve_shared_profile(credentials_text, config_text, profile.clone()) {
+    let profile = shared_profile_name(p)
+    let credentials_text: str = match shared_credentials_path(p) {
+        .Some(path) => read_text_optional(path) ?? "",
+        .None => "",
+    }
+    let config_text: str = match shared_config_path(p) {
+        .Some(path) => read_text_optional(path) ?? "",
+        .None => "",
+    }
+    match resolve_shared_profile(credentials_text, config_text, profile) {
         .Some(resolved) => resolved,
         .None => fail AwsAuthError.MissingCredentials { message: "no credentials for profile in shared aws files" },
     }
@@ -446,14 +573,111 @@ pub fn SharedFilesProvider.resolve_profile(p: SharedFilesProvider) -> SharedFile
 
 /// Resolves the profile's credentials from the shared files.
 pub fn SharedFilesProvider.credentials(p: SharedFilesProvider) -> AwsCredentials needs { std.sys.Env, std.sys.Fs } fails { AwsAuthError } {
-    p.clone().resolve_profile()?.credentials.clone()
+    let resolved = p.resolve_profile()?
+    resolved.credentials
 }
 
 /// Resolves the profile's region from the config file, if set.
 pub fn SharedFilesProvider.region(p: SharedFilesProvider) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let profile = shared_profile_name(p.clone())
-    let config_text = read_text_optional(shared_config_path(p.clone())) ?? ""
+    let profile = shared_profile_name(p)
+    let config_text: str = match shared_config_path(p) {
+        .Some(path) => read_text_optional(path) ?? "",
+        .None => "",
+    }
     region_from_ini_text(config_text, profile)
+}
+
+// ---------------------------------------------------------------------
+// Shared validation helpers
+// ---------------------------------------------------------------------
+
+/// Whether `host` is a literal loopback host: `localhost`, `::1`,
+/// or an `127.0.0.0/8` IPv4 literal.
+priv fn is_loopback_host(host: str) -> bool {
+    let lower = lower_ascii(host)
+    if lower == "localhost" || lower == "::1" {
+        return true
+    }
+    if !lower.starts_with("127.") {
+        return false
+    }
+    let bytes = std.bytes.of_str(lower)
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if !(b == 46u8 || (b >= 48u8 && b <= 57u8)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Whether `text` is a non-empty printable-ASCII header token
+/// (bytes `0x21..=0x7e`): no spaces, controls, or non-ASCII.
+priv fn valid_header_token(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let bytes = std.bytes.of_str(text)
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 33u8 || b > 126u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Whether `text` is a plausible AWS access key id: non-empty,
+/// printable, and free of the SigV4 delimiters `,`, `=`, `/`.
+priv fn valid_access_key_id(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let bytes = std.bytes.of_str(text)
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b <= 32u8 || b == 127u8 || b == 44u8 || b == 61u8 || b == 47u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Whether `text` is a plausible secret access key: non-empty,
+/// with no spaces or control bytes.
+priv fn valid_secret_text(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let bytes = std.bytes.of_str(text)
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b <= 32u8 || b == 127u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Reads a token file with `read_regular_bounded_nofollow` capped
+/// at `MAX_TOKEN_FILE_BYTES` (refusing symlinks at the final
+/// component, FIFOs, devices, and oversized files instead of
+/// hanging or OOM-ing), zeroizing the raw buffer after decoding.
+/// Failures carry only fixed text.
+priv fn read_token_file_strict(path: str) -> str needs { std.sys.Fs } fails { AwsAuthError } {
+    let bytes: std.bytes.Bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, MAX_TOKEN_FILE_BYTES)? } catch { std.sys.IoError { .. } => fail AwsAuthError.Io { message: "could not read token file" } }
+    match bytes_to_text(move bytes) {
+        .Some(text) => text,
+        .None => fail AwsAuthError.Io { message: "token file is not valid UTF-8" },
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -463,42 +687,78 @@ pub fn SharedFilesProvider.region(p: SharedFilesProvider) -> Option<str> needs {
 /// A JSON object field of `root` as text, when it is a string.
 priv fn json_text_field(root: std.json.Value, key: str) -> Option<str> {
     match root.get_view(key) {
-        .Some(child) => match child.to_owned().as_str() {
-            .Some(s) => .Some(s.clone()),
+        .Some(child) => match child.as_str_view() {
+            .Some(s) => .Some(s.to_owned()),
             .None => .None,
         },
         .None => .None,
     }
 }
 
+/// Whether `root` carries `key` at all (any JSON type).
+priv fn json_field_present(root: std.json.Value, key: str) -> bool {
+    root.get_view(key).is_some()
+}
+
+/// Whether `root`'s `key` field is JSON `null`.
+priv fn json_field_is_null(root: std.json.Value, key: str) -> bool {
+    match root.get_view(key) {
+        .Some(child) => child.is_null(),
+        .None => false,
+    }
+}
+
 /// Parses an IMDS/ECS JSON credentials body (`AccessKeyId`,
 /// `SecretAccessKey`, `Token`/`SessionToken`, `Expiration`) into
 /// `AwsCredentials`. Fails with `Protocol` on malformed JSON,
-/// missing key fields, or a malformed expiration — the body is
-/// never echoed into the message.
+/// missing or malformed key fields, a `"Code"` other than
+/// `"Success"`, a non-string `"Expiration"` (JSON `null` counts as
+/// absent), or malformed token text — the body is never echoed
+/// into the message. An empty `"Token"` falls back to
+/// `"SessionToken"`.
 pub fn parse_json_credentials(body: str) -> AwsCredentials fails { AwsAuthError } {
     let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(body)?) } catch { std.json.Bad { .. } => .None }
     let root = match parsed {
         .Some(v) => v,
         .None => fail AwsAuthError.Protocol { message: "credentials response is not valid JSON" },
     }
-    let access_key_id: str = json_text_field(root.clone(), "AccessKeyId") ?? ""
-    let secret: str = json_text_field(root.clone(), "SecretAccessKey") ?? ""
-    if access_key_id.is_empty() || secret.is_empty() {
-        fail AwsAuthError.Protocol { message: "credentials response is missing access key fields" }
+    if json_field_present(root, "Code") {
+        match json_text_field(root, "Code") {
+            .Some(code) => {
+                if code != "Success" {
+                    fail AwsAuthError.Protocol { message: "credentials response code is not Success" }
+                }
+            }
+            .None => fail AwsAuthError.Protocol { message: "credentials response code is malformed" },
+        }
+    }
+    let access_key_id: str = json_text_field(root, "AccessKeyId") ?? ""
+    let secret: str = json_text_field(root, "SecretAccessKey") ?? ""
+    if !valid_access_key_id(access_key_id) || !valid_secret_text(secret) {
+        fail AwsAuthError.Protocol { message: "credentials response is missing or has malformed access key fields" }
     }
     let creds = AwsCredentials.new(access_key_id, secret)
-    let token: str = json_text_field(root.clone(), "Token") ?? json_text_field(root.clone(), "SessionToken") ?? ""
+    let token_primary: str = json_text_field(root, "Token") ?? ""
+    let token: str = if !token_primary.is_empty() {
+        token_primary
+    } else {
+        json_text_field(root, "SessionToken") ?? ""
+    }
     if !token.is_empty() {
+        if !valid_header_token(token) {
+            fail AwsAuthError.Protocol { message: "credentials response token is malformed" }
+        }
         creds = creds.with_session_token(token)
     }
-    match json_text_field(root.clone(), "Expiration") {
-        .Some(text) => {
-            if !text.trim().is_empty() {
-                creds = creds.with_expiration(parse_iso8601_epoch_s_or_fail(text)?)
+    if json_field_present(root, "Expiration") && !json_field_is_null(root, "Expiration") {
+        match json_text_field(root, "Expiration") {
+            .Some(text) => {
+                if !text.trim().is_empty() {
+                    creds = creds.with_expiration(parse_iso8601_epoch_s_or_fail(text)?)
+                }
             }
+            .None => fail AwsAuthError.Protocol { message: "credentials response expiration is not a string" },
         }
-        .None => (),
     }
     creds
 }
@@ -515,24 +775,29 @@ priv fn http_status_ok(status: u64) -> bool {
 /// EC2 Instance Metadata Service (IMDSv2) credential source:
 /// `PUT /latest/api/token` (TTL 21600) → role discovery →
 /// `GET /latest/meta-data/iam/security-credentials/<role>`.
-/// Defaults to the link-local endpoint `http://169.254.169.254`;
-/// a loopback override (`http://127.0.0.1:<port>`) enables local
-/// mock testing.
+/// Defaults to the link-local endpoint `http://169.254.169.254`
+/// (IPv6 `[fd00:ec2::254]` is also allowed). Plaintext `http://`
+/// to any other host is rejected unless the provider was built
+/// with `with_allow_http_loopback()` and the host is literal
+/// loopback (local mock testing). HTTPS endpoints fail closed
+/// with `UnsupportedTls`.
 pub struct ImdsProvider {
     priv endpoint: str,
     priv role: Option<str>,
+    priv allow_http_loopback: bool,
 }
 
 /// Creates a provider for the default IMDS endpoint with role
 /// auto-discovery.
 pub fn ImdsProvider.new() -> ImdsProvider {
-    ImdsProvider { endpoint: DEFAULT_IMDS_ENDPOINT.clone(), role: .None }
+    ImdsProvider { endpoint: DEFAULT_IMDS_ENDPOINT.clone(), role: .None, allow_http_loopback: false }
 }
 
 /// Creates a provider for `endpoint` (e.g.
-/// `http://127.0.0.1:8080` for tests) with role auto-discovery.
+/// `http://127.0.0.1:8080` for tests — pair with
+/// `with_allow_http_loopback()`) with role auto-discovery.
 pub fn ImdsProvider.with_endpoint(endpoint: str) -> ImdsProvider {
-    ImdsProvider { endpoint: endpoint.clone(), role: .None }
+    ImdsProvider { endpoint: endpoint.clone(), role: .None, allow_http_loopback: false }
 }
 
 /// Returns the provider using `endpoint` as its base URL.
@@ -548,15 +813,28 @@ pub fn ImdsProvider.with_role(move p: ImdsProvider, role: str) -> ImdsProvider {
     p
 }
 
+/// Opts this provider in to plaintext `http://` literal-loopback
+/// endpoints (local mocks only). Without this, only the IMDS
+/// link-local addresses are accepted over plaintext.
+pub fn ImdsProvider.with_allow_http_loopback(move p: ImdsProvider) -> ImdsProvider {
+    p.allow_http_loopback = true
+    p
+}
+
 /// The endpoint this provider dials.
 pub fn ImdsProvider.endpoint(p: ImdsProvider) -> str {
     p.endpoint.clone()
 }
 
-/// A secret-free description of this provider.
+/// A secret-free description of this provider (any query on the
+/// endpoint is stripped).
 pub fn ImdsProvider.describe(p: ImdsProvider) -> str {
     let role: str = p.role.clone() ?? "<discover>"
-    "ImdsProvider { endpoint: ${p.endpoint}, role: ${role} }"
+    let shown: view str = match find_byte_in_str_http(p.endpoint, 63u8) {
+        .Some(at) => p.endpoint[0u64..at],
+        .None => p.endpoint.clone(),
+    }
+    "ImdsProvider { endpoint: ${shown}, role: ${role} }"
 }
 
 /// Joins an endpoint base path with a `suffix` starting in `/`.
@@ -564,39 +842,75 @@ priv fn join_endpoint_path(base_path: str, suffix: str) -> str {
     if base_path.is_empty() { suffix.clone() } else { "${base_path}${suffix}" }
 }
 
+/// Enforces the IMDS plaintext allowlist (see `ImdsProvider`).
+/// HTTPS is handled by `require_plain_http` before this runs.
+priv fn validate_imds_endpoint(endpoint: AwsEndpoint, allow_loopback: bool) -> () fails { AwsAuthError } {
+    if endpoint.base_path.contains("?") {
+        fail AwsAuthError.InvalidConfig { message: "imds endpoint must not contain a query" }
+    }
+    let host = lower_ascii(endpoint.host)
+    if host == "169.254.169.254" || host == "fd00:ec2::254" {
+        return ()
+    }
+    if allow_loopback && is_loopback_host(endpoint.host) {
+        return ()
+    }
+    fail AwsAuthError.InvalidConfig { message: "imds endpoint is not an allowed metadata address" }
+}
+
+/// Whether `role` is a safe IAM role name for path construction:
+/// non-empty, not `.`/`..` (path traversal), printable ASCII with
+/// no path/query delimiters.
+priv fn valid_imds_role(role: str) -> bool {
+    if role.is_empty() || role == "." || role == ".." {
+        return false
+    }
+    let bytes = std.bytes.of_str(role)
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 33u8 || b > 126u8 || b == 47u8 || b == 92u8 || b == 63u8 || b == 35u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
 /// Runs the IMDSv2 flow over plain HTTP and returns the instance
 /// profile credentials. HTTPS endpoints fail closed with
-/// `UnsupportedTls`.
+/// `UnsupportedTls`; non-metadata plaintext endpoints fail with
+/// `InvalidConfig` (SSRF guard).
 pub fn ImdsProvider.credentials(p: ImdsProvider) -> AwsCredentials needs { std.sys.Net } fails { AwsAuthError } {
-    let endpoint = AwsEndpoint.parse(p.endpoint.clone())?
-    require_plain_http(endpoint.clone())?
+    let endpoint = AwsEndpoint.parse(p.endpoint)?
+    require_plain_http(endpoint)?
+    validate_imds_endpoint(endpoint, p.allow_http_loopback)?
     let host = endpoint.host_header()
-    // IMDSv2 session token.
-    let token_req = AwsHttpRequest.put(join_endpoint_path(endpoint.base_path.clone(), "/latest/api/token"))
-        .with_host(host.clone())
+    // IMDSv2 session token (64 KiB cap).
+    let token_req = AwsHttpRequest.put(join_endpoint_path(endpoint.base_path, "/latest/api/token"))
+        .with_host(host)
         .with_header("X-aws-ec2-metadata-token-ttl-seconds", "21600")
-    let token_resp = http_exchange(endpoint.clone(), token_req)?
+    let token_resp = http_exchange_with_limit(endpoint, token_req, MAX_METADATA_RESPONSE_BYTES)?
     if !http_status_ok(token_resp.status) {
         fail AwsAuthError.Http { message: "imds token request failed with http status ${token_resp.status}" }
     }
-    let token = token_resp.body_text().clone()
-    let token = token.trim().clone()
-    if token.is_empty() {
-        fail AwsAuthError.Protocol { message: "imds token response is empty" }
+    let token = token_resp.body_text().trim().clone()
+    if !valid_header_token(token) {
+        fail AwsAuthError.Protocol { message: "imds token response is malformed" }
     }
     // Role discovery, unless fixed.
     let role: str = match p.role.clone() {
-        .Some(fixed) => fixed.clone(),
+        .Some(fixed) => fixed,
         .None => {
-            let role_req = AwsHttpRequest.get(join_endpoint_path(endpoint.base_path.clone(), "/latest/meta-data/iam/security-credentials/"))
-                .with_host(host.clone())
-                .with_header("X-aws-ec2-metadata-token", token.clone())
-            let role_resp = http_exchange(endpoint.clone(), role_req)?
+            let role_req = AwsHttpRequest.get(join_endpoint_path(endpoint.base_path, "/latest/meta-data/iam/security-credentials/"))
+                .with_host(host)
+                .with_header("X-aws-ec2-metadata-token", token)
+            let role_resp = http_exchange_with_limit(endpoint, role_req, MAX_METADATA_RESPONSE_BYTES)?
             if !http_status_ok(role_resp.status) {
                 fail AwsAuthError.Http { message: "imds role request failed with http status ${role_resp.status}" }
             }
             let found: str = ""
-            for line in role_resp.body_text().clone().lines() {
+            for line in role_resp.body_text().lines() {
                 let trimmed = line.trim().clone()
                 if !trimmed.is_empty() && found.is_empty() {
                     found = trimmed.clone()
@@ -605,13 +919,16 @@ pub fn ImdsProvider.credentials(p: ImdsProvider) -> AwsCredentials needs { std.s
             if found.is_empty() {
                 fail AwsAuthError.Protocol { message: "imds response has no iam role" }
             }
-            found.clone()
+            found
         }
     }
-    let creds_req = AwsHttpRequest.get(join_endpoint_path(endpoint.base_path.clone(), "/latest/meta-data/iam/security-credentials/${percent_encode(role, false)}"))
-        .with_host(host.clone())
-        .with_header("X-aws-ec2-metadata-token", token.clone())
-    let creds_resp = http_exchange(endpoint.clone(), creds_req)?
+    if !valid_imds_role(role) {
+        fail AwsAuthError.Protocol { message: "imds iam role name is malformed" }
+    }
+    let creds_req = AwsHttpRequest.get(join_endpoint_path(endpoint.base_path, "/latest/meta-data/iam/security-credentials/${percent_encode(role, false)}"))
+        .with_host(host)
+        .with_header("X-aws-ec2-metadata-token", token)
+    let creds_resp = http_exchange_with_limit(endpoint, creds_req, MAX_CREDENTIALS_RESPONSE_BYTES)?
     if !http_status_ok(creds_resp.status) {
         fail AwsAuthError.Http { message: "imds credentials request failed with http status ${creds_resp.status}" }
     }
@@ -627,23 +944,28 @@ pub fn ImdsProvider.credentials(p: ImdsProvider) -> AwsCredentials needs { std.s
 /// precedence over the full URI, resolved against
 /// `http://169.254.170.2/`; an optional authorization token (inline
 /// or from a file) is sent as the `Authorization` header. A token
-/// file, when set, wins over the inline token.
+/// file, when set, wins over the inline token. Plaintext `http://`
+/// is accepted only for the ECS/EKS link-local addresses
+/// (`169.254.170.2`, `169.254.170.23`, `[fd00:ec2::23]`) or literal
+/// loopback when built with `with_allow_http_loopback()`; HTTPS
+/// fails closed with `UnsupportedTls`.
 pub struct EcsContainerProvider {
     priv full_uri: str,
     priv authorization_token: Option<str>,
     priv authorization_token_file: Option<str>,
+    priv allow_http_loopback: bool,
     priv from_process_env: bool,
 }
 
 /// Creates a provider for the full credentials `full_uri`.
 pub fn EcsContainerProvider.new(full_uri: str) -> EcsContainerProvider {
-    EcsContainerProvider { full_uri: full_uri.clone(), authorization_token: .None, authorization_token_file: .None, from_process_env: false }
+    EcsContainerProvider { full_uri: full_uri.clone(), authorization_token: .None, authorization_token_file: .None, allow_http_loopback: false, from_process_env: false }
 }
 
 /// Creates a provider that resolves its URI/token from the process
 /// environment (`AWS_CONTAINER_CREDENTIALS_*`) at call time.
 pub fn EcsContainerProvider.from_process_env() -> EcsContainerProvider {
-    EcsContainerProvider { full_uri: "", authorization_token: .None, authorization_token_file: .None, from_process_env: true }
+    EcsContainerProvider { full_uri: "", authorization_token: .None, authorization_token_file: .None, allow_http_loopback: false, from_process_env: true }
 }
 
 /// Builds a provider from an explicit `Environment` snapshot,
@@ -688,6 +1010,7 @@ pub fn EcsContainerProvider.from_environment(env: neotales.os.env.Environment) -
                 }
                 .None => .None,
             },
+            allow_http_loopback: false,
             from_process_env: false,
         }),
         .None => .None,
@@ -708,17 +1031,61 @@ pub fn EcsContainerProvider.with_authorization_token_file(move p: EcsContainerPr
     p
 }
 
-/// A secret-free description of this provider.
+/// Opts this provider in to plaintext `http://` literal-loopback
+/// endpoints (local mocks only).
+pub fn EcsContainerProvider.with_allow_http_loopback(move p: EcsContainerProvider) -> EcsContainerProvider {
+    p.allow_http_loopback = true
+    p
+}
+
+/// A secret-free description of this provider (any query on the
+/// URI — which may carry tokens — is stripped).
 pub fn EcsContainerProvider.describe(p: EcsContainerProvider) -> str {
     let has_token = p.authorization_token.is_some() || p.authorization_token_file.is_some()
-    "EcsContainerProvider { uri: ${p.full_uri}, authorization: ${has_token} }"
+    let shown: view str = match find_byte_in_str_http(p.full_uri, 63u8) {
+        .Some(at) => p.full_uri[0u64..at],
+        .None => p.full_uri.clone(),
+    }
+    "EcsContainerProvider { uri: ${shown}, authorization: ${has_token} }"
+}
+
+/// Enforces the ECS/EKS plaintext allowlist and path safety on
+/// `endpoint`. HTTPS is handled by `require_plain_http` downstream.
+priv fn validate_ecs_endpoint(endpoint: AwsEndpoint, allow_loopback: bool) -> () fails { AwsAuthError } {
+    if endpoint.is_https() {
+        return ()
+    }
+    let path_part: str = match find_byte_in_str_http(endpoint.base_path, 63u8) {
+        .Some(at) => endpoint.base_path[0u64..at].clone(),
+        .None => endpoint.base_path.clone(),
+    }
+    if path_part.contains("\\") {
+        fail AwsAuthError.InvalidConfig { message: "ecs credentials uri path is malformed" }
+    }
+    for segment in path_part.split("/") {
+        if segment == ".." {
+            fail AwsAuthError.InvalidConfig { message: "ecs credentials uri path is malformed" }
+        }
+    }
+    let host = lower_ascii(endpoint.host)
+    if host == "169.254.170.2" || host == "169.254.170.23" || host == "fd00:ec2::23" {
+        return ()
+    }
+    if allow_loopback && is_loopback_host(endpoint.host) {
+        return ()
+    }
+    fail AwsAuthError.InvalidConfig { message: "ecs credentials endpoint is not an allowed address" }
 }
 
 /// Fetches the container credentials over plain HTTP. HTTPS URIs
-/// fail closed with `UnsupportedTls`.
+/// fail closed with `UnsupportedTls`; unallowed plaintext hosts
+/// fail with `InvalidConfig` (SSRF guard). A configured-but-empty
+/// or malformed authorization token (inline or file) fails with
+/// `InvalidConfig` instead of silently sending no header.
 pub fn EcsContainerProvider.credentials(p: EcsContainerProvider) -> AwsCredentials needs { std.sys.Net, std.sys.Fs, std.sys.Env } fails { AwsAuthError } {
     let resolved: EcsContainerProvider = if p.from_process_env {
-        match EcsContainerProvider.from_environment(process_environment_snapshot()) {
+        let snapshot = env_snapshot_for_keys(["AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_AUTHORIZATION_TOKEN", "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"])
+        match EcsContainerProvider.from_environment(snapshot) {
             .Some(built) => built,
             .None => fail AwsAuthError.MissingCredentials { message: "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI and AWS_CONTAINER_CREDENTIALS_FULL_URI are not set" },
         }
@@ -728,19 +1095,36 @@ pub fn EcsContainerProvider.credentials(p: EcsContainerProvider) -> AwsCredentia
     if resolved.full_uri.is_empty() {
         fail AwsAuthError.MissingCredentials { message: "ecs container credentials uri is not configured" }
     }
-    // Authorization token: file wins over inline.
+    let endpoint = AwsEndpoint.parse(resolved.full_uri)?
+    validate_ecs_endpoint(endpoint, resolved.allow_http_loopback)?
+    // Authorization token: file wins over inline; a configured
+    // token must be non-empty valid header-token text.
     let auth_token: str = match resolved.authorization_token_file.clone() {
         .Some(path) => {
-            let text = try { std.sys.Fs.read_text(path.clone())? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail AwsAuthError.Io { message: "could not read ecs authorization token file" } }
-            text.trim().clone()
+            let text = read_token_file_strict(path)?
+            let trimmed = text.trim().clone()
+            if !valid_header_token(trimmed) {
+                fail AwsAuthError.InvalidConfig { message: "ecs authorization token file is empty or malformed" }
+            }
+            trimmed
         }
-        .None => resolved.authorization_token.clone() ?? "",
+        .None => {
+            match resolved.authorization_token.clone() {
+                .Some(t) => {
+                    if !valid_header_token(t) {
+                        fail AwsAuthError.InvalidConfig { message: "ecs authorization token is malformed" }
+                    }
+                    t
+                }
+                .None => "",
+            }
+        }
     }
     let req = AwsHttpRequest.get("/")
     if !auth_token.is_empty() {
-        req = req.with_header("Authorization", auth_token.clone())
+        req = req.with_header("Authorization", auth_token)
     }
-    let resp = http_request_url(resolved.full_uri.clone(), req)?
+    let resp = http_request_url(resolved.full_uri, req)?
     if !http_status_ok(resp.status) {
         fail AwsAuthError.Http { message: "ecs container credentials request failed with http status ${resp.status}" }
     }
@@ -768,15 +1152,31 @@ priv fn find_substr(text: str, needle: str) -> Option<u64> {
     }
     let i = 0u64
     while i + ned.len() <= hay.len() {
-        let j = 0u64
-        let matched = true
-        while j < ned.len() {
-            if hay[i + j] != ned[j] {
-                matched = false
+        if hay[i] == ned[0u64] {
+            let j = 1u64
+            let matched = true
+            while j < ned.len() {
+                if hay[i + j] != ned[j] {
+                    matched = false
+                    break
+                }
+                j = j + 1u64
             }
-            j = j + 1u64
+            if matched {
+                return .Some(i)
+            }
         }
-        if matched {
+        i = i + 1u64
+    }
+    .None
+}
+
+/// The first index of byte `needle` in `text` at or after `from`.
+priv fn find_byte_from(text: str, needle: u8, from: u64) -> Option<u64> {
+    let bytes = std.bytes.of_str(text)
+    let i = from
+    while i < bytes.len() {
+        if bytes[i] == needle {
             return .Some(i)
         }
         i = i + 1u64
@@ -799,31 +1199,82 @@ priv fn xml_tag_text(xml: str, tag: str) -> Option<str> {
     .Some(inner.trim().clone())
 }
 
-/// Parses an STS `AssumeRoleWithWebIdentity` XML response
-/// (`<Credentials><AccessKeyId>…<SecretAccessKey>…<SessionToken>…
-/// <Expiration>…`) into `AwsCredentials`. DOCTYPE/ENTITY/comment/
-/// CDATA constructs are rejected. Fails with `Protocol` on any
-/// malformation; credential values are never echoed.
+/// Parses an STS `AssumeRoleWithWebIdentity` XML response into
+/// `AwsCredentials`. The credential fields are scoped to
+/// `<AssumeRoleWithWebIdentityResponse>` (or the legacy
+/// `…Result` root) → `<Credentials>`; fields elsewhere in the
+/// document are ignored. `SessionToken` is required. DOCTYPE/
+/// ENTITY/comment/CDATA/`]]>` constructs are rejected. Fails with
+/// `Protocol` on any malformation; credential values are never
+/// echoed.
 pub fn parse_sts_credentials(xml: str) -> AwsCredentials fails { AwsAuthError } {
     let lower = lower_ascii(xml)
-    if lower.contains("<!doctype") || lower.contains("<!entity") || xml.contains("<!--") || lower.contains("<![cdata[") {
+    if lower.contains("<!doctype") || lower.contains("<!entity") || xml.contains("<!--") || lower.contains("<![cdata[") || xml.contains("]]>") {
         fail AwsAuthError.Protocol { message: "sts xml response contains forbidden constructs" }
     }
-    let access_key_id: str = xml_tag_text(xml, "AccessKeyId") ?? ""
-    let secret: str = xml_tag_text(xml, "SecretAccessKey") ?? ""
-    if access_key_id.is_empty() || secret.is_empty() {
-        fail AwsAuthError.Protocol { message: "sts xml response is missing credential fields" }
+    // Scope to the success root element (attributes such as xmlns
+    // are allowed on the opening tag).
+    let root_inner: str = ""
+    let root_names: Vec<str> = ["AssumeRoleWithWebIdentityResponse", "AssumeRoleWithWebIdentityResult"]
+    for root_name in root_names {
+        let open = "<${root_name}"
+        match find_substr(xml, open) {
+            .Some(start) => {
+                match find_byte_from(xml, 62u8, start + open.len()) {
+                    .Some(gt) => {
+                        let close = "</${root_name}>"
+                        let content_start = gt + 1u64
+                        match find_substr(xml[content_start..].clone(), close) {
+                            .Some(end_rel) => {
+                                root_inner = xml[content_start..content_start + end_rel].clone()
+                                break
+                            }
+                            .None => (),
+                        }
+                    }
+                    .None => (),
+                }
+            }
+            .None => (),
+        }
     }
-    let creds = AwsCredentials.new(access_key_id, secret)
-    match xml_tag_text(xml, "SessionToken") {
-        .Some(token) => {
-            if !token.is_empty() {
-                creds = creds.with_session_token(token)
+    if root_inner.is_empty() {
+        fail AwsAuthError.Protocol { message: "sts xml response is missing the AssumeRoleWithWebIdentity response element" }
+    }
+    // Scope further to <Credentials> inside the root.
+    let creds_inner: str = ""
+    match find_substr(root_inner, "<Credentials") {
+        .Some(start) => {
+            match find_byte_from(root_inner, 62u8, start) {
+                .Some(gt) => {
+                    let content_start = gt + 1u64
+                    match find_substr(root_inner[content_start..].clone(), "</Credentials>") {
+                        .Some(end_rel) => {
+                            creds_inner = root_inner[content_start..content_start + end_rel].clone()
+                        }
+                        .None => (),
+                    }
+                }
+                .None => (),
             }
         }
         .None => (),
     }
-    match xml_tag_text(xml, "Expiration") {
+    if creds_inner.is_empty() {
+        fail AwsAuthError.Protocol { message: "sts xml response is missing the Credentials element" }
+    }
+    let access_key_id: str = xml_tag_text(creds_inner, "AccessKeyId") ?? ""
+    let secret: str = xml_tag_text(creds_inner, "SecretAccessKey") ?? ""
+    if !valid_access_key_id(access_key_id) || !valid_secret_text(secret) {
+        fail AwsAuthError.Protocol { message: "sts xml response is missing or has malformed credential fields" }
+    }
+    let creds = AwsCredentials.new(access_key_id, secret)
+    let token: str = xml_tag_text(creds_inner, "SessionToken") ?? ""
+    if !valid_header_token(token) {
+        fail AwsAuthError.Protocol { message: "sts xml response is missing or has a malformed session token" }
+    }
+    creds = creds.with_session_token(token)
+    match xml_tag_text(creds_inner, "Expiration") {
         .Some(text) => {
             if !text.is_empty() {
                 creds = creds.with_expiration(parse_iso8601_epoch_s_or_fail(text)?)
@@ -834,18 +1285,36 @@ pub fn parse_sts_credentials(xml: str) -> AwsCredentials fails { AwsAuthError } 
     creds
 }
 
+/// The STS `<Error><Code>` of a non-2xx response when it is one of
+/// the recognized AWS error codes; anything else (or unrecognized
+/// server text) yields `.None` so error messages stay fixed-text.
+priv fn parse_sts_error_code(xml: str) -> Option<str> {
+    let code: str = xml_tag_text(xml, "Code") ?? ""
+    let allowed: Vec<str> = ["AccessDenied", "AccessDeniedException", "ExpiredTokenException", "InvalidIdentityToken", "ValidationError", "ThrottlingException", "TooManyRequestsException", "ServiceUnavailable", "InternalError", "InvalidClientTokenId", "SignatureDoesNotMatch", "AuthFailure"]
+    for name in allowed {
+        if code == name {
+            return .Some(code.clone())
+        }
+    }
+    .None
+}
+
 /// OIDC web-identity credential source: reads the JWT from
 /// `AWS_WEB_IDENTITY_TOKEN_FILE`, exchanges it at STS via
 /// `AssumeRoleWithWebIdentity` for `AWS_ROLE_ARN`. The default STS
 /// endpoint is HTTPS, which fails closed with `UnsupportedTls`
-/// until Blood has a TLS transport; a loopback HTTP endpoint
-/// enables local mock testing.
+/// (this package ships no TLS transport); a loopback HTTP endpoint
+/// requires `with_allow_http_loopback()` (local mock testing).
+/// Token precedence: an inline `with_token()` value wins over the
+/// token file (note this differs from `EcsContainerProvider`,
+/// where the file wins).
 pub struct WebIdentityProvider {
     priv role_arn: str,
     priv role_session_name: str,
     priv token_file: str,
     priv sts_endpoint: str,
     priv web_identity_token: Option<str>,
+    priv allow_http_loopback: bool,
     priv from_process_env: bool,
 }
 
@@ -853,7 +1322,7 @@ pub struct WebIdentityProvider {
 /// `token_file`, with the default session name and the default
 /// (HTTPS) STS endpoint.
 pub fn WebIdentityProvider.new(role_arn: str, token_file: str) -> WebIdentityProvider {
-    WebIdentityProvider { role_arn: role_arn.clone(), role_session_name: "neotales-aws-auth", token_file: token_file.clone(), sts_endpoint: "", web_identity_token: .None, from_process_env: false }
+    WebIdentityProvider { role_arn: role_arn.clone(), role_session_name: "neotales-aws-auth", token_file: token_file.clone(), sts_endpoint: "", web_identity_token: .None, allow_http_loopback: false, from_process_env: false }
 }
 
 /// Creates a provider resolving its configuration from the process
@@ -861,7 +1330,7 @@ pub fn WebIdentityProvider.new(role_arn: str, token_file: str) -> WebIdentityPro
 /// `AWS_WEB_IDENTITY_TOKEN_FILE`, optional
 /// `AWS_ROLE_SESSION_NAME`).
 pub fn WebIdentityProvider.from_process_env() -> WebIdentityProvider {
-    WebIdentityProvider { role_arn: "", role_session_name: "", token_file: "", sts_endpoint: "", web_identity_token: .None, from_process_env: true }
+    WebIdentityProvider { role_arn: "", role_session_name: "", token_file: "", sts_endpoint: "", web_identity_token: .None, allow_http_loopback: false, from_process_env: true }
 }
 
 /// Builds a provider from an explicit `Environment` snapshot.
@@ -879,7 +1348,7 @@ pub fn WebIdentityProvider.from_environment(env: neotales.os.env.Environment) ->
         }
         .None => "neotales-aws-auth",
     }
-    .Some(WebIdentityProvider { role_arn, role_session_name: session, token_file, sts_endpoint: "", web_identity_token: .None, from_process_env: false })
+    .Some(WebIdentityProvider { role_arn, role_session_name: session, token_file, sts_endpoint: "", web_identity_token: .None, allow_http_loopback: false, from_process_env: false })
 }
 
 /// Returns the provider using `name` as its role session name.
@@ -889,16 +1358,25 @@ pub fn WebIdentityProvider.with_role_session_name(move p: WebIdentityProvider, n
 }
 
 /// Returns the provider posting to STS `endpoint` instead of the
-/// default HTTPS STS endpoint (loopback HTTP for local mocks).
+/// default HTTPS STS endpoint (loopback HTTP for local mocks —
+/// pair with `with_allow_http_loopback()`).
 pub fn WebIdentityProvider.with_sts_endpoint(move p: WebIdentityProvider, endpoint: str) -> WebIdentityProvider {
     p.sts_endpoint = endpoint.clone()
     p
 }
 
 /// Returns the provider using an in-memory `token` instead of
-/// reading `token_file` (for tests and already-loaded JWTs).
+/// reading `token_file` (for tests and already-loaded JWTs). The
+/// inline token wins over the token file.
 pub fn WebIdentityProvider.with_token(move p: WebIdentityProvider, token: str) -> WebIdentityProvider {
     p.web_identity_token = .Some(token.clone())
+    p
+}
+
+/// Opts this provider in to plaintext `http://` literal-loopback
+/// STS endpoints (local mocks only).
+pub fn WebIdentityProvider.with_allow_http_loopback(move p: WebIdentityProvider) -> WebIdentityProvider {
+    p.allow_http_loopback = true
     p
 }
 
@@ -907,43 +1385,91 @@ pub fn WebIdentityProvider.describe(p: WebIdentityProvider) -> str {
     "WebIdentityProvider { role_arn: ${p.role_arn}, session: ${p.role_session_name}, sts: ${p.sts_endpoint} }"
 }
 
+/// Enforces the STS plaintext policy: HTTPS passes through to the
+/// `UnsupportedTls` failure downstream; plaintext is accepted only
+/// for literal loopback under the explicit opt-in, and never with
+/// a query string.
+priv fn validate_sts_endpoint(endpoint: AwsEndpoint, allow_loopback: bool) -> () fails { AwsAuthError } {
+    if endpoint.is_https() {
+        return ()
+    }
+    if endpoint.base_path.contains("?") {
+        fail AwsAuthError.InvalidConfig { message: "sts endpoint must not contain a query" }
+    }
+    if allow_loopback && is_loopback_host(endpoint.host) {
+        return ()
+    }
+    fail AwsAuthError.InvalidConfig { message: "sts endpoint must use https or an explicitly allowed loopback http endpoint" }
+}
+
+/// Whether `name` is a valid STS role session name: 2..=64 chars
+/// of `[\w+=,.@-]`.
+priv fn valid_role_session_name(name: str) -> bool {
+    if name.len() < 2u64 || name.len() > 64u64 {
+        return false
+    }
+    let bytes = std.bytes.of_str(name)
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) ||
+            b == 95u8 || b == 43u8 || b == 61u8 || b == 44u8 || b == 46u8 || b == 64u8 || b == 45u8
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
 /// Exchanges the web identity token at STS and returns the assumed
 /// role credentials. HTTPS STS endpoints fail closed with
-/// `UnsupportedTls`.
+/// `UnsupportedTls`; plaintext non-loopback endpoints fail with
+/// `InvalidConfig` (SSRF guard).
 pub fn WebIdentityProvider.credentials(p: WebIdentityProvider) -> AwsCredentials needs { std.sys.Net, std.sys.Fs, std.sys.Env } fails { AwsAuthError } {
     let resolved: WebIdentityProvider = if p.from_process_env {
-        match WebIdentityProvider.from_environment(process_environment_snapshot()) {
+        let snapshot = env_snapshot_for_keys(["AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_SESSION_NAME"])
+        match WebIdentityProvider.from_environment(snapshot) {
             .Some(built) => built,
             .None => fail AwsAuthError.MissingCredentials { message: "AWS_ROLE_ARN and AWS_WEB_IDENTITY_TOKEN_FILE are not set" },
         }
     } else {
         p.clone()
     }
-    if resolved.role_arn.is_empty() {
-        fail AwsAuthError.InvalidConfig { message: "web identity role arn is empty" }
+    if resolved.role_arn.is_empty() || !valid_header_token(resolved.role_arn) {
+        fail AwsAuthError.InvalidConfig { message: "web identity role arn is empty or malformed" }
+    }
+    let session = if resolved.role_session_name.is_empty() { "neotales-aws-auth" } else { resolved.role_session_name.clone() }
+    if !valid_role_session_name(session) {
+        fail AwsAuthError.InvalidConfig { message: "web identity role session name is malformed" }
     }
     let token: str = match resolved.web_identity_token.clone() {
-        .Some(inline) => inline.clone(),
+        .Some(inline) => inline,
         .None => {
             if resolved.token_file.is_empty() {
                 fail AwsAuthError.InvalidConfig { message: "web identity token file is not configured" }
             }
-            let text = try { std.sys.Fs.read_text(resolved.token_file.clone())? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail AwsAuthError.Io { message: "could not read web identity token file" } }
-            text.trim().clone()
+            read_token_file_strict(resolved.token_file)?
         }
     }
-    if token.is_empty() {
-        fail AwsAuthError.InvalidConfig { message: "web identity token is empty" }
+    let token = token.trim().clone()
+    if !valid_header_token(token) {
+        fail AwsAuthError.InvalidConfig { message: "web identity token is empty or malformed" }
     }
-    let session = if resolved.role_session_name.is_empty() { "neotales-aws-auth" } else { resolved.role_session_name.clone() }
     let endpoint = if resolved.sts_endpoint.is_empty() { "https://sts.amazonaws.com" } else { resolved.sts_endpoint.clone() }
-    let body = encode_sts_form_body(resolved.role_arn.clone(), session, token.clone())
+    let parsed_endpoint = AwsEndpoint.parse(endpoint)?
+    validate_sts_endpoint(parsed_endpoint, resolved.allow_http_loopback)?
+    let body = encode_sts_form_body(resolved.role_arn, session, token)
     let req = AwsHttpRequest.post("/")
         .with_header("Content-Type", "application/x-www-form-urlencoded")
         .with_text_body(body)
     let resp = http_request_url(endpoint, req)?
     if !http_status_ok(resp.status) {
-        fail AwsAuthError.Http { message: "sts AssumeRoleWithWebIdentity failed with http status ${resp.status}" }
+        let body_text = resp.body_text()
+        match parse_sts_error_code(body_text) {
+            .Some(code) => fail AwsAuthError.Http { message: "sts AssumeRoleWithWebIdentity failed with http status ${resp.status} (${code})" },
+            .None => fail AwsAuthError.Http { message: "sts AssumeRoleWithWebIdentity failed with http status ${resp.status}" },
+        }
     }
     parse_sts_credentials(resp.body_text())?
 }
@@ -967,32 +1493,50 @@ pub enum CredentialSource {
     Imds(ImdsProvider),
 }
 
+/// Mutable chain state behind the cache mutex: the cached
+/// credentials plus singleflight bookkeeping. `generation`
+/// increments on every claimed refresh so a slower earlier fetch
+/// can never overwrite a newer one, and `last_error` lets waiters
+/// share one bounded failure instead of stampeding the chain.
+priv struct ChainCacheState {
+    pub credentials: Option<AwsCredentials>,
+    pub refreshing: bool,
+    pub generation: u64,
+    pub last_error: Option<AwsAuthError>,
+}
+
 /// The ordered default AWS credential chain with thread-safe
-/// in-memory caching and an early-refresh window (default 120s
-/// before expiration): the first source that yields credentials
-/// wins, and the result is served from cache until it nears
-/// expiration.
+/// in-memory caching, singleflight refresh (concurrent callers
+/// share one refresh and its outcome), and an early-refresh window
+/// (default 120s before expiration): the first source that yields
+/// credentials wins, and the result is served from cache until it
+/// nears expiration.
 pub struct DefaultAwsCredentialChain {
     priv sources: Vec<CredentialSource>,
-    priv cache: std.sync.Shared<std.sync.Mutex<Option<AwsCredentials>>>,
+    priv cache: std.sync.Shared<std.sync.Mutex<ChainCacheState>>,
     priv refresh_window_s: i64,
 }
 
 /// Creates a chain over `sources` with the default 120s
 /// early-refresh window and an empty cache.
 pub fn DefaultAwsCredentialChain.new(sources: Vec<CredentialSource>) -> DefaultAwsCredentialChain {
-    DefaultAwsCredentialChain { sources: sources.clone(), cache: std.sync.Shared.new_mutex(.None), refresh_window_s: DEFAULT_REFRESH_WINDOW_S }
+    DefaultAwsCredentialChain { sources: sources.clone(), cache: std.sync.Shared.new_mutex(ChainCacheState { credentials: .None, refreshing: false, generation: 0u64, last_error: .None }), refresh_window_s: DEFAULT_REFRESH_WINDOW_S }
 }
 
 /// Creates a chain over `sources` with early-refresh window
-/// `refresh_window_s` seconds.
+/// `refresh_window_s` seconds (negative values clamp to 0, i.e.
+/// refresh only once expired — never serve expired credentials).
 pub fn DefaultAwsCredentialChain.with_refresh_window(sources: Vec<CredentialSource>, refresh_window_s: i64) -> DefaultAwsCredentialChain {
-    DefaultAwsCredentialChain { sources: sources.clone(), cache: std.sync.Shared.new_mutex(.None), refresh_window_s }
+    let window: i64 = if refresh_window_s < 0i64 { 0i64 } else { refresh_window_s }
+    DefaultAwsCredentialChain { sources: sources.clone(), cache: std.sync.Shared.new_mutex(ChainCacheState { credentials: .None, refreshing: false, generation: 0u64, last_error: .None }), refresh_window_s: window }
 }
 
 /// The standard chain: Env → SharedFiles → WebIdentity → ECS
 /// container → IMDS. Sources that are not configured in the
-/// environment simply miss and the chain moves on. Note the IMDS
+/// environment simply miss (`MissingCredentials`) and the chain
+/// moves on; a configured source that fails terminally
+/// (`InvalidConfig`/`UnsupportedTls`) stops the chain with that
+/// error instead of being masked by the IMDS tail. Note the IMDS
 /// tail dials the link-local endpoint; with no instance metadata
 /// available it fails rather than returning credentials.
 pub fn DefaultAwsCredentialChain.standard() -> DefaultAwsCredentialChain {
@@ -1023,13 +1567,13 @@ pub fn DefaultAwsCredentialChain.refresh_window_s(chain: DefaultAwsCredentialCha
 }
 
 /// Reads the cached credentials, if any.
-priv fn chain_cache_get(state: view std.sync.Shared<std.sync.Mutex<Option<AwsCredentials>>>) -> Option<AwsCredentials> {
-    std.sync.Shared.with_mutex(state, { v => v.clone() })
+priv fn chain_cache_get(state: view std.sync.Shared<std.sync.Mutex<ChainCacheState>>) -> Option<AwsCredentials> {
+    std.sync.Shared.with_mutex(state, { v => v.credentials.clone() })
 }
 
 /// Stores `creds` in the cache.
-priv fn chain_cache_put(state: view std.sync.Shared<std.sync.Mutex<Option<AwsCredentials>>>, creds: AwsCredentials) {
-    std.sync.Shared.with_mutex(state, { mut v => { v = .Some(creds.clone()); () } })
+priv fn chain_cache_put(state: view std.sync.Shared<std.sync.Mutex<ChainCacheState>>, creds: AwsCredentials) {
+    std.sync.Shared.with_mutex(state, { mut v => { v.credentials = .Some(creds.clone()); v.last_error = .None; () } })
 }
 
 /// The cached credentials, if any (fresh or not).
@@ -1053,9 +1597,10 @@ pub fn DefaultAwsCredentialChain.cached_fresh_credentials(chain: DefaultAwsCrede
 }
 
 /// Drops the cached credentials; the next resolution re-runs the
-/// chain.
+/// chain. (Secret `str` fields cannot be zeroized in place; the
+/// dropped values are released without lingering references.)
 pub fn DefaultAwsCredentialChain.clear_cache(chain: DefaultAwsCredentialChain) {
-    std.sync.Shared.with_mutex(chain.cache, { mut v => { v = .None; () } })
+    std.sync.Shared.with_mutex(chain.cache, { mut v => { v.credentials = .None; v.last_error = .None; () } })
 }
 
 /// Consumes the chain, releasing its credential cache. Call this
@@ -1073,7 +1618,7 @@ pub fn DefaultAwsCredentialChain.describe(chain: DefaultAwsCredentialChain) -> s
 
 /// Resolves one source.
 priv fn resolve_source(source: CredentialSource) -> AwsCredentials needs { std.sys.Net, std.sys.Fs, std.sys.Env } fails { AwsAuthError } {
-    match source.clone() {
+    match source {
         .Env(provider) => provider.credentials()?,
         .SharedFiles(provider) => provider.credentials()?,
         .WebIdentity(provider) => provider.credentials()?,
@@ -1082,37 +1627,216 @@ priv fn resolve_source(source: CredentialSource) -> AwsCredentials needs { std.s
     }
 }
 
-/// Resolves credentials at `now_epoch_s`: serves the cache while
-/// fresh (see `cached_fresh_credentials`), otherwise walks the
-/// chain in order, caching the first success. When every source
-/// fails, the last source's error is returned; an empty chain
+/// Walks `sources` in order at `now_epoch_s` and returns the first
+/// unexpired success. `MissingCredentials` falls through to the
+/// next source; `InvalidConfig`/`UnsupportedTls` are terminal
+/// (returned immediately, never masked by later sources); other
+/// errors are remembered (first one wins) while later sources
+/// still get their chance, and returned if nothing succeeds.
+/// Already-expired fresh credentials are rejected. An empty chain
 /// fails with `MissingCredentials`.
-pub fn DefaultAwsCredentialChain.credentials_at(chain: DefaultAwsCredentialChain, now_epoch_s: i64) -> AwsCredentials needs { std.sys.Net, std.sys.Fs, std.sys.Env } fails { AwsAuthError } {
-    match chain.cached_fresh_credentials(now_epoch_s) {
-        .Some(creds) => return creds.clone(),
-        .None => (),
-    }
-    chain.credentials_force_refresh_at(now_epoch_s)?
-}
-
-/// Resolves credentials at `now_epoch_s`, ignoring any cached
-/// value, and caches the result.
-pub fn DefaultAwsCredentialChain.credentials_force_refresh_at(chain: DefaultAwsCredentialChain, now_epoch_s: i64) -> AwsCredentials needs { std.sys.Net, std.sys.Fs, std.sys.Env } fails { AwsAuthError } {
-    let _ = now_epoch_s
-    let last_error: Option<AwsAuthError> = .None
-    for source in chain.sources.clone() {
+priv fn chain_walk_sources(sources: Vec<CredentialSource>, now_epoch_s: i64) -> AwsCredentials needs { std.sys.Net, std.sys.Fs, std.sys.Env } fails { AwsAuthError } {
+    let first_error: Option<AwsAuthError> = .None
+    let saw_source: bool = false
+    for source in sources.clone() {
+        saw_source = true
         let outcome: Result<AwsCredentials, AwsAuthError> = try { .Ok(resolve_source(source)?) } catch { e => .Err(e.clone()) }
         match outcome {
             .Ok(creds) => {
-                chain_cache_put(chain.cache, creds.clone())
-                return creds.clone()
+                if creds.is_expired(now_epoch_s) {
+                    if first_error.is_none() {
+                        first_error = .Some(AwsAuthError.MissingCredentials { message: "credential source returned expired credentials" })
+                    }
+                } else {
+                    return creds.clone()
+                }
             }
-            .Err(err) => last_error = .Some(err.clone()),
+            .Err(err) => {
+                match err.clone() {
+                    .InvalidConfig { .. } | .UnsupportedTls { .. } => fail err,
+                    .MissingCredentials { .. } => (),
+                    _ => {
+                        if first_error.is_none() {
+                            first_error = .Some(err.clone())
+                        }
+                    }
+                }
+            }
         }
     }
-    match last_error {
+    match first_error {
         .Some(err) => fail err,
-        .None => fail AwsAuthError.MissingCredentials { message: "credential chain has no sources" },
+        .None => {
+            if saw_source {
+                fail AwsAuthError.MissingCredentials { message: "no credential source yielded credentials" }
+            } else {
+                fail AwsAuthError.MissingCredentials { message: "credential chain has no sources" }
+            }
+        }
+    }
+}
+
+/// Brief pause between singleflight polls (monotonic-clock spin,
+/// so no extra service is required in `needs`).
+priv fn chain_pause() {
+    let until = std.perf.now_ns() + 1000000u64
+    while std.perf.now_ns() < until {}
+}
+
+/// Tries to claim the singleflight refresh slot. Returns
+/// `(kind, generation, fresh_credentials)`: kind 2 = fresh cache
+/// hit (credentials present), 1 = claimed (generation is the
+/// claim's), 0 = another thread is refreshing (generation is the
+/// generation last observed). When `ignore_fresh` is set, a fresh
+/// cache entry does not short-circuit the claim.
+priv fn chain_try_claim(chain: DefaultAwsCredentialChain, now_epoch_s: i64, ignore_fresh: bool) -> (u64, u64, Option<AwsCredentials>) {
+    let window = chain.refresh_window_s
+    std.sync.Shared.with_mutex(chain.cache, { mut v => {
+        if !ignore_fresh {
+            match v.credentials.clone() {
+                .Some(c) => {
+                    if !c.needs_refresh(now_epoch_s, window) {
+                        return (2u64, v.generation, .Some(c))
+                    }
+                }
+                .None => (),
+            }
+        }
+        if v.refreshing {
+            (0u64, v.generation, .None)
+        } else {
+            v.refreshing = true
+            v.generation = v.generation + 1u64
+            (1u64, v.generation, .None)
+        }
+    } })
+}
+
+/// Publishes a successful refresh (only if `gen` is still the
+/// current generation — a stale slower fetch never overwrites a
+/// newer one) and frees the refresh slot.
+priv fn chain_finish_success(chain: DefaultAwsCredentialChain, gen: u64, creds: AwsCredentials) {
+    std.sync.Shared.with_mutex(chain.cache, { mut v => {
+        if v.generation == gen {
+            v.credentials = .Some(creds.clone())
+            v.last_error = .None
+        }
+        v.refreshing = false
+        ()
+    } })
+}
+
+/// Publishes a failed refresh (shared with waiters) and frees the
+/// refresh slot.
+priv fn chain_finish_failure(chain: DefaultAwsCredentialChain, gen: u64, err: AwsAuthError) {
+    std.sync.Shared.with_mutex(chain.cache, { mut v => {
+        if v.generation == gen {
+            v.last_error = .Some(err.clone())
+        }
+        v.refreshing = false
+        ()
+    } })
+}
+
+/// Waits for the refresh of generation `seen_gen` (observed while
+/// another caller held the slot) to finish. Returns the fresh
+/// credentials on success, fails with the shared error on failure,
+/// or returns `.None` when the state needs a fresh claim attempt
+/// (e.g. the refreshed entry is already stale at `now_epoch_s`).
+priv fn chain_wait_for_refresh(chain: DefaultAwsCredentialChain, seen_gen: u64, now_epoch_s: i64) -> Option<AwsCredentials> fails { AwsAuthError } {
+    let window = chain.refresh_window_s
+    loop {
+        let snap: (bool, u64, Option<AwsCredentials>, Option<AwsAuthError>) = std.sync.Shared.with_mutex(chain.cache, { v => (v.refreshing, v.generation, v.credentials.clone(), v.last_error.clone()) })
+        if !snap.0 && snap.1 != seen_gen {
+            match snap.2.clone() {
+                .Some(c) => {
+                    if !c.needs_refresh(now_epoch_s, window) {
+                        return .Some(c.clone())
+                    }
+                }
+                .None => (),
+            }
+            match snap.3.clone() {
+                .Some(err) => fail err,
+                .None => return .None,
+            }
+        }
+        chain_pause()
+    }
+}
+
+/// Resolves credentials at `now_epoch_s`: serves the cache while
+/// fresh (see `cached_fresh_credentials`), otherwise walks the
+/// chain in order — singleflighted, so concurrent callers share
+/// one refresh (and its failure) instead of stampeding the
+/// sources — caching the first success. When every source fails,
+/// the earliest non-missing error is returned (terminal
+/// configuration/TLS errors immediately); an empty chain fails
+/// with `MissingCredentials`.
+pub fn DefaultAwsCredentialChain.credentials_at(chain: DefaultAwsCredentialChain, now_epoch_s: i64) -> AwsCredentials needs { std.sys.Net, std.sys.Fs, std.sys.Env } fails { AwsAuthError } {
+    loop {
+        let decision = chain_try_claim(chain, now_epoch_s, false)
+        if decision.0 == 2u64 {
+            match decision.2 {
+                .Some(creds) => return creds.clone(),
+                .None => (),
+            }
+        }
+        if decision.0 == 1u64 {
+            let gen = decision.1
+            let outcome: Result<AwsCredentials, AwsAuthError> = try { .Ok(chain_walk_sources(chain.sources, now_epoch_s)?) } catch { e => .Err(e.clone()) }
+            match outcome {
+                .Ok(creds) => {
+                    chain_finish_success(chain, gen, creds)
+                    return creds
+                }
+                .Err(err) => {
+                    chain_finish_failure(chain, gen, err)
+                    match chain_cache_get(chain.cache) {
+                        .Some(cached) => {
+                            if !cached.needs_refresh(now_epoch_s, chain.refresh_window_s) {
+                                return cached.clone()
+                            }
+                        }
+                        .None => (),
+                    }
+                    fail err
+                }
+            }
+        }
+        // Another caller is refreshing: share its outcome.
+        match chain_wait_for_refresh(chain, decision.1, now_epoch_s)? {
+            .Some(creds) => return creds.clone(),
+            .None => (),
+        }
+    }
+}
+
+/// Resolves credentials at `now_epoch_s`, ignoring any cached
+/// value, and caches the result. Singleflighted like
+/// `credentials_at`; freshly fetched already-expired credentials
+/// are rejected (see `chain_walk_sources`).
+pub fn DefaultAwsCredentialChain.credentials_force_refresh_at(chain: DefaultAwsCredentialChain, now_epoch_s: i64) -> AwsCredentials needs { std.sys.Net, std.sys.Fs, std.sys.Env } fails { AwsAuthError } {
+    loop {
+        let decision = chain_try_claim(chain, now_epoch_s, true)
+        if decision.0 == 1u64 {
+            let gen = decision.1
+            let outcome: Result<AwsCredentials, AwsAuthError> = try { .Ok(chain_walk_sources(chain.sources, now_epoch_s)?) } catch { e => .Err(e.clone()) }
+            match outcome {
+                .Ok(creds) => {
+                    chain_finish_success(chain, gen, creds)
+                    return creds
+                }
+                .Err(err) => {
+                    chain_finish_failure(chain, gen, err)
+                    fail err
+                }
+            }
+        }
+        match chain_wait_for_refresh(chain, decision.1, now_epoch_s)? {
+            .Some(_) => (),
+            .None => (),
+        }
     }
 }
 
