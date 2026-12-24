@@ -38,6 +38,7 @@ pub fn LibsqlClient.execute(c: LibsqlClient, sql: str, params: Vec<HranaValue>) 
     let stmt = Stmt.with_args(sql, params, false)
     let req = PipelineRequest.new([.Execute(stmt), .Close])
     let resp = run_pipeline(c.config_state, req)?
+    expect_result_count(resp, 2u64)?
     resp.first_execute()?.to_hrana_result()
 }
 
@@ -48,6 +49,7 @@ pub fn LibsqlClient.query(c: LibsqlClient, sql: str, params: Vec<HranaValue>) ->
     let stmt = Stmt.with_args(sql, params, true)
     let req = PipelineRequest.new([.Execute(stmt), .Close])
     let resp = run_pipeline(c.config_state, req)?
+    expect_result_count(resp, 2u64)?
     resp.first_execute()?.to_hrana_result()
 }
 
@@ -66,22 +68,38 @@ pub fn LibsqlClient.batch(c: LibsqlClient, statements: Vec<HranaStatement>) -> V
     // are the inner steps.
     let req = PipelineRequest.new([.Batch(batch), .Close])
     let resp = run_pipeline(c.config_state, req)?
+    expect_result_count(resp, 2u64)?
     let inner = resp.first_batch()?
-    batch_results_for(count, inner)
+    batch_results_for(count, inner)?
 }
 
 /// Extracts the caller-visible results from a transactional batch
 /// result (dropping the leading `BEGIN` and trailing
 /// `COMMIT`/`ROLLBACK` steps).
-priv fn batch_results_for(count: u64, result: BatchResult) -> Vec<HranaResult> {
-    let all = result.to_hrana_results()
+priv fn batch_results_for(count: u64, result: BatchResult) -> Vec<HranaResult> fails { LibsqlError } {
+    if result.step_results.len() < count + 1u64 {
+        fail LibsqlError.Protocol { message: "libsql batch response had too few step results" }
+    }
     let out: Vec<HranaResult> = []
     let i = 0u64
-    while i < count && i + 1u64 < all.len() {
-        out.push(all[i + 1u64].clone())
+    while i < count {
+        match result.step_results[i + 1u64].clone() {
+            .Some(res) => out.push(res.to_hrana_result()),
+            .None => fail LibsqlError.Protocol { message: "libsql batch step produced no result" },
+        }
         i = i + 1u64
     }
     out
+}
+
+/// Fails with `Protocol` when a pipeline response does not carry
+/// exactly `expected` results (guards against short/long server
+/// responses and unchecked trailing `close` results).
+priv fn expect_result_count(resp: PipelineResponse, expected: u64) -> () fails { LibsqlError } {
+    if resp.results.len() != expected {
+        fail LibsqlError.Protocol { message: "libsql pipeline response had wrong result count" }
+    }
+    ()
 }
 
 /// Runs a `;`-separated script with no result back: one Hrana
@@ -89,6 +107,7 @@ priv fn batch_results_for(count: u64, result: BatchResult) -> Vec<HranaResult> {
 pub fn LibsqlClient.sequence(c: LibsqlClient, sql: str) -> () needs { std.sys.Net } fails { LibsqlError } {
     let req = PipelineRequest.new([.Sequence(sql.clone()), .Close])
     let resp = run_pipeline(c.config_state, req)?
+    expect_result_count(resp, 2u64)?
     resp.check_ok()?
 }
 
@@ -98,13 +117,59 @@ pub fn LibsqlClient.sequence(c: LibsqlClient, sql: str) -> () needs { std.sys.Ne
 pub fn LibsqlClient.begin(c: LibsqlClient) -> LibsqlTransaction needs { std.sys.Net } fails { LibsqlError } {
     let req = PipelineRequest.new([.Execute(Stmt.new("BEGIN"))])
     let resp = run_pipeline(c.config_state, req)?
+    let built = try begin_transaction(c, resp)
+    match built {
+        .Ok(tx) => tx,
+        .Err(err) => {
+            // Best-effort close so a rejected baton session does
+            // not leak server-side, then surface the failure.
+            match resp.baton.clone() {
+                .Some(baton) => {
+                    if !baton.is_empty() {
+                        let _ = tx_close_best_effort(c.config_state, baton)
+                    }
+                }
+                .None => (),
+            }
+            fail err
+        }
+    }
+}
+
+/// Validates a `BEGIN` response and builds the transaction: the
+/// response must carry exactly one successful execute result and a
+/// non-empty baton (a missing baton is a `Protocol` failure, never
+/// a silent autocommit fallback), and any advertised `base_url`
+/// must pass `config_for_baton`.
+priv fn begin_transaction(c: LibsqlClient, resp: PipelineResponse) -> LibsqlTransaction fails { LibsqlError } {
+    expect_result_count(resp, 1u64)?
     let _ = resp.first_execute()?
+    let baton = match resp.baton.clone() {
+        .Some(b) => {
+            if b.is_empty() {
+                fail LibsqlError.Protocol { message: "libsql begin returned no baton" }
+            }
+            b
+        }
+        .None => fail LibsqlError.Protocol { message: "libsql begin returned no baton" },
+    }
     LibsqlTransaction {
         config_state: config_for_baton(c.config_state, resp.base_url)?,
-        baton: resp.baton.clone(),
+        baton: .Some(baton),
         base_url: resp.base_url.clone(),
         closed_flag: false,
     }
+}
+
+/// Best-effort `close` of a baton session; returns whether the
+/// close succeeded (failures are reported to the caller as
+/// `false`, never raised, since the original failure matters more).
+priv fn tx_close_best_effort(config: LibsqlConfig, baton: str) -> bool needs { std.sys.Net } {
+    let req = PipelineRequest.with_baton(baton, [.Close])
+    let closed: bool = try { run_pipeline(config, req)?; true } catch {
+        LibsqlError.InvalidConfig { .. } | LibsqlError.Connection { .. } | LibsqlError.Query { .. } | LibsqlError.ConstraintViolation { .. } | LibsqlError.TypeMismatch { .. } | LibsqlError.NotFound { .. } | LibsqlError.Protocol { .. } => false,
+    }
+    closed
 }
 
 /// The config to continue a baton session with: when the server
@@ -119,14 +184,19 @@ pub fn LibsqlClient.begin(c: LibsqlClient) -> LibsqlTransaction needs { std.sys.
 priv fn config_for_baton(config: LibsqlConfig, base_url: Option<str>) -> LibsqlConfig fails { LibsqlError } {
     match base_url {
         .Some(url) => {
+            if url.lower().starts_with("ws://") {
+                fail LibsqlError.Connection { message: "libsql baton redirect to a ws endpoint is not supported" }
+            }
             let u = LibsqlUrl.parse(url)?
             if u.use_tls {
                 fail LibsqlError.Connection { message: "libsql baton redirect to a TLS endpoint is not supported" }
             }
-            if config.use_tls || u.host.lower() != config.host.lower() || u.port != config.port {
+            if config.use_tls || u.scheme != "http" || u.host.lower() != config.host.lower() || u.port != config.port {
                 fail LibsqlError.Connection { message: "libsql baton redirect to a different origin" }
             }
-            LibsqlConfig { host: u.host.clone(), port: u.port, use_tls: false, base_path: u.base_path.clone(), auth_token: config.auth_token.clone(), timeout_ms: config.timeout_ms, hrana_version: config.hrana_version }
+            let updated = LibsqlConfig { host: u.host.clone(), port: u.port, use_tls: false, base_path: u.base_path.clone(), auth_token: config.auth_token.clone(), timeout_ms: config.timeout_ms, hrana_version: config.hrana_version }
+            updated.validate()?
+            updated
         }
         .None => config,
     }
@@ -152,9 +222,26 @@ pub fn LibsqlTransaction.base_url(tx: LibsqlTransaction) -> Option<str> {
     tx.base_url.clone()
 }
 
-/// The current session baton, if the server issued one.
+/// The current session baton, if the server issued one. Treat the
+/// value as a session credential: never log it (`Show` for
+/// `LibsqlTransaction` redacts it).
 pub fn LibsqlTransaction.baton(tx: LibsqlTransaction) -> Option<str> {
     tx.baton.clone()
+}
+
+impl std.Show for LibsqlTransaction {
+    fn show(x: Self, mut s: str) {
+        s.push("LibsqlTransaction { baton: ")
+        s.push(if x.baton is .Some(_) { "<redacted>" } else { "(none)" })
+        s.push(", base_url: ")
+        match x.base_url.clone() {
+            .Some(u) => s.push(u),
+            .None => s.push("(none)"),
+        }
+        s.push(", closed: ")
+        s.push(if x.closed_flag { "true" } else { "false" })
+        s.push(" }")
+    }
 }
 
 /// Whether `commit`/`rollback` has closed this transaction.
@@ -183,10 +270,72 @@ priv fn tx_run_single(mut tx: LibsqlTransaction, move stmt: Stmt) -> StmtResult 
     if tx.closed_flag {
         fail LibsqlError.Connection { message: "libsql transaction is closed" }
     }
-    let req = tx_request(tx.baton, [.Execute(stmt)])
-    let resp = run_pipeline(tx.config_state, req)?
-    tx.baton = resp.baton.clone()
-    resp.first_execute()?
+    match tx.baton {
+        .Some(_) => (),
+        .None => {
+            tx.closed_flag = true
+            fail LibsqlError.Connection { message: "libsql transaction is closed" }
+        }
+    }
+    let req = tx_request(tx.baton.clone(), [.Execute(stmt)])
+    let resp_result = try run_pipeline(tx.config_state.clone(), req)
+    let resp: PipelineResponse = match resp_result {
+        .Err(err) => {
+            // The single-use baton may have been consumed: poison
+            // the transaction instead of reusing a stale baton.
+            tx.closed_flag = true
+            tx.baton = .None
+            fail err
+        }
+        .Ok(r) => r,
+    }
+    if resp.results.len() != 1u64 {
+        tx.closed_flag = true
+        tx.baton = .None
+        fail LibsqlError.Protocol { message: "libsql pipeline response had wrong result count" }
+    }
+    let result_result = try resp.first_execute()
+    let result: StmtResult = match result_result {
+        .Err(err) => {
+            tx.closed_flag = true
+            tx.baton = .None
+            fail err
+        }
+        .Ok(r) => r,
+    }
+    match resp.baton.clone() {
+        .Some(baton) => {
+            if baton.is_empty() {
+                tx.closed_flag = true
+                tx.baton = .None
+                fail LibsqlError.Protocol { message: "libsql server closed the transaction baton" }
+            }
+            tx.baton = .Some(baton)
+        }
+        .None => {
+            tx.closed_flag = true
+            tx.baton = .None
+            fail LibsqlError.Protocol { message: "libsql server closed the transaction baton" }
+        }
+    }
+    match resp.base_url.clone() {
+        .Some(url) => {
+            let updated_result = try config_for_baton(tx.config_state.clone(), .Some(url.clone()))
+            match updated_result {
+                .Ok(updated) => {
+                    tx.config_state = updated
+                    tx.base_url = .Some(url)
+                }
+                .Err(err) => {
+                    tx.closed_flag = true
+                    tx.baton = .None
+                    fail err
+                }
+            }
+        }
+        .None => (),
+    }
+    result
 }
 
 /// Commits the transaction (`COMMIT` + `close` on the baton) and
@@ -210,6 +359,7 @@ priv fn tx_finish(mut tx: LibsqlTransaction, sql: str) -> () needs { std.sys.Net
     tx.closed_flag = true
     let req = tx_request(tx.baton, [.Execute(Stmt.new(sql)), .Close])
     let resp = run_pipeline(tx.config_state, req)?
+    expect_result_count(resp, 2u64)?
     let _ = resp.first_execute()?
 }
 
@@ -223,44 +373,140 @@ priv fn tx_request(baton: Option<str>, requests: Vec<StreamRequest>) -> Pipeline
 
 /// Sends one pipeline request over a fresh HTTP/1.1 connection and
 /// decodes the pipeline response. Non-2xx statuses map through
-/// `http_status_error` without echoing the body or the token.
+/// `http_status_error` without echoing the body or the token (the
+/// transport stops reading as soon as a non-2xx status line is
+/// seen). The response body is parsed with strict UTF-8 decoding:
+/// invalid UTF-8 is a `Protocol` error, never lossy-repaired.
 priv fn run_pipeline(config: LibsqlConfig, req: PipelineRequest) -> PipelineResponse needs { std.sys.Net } fails { LibsqlError } {
-    let body = req.to_json()
-    let wire = build_http_request(config.pipeline_path(), config.host_header(), body, config.auth_token)
+    let body = req.to_json()?
+    config.validate()?
+    let wire = build_http_request(config.pipeline_path(), config.host_header(), body, config.auth_token)?
     let resp = http_round_trip(config, wire)?
     if !resp.is_success() {
         fail http_status_error(resp.status)
     }
-    parse_pipeline_response(std.text.from_utf8_lossy(resp.body.clone()))?
+    parse_pipeline_response_bytes(resp.body)?
 }
 
-/// Dials `config`'s endpoint, sends `wire`, reads until the peer
-/// closes (the request asks for `Connection: close`), and parses
-/// one HTTP/1.1 response.
-priv fn http_round_trip(config: LibsqlConfig, wire: Vec<u8>) -> HttpResponse needs { std.sys.Net } fails { LibsqlError } {
-    let address = config.host_header()
-    let addr = try { std.sys.SocketAddr.parse(address)? } catch {
-        std.Malformed { .. } => fail LibsqlError.Connection { message: "invalid libsql address" },
+/// The connect timeout for `timeout_ms` as a `Net.connect` timeout
+/// (`0`, only reachable via direct field mutation of an already
+/// validated config, means no timeout).
+priv fn connect_timeout_lt(timeout_ms: u64) -> Option<std.os.Timespec> {
+    if timeout_ms == 0u64 {
+        return .None
     }
-    let fd = try { std.sys.Net.connect(addr, .None)? } catch {
+    let clamped = if timeout_ms > 2147483647u64 { 2147483647u64 } else { timeout_ms }
+    let duration = std.time.millis(clamped.to_i64())
+    std.sys.poll_timespec(.Some(duration.ns.to_u64()))
+}
+
+/// The idle-read attempt budget for `timeout_ms`: `std.sys.Net`
+/// has no read-deadline operation, and adding `std.sys.Clock` /
+/// `std.sys.Poll` / `std.sys.Dns` to this package's effect row
+/// would break `neotales.db.libsql` (which declares only
+/// `std.sys.Net`). Reads therefore run on a non-blocking socket
+/// against a bounded number of would-block attempts scaled from
+/// `timeout_ms` (hard-capped so a silent peer cannot spin
+/// forever); the budget resets whenever bytes arrive. Connect
+/// timeouts are enforced exactly by `Net.connect`.
+priv fn read_idle_budget_lt(timeout_ms: u64) -> u64 {
+    let clamped = if timeout_ms > 300000u64 { 300000u64 } else { timeout_ms }
+    let scaled = clamped * 1024u64 + 8192u64
+    if scaled > 20000000u64 { 20000000u64 } else { scaled }
+}
+
+/// The dial address for `config`: `localhost` maps to `127.0.0.1`;
+/// any other host must be an IP literal (`std.sys.SocketAddr`
+/// accepts only raw IP literals). DNS names other than
+/// `localhost` fail with a clear `Connection` error instead of a
+/// misleading parse failure — see `README.md` for why `std.sys.Dns`
+/// is not used here (effect compatibility).
+priv fn dial_address_lt(config: LibsqlConfig) -> std.sys.SocketAddr fails { LibsqlError } {
+    if config.port == 0u64 || config.port > 65535u64 {
+        fail LibsqlError.Connection { message: "invalid libsql address" }
+    }
+    let host = if config.host.lower() == "localhost" { "127.0.0.1" } else { config.host.clone() }
+    let addr = try { std.sys.SocketAddr.parse_ip(host, config.port.to_u16())? } catch {
+        std.Malformed { .. } => fail LibsqlError.Connection { message: "libsql host must be an IP literal or localhost" },
+    }
+    addr
+}
+
+/// The numeric HTTP status from a complete response head in
+/// `bytes[0..head_len]`, failing with `Connection` when malformed.
+priv fn http_head_status_lt(bytes: [u8], head_len: u64) -> u64 fails { LibsqlError } {
+    let head_text = std.text.from_utf8_lossy(bytes[0u64..head_len])
+    let lines = head_text.lines()
+    if lines.is_empty() {
+        fail LibsqlError.Connection { message: "malformed libsql http response head" }
+    }
+    parse_status_line_wire(lines[0u64].clone())?.0
+}
+
+/// Dials `config`'s endpoint (connect bounded by `timeout_ms`),
+/// sends `wire`, reads until the peer closes (the request asks
+/// for `Connection: close`), and parses one HTTP/1.1 response.
+/// Reads are clamped so the buffer can overshoot
+/// `MAX_RESPONSE_BYTES` by at most one byte (which then fails),
+/// idle reads are bounded by `read_idle_budget_lt`, and a non-2xx
+/// status line stops the read immediately — error bodies are
+/// never buffered.
+priv fn http_round_trip(config: LibsqlConfig, wire: Vec<u8>) -> HttpResponse needs { std.sys.Net } fails { LibsqlError } {
+    let addr = dial_address_lt(config)?
+    let fd = try { std.sys.Net.connect(addr, connect_timeout_lt(config.timeout_ms))? } catch {
         std.sys.IoError { .. } => fail LibsqlError.Connection { message: "could not connect to libsql server" },
     }
     defer std.sys.Net.close_quiet(move fd)
     try { std.sys.Net.send(fd, wire)? } catch {
         std.sys.IoError { .. } => fail LibsqlError.Connection { message: "could not send libsql request" },
     }
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch {
+        std.sys.IoError { .. } => fail LibsqlError.Connection { message: "could not configure libsql connection" },
+    }
     let buf = std.bytes.Bytes.new()
-    loop (total: u64 = 0u64) {
-        let got = try { std.sys.Net.recv_upto(fd, mut buf, 65536u64)? } catch {
-            std.sys.IoError { .. } => fail LibsqlError.Connection { message: "could not read libsql response" },
+    let total = 0u64
+    let idle = 0u64
+    let idle_budget = read_idle_budget_lt(config.timeout_ms)
+    let head_checked: bool = false
+    let eof: bool = false
+    while !eof {
+        if idle > idle_budget {
+            fail LibsqlError.Connection { message: "libsql read timed out" }
         }
-        if got == 0u64 {
-            break total
+        let remaining = MAX_RESPONSE_BYTES - total
+        let want = if remaining >= 65535u64 { 65536u64 } else { remaining + 1u64 }
+        let got_result = try { std.sys.Net.recv_upto(fd, mut buf, want)? }
+        match got_result {
+            .Err(_) => {
+                idle += 1u64
+            }
+            .Ok(0u64) => {
+                eof = true
+            }
+            .Ok(got) => {
+                if got > remaining {
+                    fail LibsqlError.Connection { message: "libsql response exceeds maximum size" }
+                }
+                total += got
+                idle = 0u64
+                if !head_checked {
+                    match find_head_end_wire(buf.view_of()) {
+                        .Some(at) => {
+                            head_checked = true
+                            let status = http_head_status_lt(buf.view_of(), at.0)?
+                            if status < 200u64 || status >= 300u64 {
+                                fail http_status_error(status)
+                            }
+                        }
+                        .None => {
+                            if total > MAX_HEAD_BYTES {
+                                fail LibsqlError.Connection { message: "malformed libsql http response head" }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        if total + got > MAX_RESPONSE_BYTES {
-            fail LibsqlError.Connection { message: "libsql response exceeds maximum size" }
-        }
-        continue(total + got)
     }
     parse_http_response(buf.view_of())?
 }
