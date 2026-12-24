@@ -8,8 +8,9 @@ namespace neotales.linux.users
 ///
 /// - `LinuxUsers.Live` — libc lookups plus `/etc/passwd`/`/etc/group`
 ///   listings and `neotales.exec` account commands. Needs
-///   `neotales.linux.users.Sys` and `std.sys.Host` wired alongside:
-///   `provide { std.sys.Host, neotales.linux.users.Sys, neotales.linux.users.LinuxUsers.Live }`.
+///   `std.sys.Host` wired alongside (the native `Sys` shim is
+///   package-private and wired by the layer itself):
+///   `provide { std.sys.Host, neotales.linux.users.LinuxUsers.Live }`.
 ///   On non-Linux every operation fails with `Unsupported`.
 /// - `LinuxUsers.Memory` — a deterministic in-memory mock with the
 ///   same validation and error shapes. Use it in tests on any
@@ -173,27 +174,83 @@ priv fn live_check_supported() -> () needs { Sys } fails { LinuxUserError } {
     }
 }
 
-/// ASCII case-folds text (used only to classify command output).
-priv fn fold_ascii(s: str) -> str {
-    let bs = std.bytes.of_str(s)
-    let out: Vec<u8> = []
-    for b in bs {
-        out.push(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+/// Trusted absolute paths for the `shadow-utils` binaries. Account
+/// commands run from these, never via the caller's `PATH` (which a
+/// non-root Debian `PATH` may not even cover `/usr/sbin` in, and a
+/// privileged caller's `PATH` must never redirect them).
+priv const USERADD_PATH: str = "/usr/sbin/useradd"
+priv const USERDEL_PATH: str = "/usr/sbin/userdel"
+priv const USERMOD_PATH: str = "/usr/sbin/usermod"
+priv const GROUPADD_PATH: str = "/usr/sbin/groupadd"
+priv const GROUPDEL_PATH: str = "/usr/sbin/groupdel"
+
+/// Maps an `neotales.exec` spawn failure to a [`LinuxUserError`],
+/// preserving the failure kind: a missing binary is `Unsupported`
+/// (`shadow-utils` not installed), a timeout is
+/// `CommandFailed(-124)`, a spawn/invalid-command failure is
+/// `CommandFailed(-1)`, and pipe/UTF-8 failures are `Io`.
+priv fn exec_error_to_linux(err: neotales.exec.ExecError) -> LinuxUserError {
+    match err {
+        neotales.exec.ExecError.NotFound { .. } => .Unsupported,
+        neotales.exec.ExecError.Timeout { .. } => .CommandFailed(-124i32),
+        neotales.exec.ExecError.SpawnFailed { .. } => .CommandFailed(-1i32),
+        neotales.exec.ExecError.InvalidCommand { .. } => .CommandFailed(-1i32),
+        neotales.exec.ExecError.NonZeroExit { code, .. } => .CommandFailed(code),
+        neotales.exec.ExecError.IoError { .. } => .Io,
+        neotales.exec.ExecError.Utf8Error { .. } => .Io,
+        neotales.exec.ExecError.EmptyPipeline => .CommandFailed(-1i32),
     }
-    std.text.from_utf8_lossy(out)
+}
+
+/// Classifies a failed account command, primarily by its documented
+/// `shadow-utils` exit code and only then by `LC_ALL=C` stderr
+/// wording (`lowered` must already be ASCII case-folded): `4`/`9`
+/// (id/name in use) is `AlreadyExists`, `6` (no such user/group) is
+/// `NotFound`, `1`/`10` (cannot update the passwd/group file) is
+/// `PermissionDenied` only when the output says so and otherwise
+/// `CommandFailed(code)` (lock contention lands there too), and
+/// any other code keeps `CommandFailed(code)` unless the wording
+/// unambiguously says already-exists, not-found, or permission —
+/// a bare "may not" never suffices. Pure, so it is unit-tested
+/// without running any command.
+priv fn classify_command_error(code: i32, lowered: str) -> LinuxUserError {
+    if code == 4i32 || code == 9i32 {
+        return .AlreadyExists
+    }
+    if code == 6i32 {
+        return .NotFound
+    }
+    if lowered.contains("already exists") || lowered.contains("is not unique") || lowered.contains("uid") && lowered.contains("not unique") {
+        return .AlreadyExists
+    }
+    if lowered.contains("does not exist") || lowered.contains("no such user") || lowered.contains("no such group") || lowered.contains("unknown user") || lowered.contains("unknown group") {
+        return .NotFound
+    }
+    let permission = lowered.contains("must be root") || lowered.contains("permission denied") || lowered.contains("access denied")
+    if code == 1i32 || code == 10i32 {
+        if permission {
+            return .PermissionDenied
+        }
+        return LinuxUserError.CommandFailed(code)
+    }
+    if permission {
+        return .PermissionDenied
+    }
+    LinuxUserError.CommandFailed(code)
 }
 
 /// Runs an account-management command built as an argv vector (no
-/// shell anywhere) and classifies a non-zero exit: "already exists"
-/// / uid-not-unique is `AlreadyExists`, "does not exist" / "no such"
-/// is `NotFound`, permission wording is `PermissionDenied`, and
-/// anything else is `CommandFailed` with the exit code. Captured
-/// output is inspected but never echoed into the error value.
+/// shell anywhere) with a fixed `LC_ALL=C` environment (so the
+/// stderr classification above is locale-independent), a trusted
+/// `PATH`, and a 30-second timeout, then classifies a non-zero
+/// exit via [`classify_command_error`]. Captured output is
+/// inspected but never echoed into the error value.
 priv fn run_account_command(argv: Vec<str>) -> () needs { std.sys.Process } fails { LinuxUserError } {
+    let cmd = neotales.exec.Command.from_args(argv).env_clear().env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin").env("LC_ALL", "C").env("LANG", "C").timeout_ms(30000u64)
     let result: Result<neotales.exec.Output, LinuxUserError> = try {
-        .Ok(neotales.exec.Command.from_args(argv).output()?)
+        .Ok(cmd.output()?)
     } catch {
-        _ => .Err(.CommandFailed(-1i32)),
+        e => .Err(exec_error_to_linux(e)),
     }
     let out = match result {
         .Ok(o) => o,
@@ -202,39 +259,18 @@ priv fn run_account_command(argv: Vec<str>) -> () needs { std.sys.Process } fail
     if out.is_ok() {
         return ()
     }
-    let lowered = fold_ascii("${out.text()} ${out.error_text()}")
-    if lowered.contains("already exists") || lowered.contains("is not unique") || lowered.contains("uid") && lowered.contains("not unique") {
-        fail .AlreadyExists
-    }
-    if lowered.contains("does not exist") || lowered.contains("no such user") || lowered.contains("no such group") || lowered.contains("unknown user") || lowered.contains("unknown group") {
-        fail .NotFound
-    }
-    if lowered.contains("must be root") || lowered.contains("permission denied") || lowered.contains("may not") || lowered.contains("access denied") {
-        fail .PermissionDenied
-    }
-    fail LinuxUserError.CommandFailed(out.code)
-}
-
-/// Joins group names into one comma-separated `useradd -G` argument.
-priv fn join_groups(groups: Vec<str>) -> str {
-    let out = ""
-    let first = true
-    for group in groups {
-        if first {
-            out = group.clone()
-            first = false
-        } else {
-            out = "${out},${group}"
-        }
-    }
-    out
+    fail classify_command_error(out.code, std.text.ascii_lower_str("${out.text()} ${out.error_text()}"))
 }
 
 /// Builds the `useradd` argv for validated options. Every value is
-/// a separate argv element; names were strictly validated, so none
-/// can be mistaken for an option.
+/// a separate argv element, the comment goes as one
+/// `--comment=<value>` element, and `"--"` terminates options
+/// before the positional name, so no value can be mistaken for an
+/// option (defense in depth alongside strict name validation and
+/// the leading-`-` comment rejection). Pure, so it is unit-tested
+/// without running any command.
 priv fn useradd_argv(opts: CreateUserOptions) -> Vec<str> {
-    let argv: Vec<str> = ["useradd"]
+    let argv: Vec<str> = [USERADD_PATH]
     match opts.uid {
         .Some(uid) => {
             argv.push("--uid")
@@ -273,28 +309,83 @@ priv fn useradd_argv(opts: CreateUserOptions) -> Vec<str> {
         .None => (),
     }
     match opts.comment {
-        .Some(comment) => {
-            argv.push("--comment")
-            argv.push(comment.clone())
-        }
+        .Some(comment) => argv.push("--comment=${comment}"),
         .None => (),
     }
     if !opts.groups.is_empty() {
         argv.push("--groups")
-        argv.push(join_groups(opts.groups))
+        argv.push(std.text.join(opts.groups, ","))
     }
+    argv.push("--")
     argv.push(opts.name.clone())
     argv
 }
 
-/// Reads a whole database file for `Live` listing, mapping any read
-/// failure to `Io`.
+/// Builds the `userdel` argv (`--remove` asks for the home
+/// directory to go too); `"--"` terminates options before the name.
+priv fn userdel_argv(name: str, remove_home: bool) -> Vec<str> {
+    let argv: Vec<str> = [USERDEL_PATH]
+    if remove_home {
+        argv.push("--remove")
+    }
+    argv.push("--")
+    argv.push(name.clone())
+    argv
+}
+
+/// Builds the `groupadd` argv for validated options; `"--"`
+/// terminates options before the positional name.
+priv fn groupadd_argv(opts: CreateGroupOptions) -> Vec<str> {
+    let argv: Vec<str> = [GROUPADD_PATH]
+    if opts.system {
+        argv.push("--system")
+    }
+    match opts.gid {
+        .Some(gid) => {
+            argv.push("--gid")
+            argv.push("${gid}")
+        }
+        .None => (),
+    }
+    argv.push("--")
+    argv.push(opts.name.clone())
+    argv
+}
+
+/// Builds the `groupdel` argv; `"--"` terminates options before
+/// the name.
+priv fn groupdel_argv(name: str) -> Vec<str> {
+    [GROUPDEL_PATH, "--", name.clone()]
+}
+
+/// Builds the `usermod` membership argv: `--append` to add,
+/// `--remove` to drop; `"--"` terminates options before the user
+/// name. Note `--remove --groups` needs `shadow-utils` >= 4.10.
+priv fn usermod_argv(user: str, group: str, append: bool) -> Vec<str> {
+    let argv: Vec<str> = [USERMOD_PATH]
+    argv.push(if append { "--append" } else { "--remove" })
+    argv.push("--groups")
+    argv.push(group.clone())
+    argv.push("--")
+    argv.push(user.clone())
+    argv
+}
+
+/// Size cap for a `/etc/passwd` or `/etc/group` listing read
+/// (16 MiB — far above any real database file, low enough to bound
+/// memory on a hostile or corrupted path).
+priv const MAX_DB_BYTES: u64 = 16777216
+
+/// Reads a whole database file for `Live` listing through a bounded
+/// read, mapping any read failure to `Io`. Decoding is lossy: one
+/// legacy non-UTF-8 byte (for example a Latin-1 GECOS name) becomes
+/// U+FFFD instead of failing the listing for every account.
 priv fn live_read_db(path: str) -> str needs { std.sys.Fs } fails { LinuxUserError } {
     let result: Result<str, LinuxUserError> = try {
-        .Ok(std.sys.Fs.read_text(path)?)
+        let bytes = std.sys.Fs.read_regular_bounded(path, MAX_DB_BYTES)?
+        .Ok(bytes.into_str_lossy())
     } catch {
         std.sys.IoError { .. } => .Err(.Io),
-        std.Malformed { .. } => .Err(.Io),
     }
     match result {
         .Ok(text) => text,
@@ -305,6 +396,9 @@ priv fn live_read_db(path: str) -> str needs { std.sys.Fs } fails { LinuxUserErr
 /// The live layer: libc shim lookups, `/etc/passwd`/`/etc/group`
 /// listings, and `neotales.exec` account commands on Linux;
 /// `Unsupported` everywhere else (checked before any other work).
+/// Read-only lookups use the loose [`validate_lookup_name`] so
+/// NSS/AD/Samba names round-trip; creation, deletion, and
+/// membership keep the strict [`validate_name`].
 pub layer LinuxUsers.Live: LinuxUsers needs { Sys, std.sys.Process, std.sys.Fs } {
     fn is_available() -> bool {
         std.os.linux() && native_is_supported()
@@ -327,7 +421,7 @@ pub layer LinuxUsers.Live: LinuxUsers needs { Sys, std.sys.Process, std.sys.Fs }
     }
     fn lookup_user(name: str) -> PasswdEntry fails { LinuxUserError } {
         live_check_supported()?
-        validate_name(name)?
+        validate_lookup_name(name)?
         native_lookup_user(name)?
     }
     fn lookup_user_by_uid(uid: u32) -> PasswdEntry fails { LinuxUserError } {
@@ -340,7 +434,7 @@ pub layer LinuxUsers.Live: LinuxUsers needs { Sys, std.sys.Process, std.sys.Fs }
     }
     fn lookup_group(name: str) -> GroupEntry fails { LinuxUserError } {
         live_check_supported()?
-        validate_name(name)?
+        validate_lookup_name(name)?
         native_lookup_group(name)?
     }
     fn lookup_group_by_gid(gid: u32) -> GroupEntry fails { LinuxUserError } {
@@ -353,7 +447,7 @@ pub layer LinuxUsers.Live: LinuxUsers needs { Sys, std.sys.Process, std.sys.Fs }
     }
     fn user_groups(name: str) -> Vec<u32> fails { LinuxUserError } {
         live_check_supported()?
-        validate_name(name)?
+        validate_lookup_name(name)?
         native_user_groups(name)?
     }
     fn create_user(opts: CreateUserOptions) -> PasswdEntry fails { LinuxUserError } {
@@ -371,24 +465,19 @@ pub layer LinuxUsers.Live: LinuxUsers needs { Sys, std.sys.Process, std.sys.Fs }
     fn delete_user(name: str, remove_home: bool) -> () fails { LinuxUserError } {
         live_check_supported()?
         validate_name(name)?
-        let argv: Vec<str> = ["userdel"]
-        if remove_home {
-            argv.push("--remove")
-        }
-        argv.push(name.clone())
-        run_account_command(argv)?
+        run_account_command(userdel_argv(name, remove_home))?
     }
     fn add_user_to_group(user: str, group: str) -> () fails { LinuxUserError } {
         live_check_supported()?
         validate_name(user)?
         validate_name(group)?
-        run_account_command(["usermod", "--append", "--groups", group.clone(), user.clone()])?
+        run_account_command(usermod_argv(user, group, true))?
     }
     fn remove_user_from_group(user: str, group: str) -> () fails { LinuxUserError } {
         live_check_supported()?
         validate_name(user)?
         validate_name(group)?
-        run_account_command(["usermod", "--remove", "--groups", group.clone(), user.clone()])?
+        run_account_command(usermod_argv(user, group, false))?
     }
     fn create_group(opts: CreateGroupOptions) -> GroupEntry fails { LinuxUserError } {
         live_check_supported()?
@@ -399,25 +488,13 @@ pub layer LinuxUsers.Live: LinuxUsers needs { Sys, std.sys.Process, std.sys.Fs }
             .Err(.NotFound) => (),
             .Err(e) => fail e,
         }
-        let argv: Vec<str> = ["groupadd"]
-        if opts.system {
-            argv.push("--system")
-        }
-        match opts.gid {
-            .Some(gid) => {
-                argv.push("--gid")
-                argv.push("${gid}")
-            }
-            .None => (),
-        }
-        argv.push(opts.name.clone())
-        run_account_command(argv)?
+        run_account_command(groupadd_argv(opts))?
         native_lookup_group(opts.name)?
     }
     fn delete_group(name: str) -> () fails { LinuxUserError } {
         live_check_supported()?
         validate_name(name)?
-        run_account_command(["groupdel", name.clone()])?
+        run_account_command(groupdel_argv(name))?
     }
 }
 
@@ -472,19 +549,21 @@ priv fn mem_gid_used(groups: Vec<GroupEntry>, gid: u32) -> bool {
 }
 
 /// Next free memory uid: from 100 for system users, 1000 otherwise.
+/// The scan stops at `u32::MAX` (the caller then reports the id as
+/// already used) instead of trapping on overflow.
 priv fn mem_alloc_uid(users: Vec<PasswdEntry>, system: bool) -> u32 {
     let candidate = if system { 100u32 } else { 1000u32 }
-    while mem_uid_used(users, candidate) {
+    while mem_uid_used(users, candidate) && candidate < 4294967295u32 {
         candidate += 1u32
     }
     candidate
 }
 
 /// Next free memory gid among groups: from 100 for system groups,
-/// 1000 otherwise.
+/// 1000 otherwise (stops at `u32::MAX`, like [`mem_alloc_uid`]).
 priv fn mem_alloc_gid(groups: Vec<GroupEntry>, system: bool) -> u32 {
     let candidate = if system { 100u32 } else { 1000u32 }
-    while mem_gid_used(groups, candidate) {
+    while mem_gid_used(groups, candidate) && candidate < 4294967295u32 {
         candidate += 1u32
     }
     candidate
@@ -510,63 +589,121 @@ priv fn mem_is_member(group: GroupEntry, name: str) -> bool {
     false
 }
 
-/// Clones the whole memory state out of the mutex.
-priv fn mem_snapshot(state: view std.sync.Shared<std.sync.Mutex<MemState>>) -> MemState {
-    std.sync.Shared.with_mutex(state, { mut v => v.clone() })
+/// Every memory user, cloned record by record inside the mutex
+/// (the whole state — users *and* groups — is never cloned out
+/// just to answer one lookup or listing).
+priv fn mem_list_users(state: view std.sync.Shared<std.sync.Mutex<MemState>>) -> Vec<PasswdEntry> {
+    std.sync.Shared.with_mutex(state, { mut v => {
+        let out: Vec<PasswdEntry> = []
+        let i = 0u64
+        while i < v.users.len() {
+            out.push(v.users[i].clone())
+            i += 1u64
+        }
+        out
+    }})
+}
+
+/// Every memory group, cloned record by record inside the mutex
+/// (see [`mem_list_users`]).
+priv fn mem_list_groups(state: view std.sync.Shared<std.sync.Mutex<MemState>>) -> Vec<GroupEntry> {
+    std.sync.Shared.with_mutex(state, { mut v => {
+        let out: Vec<GroupEntry> = []
+        let i = 0u64
+        while i < v.groups.len() {
+            out.push(v.groups[i].clone())
+            i += 1u64
+        }
+        out
+    }})
 }
 
 priv fn mem_lookup_user(state: view std.sync.Shared<std.sync.Mutex<MemState>>, name: str) -> PasswdEntry fails { LinuxUserError } {
-    validate_name(name)?
-    let snap = mem_snapshot(state)
-    match mem_user_index(snap.users, name) {
-        .Some(i) => snap.users[i].clone(),
+    validate_lookup_name(name)?
+    let found: Option<PasswdEntry> = std.sync.Shared.with_mutex(state, { mut v => {
+        match mem_user_index(v.users, name) {
+            .Some(i) => .Some(v.users[i].clone()),
+            .None => .None,
+        }
+    }})
+    match found {
+        .Some(entry) => entry,
         .None => fail .NotFound,
     }
 }
 
 priv fn mem_lookup_user_by_uid(state: view std.sync.Shared<std.sync.Mutex<MemState>>, uid: u32) -> PasswdEntry fails { LinuxUserError } {
-    let snap = mem_snapshot(state)
-    for user in snap.users {
-        if user.uid == uid {
-            return user.clone()
+    let found: Option<PasswdEntry> = std.sync.Shared.with_mutex(state, { mut v => {
+        let hit: Option<PasswdEntry> = .None
+        let i = 0u64
+        while i < v.users.len() && hit.is_none() {
+            if v.users[i].uid == uid {
+                hit = .Some(v.users[i].clone())
+            }
+            i += 1u64
         }
+        hit
+    }})
+    match found {
+        .Some(entry) => entry,
+        .None => fail .NotFound,
     }
-    fail .NotFound
 }
 
 priv fn mem_lookup_group(state: view std.sync.Shared<std.sync.Mutex<MemState>>, name: str) -> GroupEntry fails { LinuxUserError } {
-    validate_name(name)?
-    let snap = mem_snapshot(state)
-    match mem_group_index(snap.groups, name) {
-        .Some(i) => snap.groups[i].clone(),
+    validate_lookup_name(name)?
+    let found: Option<GroupEntry> = std.sync.Shared.with_mutex(state, { mut v => {
+        match mem_group_index(v.groups, name) {
+            .Some(i) => .Some(v.groups[i].clone()),
+            .None => .None,
+        }
+    }})
+    match found {
+        .Some(entry) => entry,
         .None => fail .NotFound,
     }
 }
 
 priv fn mem_lookup_group_by_gid(state: view std.sync.Shared<std.sync.Mutex<MemState>>, gid: u32) -> GroupEntry fails { LinuxUserError } {
-    let snap = mem_snapshot(state)
-    for group in snap.groups {
-        if group.gid == gid {
-            return group.clone()
+    let found: Option<GroupEntry> = std.sync.Shared.with_mutex(state, { mut v => {
+        let hit: Option<GroupEntry> = .None
+        let i = 0u64
+        while i < v.groups.len() && hit.is_none() {
+            if v.groups[i].gid == gid {
+                hit = .Some(v.groups[i].clone())
+            }
+            i += 1u64
         }
+        hit
+    }})
+    match found {
+        .Some(entry) => entry,
+        .None => fail .NotFound,
     }
-    fail .NotFound
 }
 
 priv fn mem_user_groups(state: view std.sync.Shared<std.sync.Mutex<MemState>>, name: str) -> Vec<u32> fails { LinuxUserError } {
-    validate_name(name)?
-    let snap = mem_snapshot(state)
-    let idx = match mem_user_index(snap.users, name) {
-        .Some(i) => i,
+    validate_lookup_name(name)?
+    let found: Option<Vec<u32>> = std.sync.Shared.with_mutex(state, { mut v => {
+        match mem_user_index(v.users, name) {
+            .Some(idx) => {
+                let out: Vec<u32> = [v.users[idx].gid]
+                let gi = 0u64
+                while gi < v.groups.len() {
+                    if !mem_has_gid(out, v.groups[gi].gid) && mem_is_member(v.groups[gi], name) {
+                        out.push(v.groups[gi].gid)
+                    }
+                    gi += 1u64
+                }
+                .Some(out)
+            }
+            .None => .None,
+        }
+    }})
+    match found {
+        .Some(gids) => gids,
         .None => fail .NotFound,
     }
-    let out: Vec<u32> = [snap.users[idx].gid]
-    for group in snap.groups.clone() {
-        if mem_is_member(group, name) && !mem_has_gid(out, group.gid) {
-            out.push(group.gid)
-        }
-    }
-    out
 }
 
 /// Memory membership mutation status: `0` ok, `1` not found,
@@ -617,10 +754,13 @@ priv fn mem_remove_from_group(state: view std.sync.Shared<std.sync.Mutex<MemStat
                 1i32
             } else {
                 let kept: Vec<str> = []
-                for member in v.groups[g].members.clone() {
+                let mi = 0u64
+                while mi < v.groups[g].members.len() {
+                    let member = v.groups[g].members[mi].clone()
                     if member != user {
-                        kept.push(member.clone())
+                        kept.push(member)
                     }
+                    mi += 1u64
                 }
                 v.groups[g].members = kept
                 0i32
@@ -638,22 +778,28 @@ priv fn mem_create_user(state: view std.sync.Shared<std.sync.Mutex<MemState>>, o
         if mem_user_index(v.users, opts.name).is_some() {
             (2i32, PasswdEntry { name: opts.name.clone() })
         } else {
-            let uid = match opts.uid {
-                .Some(requested) => requested,
-                .None => mem_alloc_uid(v.users, opts.system),
+            // Duplicate checks and the supplementary-group existence
+            // check run before any id allocation.
+            let dup_uid = match opts.uid {
+                .Some(requested) => mem_uid_used(v.users, requested),
+                .None => false,
             }
-            if mem_uid_used(v.users, uid) {
-                (2i32, PasswdEntry { name: opts.name.clone(), uid })
+            if dup_uid {
+                (2i32, PasswdEntry { name: opts.name.clone() })
             } else {
                 let missing_group = false
-                for group_name in opts.groups.clone() {
+                for group_name in opts.groups {
                     if mem_group_index(v.groups, group_name).is_none() {
                         missing_group = true
                     }
                 }
                 if missing_group {
-                    (1i32, PasswdEntry { name: opts.name.clone(), uid })
+                    (1i32, PasswdEntry { name: opts.name.clone() })
                 } else {
+                    let uid = match opts.uid {
+                        .Some(requested) => requested,
+                        .None => mem_alloc_uid(v.users, opts.system),
+                    }
                     let gid = match opts.gid {
                         .Some(requested) => requested,
                         .None => uid,
@@ -679,18 +825,15 @@ priv fn mem_create_user(state: view std.sync.Shared<std.sync.Mutex<MemState>>, o
                         shell,
                     }
                     v.users.push(entry.clone())
-                    let gi = 0u64
-                    while gi < v.groups.len() {
-                        let wanted = false
-                        for group_name in opts.groups.clone() {
-                            if v.groups[gi].name == group_name {
-                                wanted = true
+                    for group_name in opts.groups {
+                        match mem_group_index(v.groups, group_name) {
+                            .Some(gi) => {
+                                if !mem_is_member(v.groups[gi], opts.name) {
+                                    v.groups[gi].members.push(opts.name.clone())
+                                }
                             }
+                            .None => (),
                         }
-                        if wanted && !mem_is_member(v.groups[gi].clone(), opts.name.clone()) {
-                            v.groups[gi].members.push(opts.name.clone())
-                        }
-                        gi += 1u64
                     }
                     (0i32, entry.clone())
                 }
@@ -711,16 +854,20 @@ priv fn mem_delete_user(state: view std.sync.Shared<std.sync.Mutex<MemState>>, n
     let existed: bool = std.sync.Shared.with_mutex(state, { mut v => {
         match mem_user_index(v.users, name) {
             .Some(i) => {
-                let last_user = v.users.len() - 1u64
-                v.users.swap(i, last_user)
-                v.users.truncate(last_user)
+                // `remove` shifts the tail down, preserving creation
+                // order (swap+truncate would move the last user into
+                // the deleted slot).
+                let _removed: Option<PasswdEntry> = try { .Some(v.users.remove(i)?) } catch { std.NotFound { .. } => .None }
                 let gi = 0u64
                 while gi < v.groups.len() {
                     let kept: Vec<str> = []
-                    for member in v.groups[gi].members.clone() {
+                    let mi = 0u64
+                    while mi < v.groups[gi].members.len() {
+                        let member = v.groups[gi].members[mi].clone()
                         if member != name {
-                            kept.push(member.clone())
+                            kept.push(member)
                         }
+                        mi += 1u64
                     }
                     v.groups[gi].members = kept
                     gi += 1u64
@@ -738,16 +885,20 @@ priv fn mem_delete_user(state: view std.sync.Shared<std.sync.Mutex<MemState>>, n
 priv fn mem_create_group(state: view std.sync.Shared<std.sync.Mutex<MemState>>, opts: CreateGroupOptions) -> GroupEntry fails { LinuxUserError } {
     validate_create_group(opts)?
     let outcome: (i32, GroupEntry) = std.sync.Shared.with_mutex(state, { mut v => {
-        let gid = match opts.gid {
-            .Some(requested) => requested,
-            .None => mem_alloc_gid(v.groups, opts.system),
-        }
-        if mem_group_index(v.groups, opts.name).is_some() || mem_gid_used(v.groups, gid) {
-            (2i32, GroupEntry { name: opts.name.clone(), gid })
+        if mem_group_index(v.groups, opts.name).is_some() {
+            (2i32, GroupEntry { name: opts.name.clone() })
         } else {
-            let entry = GroupEntry { name: opts.name.clone(), gid, members: [] }
-            v.groups.push(entry.clone())
-            (0i32, entry.clone())
+            let gid = match opts.gid {
+                .Some(requested) => requested,
+                .None => mem_alloc_gid(v.groups, opts.system),
+            }
+            if mem_gid_used(v.groups, gid) {
+                (2i32, GroupEntry { name: opts.name.clone(), gid })
+            } else {
+                let entry = GroupEntry { name: opts.name.clone(), gid, members: [] }
+                v.groups.push(entry.clone())
+                (0i32, entry.clone())
+            }
         }
     }})
     if outcome.0 != 0i32 {
@@ -761,9 +912,9 @@ priv fn mem_delete_group(state: view std.sync.Shared<std.sync.Mutex<MemState>>, 
     let existed: bool = std.sync.Shared.with_mutex(state, { mut v => {
         match mem_group_index(v.groups, name) {
             .Some(i) => {
-                let last_group = v.groups.len() - 1u64
-                v.groups.swap(i, last_group)
-                v.groups.truncate(last_group)
+                // `remove` shifts the tail down, preserving creation
+                // order (see `mem_delete_user`).
+                let _removed: Option<GroupEntry> = try { .Some(v.groups.remove(i)?) } catch { std.NotFound { .. } => .None }
                 true
             }
             .None => false,
@@ -807,7 +958,7 @@ pub layer LinuxUsers.Memory: LinuxUsers {
         mem_lookup_user_by_uid(state, uid)?
     }
     fn list_users() -> Vec<PasswdEntry> fails { LinuxUserError } {
-        mem_snapshot(state).users
+        mem_list_users(state)
     }
     fn lookup_group(name: str) -> GroupEntry fails { LinuxUserError } {
         mem_lookup_group(state, name)?
@@ -816,7 +967,7 @@ pub layer LinuxUsers.Memory: LinuxUsers {
         mem_lookup_group_by_gid(state, gid)?
     }
     fn list_groups() -> Vec<GroupEntry> fails { LinuxUserError } {
-        mem_snapshot(state).groups
+        mem_list_groups(state)
     }
     fn user_groups(name: str) -> Vec<u32> fails { LinuxUserError } {
         mem_user_groups(state, name)?
