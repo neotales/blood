@@ -17,6 +17,7 @@ pub struct MssqlConnection {
     priv raw_fd_value: i32,
     priv config_state: MssqlConfig,
     priv closed_flag: bool,
+    priv poisoned_flag: bool,
     priv packet_id_value: u8,
     priv packet_size_value: u16,
     priv descriptor_value: u64,
@@ -26,17 +27,53 @@ pub struct MssqlConnection {
     priv spid_value: u16,
 }
 
-/// Dials `config`'s host (an IP literal) and port. Hostname
-/// resolution is the caller's job: `std.sys.Net` connects by
-/// address, so a name fails with a generic `Connection` error.
+/// Dials `config`'s host (an IP literal) and port under the
+/// configured connect timeout (never `.None`), then switches the
+/// socket to non-blocking so send/receive loops can enforce the
+/// I/O deadline. Hostname resolution is the caller's job:
+/// `std.sys.Net` connects by address, so a name fails with a
+/// generic `Connection` error.
 priv fn dial_conn(config: MssqlConfig) -> std.os.Fd needs { std.sys.Net } fails { MssqlError } {
     let addr = try { std.sys.SocketAddr.parse_ip(config.host, config.port.to_u16())? } catch {
         _ => fail MssqlError.Connection { message: "could not resolve mssql host" },
     }
-    let res = try { std.sys.Net.connect(addr, .None)? } catch {
-        std.sys.IoError { .. } => fail MssqlError.Connection { message: "could not connect to mssql" },
+    let timeout = std.os.Timespec { sec: (config.connect_timeout_ms / 1000u64).to_i64(), nsec: ((config.connect_timeout_ms % 1000u64) * 1000000u64).to_i64() }
+    let res = try { std.sys.Net.connect(addr, .Some(timeout))? } catch {
+        std.sys.IoError { .. } => fail MssqlError.Connection { message: "could not connect to mssql within timeout" },
+    }
+    let configured: bool = try {
+        std.sys.Net.set_nonblocking(res, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !configured {
+        std.sys.Net.close_quiet(move res)
+        fail MssqlError.Connection { message: "could not configure mssql socket" }
     }
     res
+}
+
+/// The monotonic deadline (ns) for the next I/O operation.
+priv fn io_deadline_ns(c: MssqlConnection) -> u64 {
+    std.perf.now_ns() + c.config_state.io_timeout_ms * 1000000u64
+}
+
+/// Whether `err` is a transient would-block/interrupted result a
+/// deadline loop should retry.
+priv fn io_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+/// Whether plaintext authentication to `config.host` is refused:
+/// the host is not loopback and the caller did not explicitly
+/// opt in with `with_allow_remote_plaintext(true)`.
+priv fn plaintext_remote_blocked(config: MssqlConfig) -> bool {
+    !config.allow_remote_plaintext && !is_loopback_host(config.host)
 }
 
 /// Dials `config`, performs the `PRELOGIN` + `LOGIN7` handshake,
@@ -46,100 +83,66 @@ priv fn dial_conn(config: MssqlConfig) -> std.os.Fd needs { std.sys.Net } fails 
 /// If `cfg.encrypt` is `On` or `Strict`, the connect fails closed
 /// with `Connection` before dialing — this package has no TLS
 /// termination yet, and it never silently downgrades an encryption
-/// request to plaintext. A server that answers `PRELOGIN` by
-/// requiring encryption (`ENCRYPT_ON`/`ENCRYPT_REQ`) likewise fails
-/// closed. Any handshake failure closes the socket.
+/// request to plaintext. A server that answers `PRELOGIN` with
+/// anything other than explicit `ENCRYPT_OFF`/`ENCRYPT_NOT_SUP`
+/// likewise fails closed. Plaintext modes to a non-loopback host
+/// fail closed unless `allow_remote_plaintext` was opted into,
+/// because `LOGIN7` password obfuscation is trivially reversible.
+/// Any handshake failure closes the socket. On success the
+/// connection's retained password copy is zeroized.
 pub fn MssqlConnection.connect(config: MssqlConfig) -> MssqlConnection needs { std.sys.Net } fails { MssqlError } {
     config.validate()?
     if config.encrypt == .On || config.encrypt == .Strict {
         fail MssqlError.Connection { message: "TLS requires tls.io; mssql encryption on/strict is not supported yet" }
+    }
+    if plaintext_remote_blocked(config) {
+        fail MssqlError.Connection { message: "plaintext mssql to a non-loopback host requires with_allow_remote_plaintext(true); TLS is not supported yet" }
     }
     let fd = dial_conn(config)?
     let conn: MssqlConnection = MssqlConnection {
         raw_fd_value: std.os.into_raw(fd),
         config_state: config.clone(),
         closed_flag: false,
+        poisoned_flag: false,
         packet_id_value: 1u8,
         packet_size_value: config.packet_size,
         descriptor_value: 0u64,
         database_value: config.database.clone(),
-        assembler: PacketAssembler.new(),
+        assembler: PacketAssembler.new_with_cap(config.max_message_bytes),
         stream: TokenStream.new(),
         spid_value: 0u16,
     }
-    let outcome: Result<MssqlConnection, MssqlError> = try {
-        .Ok(handshake(conn)?)
-    } catch {
-        MssqlError.Connection { message } => .Err(MssqlError.Connection { message: message.clone() }),
-        MssqlError.Protocol { message } => .Err(MssqlError.Protocol { message: message.clone() }),
-        MssqlError.Server { number, state, severity, message } => .Err(MssqlError.Server { number, state, severity, message: message.clone() }),
-        MssqlError.TypeMismatch { message } => .Err(MssqlError.TypeMismatch { message: message.clone() }),
-        MssqlError.NotFound { message } => .Err(MssqlError.NotFound { message: message.clone() }),
-        MssqlError.InvalidConfig { message } => .Err(MssqlError.InvalidConfig { message: message.clone() }),    }
-    match outcome {
-        .Ok(ready) => ready,
-        .Err(err) => fail err,
-    }
+    handshake(move conn)?
 }
 
 /// Runs the `PRELOGIN` negotiation and `LOGIN7` exchange on a dialed
 /// connection, returning it ready for statements. On any failure
-/// the socket is closed before the error is raised.
+/// the socket is closed before the error is raised (`errdefer`).
+/// The retained password is zeroized in `close` on failure and
+/// immediately after `LOGIN7` encoding on success.
 priv fn handshake(move c: MssqlConnection) -> MssqlConnection needs { std.sys.Net } fails { MssqlError } {
-    let pre_step: Result<PreloginMessage, MssqlError> = try {
-        send_message(mut c, PACKET_PRELOGIN, encode_prelogin(PreloginMessage.new(c.config_state.encrypt.wire_byte())))?
-        let response = recv_message(mut c)?
-        .Ok(decode_prelogin(response.clone())?)
-    } catch {
-        MssqlError.Connection { message } => .Err(MssqlError.Connection { message: message.clone() }),
-        MssqlError.Protocol { message } => .Err(MssqlError.Protocol { message: message.clone() }),
-        MssqlError.Server { number, state, severity, message } => .Err(MssqlError.Server { number, state, severity, message: message.clone() }),
-        MssqlError.TypeMismatch { message } => .Err(MssqlError.TypeMismatch { message: message.clone() }),
-        MssqlError.NotFound { message } => .Err(MssqlError.NotFound { message: message.clone() }),
-        MssqlError.InvalidConfig { message } => .Err(MssqlError.InvalidConfig { message: message.clone() }),    }
-    let prelogin = match pre_step {
-        .Ok(msg) => msg,
-        .Err(err) => {
-            c.close()
-            fail err
-        }
-    }
-    if prelogin.encryption == 1u8 || prelogin.encryption == 3u8 {
-        c.close()
+    errdefer c.close()
+    send_message(mut c, PACKET_PRELOGIN, encode_prelogin(PreloginMessage.new(c.config_state.encrypt.wire_byte()))?)?
+    let response = recv_message(mut c)?
+    let prelogin = decode_prelogin(response)?
+    if !prelogin_encryption_plaintext_ok(prelogin.encryption) {
         fail MssqlError.Connection { message: "mssql server requires encryption but TLS is not supported yet" }
     }
-    let login_step: Result<Vec<MssqlToken>, MssqlError> = try {
-        send_message(mut c, PACKET_LOGIN7, encode_login(c.config_state))?
-        let response = recv_message(mut c)?
-        .Ok(c.stream.parse(response.clone())?)
-    } catch {
-        MssqlError.Connection { message } => .Err(MssqlError.Connection { message: message.clone() }),
-        MssqlError.Protocol { message } => .Err(MssqlError.Protocol { message: message.clone() }),
-        MssqlError.Server { number, state, severity, message } => .Err(MssqlError.Server { number, state, severity, message: message.clone() }),
-        MssqlError.TypeMismatch { message } => .Err(MssqlError.TypeMismatch { message: message.clone() }),
-        MssqlError.NotFound { message } => .Err(MssqlError.NotFound { message: message.clone() }),
-        MssqlError.InvalidConfig { message } => .Err(MssqlError.InvalidConfig { message: message.clone() }),    }
-    let tokens = match login_step {
-        .Ok(found) => found,
-        .Err(err) => {
-            c.close()
-            fail err
-        }
-    }
+    let login_payload = encode_login(c.config_state)?
+    c.config_state.zeroize()
+    send_message(mut c, PACKET_LOGIN7, move login_payload)?
+    let login_response = recv_message(mut c)?
+    let tokens = c.stream.parse(login_response)?
     let acked: bool = false
-    for token in tokens.clone() {
-        match token.clone() {
+    for token in move tokens {
+        match token {
             .LoginAck { .. } => acked = true,
             .EnvChange { kind, new_value, transaction_descriptor, .. } => apply_envchange(mut c, kind, new_value, transaction_descriptor),
-            .Error(info) => {
-                c.close()
-                fail MssqlError.Server { number: info.number, state: info.state, severity: info.class, message: info.message }
-            }
+            .Error(info) => fail MssqlError.Server { number: info.number, state: info.state, severity: info.class, message: info.message },
             _ => (),
         }
     }
     if !acked {
-        c.close()
         fail MssqlError.Connection { message: "mssql login did not produce a LOGINACK" }
     }
     c.spid_value = c.assembler.spid()
@@ -147,13 +150,18 @@ priv fn handshake(move c: MssqlConnection) -> MssqlConnection needs { std.sys.Ne
 }
 
 /// Applies one `ENVCHANGE` to the connection state: begin/enlist
-/// installs its transaction descriptor, commit/rollback/transaction
-/// ended clears it, database and packet-size changes are tracked.
+/// installs its transaction descriptor, commit/rollback/defect/
+/// transaction-ended clears it, database and packet-size changes
+/// are tracked, and a routing change (kind 20, Azure SQL /
+/// AlwaysOn redirect) poisons the connection, which must be
+/// closed and re-dialed at the routed server.
 priv fn apply_envchange(mut c: MssqlConnection, kind: u8, new_value: str, descriptor: u64) -> () {
     if kind == 8u8 || kind == 11u8 {
         c.descriptor_value = descriptor
-    } else if kind == 9u8 || kind == 10u8 || kind == 17u8 {
+    } else if kind == 9u8 || kind == 10u8 || kind == 12u8 || kind == 17u8 {
         c.descriptor_value = 0u64
+    } else if kind == 20u8 {
+        c.poisoned_flag = true
     } else if kind == 1u8 {
         if !new_value.is_empty() {
             c.database_value = new_value.clone()
@@ -168,32 +176,56 @@ priv fn apply_envchange(mut c: MssqlConnection, kind: u8, new_value: str, descri
     }
 }
 
-/// Sends every byte of `bytes` on the connection socket.
-priv fn send_bytes(mut c: MssqlConnection, bytes: [u8]) -> () needs { std.sys.Net } fails { MssqlError } {
-    if c.closed_flag {
+/// Sends every byte of `bytes` on the connection socket under
+/// the I/O deadline: the (non-blocking) socket is retried on
+/// would-block until the deadline, then the connection is
+/// poisoned and `Connection` fails. The framed copy is zeroized
+/// after sending.
+priv fn send_bytes(mut c: MssqlConnection, move bytes: Vec<u8>) -> () needs { std.sys.Net } fails { MssqlError } {
+    if c.closed_flag || c.poisoned_flag {
+        bytes.zeroize()
         fail MssqlError.Connection { message: "mssql connection is closed" }
     }
-    let fd = std.os.from_raw(c.raw_fd_value)
-    let ok: bool = try {
-        std.sys.Net.send(fd, bytes)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
+    let tx = std.bytes.Bytes.from_vec(move bytes)
+    let deadline = io_deadline_ns(c)
+    let sent_at: u64 = 0u64
+    while sent_at < tx.len() {
+        if std.perf.now_ns() >= deadline {
+            c.poisoned_flag = true
+            tx.zeroize()
+            fail MssqlError.Connection { message: "mssql send timed out" }
+        }
+        let fd = std.os.from_raw(c.raw_fd_value)
+        let outcome: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, tx, sent_at)?)
+        } catch {
+            err => .Err(err),
+        }
+        c.raw_fd_value = std.os.into_raw(fd)
+        match outcome {
+            .Ok(n) => sent_at += n,
+            .Err(err) => {
+                if !io_retryable(err) {
+                    c.poisoned_flag = true
+                    tx.zeroize()
+                    fail MssqlError.Connection { message: "mssql send failed" }
+                }
+            }
+        }
     }
-    let raw = std.os.into_raw(fd)
-    c.raw_fd_value = raw
-    if !ok {
-        fail MssqlError.Connection { message: "mssql send failed" }
-    }
+    tx.zeroize()
 }
 
 /// Frames `payload` into packets of the negotiated packet size
-/// (continuing the packet-id sequence) and sends them.
-priv fn send_message(mut c: MssqlConnection, packet_type: u8, payload: Vec<u8>) -> () needs { std.sys.Net } fails { MssqlError } {
-    let framed = encode_packets(packet_type, payload.clone(), c.packet_id_value, c.packet_size_value)
+/// (continuing the packet-id sequence) and sends them. The
+/// payload and framed copies are zeroized after sending.
+priv fn send_message(mut c: MssqlConnection, packet_type: u8, move payload: Vec<u8>) -> () needs { std.sys.Net } fails { MssqlError } {
+    let framed = encode_packets(packet_type, payload, c.packet_id_value, c.packet_size_value)?
     let advance = packet_count(payload.len(), c.packet_size_value)
     c.packet_id_value = ((c.packet_id_value.to_u64() + advance) % 256u64).to_u8()
-    send_bytes(mut c, framed.clone())?
+    errdefer payload.zeroize()
+    send_bytes(mut c, move framed)?
+    payload.zeroize()
     ()
 }
 
@@ -208,53 +240,89 @@ priv fn packet_count(len: u64, packet_size: u16) -> u64 {
     }
 }
 
-/// Receives one chunk from the socket: `Some(bytes)` for data,
-/// `None` when the peer closed the connection (a 0-byte read).
+/// Receives one chunk from the socket under the I/O deadline:
+/// `Some(bytes)` for data, `None` when the peer closed the
+/// connection (a 0-byte read). A timeout or socket error poisons
+/// the connection before failing.
 priv fn recv_chunk(mut c: MssqlConnection) -> Option<Vec<u8>> needs { std.sys.Net } fails { MssqlError } {
-    if c.closed_flag {
+    if c.closed_flag || c.poisoned_flag {
         fail MssqlError.Connection { message: "mssql connection is closed" }
     }
+    let deadline = io_deadline_ns(c)
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
-    let fd = std.os.from_raw(c.raw_fd_value)
-    let count: i64 = try {
-        std.sys.Net.recv_upto(fd, mut buf, 16384u64)?.to_i64()
-    } catch {
-        std.sys.IoError { .. } => -1i64,
+    loop {
+        if std.perf.now_ns() >= deadline {
+            c.poisoned_flag = true
+            fail MssqlError.Connection { message: "mssql receive timed out" }
+        }
+        let fd = std.os.from_raw(c.raw_fd_value)
+        let outcome: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut buf, 16384u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        c.raw_fd_value = std.os.into_raw(fd)
+        match outcome {
+            .Ok(0u64) => return .None,
+            .Ok(_) => return .Some(std.bytes.Bytes.into_vec(move buf)),
+            .Err(err) => {
+                if !io_retryable(err) {
+                    c.poisoned_flag = true
+                    fail MssqlError.Connection { message: "mssql receive failed" }
+                }
+            }
+        }
     }
-    let raw = std.os.into_raw(fd)
-    c.raw_fd_value = raw
-    if count < 0i64 {
-        fail MssqlError.Connection { message: "mssql receive failed" }
-    }
-    if count == 0i64 {
-        return .None
-    }
-    .Some(buf.view_of().to_vec())
 }
 
 /// Receives one whole message payload, reassembling packets across
 /// as many socket reads as needed. Fails `Connection` when the peer
-/// closes mid-message.
+/// closes mid-message. Any I/O or protocol failure poisons the
+/// connection (the byte stream can no longer be trusted).
 priv fn recv_message(mut c: MssqlConnection) -> Vec<u8> needs { std.sys.Net } fails { MssqlError } {
     let attempts: u64 = 0u64
     while attempts < 100000u64 {
         attempts += 1u64
-        match c.assembler.next_message()? {
-            .Some(payload) => {
+        let step: Result<Option<Vec<u8>>, MssqlError> = try {
+            .Ok(c.assembler.next_message()?)
+        } catch {
+            err => .Err(err),
+        }
+        match step {
+            .Err(e) => {
+                c.poisoned_flag = true
+                fail e
+            }
+            .Ok(.Some(payload)) => {
                 c.spid_value = c.assembler.spid()
                 return payload
             }
-            .None => (),
+            .Ok(.None) => (),
         }
-        match recv_chunk(mut c)? {
-            .Some(bytes) => c.assembler.feed(bytes.clone()),
-            .None => fail MssqlError.Connection { message: "mssql closed the connection" },
+        let chunk_step: Result<Option<Vec<u8>>, MssqlError> = try {
+            .Ok(recv_chunk(mut c)?)
+        } catch {
+            err => .Err(err),
+        }
+        match chunk_step {
+            .Err(e) => {
+                c.poisoned_flag = true
+                fail e
+            }
+            .Ok(.Some(bytes)) => c.assembler.feed_vec(move bytes),
+            .Ok(.None) => {
+                c.poisoned_flag = true
+                fail MssqlError.Connection { message: "mssql closed the connection" }
+            }
         }
     }
+    c.poisoned_flag = true
     fail MssqlError.Connection { message: "mssql message exceeded the receive budget" }
 }
 
-/// The configuration this connection was opened with.
+/// The configuration this connection was opened with. Its
+/// `password` is empty: the retained copy was zeroized right
+/// after the `LOGIN7` handshake.
 pub fn MssqlConnection.config(c: MssqlConnection) -> MssqlConfig {
     c.config_state.clone()
 }
@@ -262,6 +330,13 @@ pub fn MssqlConnection.config(c: MssqlConnection) -> MssqlConfig {
 /// Whether `close` has been called on this connection.
 pub fn MssqlConnection.is_closed(c: MssqlConnection) -> bool {
     c.closed_flag
+}
+
+/// Whether a wire/protocol/timeout failure has poisoned this
+/// connection (its byte stream can no longer be trusted; it must
+/// be closed, never pooled or reused).
+pub fn MssqlConnection.is_poisoned(c: MssqlConnection) -> bool {
+    c.poisoned_flag
 }
 
 /// The active transaction descriptor (8 bytes as a little-endian
@@ -299,27 +374,32 @@ pub fn MssqlConnection.close(mut c: MssqlConnection) -> () needs { std.sys.Net }
         return ()
     }
     c.closed_flag = true
+    c.config_state.zeroize()
+    c.assembler.reset()
     let close_fd = std.os.from_raw(c.raw_fd_value)
     std.sys.Net.close_quiet(move close_fd)
     ()
 }
 
 /// Runs `sql` with `params` and returns the full outcome: produced
-/// rows and the rows-affected count summed from `DONE` tokens
-/// carrying the count bit. Empty `params` send `SQL_BATCH`;
+/// rows and the rows-affected count summed (saturating) from `DONE`
+/// tokens carrying the count bit. Empty `params` send `SQL_BATCH`;
 /// non-empty params send `RPC_REQUEST` `sp_executesql` with `@p1`..
-/// bound per `TdsValue`. A server `ERROR` fails with the server's `MssqlError.Server`
-/// only after the response drains to its final `DONE`, leaving the
-/// connection usable.
+/// bound per `TdsValue`. A server `ERROR` fails with the server's
+/// `MssqlError.Server` only after the response drains to its final
+/// `DONE`, leaving the connection usable; `DONE_ERROR`/
+/// `DONE_SRVERROR` without an `ERROR` token likewise fail, and
+/// `DONE_ATTN` poisons the connection. I/O, timeout, and protocol
+/// failures poison the connection.
 pub fn MssqlConnection.run(mut c: MssqlConnection, sql: str, params: Vec<TdsValue>) -> MssqlResult needs { std.sys.Net } fails { MssqlError } {
-    if c.closed_flag {
+    if c.closed_flag || c.poisoned_flag {
         fail MssqlError.Connection { message: "mssql connection is closed" }
     }
     let descriptor = c.descriptor_value
     if params.is_empty() {
         send_message(mut c, PACKET_SQL_BATCH, encode_sql_batch(sql, descriptor))?
     } else {
-        send_message(mut c, PACKET_RPC_REQUEST, encode_rpc_executesql(sql, params, descriptor))?
+        send_message(mut c, PACKET_RPC_REQUEST, encode_rpc_executesql(sql, params, descriptor)?)?
     }
     let rows: Vec<MssqlRow> = []
     let affected: u64 = 0u64
@@ -329,14 +409,41 @@ pub fn MssqlConnection.run(mut c: MssqlConnection, sql: str, params: Vec<TdsValu
     while !done && attempts < 1000000u64 {
         attempts += 1u64
         let payload = recv_message(mut c)?
-        let tokens = c.stream.parse(payload.clone())?
-        for token in tokens.clone() {
-            match token.clone() {
-                .Row { columns, values } => rows.push(MssqlRow { columns: columns.clone(), values: values.clone() }),
-                .ColMetadata { .. } => (),
+        let parsed: Result<Vec<MssqlToken>, MssqlError> = try {
+            .Ok(c.stream.parse(payload)?)
+        } catch {
+            err => .Err(err),
+        }
+        let tokens = match parsed {
+            .Ok(found) => found,
+            .Err(e) => {
+                c.poisoned_flag = true
+                fail e
+            }
+        }
+        for token in move tokens {
+            match token {
+                .Row { columns, values } => {
+                    if rows.len() >= 1000000u64 {
+                        c.poisoned_flag = true
+                        fail MssqlError.Protocol { message: "mssql result exceeds maximum row count" }
+                    }
+                    rows.push(MssqlRow { columns, values })
+                }
                 .Done { status, row_count, .. } | .DoneProc { status, row_count, .. } | .DoneInProc { status, row_count, .. } => {
                     if status & 16u16 != 0u16 {
-                        affected += row_count
+                        affected = affected.saturating_add(row_count)
+                    }
+                    if status & 32u16 != 0u16 || status & 256u16 != 0u16 {
+                        if error.is_none() {
+                            error = .Some(MssqlError.Server { number: 0i32, state: 0u8, severity: 0u8, message: "mssql server error without ERROR token" })
+                        }
+                    }
+                    if status & 64u16 != 0u16 {
+                        c.poisoned_flag = true
+                        if error.is_none() {
+                            error = .Some(MssqlError.Connection { message: "mssql attention received" })
+                        }
                     }
                     if status & 1u16 == 0u16 {
                         done = true
@@ -348,33 +455,24 @@ pub fn MssqlConnection.run(mut c: MssqlConnection, sql: str, params: Vec<TdsValu
                     }
                 }
                 .EnvChange { kind, new_value, transaction_descriptor, .. } => apply_envchange(mut c, kind, new_value, transaction_descriptor),
-                .Info(_) => (),
-                .LoginAck { .. } => (),
-                .ReturnStatus { .. } => (),
-                .ReturnValue { .. } => (),
-                .Order { .. } => (),
-                .Skipped { .. } => (),
+                _ => (),
             }
         }
     }
     if !done {
+        c.poisoned_flag = true
         fail MssqlError.Connection { message: "mssql statement did not finish" }
     }
     match error {
         .Some(err) => fail err,
-        .None => MssqlResult { rows: rows.clone(), rows_affected: affected },
+        .None => MssqlResult { rows, rows_affected: affected },
     }
-}
-
-
-/// Alias of `run` (kept for callers used to the older name).
-pub fn MssqlConnection.run_statement(mut c: MssqlConnection, sql: str, params: Vec<TdsValue>) -> MssqlResult needs { std.sys.Net } fails { MssqlError } {
-    c.run(sql, params)?
 }
 
 /// Runs `sql` with `params` and returns its rows.
 pub fn MssqlConnection.query(mut c: MssqlConnection, sql: str, params: Vec<TdsValue>) -> Vec<MssqlRow> needs { std.sys.Net } fails { MssqlError } {
-    c.run(sql, params)?.rows.clone()
+    let result = c.run(sql, params)?
+    result.rows
 }
 
 /// Runs `sql` with `params` and returns how many rows it affected.
@@ -384,7 +482,8 @@ pub fn MssqlConnection.execute(mut c: MssqlConnection, sql: str, params: Vec<Tds
 
 /// Runs a parameterless `sql` (via `SQL_BATCH`) and returns its rows.
 pub fn MssqlConnection.query_simple(mut c: MssqlConnection, sql: str) -> Vec<MssqlRow> needs { std.sys.Net } fails { MssqlError } {
-    c.run(sql, [])?.rows.clone()
+    let result = c.run(sql, [])?
+    result.rows
 }
 
 /// Runs a parameterless `sql` (via `SQL_BATCH`) and returns how many
@@ -401,21 +500,53 @@ pub fn MssqlConnection.ping(mut c: MssqlConnection) -> () needs { std.sys.Net } 
 
 /// Opens a transaction (`BEGIN TRANSACTION`). The server replies
 /// with a begin-transaction `ENVCHANGE`; the learned descriptor is
-/// sent with every following statement until commit/rollback.
+/// sent with every following statement until commit/rollback. A
+/// failure poisons the connection (descriptor state is unknown).
 pub fn MssqlConnection.begin(mut c: MssqlConnection) -> () needs { std.sys.Net } fails { MssqlError } {
-    let _ = c.execute_simple("BEGIN TRANSACTION")?
-    ()
+    let outcome: Result<u64, MssqlError> = try {
+        .Ok(c.execute_simple("BEGIN TRANSACTION")?)
+    } catch {
+        err => .Err(err),
+    }
+    match outcome {
+        .Ok(_) => (),
+        .Err(e) => {
+            c.poisoned_flag = true
+            fail e
+        }
+    }
 }
 
-/// Commits the current transaction (`COMMIT TRANSACTION`).
+/// Commits the current transaction (`COMMIT TRANSACTION`). A
+/// failure poisons the connection (descriptor state is unknown).
 pub fn MssqlConnection.commit(mut c: MssqlConnection) -> () needs { std.sys.Net } fails { MssqlError } {
-    let _ = c.execute_simple("COMMIT TRANSACTION")?
-    ()
+    let outcome: Result<u64, MssqlError> = try {
+        .Ok(c.execute_simple("COMMIT TRANSACTION")?)
+    } catch {
+        err => .Err(err),
+    }
+    match outcome {
+        .Ok(_) => (),
+        .Err(e) => {
+            c.poisoned_flag = true
+            fail e
+        }
+    }
 }
 
 /// Rolls back the current transaction (`ROLLBACK TRANSACTION`).
+/// A failure poisons the connection (descriptor state unknown).
 pub fn MssqlConnection.rollback(mut c: MssqlConnection) -> () needs { std.sys.Net } fails { MssqlError } {
-    let _ = c.execute_simple("ROLLBACK TRANSACTION")?
-    ()
+    let outcome: Result<u64, MssqlError> = try {
+        .Ok(c.execute_simple("ROLLBACK TRANSACTION")?)
+    } catch {
+        err => .Err(err),
+    }
+    match outcome {
+        .Ok(_) => (),
+        .Err(e) => {
+            c.poisoned_flag = true
+            fail e
+        }
+    }
 }
-
