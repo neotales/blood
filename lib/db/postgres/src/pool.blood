@@ -36,32 +36,53 @@ pub fn PgPoolConfig.with_validate_on_acquire(move c: PgPoolConfig, validate: boo
 
 /// An owned pool of PostgreSQL connections.
 ///
-/// `PgPool` is a plain owned struct holding its idle
+/// `PgPool` is a `linear` owned struct holding its idle
 /// connections in a `Vec<PgConnection>` plus an in-use counter;
-/// it is a single-owner value (not shared across tasks).
-/// `PgConnection` keeps its socket as a raw descriptor integer
-/// rather than holding the linear `std.os.Fd` itself, so
-/// connections move freely in and out of the idle list
-/// (`Vec.try_pop` / `Vec.push`).
+/// it is a single-owner value (not shared across tasks),
+/// mirroring the linear `PgConnection` it pools (one statement
+/// at a time per checked-out connection).
 ///
 /// Acquire with `acquire` (reusing a validated idle connection
 /// when one is available, opening a new one while under
 /// `max_size`, and failing with `Connection("pool exhausted")`
-/// at capacity), return one with `release`, and shut the pool
-/// down with `close_all`.
-pub struct PgPool {
+/// at capacity), return one with `release` (or retire it with
+/// `discard`), and shut the pool down with `close_all`, which
+/// consumes the pool — after `close_all` the pool value is gone,
+/// so no connection can be re-pooled into a closed pool.
+///
+/// Hygiene: `release` quarantines poisoned connections and
+/// connections stuck in a transaction (rolling the latter back
+/// first, then `DISCARD ALL` to reset session state), and
+/// refuses foreign handles (connections not carrying this pool's
+/// provenance tag, or any connection released while nothing is
+/// checked out): a foreign handle is closed without touching the
+/// in-use count, so releasing the same connection twice or a
+/// connection from another pool can never inflate capacity.
+/// Closing a checked-out connection directly with
+/// `PgConnection.close` instead of `release`/`discard` leaks its
+/// in-use slot permanently; that is a linearity limitation
+/// callers must avoid.
+pub linear struct PgPool {
     priv config_state: PgPoolConfig,
     priv idle: Vec<PgConnection>,
     priv in_use: u64,
+    /// Process-unique provenance tag stamped on every connection
+    /// this pool opens (see `PgConnection.pool_tag`).
+    priv tag: u64,
 }
 
 /// Builds an empty pool for `config`. Fails with `InvalidConfig`
-/// when `max_size` is 0. No connections are opened yet.
+/// when `config.conn` does not validate (including the
+/// loopback-only plaintext rule) or when `max_size` is 0. No
+/// connections are opened yet.
 pub fn PgPool.new(config: PgPoolConfig) -> PgPool fails { neotales.db.DbError } {
+    config.conn.validate()?
     if config.max_size == 0u64 {
         fail neotales.db.DbError.InvalidConfig { message: "postgres pool max_size must be at least 1" }
     }
-    PgPool { config_state: config.clone(), idle: [], in_use: 0u64 }
+    let tag = std.sync.next_unique_id()
+    let tag = if tag == 0u64 { std.sync.next_unique_id() } else { tag }
+    PgPool { config_state: config.clone(), idle: [], in_use: 0u64, tag }
 }
 
 /// The configuration this pool was built with.
@@ -88,43 +109,32 @@ pub fn PgPool.in_use_count(pool: PgPool) -> u64 {
 /// Checks out a connection from the pool.
 ///
 /// When an idle connection is available it is handed back out —
-/// after a `SELECT 1` probe when `validate_on_acquire` is set,
-/// transparently discarding (and closing) dead connections and
-/// falling through to the next idle one or a fresh dial. When
-/// no idle connection is usable and fewer than `max_size`
-/// connections are in use, a new `PgConnection` is opened. At
-/// capacity (no idle connection and `in_use == max_size`) this
-/// fails with `DbError.Connection("pool exhausted")` rather
-/// than blocking.
+/// after a quarantine re-check (closed/poisoned/in-transaction
+/// idle connections are closed and skipped) and a `SELECT 1`
+/// probe when `validate_on_acquire` is set, transparently
+/// discarding (and closing) dead connections and falling through
+/// to the next idle one or a fresh dial. When no idle connection
+/// is usable and fewer than `max_size` connections are in use, a
+/// new `PgConnection` is opened (stamped with this pool's
+/// provenance tag). At capacity (no idle connection and
+/// `in_use == max_size`) this fails with
+/// `DbError.Connection("pool exhausted")` rather than blocking.
 pub fn PgPool.acquire(mut pool: PgPool) -> PgConnection needs { std.sys.Net, std.sys.Random } fails { neotales.db.DbError } {
     while !pool.idle.is_empty() {
         match pool.idle.try_pop() {
             .Some(conn) => {
-                if conn.is_closed() {
-                    // Already closed by its previous holder;
-                    // dropping it releases its framing state.
-                    continue
+                if pool_idle_usable_pg(mut conn, pool.config_state.validate_on_acquire) {
+                    pool.in_use += 1u64
+                    return conn
                 }
-                if pool.config_state.validate_on_acquire {
-                    let healthy: bool = try {
-                        conn.query("SELECT 1")?
-                        true
-                    } catch {
-                        neotales.db.DbError.Connection { .. } | neotales.db.DbError.Query { .. } | neotales.db.DbError.Schema { .. } | neotales.db.DbError.Migration { .. } | neotales.db.DbError.TypeMismatch { .. } | neotales.db.DbError.NotFound { .. } | neotales.db.DbError.ConstraintViolation { .. } | neotales.db.DbError.UnsupportedDialect { .. } | neotales.db.DbError.InvalidConfig { .. } => false,
-                    }
-                    if !healthy {
-                        conn.close()
-                        continue
-                    }
-                }
-                pool.in_use += 1u64
-                return conn
+                PgConnection.close(move conn)
             }
             .None => break,
         }
     }
     if pool.in_use < pool.config_state.max_size {
         let conn = PgConnection.connect(pool.config_state.conn)?
+        conn.pool_tag = pool.tag
         pool.in_use += 1u64
         conn
     } else {
@@ -132,36 +142,126 @@ pub fn PgPool.acquire(mut pool: PgPool) -> PgConnection needs { std.sys.Net, std
     }
 }
 
+/// Whether an idle connection may be handed out again: not
+/// closed/poisoned, back at idle transaction status, and (when
+/// `validate_on_acquire` is set) answering a `SELECT 1` probe.
+priv fn pool_idle_usable_pg(mut conn: PgConnection, validate: bool) -> bool needs { std.sys.Net } {
+    if conn.is_closed() || conn.transaction_status() != 73u8 {
+        return false
+    }
+    if validate {
+        let healthy: bool = try {
+            conn.query("SELECT 1")?
+            true
+        } catch {
+            neotales.db.DbError.Connection { .. } | neotales.db.DbError.Query { .. } | neotales.db.DbError.Schema { .. } | neotales.db.DbError.Migration { .. } | neotales.db.DbError.TypeMismatch { .. } | neotales.db.DbError.NotFound { .. } | neotales.db.DbError.ConstraintViolation { .. } | neotales.db.DbError.UnsupportedDialect { .. } | neotales.db.DbError.InvalidConfig { .. } => false,
+        }
+        if !healthy {
+            return false
+        }
+    }
+    !conn.is_closed() && conn.transaction_status() == 73u8
+}
+
 /// Returns `conn` to the pool for reuse by a later `acquire`.
 ///
-/// The pool's in-use count is decremented. A connection that is
-/// already closed, or that would exceed `max_size` idle
-/// connections (for example one not checked out from this
-/// pool), is closed instead of being pooled.
+/// The pool's in-use count is decremented only when `conn` was
+/// checked out from this pool (it carries this pool's provenance
+/// tag, its config matches, and something is in use); anything
+/// else is a foreign handle and is closed without touching the
+/// count. A poisoned connection, or one stuck in a transaction
+/// that cannot roll back and `DISCARD ALL`, is closed instead of
+/// pooled — a connection left in an open transaction, with
+/// session GUCs/temp tables/prepared statements attached, must
+/// never reach the next caller. A connection that would exceed
+/// `max_size` idle connections is closed instead of being pooled.
 pub fn PgPool.release(mut pool: PgPool, move conn: PgConnection) -> () needs { std.sys.Net } {
-    if pool.in_use > 0u64 {
-        pool.in_use -= 1u64
+    if !pool_owns_pg(pool, conn) {
+        PgConnection.close(move conn)
+        return ()
     }
-    if conn.is_closed() {
+    pool.in_use -= 1u64
+    if !sanitize_for_reuse_pg(mut conn) {
+        PgConnection.close(move conn)
         return ()
     }
     if pool.idle.len() >= pool.config_state.max_size {
-        conn.close()
+        PgConnection.close(move conn)
         return ()
     }
     pool.idle.push(move conn)
     ()
 }
 
-/// Closes every idle connection in the pool. Connections still
-/// checked out are the caller's responsibility; release them
-/// (they will be pooled again) or close them directly.
-pub fn PgPool.close_all(mut pool: PgPool) -> () needs { std.sys.Net } {
-    while !pool.idle.is_empty() {
-        match pool.idle.try_pop() {
-            .Some(conn) => conn.close(),
-            .None => break,
+/// Retires `conn` from the pool: closes it without pooling it and
+/// decrements the in-use count when the connection belongs to
+/// this pool. Use this instead of `PgConnection.close` for a
+/// checked-out pooled connection the caller does not want reused
+/// (for example after an error).
+pub fn PgPool.discard(mut pool: PgPool, move conn: PgConnection) -> () needs { std.sys.Net } {
+    if pool_owns_pg(pool, conn) {
+        pool.in_use -= 1u64
+    }
+    PgConnection.close(move conn)
+    ()
+}
+
+/// Whether `conn` came from `pool`: it carries this pool's
+/// provenance tag (stamped at open; unpooled connections carry
+/// 0), its config matches the pool's connection config (user,
+/// host, port, database, ssl mode; the password is not compared
+/// — live connections have it cleared), and at least one
+/// connection is currently checked out.
+priv fn pool_owns_pg(pool: PgPool, conn: PgConnection) -> bool {
+    if pool.in_use == 0u64 || pool.tag == 0u64 || conn.pool_tag != pool.tag {
+        return false
+    }
+    let want = pool.config_state.conn
+    let have = conn.config_state
+    have.user == want.user && have.host == want.host && have.port == want.port && have.database == want.database && have.ssl_mode == want.ssl_mode
+}
+
+/// Resets a released connection for the next borrower: rolls
+/// back any open (or failed) transaction, then `DISCARD ALL` to
+/// drop session state (GUCs, temp tables, prepared statements,
+/// advisory locks). Returns `false` when the connection cannot
+/// be made clean — the caller closes and drops it.
+priv fn sanitize_for_reuse_pg(mut conn: PgConnection) -> bool needs { std.sys.Net } {
+    if conn.is_closed() {
+        return false
+    }
+    if conn.transaction_status() != 73u8 {
+        let rolled: bool = try {
+            conn.rollback()?
+            true
+        } catch {
+            neotales.db.DbError.Connection { .. } | neotales.db.DbError.Query { .. } | neotales.db.DbError.Schema { .. } | neotales.db.DbError.Migration { .. } | neotales.db.DbError.TypeMismatch { .. } | neotales.db.DbError.NotFound { .. } | neotales.db.DbError.ConstraintViolation { .. } | neotales.db.DbError.UnsupportedDialect { .. } | neotales.db.DbError.InvalidConfig { .. } => false,
         }
+        if !rolled || conn.transaction_status() != 73u8 {
+            return false
+        }
+    }
+    // `DISCARD ALL` cannot run inside a transaction block; the
+    // status check above guarantees idle here.
+    let discarded: bool = try {
+        conn.execute("DISCARD ALL")?
+        true
+    } catch {
+        neotales.db.DbError.Connection { .. } | neotales.db.DbError.Query { .. } | neotales.db.DbError.Schema { .. } | neotales.db.DbError.Migration { .. } | neotales.db.DbError.TypeMismatch { .. } | neotales.db.DbError.NotFound { .. } | neotales.db.DbError.ConstraintViolation { .. } | neotales.db.DbError.UnsupportedDialect { .. } | neotales.db.DbError.InvalidConfig { .. } => false,
+    }
+    discarded && conn.transaction_status() == 73u8 && !conn.is_closed()
+}
+
+/// Closes every idle connection in the pool and consumes the
+/// pool itself. Connections still checked out are the caller's
+/// responsibility; retire them with `release`/`discard` before
+/// `close_all`, or close them directly with
+/// `PgConnection.close(move conn)` (noting the in-use slot then
+/// dies with the pool anyway).
+pub fn PgPool.close_all(move pool: PgPool) -> () needs { std.sys.Net } {
+    let PgPool { idle, .. } = move pool
+    for conn in move idle {
+        PgConnection.close(move conn)
     }
     ()
 }

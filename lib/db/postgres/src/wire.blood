@@ -18,12 +18,33 @@ priv fn push_be16(mut out: Vec<u8>, v: u16) -> () {
     out.push(v.to_u8())
 }
 
-/// Appends `s` bytes plus a NUL terminator.
-priv fn push_cstr(mut out: Vec<u8>, s: str) -> () {
+/// Maximum backend frame payload accepted from the peer
+/// (64 MiB). A larger `declared` length is a protocol error,
+/// never a 4 GiB buffering invitation.
+pub const MAX_POSTGRES_FRAME_BYTES: u64 = 67108864u64
+
+/// Appends `s` bytes plus a NUL terminator. An embedded NUL
+/// fails: PostgreSQL C-string fields cannot contain one, and
+/// silently emitting it would truncate the field (or, in a
+/// `StartupMessage`, smuggle forged parameters).
+priv fn push_cstr(mut out: Vec<u8>, s: str) -> () fails { neotales.db.DbError } {
     for b in std.bytes.of_str(s) {
+        if b == 0u8 {
+            fail neotales.db.DbError.Query { message: "embedded NUL in postgres string field" }
+        }
         out.push(b)
     }
     out.push(0u8)
+}
+
+/// A length checked against the signed-Int32 wire range before
+/// any truncating cast: lengths `>= 2^31` would wrap negative on
+/// the wire and desynchronize the frame stream.
+priv fn checked_len32(len: u64) -> u32 fails { neotales.db.DbError } {
+    if len > 2147483647u64 {
+        fail neotales.db.DbError.Query { message: "postgres field too large" }
+    }
+    len.to_u32()
 }
 
 /// Appends an i32 as its two's-complement big-endian bytes.
@@ -32,8 +53,18 @@ priv fn push_be32_signed(mut out: Vec<u8>, v: i32) -> () {
 }
 
 /// Frames a typed message: type byte, i32 length (including the
-/// length field itself), payload.
-pub fn frame_message(type_byte: u8, payload: Vec<u8>) -> Vec<u8> {
+/// length field itself), payload. Fails `Query` when the payload
+/// cannot fit the signed-Int32 length field instead of wrapping.
+pub fn frame_message(type_byte: u8, payload: Vec<u8>) -> Vec<u8> fails { neotales.db.DbError } {
+    if payload.len() > 2147483643u64 {
+        fail neotales.db.DbError.Query { message: "postgres frame too large" }
+    }
+    frame_unchecked(type_byte, payload)
+}
+
+/// Frames a message whose payload is known-small by construction
+/// (empty `Sync`/`Flush`/`Terminate` bodies); no length check.
+priv fn frame_unchecked(type_byte: u8, payload: Vec<u8>) -> Vec<u8> {
     let out: Vec<u8> = [type_byte]
     push_be32(mut out, (payload.len() + 4u64).to_u32())
     for b in payload {
@@ -82,9 +113,9 @@ priv fn read_cstr(bytes: [u8], mut pos: u64) -> str fails { neotales.db.DbError 
     if !found {
         fail neotales.db.DbError.Query { message: "unterminated string in postgres message" }
     }
-    let slice = bytes[start..pos].to_vec()
+    let text = std.text.from_utf8_lossy(bytes[start..pos])
     pos += 1u64
-    std.text.from_utf8_lossy(slice.clone())
+    text
 }
 
 // ---------------------------------------------------------------------
@@ -93,16 +124,19 @@ priv fn read_cstr(bytes: [u8], mut pos: u64) -> str fails { neotales.db.DbError 
 
 /// Encodes a `StartupMessage` (no type byte): length, protocol
 /// 3.0 (196608), alternating key/value C strings, empty key.
-pub fn encode_startup(params: Vec<(str, str)>) -> Vec<u8> {
+/// Fails `Query` on an embedded NUL in any key/value or a body
+/// that cannot fit the signed-Int32 length field.
+pub fn encode_startup(params: Vec<(str, str)>) -> Vec<u8> fails { neotales.db.DbError } {
     let body: Vec<u8> = []
     push_be32(mut body, 196608u32)
     for pair in params {
-        push_cstr(mut body, pair.0)
-        push_cstr(mut body, pair.1)
+        push_cstr(mut body, pair.0)?
+        push_cstr(mut body, pair.1)?
     }
     body.push(0u8)
+    let total = checked_len32(body.len() + 4u64)?
     let out: Vec<u8> = []
-    push_be32(mut out, (body.len() + 4u64).to_u32())
+    push_be32(mut out, total)
     for b in body {
         out.push(b)
     }
@@ -110,47 +144,57 @@ pub fn encode_startup(params: Vec<(str, str)>) -> Vec<u8> {
 }
 
 /// Encodes a `PasswordMessage` (`'p'`, cleartext password).
-pub fn encode_password(password: str) -> Vec<u8> {
+/// Fails `Query` on an embedded NUL (which would silently
+/// truncate the password on the wire).
+pub fn encode_password(password: str) -> Vec<u8> fails { neotales.db.DbError } {
     let payload: Vec<u8> = []
-    push_cstr(mut payload, password)
-    frame_message(112u8, payload)
+    push_cstr(mut payload, password)?
+    frame_message(112u8, payload)?
 }
 
-/// Encodes a simple `Query` (`'Q'`).
-pub fn encode_query(sql: str) -> Vec<u8> {
+/// Encodes a simple `Query` (`'Q'`). Fails `Query` on an
+/// embedded NUL in the SQL.
+pub fn encode_query(sql: str) -> Vec<u8> fails { neotales.db.DbError } {
     let payload: Vec<u8> = []
-    push_cstr(mut payload, sql)
-    frame_message(81u8, payload)
+    push_cstr(mut payload, sql)?
+    frame_message(81u8, payload)?
 }
 
 /// Encodes a `Parse` (`'P'`): statement name, query, and parameter
-/// type OIDs (`0` = unspecified, inferred by the server).
-pub fn encode_parse(statement: str, sql: str, param_type_oids: Vec<u32>) -> Vec<u8> {
+/// type OIDs (`0` = unspecified, inferred by the server). Fails
+/// `InvalidConfig` when more than 65535 type OIDs are given (the
+/// wire count is an `Int16`; truncating it would desynchronize
+/// the frame), and `Query` on an embedded NUL.
+pub fn encode_parse(statement: str, sql: str, param_type_oids: Vec<u32>) -> Vec<u8> fails { neotales.db.DbError } {
+    if param_type_oids.len() > 65535u64 {
+        fail neotales.db.DbError.InvalidConfig { message: "postgres parameter type count exceeds 65535" }
+    }
     let payload: Vec<u8> = []
-    push_cstr(mut payload, statement)
-    push_cstr(mut payload, sql)
+    push_cstr(mut payload, statement)?
+    push_cstr(mut payload, sql)?
     push_be16(mut payload, param_type_oids.len().to_u16())
     for oid in param_type_oids {
         push_be32(mut payload, oid)
     }
-    frame_message(80u8, payload)
+    frame_message(80u8, payload)?
 }
 
 /// Encodes one parameter value in text format: SQL `NULL` is a
-/// -1 length (no bytes); everything else is its text form.
-priv fn encode_param_text(value: neotales.db.Value, mut out: Vec<u8>) -> () {
+/// -1 length (no bytes); everything else is its text form. The
+/// byte length is checked against the signed-Int32 wire range
+/// before casting — a wrapping length would desynchronize the
+/// `Bind` frame.
+priv fn encode_param_text(value: neotales.db.Value, mut out: Vec<u8>) -> () fails { neotales.db.DbError } {
     match value {
         .Null => push_be32_signed(mut out, -1i32),
         .Bool(b) => {
-            let text = if b { "t" } else { "f" }
             push_be32(mut out, 1u32)
             out.push(if b { 116u8 } else { 102u8 })
-            let _ = text
         }
         .Int(n) => {
             let text: str = "${n}"
             let bytes = std.bytes.of_str(text)
-            push_be32(mut out, bytes.len().to_u32())
+            push_be32(mut out, checked_len32(bytes.len())?)
             for b in bytes {
                 out.push(b)
             }
@@ -158,24 +202,24 @@ priv fn encode_param_text(value: neotales.db.Value, mut out: Vec<u8>) -> () {
         .Float(x) => {
             let text: str = "${x}"
             let bytes = std.bytes.of_str(text)
-            push_be32(mut out, bytes.len().to_u32())
+            push_be32(mut out, checked_len32(bytes.len())?)
             for b in bytes {
                 out.push(b)
             }
         }
         .Text(s) => {
             let bytes = std.bytes.of_str(s)
-            push_be32(mut out, bytes.len().to_u32())
+            push_be32(mut out, checked_len32(bytes.len())?)
             for b in bytes {
                 out.push(b)
             }
         }
         .Blob(bytes) => {
             // BYTEA hex input format: \x<hex>.
-            let hex = std.enc.hex_str(bytes.clone())
+            let hex = std.enc.hex_str(bytes)
             let text: str = "\\x${hex}"
             let raw = std.bytes.of_str(text)
-            push_be32(mut out, raw.len().to_u32())
+            push_be32(mut out, checked_len32(raw.len())?)
             for b in raw {
                 out.push(b)
             }
@@ -184,50 +228,56 @@ priv fn encode_param_text(value: neotales.db.Value, mut out: Vec<u8>) -> () {
 }
 
 /// Encodes a `Bind` (`'B'`): portal, statement, text-format
-/// parameters (one per `Value`), default result formats.
-pub fn encode_bind(portal: str, statement: str, params: Vec<neotales.db.Value>) -> Vec<u8> {
+/// parameters (one per `Value`), default result formats. Fails
+/// `InvalidConfig` when more than 65535 parameters are given
+/// (the wire count is an `Int16`), `Query` on an oversize
+/// parameter or an embedded NUL in portal/statement.
+pub fn encode_bind(portal: str, statement: str, params: Vec<neotales.db.Value>) -> Vec<u8> fails { neotales.db.DbError } {
+    if params.len() > 65535u64 {
+        fail neotales.db.DbError.InvalidConfig { message: "postgres parameter count exceeds 65535" }
+    }
     let payload: Vec<u8> = []
-    push_cstr(mut payload, portal)
-    push_cstr(mut payload, statement)
+    push_cstr(mut payload, portal)?
+    push_cstr(mut payload, statement)?
     push_be16(mut payload, 0u16)
     push_be16(mut payload, params.len().to_u16())
     for value in params {
-        encode_param_text(value, mut payload)
+        encode_param_text(value, mut payload)?
     }
     push_be16(mut payload, 0u16)
-    frame_message(66u8, payload)
+    frame_message(66u8, payload)?
 }
 
 /// Encodes a `Describe` (`'D'`): `kind` is `'S'` (statement) or
 /// `'P'` (portal), followed by the name.
-pub fn encode_describe(kind: u8, name: str) -> Vec<u8> {
+pub fn encode_describe(kind: u8, name: str) -> Vec<u8> fails { neotales.db.DbError } {
     let payload: Vec<u8> = [kind]
-    push_cstr(mut payload, name)
-    frame_message(68u8, payload)
+    push_cstr(mut payload, name)?
+    frame_message(68u8, payload)?
 }
 
 /// Encodes an `Execute` (`'E'`): portal and max rows (0 = all).
-pub fn encode_execute(portal: str, max_rows: u32) -> Vec<u8> {
+pub fn encode_execute(portal: str, max_rows: u32) -> Vec<u8> fails { neotales.db.DbError } {
     let payload: Vec<u8> = []
-    push_cstr(mut payload, portal)
+    push_cstr(mut payload, portal)?
     push_be32(mut payload, max_rows)
-    frame_message(69u8, payload)
+    frame_message(69u8, payload)?
 }
 
 /// Encodes `Sync` (`'S'`, no payload): ends the extended-query
 /// pipeline and asks for `ReadyForQuery`.
 pub fn encode_sync() -> Vec<u8> {
-    frame_message(83u8, [])
+    frame_unchecked(83u8, [])
 }
 
 /// Encodes `Flush` (`'H'`, no payload).
 pub fn encode_flush() -> Vec<u8> {
-    frame_message(72u8, [])
+    frame_unchecked(72u8, [])
 }
 
 /// Encodes `Terminate` (`'X'`, no payload): close the connection.
 pub fn encode_terminate() -> Vec<u8> {
-    frame_message(88u8, [])
+    frame_unchecked(88u8, [])
 }
 
 /// Encodes a `CancelRequest` (no type byte): length 16, the
@@ -268,24 +318,17 @@ pub fn parse_ssl_response(b: u8) -> bool fails { neotales.db.DbError } {
 
 /// The extended-query pipeline for one statement: `Parse` +
 /// `Bind` + `Describe` portal + `Execute` + `Sync`, all unnamed.
-pub fn encode_extended_query(sql: str, params: Vec<neotales.db.Value>) -> Vec<u8> {
-    let out: Vec<u8> = []
-    for b in encode_parse("", sql, []) {
-        out.push(b)
-    }
-    for b in encode_bind("", "", params) {
-        out.push(b)
-    }
-    for b in encode_describe(80u8, "") {
-        out.push(b)
-    }
-    for b in encode_execute("", 0u32) {
-        out.push(b)
-    }
-    for b in encode_sync() {
-        out.push(b)
-    }
-    out
+/// At most one statement per `Parse` (the protocol rule), so
+/// multi-statement scripts must go through the simple query
+/// protocol (`encode_query`) instead.
+pub fn encode_extended_query(sql: str, params: Vec<neotales.db.Value>) -> Vec<u8> fails { neotales.db.DbError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes(encode_parse("", sql, [])?)
+    out.push_bytes(encode_bind("", "", params)?)
+    out.push_bytes(encode_describe(80u8, "")?)
+    out.push_bytes(encode_execute("", 0u32)?)
+    out.push_bytes(encode_sync())
+    std.bytes.Bytes.into_vec(move out)
 }
 
 // ---------------------------------------------------------------------
@@ -340,23 +383,33 @@ pub enum PgMessage {
     BindComplete,
     /// `CloseComplete` (`'3'`).
     CloseComplete,
-    /// `PortalSuspended` (`'4'`).
+    /// `PortalSuspended` (`'s'`, 115).
     PortalSuspended,
+    /// `NoData` (`'n'`, 110): a Describe found no row description.
+    NoData,
+    /// `ParameterDescription` (`'t'`, 116): parameter type OIDs.
+    ParameterDescription { oids: Vec<u32> },
+    /// `NotificationResponse` (`'A'`, 65): async notification.
+    NotificationResponse { pid: i32, channel: str, payload: str },
+    /// `NegotiateProtocolVersion` (`'v'`, 118): protocol version
+    /// negotiation outcome plus unsupported option names.
+    NegotiateProtocolVersion { version: i32, options: Vec<str> },
     /// Anything else, kept as raw payload bytes.
     Unknown { type_byte: u8, payload: Vec<u8> },
 }
 
 /// The message field with byte code `code` (for example `M` for
-/// the human-readable message), when present.
+/// the human-readable message), when present. Only the matching
+/// value is cloned; the field list itself is borrowed.
 pub fn PgMessage.field(msg: PgMessage, code: u8) -> Option<str> {
-    match msg.clone() {
+    match msg {
         .ErrorResponse { fields } => field_of(fields, code),
         .NoticeResponse { fields } => field_of(fields, code),
         _ => .None,
     }
 }
 
-priv fn field_of(fields: Vec<(u8, str)>, code: u8) -> Option<str> {
+priv fn field_of(fields: [(u8, str)], code: u8) -> Option<str> {
     for field in fields {
         if field.0 == code {
             return .Some(field.1.clone())
@@ -399,10 +452,21 @@ priv fn read_error_fields(payload: [u8]) -> Vec<(u8, str)> fails { neotales.db.D
     out
 }
 
+/// Fails `Query` unless `payload` has at least `need` bytes
+/// left at `pos` — the guard every fixed-size field read in
+/// `decode_payload` goes through, so a truncated/hostile frame
+/// can never trap on a bounds check.
+priv fn need_bytes(payload: [u8], pos: u64, need: u64) -> () fails { neotales.db.DbError } {
+    if pos > payload.len() || need > payload.len() - pos {
+        fail neotales.db.DbError.Query { message: "truncated postgres message" }
+    }
+}
+
 /// Decodes one backend message from the head of `buf`, returning
 /// the message and the bytes consumed. Returns `.None` when the
 /// buffer holds only a partial frame; fails `Query` on a
-/// malformed frame (a length under 4, or an unterminated string).
+/// malformed frame (a length under 4, a declared length over the
+/// 64 MiB cap, or any truncated field inside the payload).
 pub fn decode_message(buf: [u8]) -> Option<(PgMessage, u64)> fails { neotales.db.DbError } {
     if buf.len() < 5u64 {
         return .None
@@ -410,6 +474,9 @@ pub fn decode_message(buf: [u8]) -> Option<(PgMessage, u64)> fails { neotales.db
     let declared = read_be32(buf, 1u64)
     if declared < 4u32 {
         fail neotales.db.DbError.Query { message: "malformed postgres frame length" }
+    }
+    if declared.to_u64() > MAX_POSTGRES_FRAME_BYTES {
+        fail neotales.db.DbError.Query { message: "postgres frame too large" }
     }
     let total = declared.to_u64() + 1u64
     if buf.len() < total {
@@ -421,33 +488,39 @@ pub fn decode_message(buf: [u8]) -> Option<(PgMessage, u64)> fails { neotales.db
     .Some((msg, total))
 }
 
-priv fn decode_payload(type_byte: u8, payload: Vec<u8>) -> PgMessage fails { neotales.db.DbError } {
+priv fn decode_payload(type_byte: u8, move payload: Vec<u8>) -> PgMessage fails { neotales.db.DbError } {
     match type_byte {
         82u8 => {
             // 'R' Authentication: i32 kind + remainder.
-            let kind = read_be32_signed(payload.clone(), 0u64)
+            need_bytes(payload, 0u64, 4u64)?
+            let kind = read_be32_signed(payload, 0u64)
             let data = payload[4u64..payload.len()].to_vec()
-            .Authentication { kind, data: data.clone() }
+            .Authentication { kind, data }
         }
         83u8 => {
             // 'S' ParameterStatus.
             let pos: u64 = 0u64
             let name = read_cstr(payload, mut pos)?
             let value = read_cstr(payload, mut pos)?
-            .ParameterStatus { name: name.clone(), value: value.clone() }
+            .ParameterStatus { name, value }
         }
         75u8 => {
-            // 'K' BackendKeyData.
-            .BackendKeyData { pid: read_be32_signed(payload.clone(), 0u64), secret_key: read_be32_signed(payload.clone(), 4u64) }
+            // 'K' BackendKeyData: exactly pid + secret key.
+            if payload.len() != 8u64 {
+                fail neotales.db.DbError.Query { message: "malformed BackendKeyData from postgres" }
+            }
+            .BackendKeyData { pid: read_be32_signed(payload, 0u64), secret_key: read_be32_signed(payload, 4u64) }
         }
         84u8 => {
             // 'T' RowDescription.
-            let count = read_be16(payload.clone(), 0u64).to_u64()
+            need_bytes(payload, 0u64, 2u64)?
+            let count = read_be16(payload, 0u64).to_u64()
             let pos: u64 = 2u64
             let fields: Vec<PgField> = []
             let i = 0u64
             while i < count {
                 let name = read_cstr(payload, mut pos)?
+                need_bytes(payload, pos, 18u64)?
                 let table_oid = read_be32(payload, pos)
                 pos += 4u64
                 let attribute = read_be16(payload, pos)
@@ -467,50 +540,104 @@ priv fn decode_payload(type_byte: u8, payload: Vec<u8>) -> PgMessage fails { neo
                 pos += 4u64
                 let format = read_be16(payload, pos)
                 pos += 2u64
-                fields.push(PgField { name: name.clone(), table_oid, attribute, type_oid, type_size, type_modifier, format })
+                fields.push(PgField { name, table_oid, attribute, type_oid, type_size, type_modifier, format })
                 i += 1u64
             }
-            .RowDescription { fields: fields.clone() }
+            .RowDescription { fields }
         }
         68u8 => {
             // 'D' DataRow.
-            let count = read_be16(payload.clone(), 0u64).to_u64()
+            need_bytes(payload, 0u64, 2u64)?
+            let count = read_be16(payload, 0u64).to_u64()
             let pos: u64 = 2u64
             let values: Vec<Option<Vec<u8>>> = []
             let i = 0u64
             while i < count {
+                need_bytes(payload, pos, 4u64)?
                 let len = read_be32_signed(payload, pos)
                 pos += 4u64
-                if len < 0i32 {
+                if len == -1i32 {
                     values.push(.None)
+                } else if len < -1i32 {
+                    fail neotales.db.DbError.Query { message: "malformed DataRow column length from postgres" }
                 } else {
                     let n = len.to_u64()
+                    need_bytes(payload, pos, n)?
                     values.push(.Some(payload[pos..pos + n].to_vec()))
                     pos += n
                 }
                 i += 1u64
             }
-            .DataRow { values: values.clone() }
+            .DataRow { values }
         }
         67u8 => {
             // 'C' CommandComplete.
             let pos: u64 = 0u64
             let tag = read_cstr(payload, mut pos)?
-            .CommandComplete { tag: tag.clone() }
+            .CommandComplete { tag }
         }
         90u8 => {
-            // 'Z' ReadyForQuery.
-            let status = if payload.is_empty() { 73u8 } else { payload[0] }
+            // 'Z' ReadyForQuery: exactly one status byte, one of
+            // 'I' (idle), 'T' (in transaction), 'E' (failed
+            // transaction). An empty payload must never silently
+            // read as idle.
+            if payload.len() != 1u64 {
+                fail neotales.db.DbError.Query { message: "malformed ReadyForQuery from postgres" }
+            }
+            let status = payload[0]
+            if status != 73u8 && status != 84u8 && status != 69u8 {
+                fail neotales.db.DbError.Query { message: "malformed ReadyForQuery status from postgres" }
+            }
             .ReadyForQuery { status }
         }
-        69u8 => .ErrorResponse { fields: read_error_fields(payload.clone())? },
-        78u8 => .NoticeResponse { fields: read_error_fields(payload.clone())? },
+        69u8 => .ErrorResponse { fields: read_error_fields(payload)? },
+        78u8 => .NoticeResponse { fields: read_error_fields(payload)? },
         73u8 => .EmptyQueryResponse,
         49u8 => .ParseComplete,
         50u8 => .BindComplete,
         51u8 => .CloseComplete,
-        52u8 => .PortalSuspended,
-        _ => .Unknown { type_byte, payload: payload.clone() },
+        // 's' (115) PortalSuspended — not '4' (52), which is not a
+        // PostgreSQL backend message at all.
+        115u8 => .PortalSuspended,
+        110u8 => .NoData,
+        116u8 => {
+            // 't' ParameterDescription: i16 count + u32 OIDs.
+            need_bytes(payload, 0u64, 2u64)?
+            let count = read_be16(payload, 0u64).to_u64()
+            need_bytes(payload, 2u64, count * 4u64)?
+            let oids: Vec<u32> = []
+            let i = 0u64
+            while i < count {
+                oids.push(read_be32(payload, 2u64 + i * 4u64))
+                i += 1u64
+            }
+            .ParameterDescription { oids }
+        }
+        65u8 => {
+            // 'A' NotificationResponse: i32 pid + channel + payload.
+            need_bytes(payload, 0u64, 4u64)?
+            let pid = read_be32_signed(payload, 0u64)
+            let pos: u64 = 4u64
+            let channel = read_cstr(payload, mut pos)?
+            let text = read_cstr(payload, mut pos)?
+            .NotificationResponse { pid, channel, payload: text }
+        }
+        118u8 => {
+            // 'v' NegotiateProtocolVersion: i32 version + i16
+            // count + option names.
+            need_bytes(payload, 0u64, 6u64)?
+            let version = read_be32_signed(payload, 0u64)
+            let count = read_be16(payload, 4u64).to_u64()
+            let pos: u64 = 6u64
+            let options: Vec<str> = []
+            let i = 0u64
+            while i < count {
+                options.push(read_cstr(payload, mut pos)?)
+                i += 1u64
+            }
+            .NegotiateProtocolVersion { version, options }
+        }
+        _ => .Unknown { type_byte, payload },
     }
 }
 
@@ -519,50 +646,86 @@ priv fn decode_payload(type_byte: u8, payload: Vec<u8>) -> PgMessage fails { neo
 /// text (25) stays text, int2/int4/int8 (21/23/20) parse as
 /// integers, bool (16) reads `t`/`f`, float4/float8 (700/701)
 /// parse as floats, bytea (17) decodes the `\x` hex form, and
-/// everything else stays text.
+/// everything else stays text. The value count must match the
+/// field count exactly (a mismatch is a desynchronized stream,
+/// never a trap or a silent truncation), binary-format fields
+/// are rejected, and undecodable values fail `TypeMismatch` /
+/// `Query` instead of guessing.
 pub fn PgMessage.to_row(msg: PgMessage, fields: Vec<PgField>) -> neotales.db.Row fails { neotales.db.DbError } {
     match msg {
-        .DataRow { values } => {
-            let columns: Vec<str> = []
-            let converted: Vec<neotales.db.Value> = []
-            let i = 0u64
-            while i < values.len() {
-                let field = fields[i].clone()
-                columns.push(field.name.clone())
-                converted.push(convert_column(values[i].clone(), field.type_oid)?)
-                i += 1u64
-            }
-            neotales.db.Row { columns: columns.clone(), values: converted.clone() }
-        }
+        .DataRow { values } => to_row_values(values, fields)?,
         _ => fail neotales.db.DbError.Query { message: "to_row requires a DataRow message" },
     }
 }
 
-priv fn convert_column(raw: Option<Vec<u8>>, type_oid: u32) -> neotales.db.Value fails { neotales.db.DbError } {
+/// Converts raw `DataRow` values with `fields` (shared by
+/// `PgMessage.to_row` and the live pipeline, which moves each
+/// message instead of cloning it).
+priv fn to_row_values(values: Vec<Option<Vec<u8>>>, fields: Vec<PgField>) -> neotales.db.Row fails { neotales.db.DbError } {
+    if values.len() != fields.len() {
+        fail neotales.db.DbError.Query { message: "postgres DataRow column count does not match RowDescription" }
+    }
+    let columns: Vec<str> = []
+    let converted: Vec<neotales.db.Value> = []
+    let i = 0u64
+    while i < values.len() {
+        // Indexing views: copy the scalar OID/format out, clone
+        // only the column name into the owned row.
+        columns.push(fields[i].name.clone())
+        converted.push(convert_column(values[i].clone(), fields[i].type_oid, fields[i].format)?)
+        i += 1u64
+    }
+    neotales.db.Row { columns, values: converted }
+}
+
+priv fn convert_column(raw: Option<Vec<u8>>, type_oid: u32, format: u16) -> neotales.db.Value fails { neotales.db.DbError } {
     match raw {
         .None => neotales.db.Value.Null,
         .Some(bytes) => {
-            let text = std.text.from_utf8_lossy(bytes.clone())
+            if format != 0u16 {
+                fail neotales.db.DbError.TypeMismatch { message: "binary-format postgres column is not supported" }
+            }
+            // Strict UTF-8 (the session pins client_encoding
+            // UTF8): invalid bytes fail rather than lossily
+            // collapsing into U+FFFD.
+            let text = try { std.text.from_utf8(bytes)? } catch {
+                std.Malformed { .. } => fail neotales.db.DbError.TypeMismatch { message: "invalid utf-8 from postgres" },
+            }
             if type_oid == 16u32 {
-                neotales.db.Value.Bool(text == "t")
+                if text == "t" {
+                    neotales.db.Value.Bool(true)
+                } else if text == "f" {
+                    neotales.db.Value.Bool(false)
+                } else {
+                    fail neotales.db.DbError.TypeMismatch { message: "invalid bool from postgres" }
+                }
             } else if type_oid == 20u32 || type_oid == 23u32 || type_oid == 21u32 {
                 let n = try { std.num.parse_i64(text)? } catch {
                     std.Malformed { .. } | std.Overflow { .. } => fail neotales.db.DbError.Query { message: "invalid integer from postgres" },
                 }
                 neotales.db.Value.Int(n)
             } else if type_oid == 701u32 || type_oid == 700u32 {
+                // PostgreSQL spells non-finite floats as `NaN` /
+                // `Infinity` / `-Infinity`; reject them rather
+                // than smuggling non-finite values into callers.
+                if text == "NaN" || text == "Infinity" || text == "-Infinity" || text == "inf" || text == "-inf" {
+                    fail neotales.db.DbError.TypeMismatch { message: "non-finite float from postgres" }
+                }
                 let x = try { std.num.parse_f64(text)? } catch {
                     std.Malformed { .. } => fail neotales.db.DbError.Query { message: "invalid float from postgres" },
                 }
                 neotales.db.Value.Float(x)
-            } else if type_oid == 17u32 && text.starts_with("\\x") {
+            } else if type_oid == 17u32 {
+                if !text.starts_with("\\x") {
+                    fail neotales.db.DbError.TypeMismatch { message: "unsupported bytea format from postgres" }
+                }
                 let hex: str = text[2u64..].clone()
                 let decoded = try { std.enc.hex_decode_vec(hex)? } catch {
                     std.Malformed { .. } => fail neotales.db.DbError.Query { message: "invalid bytea from postgres" },
                 }
-                neotales.db.Value.Blob(decoded.clone())
+                neotales.db.Value.Blob(decoded)
             } else {
-                neotales.db.Value.Text(text.clone())
+                neotales.db.Value.Text(text)
             }
         }
     }
@@ -577,28 +740,81 @@ priv fn convert_column(raw: Option<Vec<u8>>, type_oid: u32) -> neotales.db.Value
 /// `next_message` decodes one message at a time. Drive it from a
 /// socket with `dial`/`write_all`/`read_available` below, or from
 /// tests with canned bytes.
+///
+/// The decode buffer is a `std.bytes.Bytes`: `next_message`
+/// decodes from a view and `consume`s the frame (O(1) once
+/// drained) instead of cloning the whole buffer and reallocating
+/// the tail per message — the old shape was O(N²) over a
+/// pipeline. `ready_flag` is cleared when a pipeline starts
+/// (`begin_pipeline`) and by any decode failure, which also sets
+/// `poisoned_flag`: a desynchronized stream is never reported
+/// ready again. The last `ReadyForQuery` status byte is tracked
+/// in `tx_status` (`I` idle, `T` in transaction, `E` failed
+/// transaction) instead of being discarded.
 pub struct PgClient {
-    priv buffer: Vec<u8>,
+    priv buffer: std.bytes.Bytes,
     priv config_state: PgConfig,
     priv ready_flag: bool,
+    priv tx_status: u8,
+    priv poisoned_flag: bool,
     priv backend_pid: i32,
     priv secret_key: i32,
 }
 
 /// Builds a client for `config` (no I/O happens yet).
 pub fn PgClient.new(config: PgConfig) -> PgClient {
-    PgClient { buffer: [], config_state: config.clone(), ready_flag: false, backend_pid: 0i32, secret_key: 0i32 }
+    PgClient { buffer: std.bytes.Bytes.new(), config_state: config.clone(), ready_flag: false, tx_status: 73u8, poisoned_flag: false, backend_pid: 0i32, secret_key: 0i32 }
 }
 
-/// The configuration this client was built with.
+/// The configuration this client was built with. After a live
+/// handshake the retained password is cleared (see
+/// `PgConnection.connect`), so this never hands a used password
+/// back out of a live client.
 pub fn PgClient.config(c: PgClient) -> PgConfig {
     c.config_state.clone()
 }
 
 /// Whether a `ReadyForQuery` has been seen (the handshake or the
-/// last pipeline finished).
+/// last pipeline finished) and the stream is not poisoned. A
+/// pipeline in flight, a decode failure, or a transport error
+/// all read as not-ready.
 pub fn PgClient.is_ready(c: PgClient) -> bool {
-    c.ready_flag
+    c.ready_flag && !c.poisoned_flag
+}
+
+/// The transaction status byte from the last `ReadyForQuery`
+/// (`73`/`I` idle, `84`/`T` in transaction, `69`/`E` failed
+/// transaction; `I` before the handshake).
+pub fn PgClient.transaction_status(c: PgClient) -> u8 {
+    c.tx_status
+}
+
+/// Whether the stream was poisoned by a decode/transport failure
+/// and must be discarded rather than reused.
+pub fn PgClient.is_poisoned(c: PgClient) -> bool {
+    c.poisoned_flag
+}
+
+/// Marks the client poisoned and not-ready (a framing or
+/// transport failure means buffered bytes can no longer be
+/// trusted to align with message boundaries).
+pub fn PgClient.mark_poisoned(mut c: PgClient) -> () {
+    c.poisoned_flag = true
+    c.ready_flag = false
+}
+
+/// Clears the ready flag at the start of a pipeline, so a stale
+/// `ReadyForQuery` can never make an in-flight (or failed)
+/// pipeline look finished.
+pub fn PgClient.begin_pipeline(mut c: PgClient) -> () {
+    c.ready_flag = false
+}
+
+/// Drops the retained password and cancel secret (called by the
+/// live connection after authentication and on close).
+pub fn PgClient.clear_secrets(mut c: PgClient) -> () {
+    c.config_state.password = ""
+    c.secret_key = 0i32
 }
 
 /// The backend pid from `BackendKeyData` (0 before the handshake).
@@ -606,11 +822,16 @@ pub fn PgClient.backend_pid(c: PgClient) -> i32 {
     c.backend_pid
 }
 
-/// Appends inbound bytes to the decode buffer.
+/// The cancel secret key from `BackendKeyData` (0 before the
+/// handshake; cleared on close).
+pub fn PgClient.secret_key(c: PgClient) -> i32 {
+    c.secret_key
+}
+
+/// Appends inbound bytes to the decode buffer (one copy into the
+/// buffer's own storage).
 pub fn PgClient.feed(mut c: PgClient, bytes: [u8]) -> () {
-    for b in bytes {
-        c.buffer.push(b)
-    }
+    c.buffer.push_bytes(bytes)
 }
 
 /// Bytes buffered but not yet decoded into a message.
@@ -620,22 +841,46 @@ pub fn PgClient.pending_bytes(c: PgClient) -> u64 {
 
 /// Decodes the next buffered message, if a whole frame is
 /// present, recording `ReadyForQuery`/`BackendKeyData` state.
+/// A decode failure poisons the client; calling this on a
+/// poisoned client fails `Connection` instead of trusting the
+/// remaining bytes.
 pub fn PgClient.next_message(mut c: PgClient) -> Option<PgMessage> fails { neotales.db.DbError } {
-    match decode_message(c.buffer.clone())? {
-        .Some(pair) => {
-            let (msg, consumed) = pair
-            c.buffer = c.buffer[consumed..c.buffer.len()].to_vec()
-            match msg.clone() {
-                .ReadyForQuery { .. } => c.ready_flag = true,
-                .BackendKeyData { pid, secret_key } => {
-                    c.backend_pid = pid
-                    c.secret_key = secret_key
-                }
-                _ => (),
-            }
-            .Some(msg)
+    if c.poisoned_flag {
+        fail neotales.db.DbError.Connection { message: "postgres connection stream is poisoned" }
+    }
+    if c.buffer.len() > MAX_POSTGRES_FRAME_BYTES {
+        c.poisoned_flag = true
+        c.ready_flag = false
+        fail neotales.db.DbError.Query { message: "postgres frame too large" }
+    }
+    let decoded: Result<Option<(PgMessage, u64)>, neotales.db.DbError> = try { .Ok(decode_message(c.buffer.view_of())?) } catch {
+        e => .Err(e.clone()),
+    }
+    match decoded {
+        .Err(err) => {
+            c.poisoned_flag = true
+            c.ready_flag = false
+            fail err
         }
-        .None => .None,
+        .Ok(pair) => match pair {
+            .Some(pair) => {
+                let (msg, consumed) = pair
+                c.buffer.consume(consumed)
+                match msg {
+                    .ReadyForQuery { status } => {
+                        c.ready_flag = true
+                        c.tx_status = status
+                    }
+                    .BackendKeyData { pid, secret_key } => {
+                        c.backend_pid = pid
+                        c.secret_key = secret_key
+                    }
+                    _ => (),
+                }
+                .Some(msg)
+            }
+            .None => .None,
+        },
     }
 }
 
@@ -653,27 +898,31 @@ pub fn PgClient.drain_messages(mut c: PgClient) -> Vec<PgMessage> fails { neotal
 }
 
 /// The `StartupMessage` bytes for this client's config.
-pub fn PgClient.startup_bytes(c: PgClient) -> Vec<u8> {
-    encode_startup(c.config_state.startup_params())
+pub fn PgClient.startup_bytes(c: PgClient) -> Vec<u8> fails { neotales.db.DbError } {
+    encode_startup(c.config_state.startup_params())?
 }
 
 /// The `PasswordMessage` bytes for `password` (cleartext; SCRAM
-/// answers are built by the auth helpers instead).
-pub fn PgClient.password_bytes(c: PgClient, password: str) -> Vec<u8> {
+/// answers are built by the auth helpers instead). The client is
+/// part of the signature for symmetry with the other `*_bytes`
+/// helpers; it is not consulted.
+pub fn PgClient.password_bytes(c: PgClient, password: str) -> Vec<u8> fails { neotales.db.DbError } {
     let _ = c
-    encode_password(password)
+    encode_password(password)?
 }
 
-/// The simple-query bytes for `sql`.
-pub fn PgClient.query_bytes(c: PgClient, sql: str) -> Vec<u8> {
+/// The simple-query bytes for `sql` (client not consulted; see
+/// `password_bytes`).
+pub fn PgClient.query_bytes(c: PgClient, sql: str) -> Vec<u8> fails { neotales.db.DbError } {
     let _ = c
-    encode_query(sql)
+    encode_query(sql)?
 }
 
-/// The extended-query pipeline bytes for `sql` + `params`.
-pub fn PgClient.extended_query_bytes(c: PgClient, sql: str, params: Vec<neotales.db.Value>) -> Vec<u8> {
+/// The extended-query pipeline bytes for `sql` + `params`
+/// (client not consulted; see `password_bytes`).
+pub fn PgClient.extended_query_bytes(c: PgClient, sql: str, params: Vec<neotales.db.Value>) -> Vec<u8> fails { neotales.db.DbError } {
     let _ = c
-    encode_extended_query(sql, params)
+    encode_extended_query(sql, params)?
 }
 
 /// The `Terminate` bytes.
@@ -686,21 +935,46 @@ pub fn PgClient.terminate_bytes(c: PgClient) -> Vec<u8> {
 // Socket driving (`std.sys.Net`)
 // ---------------------------------------------------------------------
 
-/// Dials `config`'s host (an IP literal) and port. Hostname
+/// The connect timeout for `config` as a `Net.connect` timeout.
+/// Always `Some` (validated to 1..=300000 ms by
+/// `PgConfig.validate`): dialing is never unbounded.
+priv fn connect_timeout_pg(config: PgConfig) -> Option<std.os.Timespec> {
+    let clamped = if config.connect_timeout_ms > 2147483647u64 { 2147483647u64 } else { config.connect_timeout_ms }
+    let duration = std.time.millis(clamped.to_i64())
+    std.sys.poll_timespec(.Some(duration.ns.to_u64()))
+}
+
+/// Dials `config`'s host (an IP literal) and port, bounded by the
+/// config's connect timeout, and switches the socket to
+/// non-blocking so every later send/receive runs under the
+/// config's I/O deadline (see `client.blood`). Hostname
 /// resolution is the caller's job: `std.sys.Net` connects by
-/// address, so a name fails with a generic `Connection` error.
+/// address, so a name fails with a generic `Connection` error
+/// saying so.
 pub fn dial(config: PgConfig) -> std.os.Fd needs { std.sys.Net } fails { neotales.db.DbError } {
     config.validate()?
     let addr = try { std.sys.SocketAddr.parse_ip(config.host, config.port.to_u16())? } catch {
-        _ => fail neotales.db.DbError.Connection { message: "could not resolve postgres host" },
+        _ => fail neotales.db.DbError.Connection { message: "could not connect: postgres host must be an IP literal (no DNS resolution)" },
     }
-    let res = try { std.sys.Net.connect(addr, .None)? } catch {
-        std.sys.IoError { .. } => fail neotales.db.DbError.Connection { message: "could not connect to postgres" },
+    let res = try { std.sys.Net.connect(addr, connect_timeout_pg(config))? } catch {
+        std.sys.IoError { .. } => fail neotales.db.DbError.Connection { message: "could not connect to postgres within timeout" },
+    }
+    let nb_ok: bool = try {
+        std.sys.Net.set_nonblocking(res, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move res)
+        fail neotales.db.DbError.Connection { message: "could not configure postgres socket" }
     }
     res
 }
 
-/// Sends every byte of `data` on a connected socket.
+/// Sends every byte of `data` on a connected socket. Delegates
+/// to `std.sys.Net.send`, whose contract is write-all (it loops
+/// until every byte is taken or the peer fails).
 pub fn write_all(fd: std.os.Fd, data: [u8]) -> () needs { std.sys.Net } fails { neotales.db.DbError } {
     let res = try { std.sys.Net.send(fd, data)? } catch {
         std.sys.IoError { .. } => fail neotales.db.DbError.Connection { message: "postgres send failed" },
@@ -717,8 +991,7 @@ pub fn read_available(fd: std.os.Fd, mut client: PgClient) -> Vec<PgMessage> nee
         std.sys.IoError { .. } => fail neotales.db.DbError.Connection { message: "postgres receive failed" },
     }
     let _ = res
-    let view = into.view_of().to_vec()
-    client.feed(view.clone())
+    client.feed(into.view_of())
     client.drain_messages()?
 }
 

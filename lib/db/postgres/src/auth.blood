@@ -18,8 +18,11 @@ pub struct ScramClientFinal {
     pub message: str,
     /// The `AuthMessage` both proofs are keyed over.
     pub auth_message: str,
-    /// The salted password (kept only to verify the server proof).
-    pub salted_password: Vec<u8>,
+    /// The salted password, kept only to verify the server proof.
+    /// Private: it is secret key material, and
+    /// `scram_verify_server_final` zeroizes it once the proof
+    /// check has run (success or failure).
+    priv salted_password: Vec<u8>,
 }
 
 /// Escapes a SCRAM username: `=` becomes `=3D`, `,` becomes `=2C`.
@@ -27,11 +30,40 @@ priv fn escape_username(username: str) -> str {
     username.replace("=", "=3D").replace(",", "=2C")
 }
 
+/// Whether `nonce` is a legal SCRAM nonce value: non-empty
+/// printable ASCII (`0x21..=0x7E`) excluding `,` and `=`, which
+/// would inject attributes into the comma-separated message.
+priv fn scram_nonce_valid(nonce: str) -> bool {
+    if nonce.is_empty() {
+        return false
+    }
+    for b in std.bytes.of_str(nonce) {
+        if b < 0x21u8 || b > 0x7eu8 || b == 44u8 || b == 61u8 {
+            return false
+        }
+    }
+    true
+}
+
 /// Builds the client-first message for `username` with
 /// `client_nonce`, returning the message (`n,,<bare>`) and the
 /// state to continue with. The server is identified by the
 /// connection already (PostgreSQL), so the gs2 header is `n,,`.
-pub fn scram_client_first(username: str, client_nonce: str) -> (str, ScramClientFirst) {
+///
+/// Fails `Connection` when the username carries NUL/control
+/// bytes or the nonce is not printable-ASCII-without-`,`/`=`
+/// (attribute injection). No SASLprep (RFC 4013) normalization
+/// is performed on non-ASCII usernames; they pass through
+/// escaped only for `=`/`,`.
+pub fn scram_client_first(username: str, client_nonce: str) -> (str, ScramClientFirst) fails { neotales.db.DbError } {
+    for b in std.bytes.of_str(username) {
+        if b < 0x20u8 || b == 0x7fu8 {
+            fail neotales.db.DbError.Connection { message: "invalid SCRAM username" }
+        }
+    }
+    if !scram_nonce_valid(client_nonce) {
+        fail neotales.db.DbError.Connection { message: "invalid SCRAM client nonce" }
+    }
     let escaped = escape_username(username)
     let bare: str = "n=${escaped},r=${client_nonce}"
     let state = ScramClientFirst { username: escaped.clone(), client_nonce: client_nonce.clone(), bare: bare.clone() }
@@ -50,15 +82,61 @@ pub fn scram_generate_nonce() -> str needs { std.sys.Random } fails { neotales.d
 /// Builds the client-first message with a generated nonce.
 pub fn scram_client_first_random(username: str) -> (str, ScramClientFirst) needs { std.sys.Random } fails { neotales.db.DbError } {
     let nonce = scram_generate_nonce()?
-    scram_client_first(username, nonce)
+    scram_client_first(username, nonce)?
 }
 
-/// One `key=value` attribute of a SCRAM message (split at the
-/// first `=`; values such as base64 may contain further `=`).
-priv fn scram_attribute(message: str, key: str) -> Option<str> {
+/// Strictly parses a SCRAM message into attributes (split at
+/// the first `=` per piece; values such as base64 may contain
+/// further `=`). Fails `Connection` on an empty piece, a piece
+/// without `=`, a non-single-letter key, a duplicate key, or a
+/// mandatory-extension marker (`m=` — RFC 5802 requires
+/// aborting when a mandatory extension is not understood).
+priv fn scram_parse_attrs(message: str) -> Vec<(str, str)> fails { neotales.db.DbError } {
+    let out: Vec<(str, str)> = []
+    if message.is_empty() {
+        fail neotales.db.DbError.Connection { message: "malformed SCRAM message" }
+    }
     for piece in message.split(",") {
-        if piece.starts_with("${key}=") {
-            return .Some(piece[key.len() + 1u64..].clone())
+        if piece.is_empty() {
+            fail neotales.db.DbError.Connection { message: "malformed SCRAM message" }
+        }
+        let eq_at: Option<u64> = .None
+        let bytes = std.bytes.of_str(piece)
+        let i = 0u64
+        while i < bytes.len() {
+            if bytes[i] == 61u8 && eq_at.is_none() {
+                eq_at = .Some(i)
+            }
+            i += 1u64
+        }
+        let at = match eq_at {
+            .Some(v) => v,
+            .None => fail neotales.db.DbError.Connection { message: "malformed SCRAM message" },
+        }
+        if at != 1u64 {
+            fail neotales.db.DbError.Connection { message: "malformed SCRAM message" }
+        }
+        let key: str = piece[0u64..at].clone()
+        let value: str = piece[at + 1u64..].clone()
+        if key == "m" {
+            fail neotales.db.DbError.Connection { message: "unsupported mandatory SCRAM extension" }
+        }
+        for seen in out {
+            if seen.0 == key {
+                fail neotales.db.DbError.Connection { message: "duplicate SCRAM attribute" }
+            }
+        }
+        out.push((key, value))
+    }
+    out
+}
+
+/// The value of attribute `key` in a parsed SCRAM message, when
+/// present (duplicates were already rejected by the parser).
+priv fn attr_of(attrs: [(str, str)], key: str) -> Option<str> {
+    for attr in attrs {
+        if attr.0 == key {
+            return .Some(attr.1.clone())
         }
     }
     .None
@@ -70,26 +148,41 @@ priv fn scram_attribute(message: str, key: str) -> Option<str> {
 /// malformed or mismatched server-first (never echoing it: it can
 /// carry a server-chosen nonce and salt).
 pub fn scram_client_final(state: ScramClientFirst, password: str, server_first: str) -> ScramClientFinal fails { neotales.db.DbError } {
+    // Strict RFC 5802 parse: single-letter keys, no duplicates,
+    // no `m=` mandatory extensions (see `scram_parse_attrs`).
+    let attrs = scram_parse_attrs(server_first)?
     // The iteration count comes from the unauthenticated server;
     // cap it so a hostile server cannot force unbounded PBKDF2
-    // work (CPU DoS) before authentication even completes.
-    let server_nonce = match scram_attribute(server_first, "r") {
+    // work (CPU DoS) before authentication even completes. The
+    // handshake state machine additionally allows exactly one
+    // SCRAM exchange per connection.
+    let server_nonce = match attr_of(attrs, "r") {
         .Some(v) => v.clone(),
         .None => fail neotales.db.DbError.Connection { message: "malformed SCRAM server-first" },
     }
-    if !server_nonce.starts_with(state.client_nonce) || server_nonce.len() <= state.client_nonce.len() {
+    if !scram_nonce_valid(server_nonce) || !server_nonce.starts_with(state.client_nonce) || server_nonce.len() <= state.client_nonce.len() {
         fail neotales.db.DbError.Connection { message: "SCRAM server nonce mismatch" }
     }
-    let salt_b64 = match scram_attribute(server_first, "s") {
+    let salt_b64 = match attr_of(attrs, "s") {
         .Some(v) => v.clone(),
         .None => fail neotales.db.DbError.Connection { message: "malformed SCRAM server-first" },
     }
-    let iter_text = match scram_attribute(server_first, "i") {
+    if salt_b64.is_empty() {
+        fail neotales.db.DbError.Connection { message: "malformed SCRAM salt" }
+    }
+    let iter_text = match attr_of(attrs, "i") {
         .Some(v) => v.clone(),
         .None => fail neotales.db.DbError.Connection { message: "malformed SCRAM server-first" },
     }
-    let iterations_text: str = iter_text.clone()
-    let iterations = try { std.num.parse_u64(iterations_text)? } catch {
+    // Plain decimal digits only: `std.num.parse_u64` accepts a
+    // leading `+`, which RFC 5802's positive-integer grammar
+    // does not.
+    for b in std.bytes.of_str(iter_text) {
+        if b < 48u8 || b > 57u8 {
+            fail neotales.db.DbError.Connection { message: "malformed SCRAM iteration count" }
+        }
+    }
+    let iterations = try { std.num.parse_u64(iter_text)? } catch {
         std.Malformed { .. } | std.Overflow { .. } => fail neotales.db.DbError.Connection { message: "malformed SCRAM iteration count" },
     }
     if iterations == 0u64 || iterations > 1000000u64 {
@@ -98,41 +191,62 @@ pub fn scram_client_final(state: ScramClientFirst, password: str, server_first: 
     let salt = try { std.enc.base64_decode_vec(std.bytes.of_str(salt_b64), std.enc.Base64.Standard)? } catch {
         std.Malformed { .. } => fail neotales.db.DbError.Connection { message: "malformed SCRAM salt" },
     }
-    let salted = try { neotales.crypto.pbkdf2_hmac_sha256(std.bytes.of_str(password), salt.clone(), iterations.to_u32(), 32u64)? } catch {
+    if salt.is_empty() {
+        std.Vec.zeroize(mut salt)
+        fail neotales.db.DbError.Connection { message: "malformed SCRAM salt" }
+    }
+    let password_bytes = std.bytes.of_str(password)
+    defer std.Vec.zeroize(mut password_bytes)
+    defer std.Vec.zeroize(mut salt)
+    let salted = try { neotales.crypto.pbkdf2_hmac_sha256(password_bytes, salt, iterations.to_u32(), 32u64)? } catch {
         _ => fail neotales.db.DbError.Connection { message: "SCRAM key derivation failed" },
     }
-    let client_key = hmac_sha256_bytes(salted.clone(), "Client Key")
-    let stored_key = std.crypto.sha256(client_key.clone())
+    let client_key = hmac_sha256_bytes(salted, "Client Key")
+    let stored_key = std.crypto.sha256(client_key.clone()).to_vec()
     // c=biws is base64("n,,") — the gs2 header sent in client-first.
     let without_proof: str = "c=biws,r=${server_nonce}"
     let auth_message: str = "${state.bare},${server_first},${without_proof}"
     let signature = hmac_sha256_bytes(stored_key, auth_message)
+    std.Vec.zeroize(mut stored_key)
     let proof: Vec<u8> = []
     let i = 0u64
     while i < 32u64 {
         proof.push(client_key[i] ^ signature[i])
         i += 1u64
     }
+    std.Vec.zeroize(mut client_key)
+    std.Vec.zeroize(mut signature)
     let proof_b64 = std.enc.base64_str(proof.clone(), std.enc.Base64.Standard)
+    std.Vec.zeroize(mut proof)
     let message: str = "${without_proof},p=${proof_b64}"
-    ScramClientFinal { message: message.clone(), auth_message: auth_message.clone(), salted_password: salted.clone() }
+    ScramClientFinal { message, auth_message, salted_password: salted }
 }
 
 /// Verifies the server-final message (`v=<verifier>`, or an
 /// `e=<error>` the server rejected us with). Returns `false` for
-/// a bad verifier, a missing one, or an error answer.
-pub fn scram_verify_server_final(state: ScramClientFinal, server_final: str) -> bool {
-    match scram_attribute(server_final, "e") {
+/// a bad verifier, a missing one, a malformed message (strict
+/// RFC 5802 parse), or an error answer. The salted password is
+/// zeroized before returning on every path — after this call the
+/// exchange state holds no secret, so callers must not reuse it
+/// to answer a second server-final.
+pub fn scram_verify_server_final(mut state: ScramClientFinal, server_final: str) -> bool {
+    defer std.Vec.zeroize(mut state.salted_password)
+    let attrs: Vec<(str, str)> = try { scram_parse_attrs(server_final)? } catch {
+        neotales.db.DbError.Connection { .. } | neotales.db.DbError.Query { .. } | neotales.db.DbError.Schema { .. } | neotales.db.DbError.Migration { .. } | neotales.db.DbError.TypeMismatch { .. } | neotales.db.DbError.NotFound { .. } | neotales.db.DbError.ConstraintViolation { .. } | neotales.db.DbError.UnsupportedDialect { .. } | neotales.db.DbError.InvalidConfig { .. } => return false,
+    }
+    match attr_of(attrs, "e") {
         .Some(_) => return false,
         .None => (),
     }
-    let verifier = match scram_attribute(server_final, "v") {
+    let verifier = match attr_of(attrs, "v") {
         .Some(v) => v.clone(),
         .None => return false,
     }
-    let server_key = hmac_sha256_bytes(state.salted_password.clone(), "Server Key")
-    let signature = hmac_sha256_bytes(server_key.clone(), state.auth_message)
-    let expected = std.enc.base64_str(signature.clone(), std.enc.Base64.Standard)
+    let server_key = hmac_sha256_bytes(state.salted_password, "Server Key")
+    defer std.Vec.zeroize(mut server_key)
+    let signature = hmac_sha256_bytes(server_key, state.auth_message)
+    defer std.Vec.zeroize(mut signature)
+    let expected = std.enc.base64_str(signature, std.enc.Base64.Standard)
     std.crypto.ct_eq(std.bytes.of_str(expected), std.bytes.of_str(verifier))
 }
 
@@ -156,7 +270,9 @@ pub fn md5_password_response(password: str, user: str, salt: [u8]) -> str {
     for b in std.bytes.of_str(user) {
         identity.push(b)
     }
-    let inner_hex = std.enc.hex_str(std.crypto.md5(identity.clone()).to_vec())
+    defer std.Vec.zeroize(mut identity)
+    let inner_hex = std.enc.hex_str(std.crypto.md5(identity).to_vec())
+    defer std.text.zeroize(mut inner_hex)
     let stage: Vec<u8> = []
     for b in std.bytes.of_str(inner_hex) {
         stage.push(b)
@@ -164,18 +280,24 @@ pub fn md5_password_response(password: str, user: str, salt: [u8]) -> str {
     for b in salt {
         stage.push(b)
     }
-    "md5${std.enc.hex_str(std.crypto.md5(stage.clone()).to_vec())}"
+    defer std.Vec.zeroize(mut stage)
+    "md5${std.enc.hex_str(std.crypto.md5(stage).to_vec())}"
 }
 
 /// The SASLInitialResponse payload for the client-first message:
-/// mechanism `SCRAM-SHA-256`, length-prefixed client-first.
-pub fn scram_initial_response(client_first: str) -> Vec<u8> {
+/// mechanism `SCRAM-SHA-256`, length-prefixed client-first. The
+/// length prefix is a signed Int32 on the wire: a client-first
+/// that cannot fit fails `Connection` instead of wrapping.
+pub fn scram_initial_response(client_first: str) -> Vec<u8> fails { neotales.db.DbError } {
+    let body = std.bytes.of_str(client_first)
+    if body.len() > 2147483647u64 {
+        fail neotales.db.DbError.Connection { message: "SCRAM client-first message too large" }
+    }
     let out: Vec<u8> = []
     for b in std.bytes.of_str("SCRAM-SHA-256") {
         out.push(b)
     }
     out.push(0u8)
-    let body = std.bytes.of_str(client_first)
     out.push((body.len() >> 24u64).to_u8())
     out.push(((body.len() >> 16u64) & 255u64).to_u8())
     out.push(((body.len() >> 8u64) & 255u64).to_u8())

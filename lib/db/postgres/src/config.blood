@@ -54,7 +54,16 @@ pub fn SslMode.from_name(s: str) -> Option<SslMode> {
 /// Connection configuration for PostgreSQL.
 ///
 /// The password lives here for the handshake only; `describe()`
-/// and every error this package raises redact it.
+/// and every error this package raises redact it, and a live
+/// `PgConnection` clears its retained copy once authentication
+/// completes.
+///
+/// Plaintext is an explicit, loopback-only posture: this package
+/// has no TLS termination yet (`tls.io`), so `validate()` rejects
+/// `Disable`/`Prefer` for non-loopback hosts unless
+/// `allow_insecure_plaintext` is set, and cleartext/MD5
+/// authentication is only answered on loopback hosts or with
+/// `allow_weak_auth` (see `client.blood`).
 pub struct PgConfig {
     /// The role to authenticate as.
     pub user: str,
@@ -70,9 +79,33 @@ pub struct PgConfig {
     pub ssl_mode: SslMode,
     /// `application_name` startup parameter (empty = omit).
     pub application_name: str,
+    /// Permit plaintext (`Disable`/`Prefer` fallback) to a
+    /// non-loopback host. Defaults to `false`: plaintext requires
+    /// a numeric loopback host (`127.0.0.0/8`, `::1`, or
+    /// `localhost`) unless this is explicitly set.
+    pub allow_insecure_plaintext: bool,
+    /// Permit answering cleartext/MD5 password challenges.
+    /// Defaults to `false`: weak challenges are only answered on
+    /// loopback hosts unless this is explicitly set, so a
+    /// man-in-the-middle cannot downgrade SCRAM to plaintext
+    /// password theft.
+    pub allow_weak_auth: bool,
+    /// Connect timeout in milliseconds (default 10000, validated
+    /// to 1..=300000). Always passed to `std.sys.Net.connect` —
+    /// never unbounded.
+    pub connect_timeout_ms: u64,
+    /// Per-operation I/O timeout in milliseconds (default 30000,
+    /// validated to 1..=300000): bounds each send/recv wait
+    /// during the handshake and every query pipeline.
+    pub io_timeout_ms: u64,
+    /// Server-side `statement_timeout` in milliseconds sent as a
+    /// startup parameter (default 0 = omit, the server default;
+    /// validated to 0..=300000).
+    pub statement_timeout_ms: u64,
 }
 
-/// Defaults: `localhost:5432`, `sslmode=prefer`, no credentials.
+/// Defaults: `localhost:5432`, `sslmode=prefer`, no credentials,
+/// loopback-only plaintext, 10s connect timeout, 30s I/O timeout.
 pub fn PgConfig.new() -> PgConfig {
     PgConfig {
         user: "",
@@ -82,6 +115,11 @@ pub fn PgConfig.new() -> PgConfig {
         database: "",
         ssl_mode: .Prefer,
         application_name: "",
+        allow_insecure_plaintext: false,
+        allow_weak_auth: false,
+        connect_timeout_ms: 10000u64,
+        io_timeout_ms: 30000u64,
+        statement_timeout_ms: 0u64,
     }
 }
 
@@ -134,8 +172,108 @@ pub fn PgConfig.with_application_name(move c: PgConfig, name: str) -> PgConfig {
     c
 }
 
-/// Validates the config: user, host, and database non-empty, port
-/// in 1..=65535. Messages never echo the password.
+/// Returns the config allowing plaintext to a non-loopback host
+/// (`allow` defaults to `false`; see the field docs). Setting this
+/// is an explicit acceptance of plaintext transport: prefer a
+/// loopback host or a TLS-capable build.
+pub fn PgConfig.with_allow_insecure_plaintext(move c: PgConfig, allow: bool) -> PgConfig {
+    c.allow_insecure_plaintext = allow
+    c
+}
+
+/// Returns the config permitting cleartext/MD5 password challenges
+/// (`allow` defaults to `false`; on loopback hosts they are
+/// answered regardless). Prefer SCRAM-SHA-256 servers.
+pub fn PgConfig.with_allow_weak_auth(move c: PgConfig, allow: bool) -> PgConfig {
+    c.allow_weak_auth = allow
+    c
+}
+
+/// Returns the config using a connect timeout of
+/// `connect_timeout_ms` milliseconds (validated to 1..=300000).
+pub fn PgConfig.with_connect_timeout_ms(move c: PgConfig, connect_timeout_ms: u64) -> PgConfig {
+    c.connect_timeout_ms = connect_timeout_ms
+    c
+}
+
+/// Returns the config using a per-operation I/O timeout of
+/// `io_timeout_ms` milliseconds (validated to 1..=300000).
+pub fn PgConfig.with_io_timeout_ms(move c: PgConfig, io_timeout_ms: u64) -> PgConfig {
+    c.io_timeout_ms = io_timeout_ms
+    c
+}
+
+/// Returns the config sending a server-side `statement_timeout`
+/// of `statement_timeout_ms` milliseconds at startup (validated
+/// to 0..=300000; `0` omits the parameter).
+pub fn PgConfig.with_statement_timeout_ms(move c: PgConfig, statement_timeout_ms: u64) -> PgConfig {
+    c.statement_timeout_ms = statement_timeout_ms
+    c
+}
+
+/// Whether `s` contains a NUL or ASCII control character
+/// (`< 0x20` or `0x7F`). Such bytes truncate or inject into
+/// PostgreSQL C-string wire fields, so startup/config strings
+/// carrying them are rejected outright.
+priv fn has_forbidden_control(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `host` is a numeric loopback literal (`127.0.0.0/8`,
+/// `::1`) or `localhost`. Plaintext transport and weak
+/// (cleartext/MD5) authentication are confined to loopback hosts
+/// unless the caller opts in explicitly. Hostnames are never
+/// resolved by this package (`std.sys.Net` connects by address),
+/// so a name like `db.internal` is not loopback and needs the
+/// explicit opt-in.
+pub fn is_loopback_host(host: str) -> bool {
+    if host == "localhost" || host == "::1" {
+        return true
+    }
+    let parts = host.split(".")
+    if parts.len() != 4u64 {
+        return false
+    }
+    let first: u64 = 0u64
+    let idx = 0u64
+    while idx < 4u64 {
+        let part = parts[idx].clone()
+        if part.is_empty() || part.len() > 3u64 {
+            return false
+        }
+        let n: u64 = try { std.num.parse_u64(part)? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => return false,
+        }
+        // `parse_u64` must see plain digits only (no sign/space
+        // the stdlib might tolerate); re-check every byte.
+        for b in std.bytes.of_str(part) {
+            if b < 48u8 || b > 57u8 {
+                return false
+            }
+        }
+        if idx == 0u64 {
+            first = n
+        }
+        if n > 255u64 {
+            return false
+        }
+        idx += 1u64
+    }
+    first == 127u64
+}
+
+/// Validates the config: user, host, and database non-empty and
+/// free of NUL/control characters (which would truncate or
+/// inject fields into the C-string `StartupMessage`), password
+/// free of NUL/control characters, port in 1..=65535, timeouts in
+/// range, and plaintext (`Disable`/`Prefer`) confined to loopback
+/// hosts unless `allow_insecure_plaintext` is set. Messages
+/// never echo the password.
 pub fn PgConfig.validate(c: PgConfig) -> () fails { neotales.db.DbError } {
     if c.user.is_empty() {
         fail neotales.db.DbError.InvalidConfig { message: "postgres user is empty" }
@@ -149,22 +287,70 @@ pub fn PgConfig.validate(c: PgConfig) -> () fails { neotales.db.DbError } {
     if c.port == 0u64 || c.port > 65535u64 {
         fail neotales.db.DbError.InvalidConfig { message: "postgres port out of range" }
     }
+    if has_forbidden_control(c.user) || has_forbidden_control(c.host) || has_forbidden_control(c.database) || has_forbidden_control(c.application_name) {
+        fail neotales.db.DbError.InvalidConfig { message: "postgres config contains a control character" }
+    }
+    if has_forbidden_control(c.password) {
+        fail neotales.db.DbError.InvalidConfig { message: "postgres password must not contain control characters" }
+    }
+    if c.connect_timeout_ms == 0u64 || c.connect_timeout_ms > 300000u64 {
+        fail neotales.db.DbError.InvalidConfig { message: "postgres connect_timeout_ms must be between 1 and 300000" }
+    }
+    if c.io_timeout_ms == 0u64 || c.io_timeout_ms > 300000u64 {
+        fail neotales.db.DbError.InvalidConfig { message: "postgres io_timeout_ms must be between 1 and 300000" }
+    }
+    if c.statement_timeout_ms > 300000u64 {
+        fail neotales.db.DbError.InvalidConfig { message: "postgres statement_timeout_ms must be between 0 and 300000" }
+    }
+    let plaintext_possible = c.ssl_mode == .Disable || c.ssl_mode == .Prefer
+    if plaintext_possible && !c.allow_insecure_plaintext && !is_loopback_host(c.host) {
+        fail neotales.db.DbError.InvalidConfig { message: "postgres plaintext requires a loopback host or explicit allow_insecure_plaintext" }
+    }
+}
+
+/// Escapes a value for `describe()`: ASCII control characters
+/// (including newlines) become `?`, so a hostile user/host/
+/// database string cannot forge log lines. Non-ASCII bytes of a
+/// valid UTF-8 string pass through unchanged.
+priv fn escape_describe(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        if b < 0x20u8 || b == 0x7fu8 {
+            out.push_byte(63u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// A log-safe description with the password redacted:
 /// `postgres://user@host:port/db?sslmode=...` plus `(password
-/// redacted)` when one is set, `(no password)` otherwise.
+/// redacted)` when one is set, `(no password)` otherwise. The
+/// user, host, and database are control-escaped (see
+/// `escape_describe`) so the line is always a single line.
 pub fn PgConfig.describe(c: PgConfig) -> str {
     let auth = if c.password.is_empty() { "(no password)" } else { "(password redacted)" }
-    "postgres://${c.user}@${c.host}:${c.port}/${c.database}?sslmode=${c.ssl_mode.name()} ${auth}"
+    "postgres://${escape_describe(c.user)}@${escape_describe(c.host)}:${c.port}/${escape_describe(c.database)}?sslmode=${c.ssl_mode.name()} ${auth}"
 }
 
 /// The startup parameters for this config, in wire order:
-/// `user`, `database`, then `application_name` when set.
+/// `user`, `database`, the pinned `client_encoding=UTF8` and
+/// `bytea_output=hex` (the row decoder assumes both), then
+/// `application_name` when set and `statement_timeout` when the
+/// config carries one.
 pub fn PgConfig.startup_params(c: PgConfig) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = [("user", c.user.clone()), ("database", c.database.clone())]
+    let out: Vec<(str, str)> = [
+        ("user", c.user.clone()),
+        ("database", c.database.clone()),
+        ("client_encoding", "UTF8"),
+        ("bytea_output", "hex"),
+    ]
     if !c.application_name.is_empty() {
         out.push(("application_name", c.application_name.clone()))
+    }
+    if c.statement_timeout_ms > 0u64 {
+        out.push(("statement_timeout", "${c.statement_timeout_ms}"))
     }
     out
 }
@@ -185,9 +371,17 @@ pub struct PgUrl {
     pub ssl_mode: SslMode,
     /// The `application_name` parameter, when present.
     pub application_name: str,
+    /// Connect timeout in milliseconds (default 10000).
+    pub connect_timeout_ms: u64,
+    /// I/O timeout in milliseconds (default 30000).
+    pub io_timeout_ms: u64,
+    /// Server-side `statement_timeout` in milliseconds (default 0).
+    pub statement_timeout_ms: u64,
 }
 
-/// Builds a parsed URL value from its parts.
+/// Builds a parsed URL value from its parts (timeouts default to
+/// `PgConfig`'s: 10000ms connect, 30000ms I/O, no statement
+/// timeout).
 pub fn PgUrl.new(user: str, password: str, host: str, port: u64, database: str, ssl_mode: SslMode, application_name: str) -> PgUrl {
     PgUrl {
         user: user.clone(),
@@ -197,16 +391,27 @@ pub fn PgUrl.new(user: str, password: str, host: str, port: u64, database: str, 
         database: database.clone(),
         ssl_mode,
         application_name: application_name.clone(),
+        connect_timeout_ms: 10000u64,
+        io_timeout_ms: 30000u64,
+        statement_timeout_ms: 0u64,
     }
 }
 
 /// Parses `postgres://user:pass@host:5432/db?sslmode=verify-full`.
 ///
-/// Percent-decoding applies to the user, password, and database.
-/// Query keys honoured: `sslmode`, `application_name`, and the
-/// libpq overrides `user`, `password`, `host`, `port`, `dbname`.
-/// Every failure is a generic `InvalidConfig` — the URL (which
-/// may carry a password) is never echoed into an error.
+/// Percent-decoding applies to the user, password, and database
+/// (strict UTF-8; decoded NUL/control bytes are rejected). Query
+/// keys honoured: `sslmode`, `application_name`, the libpq
+/// overrides `user`, `password`, `host`, `port`, `dbname`, and
+/// timeouts `connect_timeout_ms` / `io_timeout_ms`
+/// (1..=300000) / `statement_timeout_ms` (0..=300000). Unknown
+/// keys and duplicate keys are rejected (a repeated `sslmode`
+/// must never silently downgrade the first), `#fragments` are
+/// rejected, garbage after a bracketed IPv6 host is rejected,
+/// the database path must be a single segment, and an empty
+/// `?host=` override is rejected. Every failure is a generic
+/// `InvalidConfig` — the URL (which may carry a password) is
+/// never echoed into an error.
 pub fn PgUrl.parse(url: str) -> PgUrl fails { neotales.db.DbError } {
     let rest: str = ""
     if url.starts_with("postgres://") {
@@ -218,6 +423,13 @@ pub fn PgUrl.parse(url: str) -> PgUrl fails { neotales.db.DbError } {
     }
     if rest.is_empty() {
         fail neotales.db.DbError.InvalidConfig { message: "postgres url is empty" }
+    }
+    if has_forbidden_control(rest) {
+        fail neotales.db.DbError.InvalidConfig { message: "postgres url contains a control character" }
+    }
+    match find_byte_str(rest, 35u8) {
+        .Some(_) => fail neotales.db.DbError.InvalidConfig { message: "postgres url fragment is not allowed" },
+        .None => (),
     }
     // Query string.
     let query: str = ""
@@ -236,6 +448,9 @@ pub fn PgUrl.parse(url: str) -> PgUrl fails { neotales.db.DbError } {
         .Some(at) => {
             authority = main_part[0u64..at].clone()
             database = percent_decode(main_part[at + 1u64..].clone())?
+            if database.contains("/") {
+                fail neotales.db.DbError.InvalidConfig { message: "postgres url database must be a single path segment" }
+            }
         }
         .None => (),
     }
@@ -267,8 +482,12 @@ pub fn PgUrl.parse(url: str) -> PgUrl fails { neotales.db.DbError } {
             .Some(close_at) => {
                 host = hostport[1u64..close_at].clone()
                 let tail: str = hostport[close_at + 1u64..].clone()
-                if tail.starts_with(":") {
+                if tail.is_empty() {
+                    // Bracketed host with no port.
+                } else if tail.starts_with(":") {
                     port = parse_port(tail[1u64..].clone())?
+                } else {
+                    fail neotales.db.DbError.InvalidConfig { message: "malformed postgres url host" }
                 }
             }
             .None => fail neotales.db.DbError.InvalidConfig { message: "malformed postgres url host" },
@@ -289,6 +508,19 @@ pub fn PgUrl.parse(url: str) -> PgUrl fails { neotales.db.DbError } {
     }
     let ssl_mode: SslMode = .Prefer
     let application_name: str = ""
+    let connect_timeout_ms: u64 = 10000u64
+    let io_timeout_ms: u64 = 30000u64
+    let statement_timeout_ms: u64 = 0u64
+    let seen_sslmode: bool = false
+    let seen_application_name: bool = false
+    let seen_user: bool = false
+    let seen_password: bool = false
+    let seen_host: bool = false
+    let seen_port: bool = false
+    let seen_dbname: bool = false
+    let seen_connect_timeout_ms: bool = false
+    let seen_io_timeout_ms: bool = false
+    let seen_statement_timeout_ms: bool = false
     if !query.is_empty() {
         for pair in query.split("&") {
             if pair.is_empty() {
@@ -300,29 +532,106 @@ pub fn PgUrl.parse(url: str) -> PgUrl fails { neotales.db.DbError } {
                     let key: str = pair[0u64..at].clone()
                     let value = percent_decode(pair[at + 1u64..].clone())?
                     if key == "sslmode" {
+                        if seen_sslmode {
+                            fail neotales.db.DbError.InvalidConfig { message: "duplicate sslmode in postgres url" }
+                        }
+                        seen_sslmode = true
                         match SslMode.from_name(value) {
                             .Some(mode) => ssl_mode = mode,
                             .None => fail neotales.db.DbError.InvalidConfig { message: "unknown sslmode in postgres url" },
                         }
                     } else if key == "application_name" {
+                        if seen_application_name {
+                            fail neotales.db.DbError.InvalidConfig { message: "duplicate application_name in postgres url" }
+                        }
+                        seen_application_name = true
                         application_name = value.clone()
                     } else if key == "user" {
+                        if seen_user {
+                            fail neotales.db.DbError.InvalidConfig { message: "duplicate user in postgres url" }
+                        }
+                        seen_user = true
                         user = value.clone()
                     } else if key == "password" {
+                        if seen_password {
+                            fail neotales.db.DbError.InvalidConfig { message: "duplicate password in postgres url" }
+                        }
+                        seen_password = true
                         password = value.clone()
                     } else if key == "host" {
+                        if seen_host {
+                            fail neotales.db.DbError.InvalidConfig { message: "duplicate host in postgres url" }
+                        }
+                        seen_host = true
+                        if value.is_empty() {
+                            fail neotales.db.DbError.InvalidConfig { message: "postgres url host is empty" }
+                        }
                         host = value.clone()
                     } else if key == "port" {
+                        if seen_port {
+                            fail neotales.db.DbError.InvalidConfig { message: "duplicate port in postgres url" }
+                        }
+                        seen_port = true
                         port = parse_port(value)?
                     } else if key == "dbname" {
+                        if seen_dbname {
+                            fail neotales.db.DbError.InvalidConfig { message: "duplicate dbname in postgres url" }
+                        }
+                        seen_dbname = true
                         database = value.clone()
+                    } else if key == "connect_timeout_ms" {
+                        if seen_connect_timeout_ms {
+                            fail neotales.db.DbError.InvalidConfig { message: "duplicate connect_timeout_ms in postgres url" }
+                        }
+                        seen_connect_timeout_ms = true
+                        connect_timeout_ms = parse_query_timeout(value, 1u64)?
+                    } else if key == "io_timeout_ms" {
+                        if seen_io_timeout_ms {
+                            fail neotales.db.DbError.InvalidConfig { message: "duplicate io_timeout_ms in postgres url" }
+                        }
+                        seen_io_timeout_ms = true
+                        io_timeout_ms = parse_query_timeout(value, 1u64)?
+                    } else if key == "statement_timeout_ms" {
+                        if seen_statement_timeout_ms {
+                            fail neotales.db.DbError.InvalidConfig { message: "duplicate statement_timeout_ms in postgres url" }
+                        }
+                        seen_statement_timeout_ms = true
+                        statement_timeout_ms = parse_query_timeout(value, 0u64)?
+                    } else {
+                        fail neotales.db.DbError.InvalidConfig { message: "unknown query key in postgres url" }
                     }
                 }
                 .None => fail neotales.db.DbError.InvalidConfig { message: "malformed postgres url query" },
             }
         }
     }
-    PgUrl { user, password, host, port, database, ssl_mode, application_name }
+    // Post-invariant: a `?host=` override above must not be able
+    // to empty the host the authority check already validated.
+    if host.is_empty() {
+        fail neotales.db.DbError.InvalidConfig { message: "postgres url has no host" }
+    }
+    PgUrl { user, password, host, port, database, ssl_mode, application_name, connect_timeout_ms, io_timeout_ms, statement_timeout_ms }
+}
+
+/// Parses a query timeout value: plain decimal digits within
+/// `min`..=300000 (a leading `+` is rejected a priori by the
+/// digit check, before `parse_u64` ever sees it).
+priv fn parse_query_timeout(s: str, min: u64) -> u64 fails { neotales.db.DbError } {
+    if s.is_empty() {
+        fail neotales.db.DbError.InvalidConfig { message: "invalid timeout in postgres url" }
+    }
+    for b in std.bytes.of_str(s) {
+        if b < 48u8 || b > 57u8 {
+            fail neotales.db.DbError.InvalidConfig { message: "invalid timeout in postgres url" }
+        }
+    }
+    let n = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail neotales.db.DbError.InvalidConfig { message: "invalid timeout in postgres url" },
+    }
+    if n < min || n > 300000u64 {
+        fail neotales.db.DbError.InvalidConfig { message: "timeout out of range in postgres url" }
+    }
+    n
 }
 
 /// Parses a decimal port, rejecting anything outside 1..=65535.
@@ -336,7 +645,11 @@ priv fn parse_port(s: str) -> u64 fails { neotales.db.DbError } {
     n
 }
 
-/// Builds the connection config for a parsed URL.
+/// Builds the connection config for a parsed URL. The insecure
+/// plaintext / weak-auth opt-ins are never taken from a URL
+/// (a URL must not self-authorize a downgrade); set them
+/// programmatically with `PgConfig.with_allow_insecure_plaintext`
+/// / `with_allow_weak_auth` on the returned config.
 pub fn PgUrl.config(u: PgUrl) -> PgConfig {
     PgConfig {
         user: u.user.clone(),
@@ -346,6 +659,11 @@ pub fn PgUrl.config(u: PgUrl) -> PgConfig {
         database: u.database.clone(),
         ssl_mode: u.ssl_mode,
         application_name: u.application_name.clone(),
+        allow_insecure_plaintext: false,
+        allow_weak_auth: false,
+        connect_timeout_ms: u.connect_timeout_ms,
+        io_timeout_ms: u.io_timeout_ms,
+        statement_timeout_ms: u.statement_timeout_ms,
     }
 }
 
@@ -356,6 +674,11 @@ pub fn PgUrl.describe(u: PgUrl) -> str {
 
 /// Percent-decodes `%XX` sequences; a malformed escape fails with
 /// a generic `InvalidConfig` (the input is never echoed).
+/// Decoded NUL/control bytes are rejected (a `%00` must never
+/// smuggle a truncated C-string field or a forged startup
+/// parameter), and the result must be strict UTF-8 — invalid
+/// sequences fail instead of collapsing to `U+FFFD`, so distinct
+/// passwords/databases can never alias.
 pub fn percent_decode(s: str) -> str fails { neotales.db.DbError } {
     let bytes = std.bytes.of_str(s)
     let out: Vec<u8> = []
@@ -369,16 +692,28 @@ pub fn percent_decode(s: str) -> str fails { neotales.db.DbError } {
             let hi = hex_value(bytes[i + 1u64])
             let lo = hex_value(bytes[i + 2u64])
             match (hi, lo) {
-                (.Some(h), .Some(l)) => out.push((h << 4u8) | l),
+                (.Some(h), .Some(l)) => {
+                    let decoded: u8 = (h << 4u8) | l
+                    if decoded < 0x20u8 || decoded == 0x7fu8 {
+                        fail neotales.db.DbError.InvalidConfig { message: "control character in postgres url" }
+                    }
+                    out.push(decoded)
+                }
                 _ => fail neotales.db.DbError.InvalidConfig { message: "malformed percent escape in postgres url" },
             }
             i += 3u64
         } else {
+            if b < 0x20u8 || b == 0x7fu8 {
+                fail neotales.db.DbError.InvalidConfig { message: "control character in postgres url" }
+            }
             out.push(b)
             i += 1u64
         }
     }
-    std.text.from_utf8_lossy(out.clone())
+    let decoded_text = try { std.text.from_utf8(out)? } catch {
+        std.Malformed { .. } => fail neotales.db.DbError.InvalidConfig { message: "invalid utf-8 in postgres url" },
+    }
+    decoded_text
 }
 
 priv fn hex_value(b: u8) -> Option<u8> {
