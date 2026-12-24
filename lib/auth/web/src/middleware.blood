@@ -48,10 +48,35 @@ pub fn require_mfa(p: AuthPrincipal) -> () fails { neotales.web.WebError } {
 }
 
 /// Requires administrator authority: the `admin` or `owner` role.
+/// API-key principals never pass, whatever scopes they carry: admin
+/// authority comes only from an authenticated user credential.
 pub fn require_admin(p: AuthPrincipal) -> () fails { neotales.web.WebError } {
+    if p.kind == .ApiKey {
+        fail neotales.web.WebError.Forbidden { message: "forbidden" }
+    }
     if !p.has_role("admin") && !p.has_role("owner") {
         fail neotales.web.WebError.Forbidden { message: "forbidden" }
     }
+}
+
+/// Requires one named scope. This is the least-privilege check for
+/// API-key principals (whose `permissions` are exactly their key
+/// scopes); session and bearer principals pass it via their
+/// effective permissions.
+pub fn require_scope(p: AuthPrincipal, scope: str) -> () fails { neotales.web.WebError } {
+    if !p.has_permission(scope) {
+        fail neotales.web.WebError.Forbidden { message: "forbidden" }
+    }
+}
+
+/// Requires at least one of `roles` (`403` when none match).
+pub fn require_any_role(p: AuthPrincipal, roles: Vec<str>) -> () fails { neotales.web.WebError } {
+    for i in 0..roles.len() {
+        if p.has_role(roles[i]) {
+            return ()
+        }
+    }
+    fail neotales.web.WebError.Forbidden { message: "forbidden" }
 }
 
 /// Resolves then requires authentication from a context (guard +
@@ -95,6 +120,20 @@ pub fn require_admin_ctx(ctx: neotales.web.Ctx, cfg: AuthWebConfig) -> AuthPrinc
     p
 }
 
+/// Resolves, then requires `scope` (see `require_scope`).
+pub fn require_scope_ctx(ctx: neotales.web.Ctx, cfg: AuthWebConfig, scope: str) -> AuthPrincipal needs { neotales.auth.AuthStore, std.sys.Clock } fails { neotales.web.WebError } {
+    let p: AuthPrincipal = principal_from_ctx(ctx, cfg)?
+    require_scope(p, scope)?
+    p
+}
+
+/// Resolves, then requires at least one of `roles`.
+pub fn require_any_role_ctx(ctx: neotales.web.Ctx, cfg: AuthWebConfig, roles: Vec<str>) -> AuthPrincipal needs { neotales.auth.AuthStore, std.sys.Clock } fails { neotales.web.WebError } {
+    let p: AuthPrincipal = principal_from_ctx(ctx, cfg)?
+    require_any_role(p, roles)?
+    p
+}
+
 /// The presented CSRF token for this request: first configured
 /// header with a value, else the configured form field.
 priv fn presented_csrf(ctx: neotales.web.Ctx, cfg: neotales.web.CsrfConfig) -> Option<str> {
@@ -124,12 +163,11 @@ pub fn enforce_cookie_csrf(ctx: neotales.web.Ctx, cfg: AuthWebConfig, p: AuthPri
     if p.kind != .SessionCookie {
         return ()
     }
-    let csrf_cfg: neotales.web.CsrfConfig = cfg.csrf.clone()
     neotales.web.csrf_check(
-        csrf_cfg,
+        cfg.csrf,
         ctx.method(),
-        ctx.cookie(csrf_cfg.cookie_name),
-        presented_csrf(ctx, csrf_cfg),
+        cookie_from_ctx(ctx, cfg.csrf.cookie_name),
+        presented_csrf(ctx, cfg.csrf),
         ctx.header("Origin"),
         ctx.header("Host"),
         ctx.header("Sec-Fetch-Site"),
@@ -138,12 +176,23 @@ pub fn enforce_cookie_csrf(ctx: neotales.web.Ctx, cfg: AuthWebConfig, p: AuthPri
 
 /// Origin/fetch-site enforcement for pre-authentication mutations
 /// (sign-in, register, proof requests) where no principal — and no
-/// double-submit token yet — exists: a `cross-site` fetch or a foreign
-/// `Origin` fails `419`; absent headers pass (non-browser clients).
-pub fn enforce_origin(ctx: neotales.web.Ctx) -> () fails { neotales.web.WebError } {
+/// double-submit token yet — exists. Fails `419` when:
+///
+/// - `Sec-Fetch-Site` is `cross-site` or `same-site` (ASCII-lowered
+///   comparison; `same-origin` and absent values pass), or
+/// - `Origin` is present and either `cfg.csrf.canonical_origin` is
+///   set and the origin does not exactly match it (scheme included,
+///   so an `http://` downgrade behind TLS fails), or no canonical
+///   origin is set and the origin does not match the `Host` header —
+///   including when `Host` is absent (fail closed, never open).
+///
+/// Absent `Origin` and `Sec-Fetch-Site` pass (non-browser clients).
+/// Call before parsing the request body.
+pub fn enforce_origin(ctx: neotales.web.Ctx, cfg: AuthWebConfig) -> () fails { neotales.web.WebError } {
     match ctx.header("Sec-Fetch-Site") {
         .Some(site) => {
-            if site.trim().lower() == "cross-site" {
+            let lowered: str = neotales.web.lower_ascii(site.trim())
+            if lowered == "cross-site" || lowered == "same-site" {
                 fail neotales.web.WebError.CsrfMismatch
             }
         },
@@ -151,13 +200,19 @@ pub fn enforce_origin(ctx: neotales.web.Ctx) -> () fails { neotales.web.WebError
     }
     match ctx.header("Origin") {
         .Some(origin) => {
-            match ctx.header("Host") {
-                .Some(host) => {
-                    if !neotales.web.origin_matches_host(origin, host) {
-                        fail neotales.web.WebError.CsrfMismatch
-                    }
-                },
-                .None => (),
+            if cfg.csrf.canonical_origin.len() > 0u64 {
+                if !neotales.web.origin_matches_expected(origin, cfg.csrf.canonical_origin) {
+                    fail neotales.web.WebError.CsrfMismatch
+                }
+            } else {
+                match ctx.header("Host") {
+                    .Some(host) => {
+                        if !neotales.web.origin_matches_host(origin, host) {
+                            fail neotales.web.WebError.CsrfMismatch
+                        }
+                    },
+                    .None => fail neotales.web.WebError.CsrfMismatch,
+                }
             }
         },
         .None => (),
@@ -186,11 +241,18 @@ pub fn auth_cookie_header(cfg: AuthWebConfig, raw_token: str) -> Option<str> {
 }
 
 /// The `Set-Cookie` value clearing the auth session cookie
-/// (`Max-Age=0`), or `None` when it cannot be formatted.
+/// (`Max-Age=0`), or `None` when it cannot be formatted. Builds the
+/// cookie options directly instead of cloning the whole config
+/// (engine/verifier key material included) to flip one field.
 pub fn clear_auth_cookie_header(cfg: AuthWebConfig) -> Option<str> {
-    let mut_hit: AuthWebConfig = cfg.clone()
-    mut_hit.cookie_max_age_secs = Option.Some(0u64)
-    http.Cookie.format(cfg.cookie_name, "", auth_cookie_options(mut_hit))
+    let opts: http.CookieOptions = http.CookieOptions {
+        http_only: true,
+        secure: cfg.cookie_secure,
+        same_site: if cfg.cookie_strict { http.SameSite.Strict } else { http.SameSite.Lax },
+        path: cfg.cookie_path.clone(),
+        max_age: Option.Some(0u64),
+    }
+    http.Cookie.format(cfg.cookie_name, "", opts)
 }
 
 /// Attaches the session `Set-Cookie` header to `reply` when issuable.

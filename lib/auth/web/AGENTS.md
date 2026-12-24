@@ -11,7 +11,15 @@ root `package.lock` entry `blood pkg lock` maintains).
 - **Pre-alpha unaudited crypto.** Never present as production-ready.
 - **Fail closed in precedence order.** Present-but-invalid credential
   rejects (`401`/`403`); never fall through API key → JWT → cookie.
-  Tenant mismatch is `403` even for valid credentials.
+  Duplicate/blank/malformed credential headers reject too
+  (`credentials_from_ctx_checked`). Tenant mismatch is `403` even
+  for valid credentials, and `expected_tenant_id` is enforced on
+  pre-auth routes before engine work.
+- **API keys are least-privilege by construction.** Key principals
+  carry their scopes only — never the owner's RBAC roles/permissions
+  — and keys can never mint/delete keys. JWT privilege claims are
+  honoured only with `trust_jwt_privilege_claims`; `sub` and
+  `tenant_id` JWT claims are required, never synthesized.
 - **No secret leakage.** `AuthPrincipal` carries no token/digest/hash;
   `web_error_from_auth` uses fixed messages only; `/me` and key lists
   never return digests. Presented API keys/proof tokens appear in a
@@ -35,12 +43,12 @@ root `package.lock` entry `blood pkg lock` maintains).
 
 | File | Contents |
 |---|---|
-| `src/guard.blood` | `AuthKind`, `AuthPrincipal`, `AuthWebConfig` (+ `now_unix`), `CredentialInput`, `credentials_from_ctx`, `principal_from_credentials`/`_ctx`, `AuthGuard`, `web_error_from_auth`, `bearer_is_api_key` |
-| `src/middleware.blood` | `require_auth/role/permission/tenant/mfa/admin` (+ `*_ctx`), `enforce_cookie_csrf`, `enforce_origin`, cookie helpers (`auth_cookie_header`, `clear_auth_cookie_header`, `with_auth_cookie`, …) |
-| `src/audit_bridge.blood` | `VaelxAuditBridge` (`new`/`from_traceparent`/`share`/`release`/`records`), `record_from_event`, `forward_event`, `audit_outcome_of`, layer `VaelxAuditHook` |
+| `src/guard.blood` | `AuthKind`, `AuthPrincipal`, `AuthWebConfig` (+ `now_unix`, `validate`, `api_key_max_ttl`), `CredentialInput`, `credentials_from_ctx`/`_checked` (+ `headers_all` scan), `principal_from_credentials`/`_ctx`/`optional_principal_from_ctx`, `AuthGuard`, `web_error_from_auth`, `bearer_is_api_key`, `check_tenant` |
+| `src/middleware.blood` | `require_auth/role/any_role/permission/scope/tenant/mfa/admin` (+ `*_ctx`), `enforce_cookie_csrf`, `enforce_origin(ctx, cfg)`, cookie helpers (`auth_cookie_header`, `clear_auth_cookie_header`, `with_auth_cookie`, …) |
+| `src/audit_bridge.blood` | `VaelxAuditBridge` (`new`/`from_traceparent`/`share`/`release`/`records`), `record_from_event`, `forward_event`/`forward_event_with`, `audit_outcome_of`, layer `VaelxAuditHook` |
 | `src/routes.blood` | `mount_auth_routes`/`mount_admin_routes`, `dispatch_auth_route`/`dispatch_admin_route`/`dispatch_auth_web`, layer `AuthWebApp`, route-offset consts `RT_*`/`ADM_*` |
 | `src/worker.blood` | `auth_route_mask`, `admin_route_mask`, `worker_config`, `new_auth_worker_pool`, `run_auth_worker_pool` (+ verified shareable-handler constraint notes) |
-| `src/auth_web_tests.blood` | 16 zero-socket tests (see README) |
+| `src/auth_web_tests.blood` | 29 zero-socket tests (see README) |
 
 ## Exact signatures (most-used)
 
@@ -53,6 +61,8 @@ pub struct AuthWebConfig { engine, jwt_verifier = .None, default_tenant_id = "",
     cookie_secure = true, cookie_strict = false, cookie_max_age_secs = .None,
     api_key_header = "X-API-Key", bearer_api_key_prefixes = [],
     expected_tenant_id = "", expected_issuer = "", expected_audience = "",
+    jwt_expectations_required = false, trust_jwt_privilege_claims = false,
+    api_key_allowed_scopes = [], api_key_max_ttl_secs = 0,
     csrf = CsrfConfig {}, expose_proof_tokens = false,
     auth_prefix = "/auth", admin_prefix = "/admin",
     auth_base_id = 1000, admin_base_id = 2000, mount_admin = true }
@@ -62,7 +72,11 @@ principal_from_ctx(ctx: neotales.web.Ctx, cfg) -> AuthPrincipal   // same needs/
 web_error_from_auth(e: neotales.auth.AuthError) -> neotales.web.WebError
 require_role(p: AuthPrincipal, role: str) -> () fails { WebError }        // 403
 require_mfa_ctx(ctx, cfg) -> AuthPrincipal needs { AuthStore, Clock } fails { WebError }
+cfg.validate() -> () fails { WebError }                       // startup config gate (500)
 enforce_cookie_csrf(ctx, cfg, p) -> () fails { WebError }   // session-kind only; 419
+enforce_origin(ctx, cfg) -> () fails { WebError }           // canonical-origin aware; 419
+credentials_from_ctx_checked(ctx, cfg) -> CredentialInput fails { WebError }
+forward_event_with(bridge, event, otel, ip, user_agent) -> DispatchReport
 mount_auth_routes(group: RouteGroup, mut router: WebRouter, cfg, base_id: u32) -> u32
 dispatch_auth_route(mut ctx: Ctx, cfg, base_id: u32) -> Option<http.Response>
     needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock }
@@ -144,7 +158,12 @@ blood test lib/auth/web/
 blood lint lib/auth/web/   # expect: ok: 0 lint findings
 ```
 
-Commit on the task branch (`wave2-auth-web` here; never
-`main`/`master`). Deferred: shareable `WorkerHandler` dispatch,
-OIDC flows (`neotales.auth.oidc`, Wave 2 Track E), user enumeration
-port (`GET /users` is lookup-or-self until `AuthStore` gains one).
+Commit on the task branch (never `main`/`master`; upstream default
+is `dev`). Deferred: shareable `WorkerHandler` dispatch, OIDC flows
+(`neotales.auth.oidc`), user enumeration port (`GET /users` is
+lookup-or-self until `AuthStore` gains one), engine-owned MFA
+session flags (`Session` has no `mfa_verified_at` yet — the web
+layer derives session-level MFA from issue time vs factor
+enablement), and per-request audit context inside engine-emitted
+events (the hook seam carries no request context; handler-emitted
+events use `forward_event_with` / explicit ip+user-agent).
