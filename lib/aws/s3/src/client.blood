@@ -4,7 +4,11 @@ namespace neotales.aws.s3
 // SigV4 (service `s3`, content-sha256 included), sends it over the
 // plain-HTTP transport in `http.blood`, and maps status + `<Error>`
 // XML onto `S3Error`. HTTPS endpoints fail closed with
-// `TlsNotSupported` before any byte is sent.
+// `TlsNotSupported` before any byte is sent. Server-supplied error
+// text (including HTTP-200 embedded `<Error>` documents and
+// per-object `DeleteObjects` errors) is always passed through
+// `redact_error_secrets` / `redact_diagnostic` with the request's
+// own secrets before it can reach a caller.
 
 /// An S3 client bound to one `S3Config`.
 pub struct S3Client {
@@ -41,7 +45,7 @@ pub fn S3Client.resolve_credentials(client: S3Client) -> neotales.aws.auth.AwsCr
             let resolved: Result<neotales.aws.auth.AwsCredentials, neotales.aws.auth.AwsAuthError> = try { .Ok(chain.credentials()?) } catch { e => .Err(e.clone()) }
             match resolved {
                 .Ok(creds) => creds.clone(),
-                .Err(err) => fail S3Error.from_auth(err.clone()),
+                .Err(err) => fail S3Error.from_auth(err),
             }
         }
     }
@@ -50,15 +54,91 @@ pub fn S3Client.resolve_credentials(client: S3Client) -> neotales.aws.auth.AwsCr
 /// The `Content-MD5` header value for a request body: standard
 /// base64 of the raw MD5 digest (`std.crypto.md5`).
 pub fn content_md5_base64(body: Vec<u8>) -> str {
-    std.enc.base64_str(std.crypto.md5(body.clone()), std.enc.Base64.Standard)
+    std.enc.base64_str(std.crypto.md5(body), std.enc.Base64.Standard)
 }
 
-/// Fails with `InvalidArgument` when `expires_s` is zero.
+/// Fails with `InvalidArgument` when `expires_s` is outside
+/// `1..=604800` (the SigV4 presigned-URL maximum of seven days).
 priv fn validate_expires(expires_s: u64) -> () fails { S3Error } {
-    if expires_s == 0u64 {
-        fail S3Error.InvalidArgument { message: "presigned url expiry must be greater than zero" }
+    if expires_s == 0u64 || expires_s > 604800u64 {
+        fail S3Error.InvalidArgument { message: "presigned url expiry must be between 1 and 604800 seconds" }
     }
     ()
+}
+
+/// Fails with `InvalidArgument` unless `method` is one of the
+/// presignable methods (`GET`, `HEAD`, `PUT`, `DELETE`).
+priv fn validate_presign_method(method: str) -> () fails { S3Error } {
+    if method != "GET" && method != "HEAD" && method != "PUT" && method != "DELETE" {
+        fail S3Error.InvalidArgument { message: "presigned url method must be GET, HEAD, PUT, or DELETE" }
+    }
+    ()
+}
+
+/// Fails with `InvalidArgument` when a multipart part number is
+/// outside `1..=10000` (the S3 per-upload part limit).
+priv fn validate_part_number(part_number: u64) -> () fails { S3Error } {
+    if part_number == 0u64 || part_number > 10000u64 {
+        fail S3Error.InvalidArgument { message: "multipart part number must be between 1 and 10000" }
+    }
+    ()
+}
+
+/// One signed request/response exchange against S3 (see
+/// `S3Client.execute_request`), additionally returning the secret
+/// values used for this request's signing so callers can redact
+/// embedded server error text on HTTP-200 responses.
+priv fn S3Client.execute_request_with_secrets(client: S3Client, method: str, bucket: Option<str>, key: Option<str>, query: Vec<(str, str)>, headers: Vec<(str, str)>, body: Vec<u8>, not_found_kind: str) -> (HttpResponse, Vec<str>) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
+    match bucket {
+        .Some(name) => validate_bucket_name(name)?,
+        .None => (),
+    }
+    match key {
+        .Some(k) => validate_object_key(k)?,
+        .None => (),
+    }
+    let creds = client.resolve_credentials()?
+    let secrets = credential_secrets(creds)
+    let target = build_target_from(client.config.endpoint, client.config.aws_region, client.config.force_path_style, bucket, key)?
+    require_plain_http_s3(target.endpoint)?
+    let signing = neotales.aws.auth.SigV4Request.new(method, target.raw_path).with_host(target.host_header)
+    for pair in query {
+        signing = signing.with_query_param(pair.0, pair.1)
+    }
+    for header in headers {
+        signing = signing.with_header(header.0, header.1)
+    }
+    signing = signing.with_body(body)
+    let signed: Result<neotales.aws.auth.SignedRequest, neotales.aws.auth.AwsAuthError> = try { .Ok(neotales.aws.auth.sign_request_now(creds, client.config.aws_region, "s3", signing)?) } catch { e => .Err(e.clone()) }
+    let signed_req = match signed {
+        .Ok(done) => done,
+        .Err(err) => fail redact_error_secrets(S3Error.from_auth(err), secrets),
+    }
+    let wire_headers: Vec<(str, str)> = []
+    for header in signed_req.headers {
+        let lower = neotales.aws.auth.lower_ascii(header.0)
+        if lower != "host" {
+            wire_headers.push(header.clone())
+        }
+    }
+    let query_text = neotales.aws.auth.canonical_query_string(query)
+    let wire_path = if query_text.is_empty() {
+        "${target.wire_path}"
+    } else {
+        "${target.wire_path}?${query_text}"
+    }
+    let http_req = HttpRequest { method: method.clone(), path: wire_path, host: target.host_header.clone(), headers: wire_headers, body: body.clone() }
+    let trust = s3_endpoint_trust(client.config.allow_private_ips, client.config.endpoint.is_some())
+    let resp = tcp_exchange_configured(target.endpoint, http_req, client.config.timeout_ms, trust)?
+    if resp.status >= 200u64 && resp.status < 300u64 {
+        return (resp, secrets)
+    }
+    let parsed = parse_s3_error(resp.body_text())
+    let (code, message) = match parsed {
+        .Some(pair) => (pair.0, pair.1),
+        .None => ("", ""),
+    }
+    fail redact_error_secrets(map_status_error(resp.status, code, message, not_found_kind), secrets)
 }
 
 /// One signed request/response exchange against S3.
@@ -70,71 +150,29 @@ priv fn validate_expires(expires_s: u64) -> () fails { S3Error } {
 /// credential material). `not_found_kind` is `"key"` for object
 /// operations and `"bucket"` otherwise; it decides what a bare 404
 /// with an empty body (typical of `HEAD`) means.
-pub fn S3Client.execute_request(client: S3Client, method: str, bucket: Option<str>, key: Option<str>, query: Vec<(str, str)>, headers: Vec<(str, str)>, body: Vec<u8>, not_found_kind: str) -> HttpResponse needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
-    match bucket.clone() {
-        .Some(name) => validate_bucket_name(name.clone())?,
-        .None => (),
+pub fn S3Client.execute_request(client: S3Client, method: str, bucket: Option<str>, key: Option<str>, query: Vec<(str, str)>, headers: Vec<(str, str)>, body: Vec<u8>, not_found_kind: str) -> HttpResponse needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
+    match client.execute_request_with_secrets(method, bucket, key, query, headers, body, not_found_kind)? {
+        (resp, _) => resp,
     }
-    match key.clone() {
-        .Some(k) => validate_object_key(k.clone())?,
-        .None => (),
-    }
-    let creds = client.resolve_credentials()?
-    let secrets = credential_secrets(creds.clone())
-    let target = build_target_from(client.config.endpoint.clone(), client.config.aws_region.clone(), client.config.force_path_style, bucket.clone(), key.clone())?
-    require_plain_http_s3(target.endpoint.clone())?
-    let signing = neotales.aws.auth.SigV4Request.new(method.clone(), target.raw_path.clone()).with_host(target.host_header.clone()).with_content_sha256()
-    for pair in query.clone() {
-        signing = signing.with_query_param(pair.0.clone(), pair.1.clone())
-    }
-    for header in headers.clone() {
-        signing = signing.with_header(header.0.clone(), header.1.clone())
-    }
-    signing = signing.with_body(body.clone())
-    let signed: Result<neotales.aws.auth.SignedRequest, neotales.aws.auth.AwsAuthError> = try { .Ok(neotales.aws.auth.sign_request_now(creds.clone(), client.config.aws_region.clone(), "s3", signing.clone())?) } catch { e => .Err(e.clone()) }
-    let signed_req = match signed {
-        .Ok(done) => done.clone(),
-        .Err(err) => fail redact_error_secrets(S3Error.from_auth(err.clone()), secrets.clone()),
-    }
-    let wire_headers: Vec<(str, str)> = []
-    for header in signed_req.headers.clone() {
-        let lower = neotales.aws.auth.lower_ascii(header.0.clone())
-        if lower != "host" {
-            wire_headers.push(header.clone())
-        }
-    }
-    let query_text = neotales.aws.auth.canonical_query_string(query.clone())
-    let wire_path = if query_text.is_empty() {
-        target.wire_path.clone()
-    } else {
-        "${target.wire_path}?${query_text}"
-    }
-    let http_req = HttpRequest.new(method.clone(), wire_path).with_host(target.host_header.clone()).with_headers(wire_headers.clone()).with_body(body.clone())
-    let resp = tcp_exchange(target.endpoint.clone(), http_req.clone())?
-    if resp.status >= 200u64 && resp.status < 300u64 {
-        return resp.clone()
-    }
-    let parsed = parse_s3_error(resp.body_text())
-    let (code, message) = match parsed {
-        .Some(pair) => (pair.0.clone(), pair.1.clone()),
-        .None => ("", ""),
-    }
-    fail redact_error_secrets(map_status_error(resp.status, code.clone(), message.clone(), not_found_kind.clone()), secrets.clone())
 }
 
-/// Returns the request with `headers` set (builder used by the
-/// signed-exchange path above).
-pub fn HttpRequest.with_headers(move req: HttpRequest, headers: Vec<(str, str)>) -> HttpRequest {
-    req.headers = headers.clone()
-    req
+/// Fails with the embedded `<Error>` of a 2xx response when one is
+/// present (S3 documents HTTP-200 `<Error>` for `CopyObject` and
+/// `CompleteMultipartUpload`; the treatment is applied to every
+/// XML-response operation here), redacted with `secrets`.
+priv fn fail_if_embedded_error(resp: HttpResponse, secrets: Vec<str>, not_found_kind: str) -> () fails { S3Error } {
+    match parse_s3_error(resp.body_text()) {
+        .Some(pair) => fail redact_error_secrets(map_status_error(resp.status, pair.0, pair.1, not_found_kind), secrets),
+        .None => (),
+    }
 }
 
 /// Metadata headers (`x-amz-meta-*`) of a response as
 /// `(key-without-prefix-lowercased, value)` pairs, in wire order.
 priv fn metadata_from_headers(resp: HttpResponse) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
-    for header in resp.headers.clone() {
-        let lower = neotales.aws.auth.lower_ascii(header.0.clone())
+    for header in resp.headers {
+        let lower = neotales.aws.auth.lower_ascii(header.0)
         if lower.starts_with("x-amz-meta-") {
             out.push((lower[11u64..].clone(), header.1.clone()))
         }
@@ -143,27 +181,43 @@ priv fn metadata_from_headers(resp: HttpResponse) -> Vec<(str, str)> {
 }
 
 /// User-metadata headers for a put-style request, from options.
-priv fn metadata_headers(options: PutObjectOptions) -> Vec<(str, str)> {
+/// Keys must be valid header-name tokens (checked before the
+/// `x-amz-meta-` prefix is prepended), duplicates (compared
+/// case-insensitively) are rejected, and values must not contain
+/// control bytes — all with `InvalidArgument`.
+priv fn metadata_headers(options: PutObjectOptions) -> Vec<(str, str)> fails { S3Error } {
     let out: Vec<(str, str)> = []
-    for pair in options.metadata.clone() {
-        out.push(("x-amz-meta-${neotales.aws.auth.lower_ascii(pair.0.clone())}", pair.1.clone()))
+    let seen: Vec<str> = []
+    for pair in options.metadata {
+        if !http_is_valid_header_name(pair.0) {
+            fail S3Error.InvalidArgument { message: "metadata key is not a valid header name" }
+        }
+        if http_contains_ctl(pair.1) {
+            fail S3Error.InvalidArgument { message: "metadata value contains control bytes" }
+        }
+        let lower = neotales.aws.auth.lower_ascii(pair.0)
+        if seen.contains(lower.clone()) {
+            fail S3Error.InvalidArgument { message: "duplicate metadata key" }
+        }
+        seen.push(lower.clone())
+        out.push(("x-amz-meta-${lower}", pair.1.clone()))
     }
     out
 }
 
 /// Put-style headers (`Content-Type`, `Cache-Control`, metadata)
 /// from `options`.
-priv fn put_headers(options: PutObjectOptions) -> Vec<(str, str)> {
+priv fn put_headers(options: PutObjectOptions) -> Vec<(str, str)> fails { S3Error } {
     let out: Vec<(str, str)> = []
     match options.content_type.clone() {
-        .Some(value) => out.push(("Content-Type", value.clone())),
+        .Some(value) => out.push(("Content-Type", value)),
         .None => (),
     }
     match options.cache_control.clone() {
-        .Some(value) => out.push(("Cache-Control", value.clone())),
+        .Some(value) => out.push(("Cache-Control", value)),
         .None => (),
     }
-    for header in metadata_headers(options.clone()).clone() {
+    for header in metadata_headers(options)? {
         out.push(header.clone())
     }
     out
@@ -172,24 +226,25 @@ priv fn put_headers(options: PutObjectOptions) -> Vec<(str, str)> {
 /// The `x-amz-version-id` response header, when present/non-empty.
 priv fn version_id_from(resp: HttpResponse) -> Option<str> {
     let value = resp.header("x-amz-version-id")
-    if value.is_empty() { .None } else { .Some(value.clone()) }
+    if value.is_empty() { .None } else { .Some(value) }
 }
 
 /// Creates `bucket`. Sends no body for `us-east-1`; other regions
 /// send a `CreateBucketConfiguration` document naming the region.
-pub fn S3Client.create_bucket(client: S3Client, bucket: str) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
-    validate_bucket_name(bucket.clone())?
+pub fn S3Client.create_bucket(client: S3Client, bucket: str) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
+    validate_bucket_name(bucket)?
+    validate_aws_region(client.config.aws_region)?
     if client.config.aws_region == "us-east-1" {
         let _ = client.execute_request("PUT", .Some(bucket.clone()), .None, [], [], [], "bucket")?
     } else {
-        let body = std.bytes.of_str(build_create_bucket_config(client.config.aws_region.clone()))
+        let body = std.bytes.of_str(build_create_bucket_config(client.config.aws_region))
         let _ = client.execute_request("PUT", .Some(bucket.clone()), .None, [], [("Content-Type", "application/xml")], body, "bucket")?
     }
     ()
 }
 
 /// Deletes `bucket` (which must be empty).
-pub fn S3Client.delete_bucket(client: S3Client, bucket: str) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
+pub fn S3Client.delete_bucket(client: S3Client, bucket: str) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
     let _ = client.execute_request("DELETE", .Some(bucket.clone()), .None, [], [], [], "bucket")?
     ()
 }
@@ -198,19 +253,19 @@ pub fn S3Client.delete_bucket(client: S3Client, bucket: str) -> () needs { std.s
 /// when it does, fails `NoSuchBucket` on 404 and `AccessDenied` on
 /// 403 (matching `head_object` conventions). See `bucket_exists`
 /// for a boolean convenience.
-pub fn S3Client.head_bucket(client: S3Client, bucket: str) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
+pub fn S3Client.head_bucket(client: S3Client, bucket: str) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
     let _ = client.execute_request("HEAD", .Some(bucket.clone()), .None, [], [], [], "bucket")?
     ()
 }
 
 /// Whether `bucket` exists: `head_bucket` mapped to a boolean —
 /// `false` only on `NoSuchBucket`; every other failure propagates.
-pub fn S3Client.bucket_exists(client: S3Client, bucket: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
+pub fn S3Client.bucket_exists(client: S3Client, bucket: str) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
     let outcome: Result<bool, S3Error> = try {
-        client.head_bucket(bucket.clone())?
+        client.head_bucket(bucket)?
         .Ok(true)
     } catch {
-        e => .Err(e.clone()),
+        e => .Err(e),
     }
     match outcome {
         .Ok(found) => found,
@@ -218,181 +273,250 @@ pub fn S3Client.bucket_exists(client: S3Client, bucket: str) -> bool needs { std
             if kind_err.kind() == "no_such_bucket" {
                 false
             } else {
-                fail kind_err.clone()
+                fail kind_err
             }
         }
     }
 }
 
 /// Lists every bucket visible to the configured credentials.
-pub fn S3Client.list_buckets(client: S3Client) -> Vec<BucketInfo> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
-    let resp = client.execute_request("GET", .None, .None, [], [], [], "bucket")?
-    parse_list_buckets(resp.body_text())?
+pub fn S3Client.list_buckets(client: S3Client) -> Vec<BucketInfo> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
+    let outcome = client.execute_request_with_secrets("GET", .None, .None, [], [], [], "bucket")?
+    match outcome {
+        (resp, secrets) => {
+            fail_if_embedded_error(resp, secrets, "bucket")?
+            parse_list_buckets(resp.body_text())?
+        }
+    }
 }
 
 /// Stores `body` at `bucket`/`key`, applying `options`
 /// (`Content-Type`, `Cache-Control`, `x-amz-meta-*` headers). The
 /// returned ETag has surrounding quotes stripped.
-pub fn S3Client.put_object(client: S3Client, bucket: str, key: str, body: Vec<u8>, options: PutObjectOptions) -> PutObjectResult needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
-    let resp = client.execute_request("PUT", .Some(bucket.clone()), .Some(key.clone()), [], put_headers(options.clone()), body.clone(), "key")?
-    PutObjectResult.new(strip_etag_quotes(resp.header("ETag")), version_id_from(resp.clone()))
+pub fn S3Client.put_object(client: S3Client, bucket: str, key: str, body: Vec<u8>, options: PutObjectOptions) -> PutObjectResult needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
+    let resp = client.execute_request("PUT", .Some(bucket.clone()), .Some(key.clone()), [], put_headers(options)?, body, "key")?
+    PutObjectResult { etag: strip_etag_quotes(resp.header("ETag")), version_id: version_id_from(resp) }
 }
 
 /// Fetches `bucket`/`key`, applying `options` (`Range`, `If-Match`,
 /// `If-None-Match`). The body is returned byte-exact.
-pub fn S3Client.get_object(client: S3Client, bucket: str, key: str, options: GetObjectOptions) -> GetObjectResult needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
+pub fn S3Client.get_object(client: S3Client, bucket: str, key: str, options: GetObjectOptions) -> GetObjectResult needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
     let headers: Vec<(str, str)> = []
     match options.range.clone() {
-        .Some(value) => headers.push(("Range", value.clone())),
+        .Some(value) => headers.push(("Range", value)),
         .None => (),
     }
     match options.if_match.clone() {
-        .Some(value) => headers.push(("If-Match", value.clone())),
+        .Some(value) => headers.push(("If-Match", value)),
         .None => (),
     }
     match options.if_none_match.clone() {
-        .Some(value) => headers.push(("If-None-Match", value.clone())),
+        .Some(value) => headers.push(("If-None-Match", value)),
         .None => (),
     }
-    let resp = client.execute_request("GET", .Some(bucket.clone()), .Some(key.clone()), [], headers.clone(), [], "key")?
-    let length = parse_header_u64(resp.header("Content-Length")) ?? resp.body.len()
-    GetObjectResult.new(
-        resp.body.clone(),
-        resp.header("Content-Type"),
-        strip_etag_quotes(resp.header("ETag")),
-        length,
-        resp.header("Last-Modified"),
-        metadata_from_headers(resp.clone()),
-    )
+    let resp = client.execute_request("GET", .Some(bucket.clone()), .Some(key.clone()), [], headers, [], "key")?
+    let content_type = resp.header("Content-Type")
+    let etag = strip_etag_quotes(resp.header("ETag"))
+    let last_modified = resp.header("Last-Modified")
+    let metadata = metadata_from_headers(resp)
+    let content_length = parse_header_u64(resp.header("Content-Length")) ?? resp.body.len()
+    match move resp {
+        HttpResponse { status: _, reason: _, headers: _, body } => GetObjectResult { body, content_type, etag, content_length, last_modified, metadata },
+    }
 }
 
 /// Fetches only the headers of `bucket`/`key` (a `HEAD` request; no
 /// body is read). A 404 fails `NoSuchKey`.
-pub fn S3Client.head_object(client: S3Client, bucket: str, key: str) -> HeadObjectResult needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
+pub fn S3Client.head_object(client: S3Client, bucket: str, key: str) -> HeadObjectResult needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
     let resp = client.execute_request("HEAD", .Some(bucket.clone()), .Some(key.clone()), [], [], [], "key")?
-    HeadObjectResult.new(
-        resp.header("Content-Type"),
-        strip_etag_quotes(resp.header("ETag")),
-        parse_header_u64(resp.header("Content-Length")) ?? 0u64,
-        resp.header("Last-Modified"),
-        metadata_from_headers(resp.clone()),
-    )
+    HeadObjectResult {
+        content_type: resp.header("Content-Type"),
+        etag: strip_etag_quotes(resp.header("ETag")),
+        content_length: parse_header_u64(resp.header("Content-Length")) ?? 0u64,
+        last_modified: resp.header("Last-Modified"),
+        metadata: metadata_from_headers(resp),
+    }
 }
 
 /// Deletes the single object `bucket`/`key`.
-pub fn S3Client.delete_object(client: S3Client, bucket: str, key: str) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
+pub fn S3Client.delete_object(client: S3Client, bucket: str, key: str) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
     let _ = client.execute_request("DELETE", .Some(bucket.clone()), .Some(key.clone()), [], [], [], "key")?
     ()
 }
 
 /// Deletes many keys in one request
 /// (`POST /<bucket>?delete` with a `Content-MD5` header over the
-/// XML body). Per-object failures come back in
-/// `DeleteObjectsResult.errors`, not as request failures.
-pub fn S3Client.delete_objects(client: S3Client, bucket: str, keys: Vec<str>) -> DeleteObjectsResult needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
-    validate_bucket_name(bucket.clone())?
+/// XML body; at most 1000 keys per request, the S3 limit).
+/// Per-object failures come back in `DeleteObjectsResult.errors`,
+/// not as request failures — with their `code`/`message` (and
+/// keys) redacted of this request's secrets and capped like every
+/// diagnostic.
+pub fn S3Client.delete_objects(client: S3Client, bucket: str, keys: Vec<str>) -> DeleteObjectsResult needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
+    validate_bucket_name(bucket)?
     if keys.is_empty() {
         fail S3Error.InvalidArgument { message: "delete_objects needs at least one key" }
     }
-    for key in keys.clone() {
-        validate_object_key(key.clone())?
+    if keys.len() > 1000u64 {
+        fail S3Error.InvalidArgument { message: "delete_objects accepts at most 1000 keys per request" }
     }
-    let body_text = build_delete_objects(keys.clone())
-    let body = std.bytes.of_str(body_text)
-    let headers: Vec<(str, str)> = [("Content-Type", "application/xml"), ("Content-MD5", content_md5_base64(body.clone()))]
-    let resp = client.execute_request("POST", .Some(bucket.clone()), .None, [("delete", "")], headers.clone(), body.clone(), "bucket")?
-    parse_delete_objects(resp.body_text())?
+    for key in keys {
+        validate_object_key(key)?
+    }
+    let body = std.bytes.of_str(build_delete_objects(keys))
+    let headers: Vec<(str, str)> = [("Content-Type", "application/xml"), ("Content-MD5", content_md5_base64(body))]
+    let outcome = client.execute_request_with_secrets("POST", .Some(bucket.clone()), .None, [("delete", "")], headers, body, "bucket")?
+    match outcome {
+        (resp, secrets) => {
+            let parsed = parse_delete_objects(resp.body_text())?
+            let deleted: Vec<DeletedObject> = []
+            for entry in parsed.deleted {
+                deleted.push(DeletedObject { key: redact_texts(entry.key, secrets), version_id: entry.version_id.clone() })
+            }
+            let errors: Vec<DeleteObjectError> = []
+            for entry in parsed.errors {
+                errors.push(DeleteObjectError {
+                    key: redact_texts(entry.key, secrets),
+                    code: redact_diagnostic(entry.code, secrets),
+                    message: redact_diagnostic(entry.message, secrets),
+                })
+            }
+            DeleteObjectsResult { deleted, errors }
+        }
+    }
 }
 
-/// Copies `src_bucket`/`src_key` to `dst_bucket`/`dst_key` with an
+/// Copies the object identified by `src` to `dst` with an
 /// `x-amz-copy-source` header naming the percent-encoded source
-/// path (`/<src_bucket>/<encoded_key>`).
-pub fn S3Client.copy_object(client: S3Client, src_bucket: str, src_key: str, dst_bucket: str, dst_key: str) -> CopyObjectResult needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
-    validate_bucket_name(src_bucket.clone())?
-    validate_bucket_name(dst_bucket.clone())?
-    validate_object_key(src_key.clone())?
-    validate_object_key(dst_key.clone())?
-    let source = "/${src_bucket}/${encode_object_key(src_key.clone())}"
-    let resp = client.execute_request("PUT", .Some(dst_bucket.clone()), .Some(dst_key.clone()), [], [("x-amz-copy-source", source.clone())], [], "key")?
-    parse_copy_object(resp.body_text())?
+/// path (`/<src_bucket>/<encoded_key>`). An HTTP-200 response
+/// carrying an embedded `<Error>` (documented for `CopyObject`)
+/// fails with that error, redacted.
+pub fn S3Client.copy_object(client: S3Client, src: ObjectRef, dst: ObjectRef) -> CopyObjectResult needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
+    validate_bucket_name(src.bucket)?
+    validate_bucket_name(dst.bucket)?
+    validate_object_key(src.key)?
+    validate_object_key(dst.key)?
+    let source = "/${src.bucket}/${encode_object_key(src.key)}"
+    let outcome = client.execute_request_with_secrets("PUT", .Some(dst.bucket.clone()), .Some(dst.key.clone()), [], [("x-amz-copy-source", source)], [], "key")?
+    match outcome {
+        (resp, secrets) => {
+            fail_if_embedded_error(resp, secrets, "key")?
+            parse_copy_object(resp.body_text())?
+        }
+    }
 }
 
 /// Lists one page of `bucket` with ListObjectsV2 semantics
-/// (`GET /<bucket>?list-type=2&...`).
-pub fn S3Client.list_objects_v2(client: S3Client, bucket: str, options: ListObjectsV2Options) -> ListObjectsV2Result needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
+/// (`GET /<bucket>?list-type=2&...`). `max_keys` is clamped to
+/// `1..=1000`.
+pub fn S3Client.list_objects_v2(client: S3Client, bucket: str, options: ListObjectsV2Options) -> ListObjectsV2Result needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
     let query: Vec<(str, str)> = [("list-type", "2")]
     match options.prefix.clone() {
-        .Some(value) => query.push(("prefix", value.clone())),
+        .Some(value) => query.push(("prefix", value)),
         .None => (),
     }
     match options.delimiter.clone() {
-        .Some(value) => query.push(("delimiter", value.clone())),
+        .Some(value) => query.push(("delimiter", value)),
         .None => (),
     }
     match options.max_keys {
-        .Some(value) => query.push(("max-keys", "${value}")),
+        .Some(value) => {
+            let clamped: u64 = if value < 1u64 {
+                1u64
+            } else if value > 1000u64 {
+                1000u64
+            } else {
+                value
+            }
+            query.push(("max-keys", "${clamped}"))
+        }
         .None => (),
     }
     match options.continuation_token.clone() {
-        .Some(value) => query.push(("continuation-token", value.clone())),
+        .Some(value) => query.push(("continuation-token", value)),
         .None => (),
     }
     match options.start_after.clone() {
-        .Some(value) => query.push(("start-after", value.clone())),
+        .Some(value) => query.push(("start-after", value)),
         .None => (),
     }
-    let resp = client.execute_request("GET", .Some(bucket.clone()), .None, query.clone(), [], [], "bucket")?
-    parse_list_objects_v2(resp.body_text())?
+    let outcome = client.execute_request_with_secrets("GET", .Some(bucket.clone()), .None, query, [], [], "bucket")?
+    match outcome {
+        (resp, secrets) => {
+            fail_if_embedded_error(resp, secrets, "bucket")?
+            parse_list_objects_v2(resp.body_text())?
+        }
+    }
 }
 
 /// Starts a multipart upload (`POST /<bucket>/<key>?uploads`),
 /// applying put-style `options` headers to the eventual object.
-pub fn S3Client.create_multipart_upload(client: S3Client, bucket: str, key: str, options: PutObjectOptions) -> CreateMultipartUploadResult needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
-    let resp = client.execute_request("POST", .Some(bucket.clone()), .Some(key.clone()), [("uploads", "")], put_headers(options.clone()), [], "key")?
-    parse_initiate_multipart_upload(resp.body_text())?
+pub fn S3Client.create_multipart_upload(client: S3Client, bucket: str, key: str, options: PutObjectOptions) -> CreateMultipartUploadResult needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
+    let outcome = client.execute_request_with_secrets("POST", .Some(bucket.clone()), .Some(key.clone()), [("uploads", "")], put_headers(options)?, [], "key")?
+    match outcome {
+        (resp, secrets) => {
+            fail_if_embedded_error(resp, secrets, "key")?
+            parse_initiate_multipart_upload(resp.body_text())?
+        }
+    }
 }
 
 /// Uploads one part (`PUT ...?partNumber=<n>&uploadId=<id>`).
-/// `part_number` is 1-based. The returned ETag is quote-stripped.
-pub fn S3Client.upload_part(client: S3Client, bucket: str, key: str, upload_id: str, part_number: u64, body: Vec<u8>) -> UploadPartResult needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
-    if part_number == 0u64 {
-        fail S3Error.InvalidArgument { message: "multipart part number must be at least 1" }
-    }
+/// `part_number` is 1-based and at most 10000. The returned ETag
+/// is quote-stripped and the result carries `part_number`.
+pub fn S3Client.upload_part(client: S3Client, bucket: str, key: str, upload_id: str, part_number: u64, body: Vec<u8>) -> UploadPartResult needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
+    validate_part_number(part_number)?
     if upload_id.is_empty() {
         fail S3Error.InvalidArgument { message: "multipart upload id must not be empty" }
     }
-    let resp = client.execute_request("PUT", .Some(bucket.clone()), .Some(key.clone()), [("partNumber", "${part_number}"), ("uploadId", upload_id.clone())], [], body.clone(), "key")?
-    UploadPartResult.new(strip_etag_quotes(resp.header("ETag")))
+    let resp = client.execute_request("PUT", .Some(bucket.clone()), .Some(key.clone()), [("partNumber", "${part_number}"), ("uploadId", upload_id.clone())], [], body, "key")?
+    UploadPartResult.new(strip_etag_quotes(resp.header("ETag"))).with_part_number(part_number)
 }
 
 /// Completes a multipart upload
 /// (`POST ...?uploadId=<id>` with a sorted `CompleteMultipartUpload`
-/// document). Backend S3 may answer 200 with an embedded `<Error>`
-/// for asynchronous completion failures; the common synchronous
-/// error shapes surface as request failures like every other call.
-pub fn S3Client.complete_multipart_upload(client: S3Client, bucket: str, key: str, upload_id: str, parts: Vec<CompletedPart>) -> CompleteMultipartUploadResult needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
+/// document). At most 10000 parts, each numbered `1..=10000`, with
+/// no duplicate part numbers — all checked locally. Backend S3 may
+/// answer 200 with an embedded `<Error>` for asynchronous
+/// completion failures; that surfaces as a (redacted) request
+/// failure like every other call.
+pub fn S3Client.complete_multipart_upload(client: S3Client, bucket: str, key: str, upload_id: str, parts: Vec<CompletedPart>) -> CompleteMultipartUploadResult needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
     if upload_id.is_empty() {
         fail S3Error.InvalidArgument { message: "multipart upload id must not be empty" }
     }
     if parts.is_empty() {
         fail S3Error.InvalidArgument { message: "completing a multipart upload needs at least one part" }
     }
-    for part in parts.clone() {
-        if part.part_number == 0u64 {
-            fail S3Error.InvalidArgument { message: "multipart part number must be at least 1" }
+    if parts.len() > 10000u64 {
+        fail S3Error.InvalidArgument { message: "completing a multipart upload accepts at most 10000 parts" }
+    }
+    for part in parts {
+        validate_part_number(part.part_number)?
+        if part.etag.trim().is_empty() {
+            fail S3Error.InvalidArgument { message: "completed part etag must not be empty" }
         }
     }
-    let body = std.bytes.of_str(build_complete_multipart_upload(parts.clone()))
-    let resp = client.execute_request("POST", .Some(bucket.clone()), .Some(key.clone()), [("uploadId", upload_id.clone())], [("Content-Type", "application/xml")], body.clone(), "key")?
-    match parse_s3_error(resp.body_text()) {
-        .Some(pair) => fail map_status_error(resp.status, pair.0.clone(), pair.1.clone(), "key"),
-        .None => parse_complete_multipart_upload(resp.body_text())?,
+    let sorted_parts: Vec<CompletedPart> = parts.clone()
+    sorted_parts.sort_by({ (a: CompletedPart, b: CompletedPart) -> std.Ordering => a.part_number.cmp(b.part_number) })
+    let i = 1u64
+    while i < sorted_parts.len() {
+        if sorted_parts[i].part_number == sorted_parts[i - 1u64].part_number {
+            fail S3Error.InvalidArgument { message: "completed parts contain a duplicate part number" }
+        }
+        i = i + 1u64
+    }
+    let body = std.bytes.of_str(build_complete_multipart_upload(parts))
+    let outcome = client.execute_request_with_secrets("POST", .Some(bucket.clone()), .Some(key.clone()), [("uploadId", upload_id.clone())], [("Content-Type", "application/xml")], body, "key")?
+    match outcome {
+        (resp, secrets) => {
+            fail_if_embedded_error(resp, secrets, "key")?
+            parse_complete_multipart_upload(resp.body_text())?
+        }
     }
 }
 
 /// Aborts a multipart upload (`DELETE ...?uploadId=<id>`),
 /// discarding every part uploaded under it.
-pub fn S3Client.abort_multipart_upload(client: S3Client, bucket: str, key: str, upload_id: str) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
+pub fn S3Client.abort_multipart_upload(client: S3Client, bucket: str, key: str, upload_id: str) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
     if upload_id.is_empty() {
         fail S3Error.InvalidArgument { message: "multipart upload id must not be empty" }
     }
@@ -402,6 +526,12 @@ pub fn S3Client.abort_multipart_upload(client: S3Client, bucket: str, key: str, 
 
 /// Builds a presigned URL for `method` on `bucket`/`key`.
 ///
+/// `expires_s` must be `1..=604800` (the SigV4 maximum) and
+/// `method` one of `GET`/`HEAD`/`PUT`/`DELETE`. Keys containing
+/// `?` or `#` are rejected: their raw form would start a query or
+/// fragment in the URL given to the signer and corrupt the result
+/// (use direct requests for such keys).
+///
 /// `neotales.aws.auth.presign_url` signs the canonical URI of the
 /// URL it is given and then returns that URL verbatim as the
 /// prefix. Passing an already-encoded URL would double-encode the
@@ -410,24 +540,28 @@ pub fn S3Client.abort_multipart_upload(client: S3Client, bucket: str, key: str, 
 /// *raw-path* URL and rewrites the returned prefix to the encoded
 /// wire path, keeping the query string (already percent-encoded by
 /// `presign_url`) untouched — the signature then covers exactly the
-/// path a client will send. Keys containing `?` remain unsupported
-/// here (their raw form would start a query in the URL given to the
-/// signer); use direct requests for those.
+/// path a client will send. With `?`/`#` excluded from both the
+/// key and the (validated) endpoint, the first `?` in the signed
+/// URL is unambiguously the query delimiter.
 pub fn S3Client.presign_for(client: S3Client, method: str, bucket: str, key: str, expires_s: u64, amz_date: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
-    validate_bucket_name(bucket.clone())?
-    validate_object_key(key.clone())?
+    validate_bucket_name(bucket)?
+    validate_object_key(key)?
     validate_expires(expires_s)?
+    validate_presign_method(method)?
+    if key.contains("?") || key.contains("#") {
+        fail S3Error.InvalidArgument { message: "presigned urls do not support keys containing '?' or '#'" }
+    }
     let creds = client.resolve_credentials()?
-    let secrets = credential_secrets(creds.clone())
-    let target = build_target_from(client.config.endpoint.clone(), client.config.aws_region.clone(), client.config.force_path_style, .Some(bucket.clone()), .Some(key.clone()))?
+    let secrets = credential_secrets(creds)
+    let target = build_target_from(client.config.endpoint, client.config.aws_region, client.config.force_path_style, .Some(bucket.clone()), .Some(key.clone()))?
     let raw_url = "${target.endpoint.scheme}://${target.host_header}${target.raw_path}"
-    let signed: Result<str, neotales.aws.auth.AwsAuthError> = try { .Ok(neotales.aws.auth.presign_url(creds.clone(), client.config.aws_region.clone(), "s3", method.clone(), raw_url.clone(), amz_date.clone(), expires_s, [])?) } catch { e => .Err(e.clone()) }
+    let signed: Result<str, neotales.aws.auth.AwsAuthError> = try { .Ok(neotales.aws.auth.presign_url(creds, client.config.aws_region, "s3", method, raw_url, amz_date, expires_s, [])?) } catch { e => .Err(e.clone()) }
     let signed_url = match signed {
-        .Ok(url) => url.clone(),
-        .Err(err) => fail redact_error_secrets(S3Error.from_auth(err.clone()), secrets.clone()),
+        .Ok(url) => url,
+        .Err(err) => fail redact_error_secrets(S3Error.from_auth(err), secrets),
     }
     let query_at: Option<u64> = .None
-    let bytes = std.bytes.of_str(signed_url.clone())
+    let bytes = std.bytes.of_str(signed_url)
     let i = 0u64
     while i < bytes.len() {
         if bytes[i] == 63u8 && query_at.is_none() {
@@ -438,7 +572,7 @@ pub fn S3Client.presign_for(client: S3Client, method: str, bucket: str, key: str
     }
     match query_at {
         .Some(at) => "${target.endpoint.scheme}://${target.host_header}${target.wire_path}${signed_url[at..]}",
-        .None => signed_url.clone(),
+        .None => signed_url,
     }
 }
 
@@ -447,14 +581,28 @@ pub fn S3Client.presign_for(client: S3Client, method: str, bucket: str, key: str
 pub fn S3Client.presign_get_object(client: S3Client, bucket: str, key: str, expires_s: u64) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
     let now = neotales.aws.auth.now_epoch_s()
     let (amz_date, _) = neotales.aws.auth.format_amz_timestamps(now)
-    client.presign_get_object_at(bucket.clone(), key.clone(), expires_s, amz_date.clone())?
+    client.presign_get_object_at(bucket, key, expires_s, amz_date)?
 }
 
 /// A presigned `GET` URL for `bucket`/`key` valid for `expires_s`
 /// seconds from `amz_date` (`YYYYMMDDTHHMMSSZ`) — the deterministic
 /// form for tests.
 pub fn S3Client.presign_get_object_at(client: S3Client, bucket: str, key: str, expires_s: u64, amz_date: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
-    client.presign_for("GET", bucket.clone(), key.clone(), expires_s, amz_date.clone())?
+    client.presign_for("GET", bucket, key, expires_s, amz_date)?
+}
+
+/// A presigned `HEAD` URL for `bucket`/`key`, valid for
+/// `expires_s` seconds from now.
+pub fn S3Client.presign_head_object(client: S3Client, bucket: str, key: str, expires_s: u64) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
+    let now = neotales.aws.auth.now_epoch_s()
+    let (amz_date, _) = neotales.aws.auth.format_amz_timestamps(now)
+    client.presign_head_object_at(bucket, key, expires_s, amz_date)?
+}
+
+/// A presigned `HEAD` URL for `bucket`/`key` valid for `expires_s`
+/// seconds from `amz_date` — the deterministic form for tests.
+pub fn S3Client.presign_head_object_at(client: S3Client, bucket: str, key: str, expires_s: u64, amz_date: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
+    client.presign_for("HEAD", bucket, key, expires_s, amz_date)?
 }
 
 /// A presigned `PUT` URL for `bucket`/`key`, valid for
@@ -462,13 +610,13 @@ pub fn S3Client.presign_get_object_at(client: S3Client, bucket: str, key: str, e
 pub fn S3Client.presign_put_object(client: S3Client, bucket: str, key: str, expires_s: u64) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
     let now = neotales.aws.auth.now_epoch_s()
     let (amz_date, _) = neotales.aws.auth.format_amz_timestamps(now)
-    client.presign_put_object_at(bucket.clone(), key.clone(), expires_s, amz_date.clone())?
+    client.presign_put_object_at(bucket, key, expires_s, amz_date)?
 }
 
 /// A presigned `PUT` URL for `bucket`/`key` valid for `expires_s`
 /// seconds from `amz_date` — the deterministic form for tests.
 pub fn S3Client.presign_put_object_at(client: S3Client, bucket: str, key: str, expires_s: u64, amz_date: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
-    client.presign_for("PUT", bucket.clone(), key.clone(), expires_s, amz_date.clone())?
+    client.presign_for("PUT", bucket, key, expires_s, amz_date)?
 }
 
 /// A presigned `DELETE` URL for `bucket`/`key`, valid for
@@ -476,12 +624,12 @@ pub fn S3Client.presign_put_object_at(client: S3Client, bucket: str, key: str, e
 pub fn S3Client.presign_delete_object(client: S3Client, bucket: str, key: str, expires_s: u64) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
     let now = neotales.aws.auth.now_epoch_s()
     let (amz_date, _) = neotales.aws.auth.format_amz_timestamps(now)
-    client.presign_delete_object_at(bucket.clone(), key.clone(), expires_s, amz_date.clone())?
+    client.presign_delete_object_at(bucket, key, expires_s, amz_date)?
 }
 
 /// A presigned `DELETE` URL for `bucket`/`key` valid for
 /// `expires_s` seconds from `amz_date` — the deterministic form for
 /// tests.
 pub fn S3Client.presign_delete_object_at(client: S3Client, bucket: str, key: str, expires_s: u64, amz_date: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { S3Error } {
-    client.presign_for("DELETE", bucket.clone(), key.clone(), expires_s, amz_date.clone())?
+    client.presign_for("DELETE", bucket, key, expires_s, amz_date)?
 }
