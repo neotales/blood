@@ -22,6 +22,15 @@ pub const MAX_INHERITANCE_DEPTH: u64 = 64
 /// Maximum aggregate bytes produced by Bake variable substitution.
 pub const MAX_SUBSTITUTION_BYTES: u64 = 4194304
 
+/// Maximum aggregate bytes of merged target definitions materialized
+/// during resolution, including inherited descriptions. Charging each
+/// merged definition (including its description) before materialization
+/// bounds the memory a small document can expand to via inheritance.
+pub const MAX_EXPANDED_BYTES: u64 = 4194304
+
+/// Maximum number of targets in a document or planned target graph.
+pub const MAX_GRAPH_TARGETS: u64 = 100000
+
 /// Errors produced while parsing and planning Bake documents.
 @derive(Eq)
 pub enum BakeError {
@@ -50,6 +59,10 @@ pub enum BakeError {
     /// A requested target or group selector matched nothing.
     UnknownSelection(str),
     /// A `target:` context reference was empty or malformed.
+    ///
+    /// `reference` carries the offending context key name, never the
+    /// expanded reference value: expanded values may embed variable
+    /// values (secrets), so echoing them would leak into diagnostics.
     InvalidTargetReference { target: str, reference: str },
     /// A string used a Bake variable that was not declared or had no value.
     UnresolvedVariable(str),
@@ -59,18 +72,19 @@ pub enum BakeError {
     ResourceLimitExceeded { resource: str, limit: u64 },
 }
 
-/// Joins names for cycle diagnostics.
+/// Joins names for cycle diagnostics, accumulating into a single
+/// `std.bytes.Bytes` buffer instead of reallocating per name.
 priv fn join_names(names: Vec<str>) -> str {
-    let out = ""
+    let buf = std.bytes.Bytes.new()
     let i = 0u64
     for name in names {
         if i > 0u64 {
-            out = "${out} -> "
+            buf.push_str(" -> ")
         }
-        out = "${out}${name}"
+        buf.push_str(name)
         i = i + 1u64
     }
-    out
+    buf.into_str_lossy()
 }
 
 /// Returns a diagnostic message for this Bake error.
@@ -88,10 +102,25 @@ pub fn BakeError.message(error: BakeError) -> str {
         .GroupCycle { trace } => "Bake group cycle: ${join_names(trace)}",
         .DependencyCycle { trace } => "Bake dependency cycle: ${join_names(trace)}",
         .UnknownSelection(name) => "Bake selection matched nothing: ${name}",
-        .InvalidTargetReference { target, reference } => "Bake target ${target} has invalid target reference ${reference}",
+        .InvalidTargetReference { target, reference } => "Bake target ${target} has invalid target reference for context ${reference}",
         .UnresolvedVariable(name) => "unresolved Bake variable: ${name}",
         .DepthLimitExceeded { graph, limit } => "Bake ${graph} graph exceeds depth ${limit}",
         .ResourceLimitExceeded { resource, limit } => "Bake ${resource} exceeds limit ${limit}",
+    }
+}
+
+/// Returns a one-line description of this Bake error. Alias for
+/// `message`, matching the `describe` convention of sibling packages.
+pub fn BakeError.describe(error: BakeError) -> str {
+    error.message()
+}
+
+impl std.Show for BakeError {
+    fn show(x: Self, mut s: str) {
+        // `message` never echoes expanded variable values (see
+        // `InvalidTargetReference`), so showing an error cannot leak a
+        // secret the way showing a resolved target's fields could.
+        s.push(x.message())
     }
 }
 
@@ -204,7 +233,7 @@ pub struct BakeTarget {
 /// Returns the build-argument entry for `name`: outer `None` means the
 /// argument is absent; inner `None` means present with a null value.
 pub fn BakeTarget.arg(target: BakeTarget, name: str) -> Option<Option<str>> {
-    for pair in target.args.clone() {
+    for pair in target.args {
         if pair.0 == name {
             return .Some(pair.1.clone())
         }
@@ -214,7 +243,7 @@ pub fn BakeTarget.arg(target: BakeTarget, name: str) -> Option<Option<str>> {
 
 /// Returns the label entry for `name` (see `arg` for the `Option` shape).
 pub fn BakeTarget.label(target: BakeTarget, name: str) -> Option<Option<str>> {
-    for pair in target.labels.clone() {
+    for pair in target.labels {
         if pair.0 == name {
             return .Some(pair.1.clone())
         }
@@ -224,7 +253,7 @@ pub fn BakeTarget.label(target: BakeTarget, name: str) -> Option<Option<str>> {
 
 /// Returns the named context `name`, when declared.
 pub fn BakeTarget.context_ref(target: BakeTarget, name: str) -> Option<str> {
-    for pair in target.contexts.clone() {
+    for pair in target.contexts {
         if pair.0 == name {
             return .Some(pair.1.clone())
         }
@@ -238,11 +267,44 @@ pub fn BakeTarget.context_ref(target: BakeTarget, name: str) -> Option<str> {
 /// the caller provides, plus declared defaults during resolution.
 pub struct VariableValues {
     priv pairs_list: Vec<(str, str)>,
+    priv index: std.SecureMap<str, u64>,
+}
+
+/// Returns a SipHash key for a pure (effect-free) `std.SecureMap` index,
+/// derived from a fresh unique id (the `neotales.dotenv` pattern). It
+/// never latches a hardcoded process seed, which would poison the
+/// runtime root seed for later callers.
+@overflow(wrap)
+priv fn bake_sip_key() -> std.crypto.SipKey {
+    let unique = std.sync.next_unique_id()
+    let seed = unique * 11400714819323198485u64 + 7046029288634856823u64
+    let k0 = seed ^ (unique * 11400714819323198485u64)
+    let k1 = (seed ^ (unique + 7046029288634856823u64)) * 2685821657736338717u64
+    let bytes: [u8; 16] = [0u8; 16]
+    let i = 0u64
+    while i < 8u64 {
+        bytes[i] = ((k0 >> (i * 8u64)) & 255u64).to_u8()
+        bytes[i + 8u64] = ((k1 >> (i * 8u64)) & 255u64).to_u8()
+        i = i + 1u64
+    }
+    std.crypto.SipKey.from_bytes(bytes)
+}
+
+/// Creates an empty name-to-slot index. `std.SecureMap` (keyed SipHash)
+/// is used instead of unseeded maps so untrusted JSON keys cannot mount
+/// a hash-flooding attack; declaration order stays in the parallel Vec.
+priv fn fresh_name_index() -> std.SecureMap<str, u64> {
+    std.SecureMap.with_key(bake_sip_key())
+}
+
+/// Creates an empty name set backed by the same keyed index.
+priv fn fresh_name_set() -> std.SecureMap<str, bool> {
+    std.SecureMap.with_key(bake_sip_key())
 }
 
 /// Creates an empty value set.
 pub fn VariableValues.new() -> VariableValues {
-    VariableValues { pairs_list: [] }
+    VariableValues { pairs_list: [], index: fresh_name_index() }
 }
 
 /// Creates values from caller-owned pairs. Later pairs replace earlier
@@ -255,27 +317,27 @@ pub fn VariableValues.from_pairs(pairs: [(str, str)]) -> VariableValues {
     values
 }
 
-/// Adds or replaces a variable value.
+/// Adds or replaces a variable value. O(1) via the `SecureMap` index;
+/// replacement keeps the first-insertion position.
 pub fn VariableValues.insert(mut values: VariableValues, name: str, value: str) {
-    let i = 0u64
-    while i < values.pairs_list.len() {
-        if values.pairs_list[i].0 == name {
-            values.pairs_list[i] = (name.clone(), value.clone())
-            return ()
+    match values.index.get_cloned_str(name) {
+        .Some(slot) => {
+            values.pairs_list[slot] = (name.clone(), value.clone())
         }
-        i = i + 1u64
+        .None => {
+            let slot = values.pairs_list.len()
+            values.index.insert(name.clone(), slot)
+            values.pairs_list.push((name.clone(), value.clone()))
+        }
     }
-    values.pairs_list.push((name.clone(), value.clone()))
 }
 
 /// Returns a value by name.
 pub fn VariableValues.get(values: VariableValues, name: str) -> Option<str> {
-    for pair in values.pairs_list.clone() {
-        if pair.0 == name {
-            return .Some(pair.1.clone())
-        }
+    match values.index.get_cloned_str(name) {
+        .Some(slot) => .Some(values.pairs_list[slot].1.clone()),
+        .None => .None,
     }
-    .None
 }
 
 /// Returns whether a name is explicitly present, including an empty value.
@@ -301,7 +363,7 @@ pub fn VariableValues.entries(values: VariableValues) -> Vec<(str, str)> {
 /// Returns the names in first-insertion order.
 pub fn VariableValues.names(values: VariableValues) -> Vec<str> {
     let out: Vec<str> = []
-    for pair in values.pairs_list.clone() {
+    for pair in values.pairs_list {
         out.push(pair.0.clone())
     }
     out
@@ -330,7 +392,7 @@ pub fn BakeDocument.new() -> BakeDocument {
 /// Returns the names of declared targets in declaration order.
 pub fn BakeDocument.target_names(document: BakeDocument) -> Vec<str> {
     let out: Vec<str> = []
-    for pair in document.targets.clone() {
+    for pair in document.targets {
         out.push(pair.0.clone())
     }
     out
@@ -339,7 +401,7 @@ pub fn BakeDocument.target_names(document: BakeDocument) -> Vec<str> {
 /// Returns the names of declared groups in declaration order.
 pub fn BakeDocument.group_names(document: BakeDocument) -> Vec<str> {
     let out: Vec<str> = []
-    for pair in document.groups.clone() {
+    for pair in document.groups {
         out.push(pair.0.clone())
     }
     out
@@ -348,7 +410,7 @@ pub fn BakeDocument.group_names(document: BakeDocument) -> Vec<str> {
 /// Returns the names of declared variables in declaration order.
 pub fn BakeDocument.variable_names(document: BakeDocument) -> Vec<str> {
     let out: Vec<str> = []
-    for pair in document.variables.clone() {
+    for pair in document.variables {
         out.push(pair.0.clone())
     }
     out
@@ -356,7 +418,7 @@ pub fn BakeDocument.variable_names(document: BakeDocument) -> Vec<str> {
 
 /// Returns a declared target definition by name.
 pub fn BakeDocument.target(document: BakeDocument, name: str) -> Option<BakeTargetDefinition> {
-    for pair in document.targets.clone() {
+    for pair in document.targets {
         if pair.0 == name {
             return .Some(pair.1.clone())
         }
@@ -366,7 +428,7 @@ pub fn BakeDocument.target(document: BakeDocument, name: str) -> Option<BakeTarg
 
 /// Returns a declared group by name.
 pub fn BakeDocument.group(document: BakeDocument, name: str) -> Option<BakeGroup> {
-    for pair in document.groups.clone() {
+    for pair in document.groups {
         if pair.0 == name {
             return .Some(pair.1.clone())
         }
@@ -376,7 +438,7 @@ pub fn BakeDocument.group(document: BakeDocument, name: str) -> Option<BakeGroup
 
 /// Returns a declared variable by name.
 pub fn BakeDocument.variable(document: BakeDocument, name: str) -> Option<BakeVariable> {
-    for pair in document.variables.clone() {
+    for pair in document.variables {
         if pair.0 == name {
             return .Some(pair.1.clone())
         }
@@ -394,8 +456,9 @@ priv fn validate_name(kind: str, name: str) -> () fails { BakeError } {
     let valid_length = !name.is_empty() && name.len() <= MAX_NAME_BYTES
     let i = 0u64
     let chars_ok = true
+    let bytes: [u8] = name
     while i < name.len() {
-        let byte = name.byte(i)
+        let byte = bytes[i]
         let ok = (byte >= 0x30u8 && byte <= 0x39u8) || (byte >= 0x41u8 && byte <= 0x5au8) || (byte >= 0x61u8 && byte <= 0x7au8) || byte == 0x5fu8 || byte == 0x2du8
         if !ok {
             chars_ok = false
@@ -408,32 +471,100 @@ priv fn validate_name(kind: str, name: str) -> () fails { BakeError } {
     ()
 }
 
+/// Validates every variable, group, and target name in a document,
+/// rejecting invalid, overlong, and duplicate names.
+///
+/// `BakeDocument` fields are `pub`, so callers can construct documents
+/// that never went through `from_json`; resolution must not trust that
+/// names were validated on the way in.
+priv fn validate_document_names(document: BakeDocument) -> () fails { BakeError } {
+    let seen_variables = fresh_name_set()
+    let i = 0u64
+    while i < document.variables.len() {
+        let name = document.variables[i].0.clone()
+        validate_name("variable", name)?
+        if seen_variables.contains_str(name) {
+            fail BakeError.InvalidDocument("duplicate variable name ${name}")
+        }
+        seen_variables.insert(name.clone(), true)
+        i = i + 1u64
+    }
+    let seen_groups = fresh_name_set()
+    let j = 0u64
+    while j < document.groups.len() {
+        let name = document.groups[j].0.clone()
+        validate_name("group", name)?
+        if seen_groups.contains_str(name) {
+            fail BakeError.InvalidDocument("duplicate group name ${name}")
+        }
+        seen_groups.insert(name.clone(), true)
+        j = j + 1u64
+    }
+    let seen_targets = fresh_name_set()
+    let k = 0u64
+    while k < document.targets.len() {
+        let name = document.targets[k].0.clone()
+        validate_name("target", name)?
+        if seen_targets.contains_str(name) {
+            fail BakeError.InvalidDocument("duplicate target name ${name}")
+        }
+        seen_targets.insert(name.clone(), true)
+        k = k + 1u64
+    }
+    ()
+}
+
+/// Builds a name-to-position index over an ordered pair list in O(n).
+/// Used on hot paths instead of rescanning lists per lookup (O(n²)).
+priv fn pair_index<V>(pairs: Vec<(str, V)>) -> std.SecureMap<str, u64> {
+    let index = fresh_name_index()
+    let i = 0u64
+    while i < pairs.len() {
+        index.insert(pairs[i].0.clone(), i)
+        i = i + 1u64
+    }
+    index
+}
+
 /// Finds `needle` in `value` at or after `from`.
+///
+/// Operates on raw bytes via `std.bytes.find`: slicing `str` at byte
+/// offsets that land inside a multi-byte code point traps with
+/// `utf8_boundary`, so bytewise search is the only safe scan here.
+/// `std.bytes.find` returns `to` when absent; a non-empty needle can
+/// never match at `value.len()`, so that result means "not found".
 priv fn find_from(value: str, needle: str, from: u64) -> Option<u64> {
     if needle.is_empty() {
         return .Some(from)
     }
-    if needle.len() > value.len() || from > value.len() {
+    if from >= value.len() {
         return .None
     }
-    let i = from
-    while i + needle.len() <= value.len() {
-        if value[i..i + needle.len()] == needle {
-            return .Some(i)
-        }
-        i = i + 1u64
+    let at = std.bytes.find(value, from, value.len(), needle)
+    if at >= value.len() {
+        .None
+    } else {
+        .Some(at)
     }
-    .None
 }
 
 /// Returns an object's members as ordered pairs. Fails with
-/// `InvalidDocument` when `value` is not an object.
+/// `InvalidDocument` when `value` is not an object or repeats a key:
+/// duplicate JSON keys are rejected everywhere (top-level sections,
+/// section entries, target fields, and string maps) instead of silently
+/// merging sections or taking the last value. The duplicate check is
+/// O(n) via a `std.SecureMap` index, never an O(n²) scan.
 priv fn expect_object(value: std.json.Value, what: str) -> Vec<(str, std.json.Value)> fails { BakeError } {
     match value {
         .Object { keys, values } => {
             let out: Vec<(str, std.json.Value)> = []
+            let seen = fresh_name_set()
             let i = 0u64
             while i < keys.len() && i < values.len() {
+                if seen.contains_str(keys[i]) {
+                    fail BakeError.InvalidDocument("${what} has duplicate key ${keys[i]}")
+                }
+                seen.insert(keys[i].clone(), true)
                 out.push((keys[i].clone(), values[i].clone()))
                 i = i + 1u64
             }
@@ -538,45 +669,6 @@ priv fn upsert_opt_pair(mut pairs: Vec<(str, Option<str>)>, key: str, value: Opt
     pairs.push((key.clone(), value.clone()))
 }
 
-/// Upserts a variable into a document pair list.
-priv fn upsert_variable_in(mut pairs: Vec<(str, BakeVariable)>, name: str, variable: BakeVariable) {
-    let i = 0u64
-    while i < pairs.len() {
-        if pairs[i].0 == name {
-            pairs[i] = (name.clone(), variable.clone())
-            return ()
-        }
-        i = i + 1u64
-    }
-    pairs.push((name.clone(), variable.clone()))
-}
-
-/// Upserts a group into a document pair list.
-priv fn upsert_group_in(mut pairs: Vec<(str, BakeGroup)>, name: str, group: BakeGroup) {
-    let i = 0u64
-    while i < pairs.len() {
-        if pairs[i].0 == name {
-            pairs[i] = (name.clone(), group.clone())
-            return ()
-        }
-        i = i + 1u64
-    }
-    pairs.push((name.clone(), group.clone()))
-}
-
-/// Upserts a target definition into a document pair list.
-priv fn upsert_target_in(mut pairs: Vec<(str, BakeTargetDefinition)>, name: str, target: BakeTargetDefinition) {
-    let i = 0u64
-    while i < pairs.len() {
-        if pairs[i].0 == name {
-            pairs[i] = (name.clone(), target.clone())
-            return ()
-        }
-        i = i + 1u64
-    }
-    pairs.push((name.clone(), target.clone()))
-}
-
 /// Whether a string slice contains `needle`.
 priv fn slice_contains_str(items: [str], needle: str) -> bool {
     for item in items {
@@ -589,7 +681,7 @@ priv fn slice_contains_str(items: [str], needle: str) -> bool {
 
 /// Fails when an object contains a field outside `allowed`.
 priv fn reject_unknown_fields(pairs: Vec<(str, std.json.Value)>, allowed: [str], path: str) -> () fails { BakeError } {
-    for pair in pairs.clone() {
+    for pair in pairs {
         let known = slice_contains_str(allowed, pair.0)
         if !known {
             fail BakeError.UnsupportedField { path: path.clone(), field: pair.0.clone() }
@@ -758,14 +850,14 @@ pub fn BakeDocument.from_json(text: str) -> BakeDocument fails { BakeError } {
     let variables: Vec<(str, BakeVariable)> = []
     let groups: Vec<(str, BakeGroup)> = []
     let targets: Vec<(str, BakeTargetDefinition)> = []
-    for pair in top.clone() {
+    for pair in top {
         match pair.0.clone() {
             "variable" => {
                 let section = expect_object(pair.1, "variable")?
                 for entry in section {
                     validate_name("variable", entry.0)?
                     let variable = parse_variable(entry.1, entry.0)?
-                    upsert_variable_in(mut variables, entry.0, variable)
+                    variables.push((entry.0.clone(), variable))
                 }
             }
             "group" => {
@@ -773,7 +865,7 @@ pub fn BakeDocument.from_json(text: str) -> BakeDocument fails { BakeError } {
                 for entry in section {
                     validate_name("group", entry.0)?
                     let group = parse_group(entry.1, entry.0)?
-                    upsert_group_in(mut groups, entry.0, group)
+                    groups.push((entry.0.clone(), group))
                 }
             }
             "groups" => {
@@ -781,7 +873,7 @@ pub fn BakeDocument.from_json(text: str) -> BakeDocument fails { BakeError } {
                 for entry in section {
                     validate_name("group", entry.0)?
                     let group = parse_group(entry.1, entry.0)?
-                    upsert_group_in(mut groups, entry.0, group)
+                    groups.push((entry.0.clone(), group))
                 }
             }
             "target" => {
@@ -789,7 +881,7 @@ pub fn BakeDocument.from_json(text: str) -> BakeDocument fails { BakeError } {
                 for entry in section {
                     validate_name("target", entry.0)?
                     let target = parse_target(entry.1, entry.0)?
-                    upsert_target_in(mut targets, entry.0, target)
+                    targets.push((entry.0.clone(), target))
                 }
             }
             _ => fail BakeError.UnsupportedField { path: "document", field: pair.0.clone() },
@@ -804,64 +896,66 @@ pub fn parse_json(text: str) -> BakeDocument fails { BakeError } {
 }
 
 /// Merges `overlay` onto `base`: present scalars and lists replace, maps
-/// merge by key. `inherits` is never copied by a merge.
+/// merge by key. `inherits` is never copied by a merge. Overlay fields
+/// are borrowed (each stored value is cloned exactly once) instead of
+/// cloning whole `Option<Vec<...>>` trees before matching.
 priv fn merge_definition(mut base: BakeTargetDefinition, overlay: BakeTargetDefinition) {
-    match overlay.context.clone() {
+    match overlay.context {
         .Some(value) => base.context = .Some(value.clone()),
         .None => {}
     }
-    match overlay.dockerfile.clone() {
+    match overlay.dockerfile {
         .Some(value) => base.dockerfile = .Some(value.clone()),
         .None => {}
     }
-    match overlay.args.clone() {
+    match overlay.args {
         .Some(entries) => {
             let current: Vec<(str, Option<str>)> = match base.args.clone() {
-                .Some(existing) => existing.clone(),
+                .Some(existing) => existing,
                 .None => [],
             }
-            for entry in entries.clone() {
+            for entry in entries {
                 upsert_opt_pair(mut current, entry.0, entry.1)
             }
             base.args = .Some(current)
         }
         .None => {}
     }
-    match overlay.labels.clone() {
+    match overlay.labels {
         .Some(entries) => {
             let current: Vec<(str, Option<str>)> = match base.labels.clone() {
-                .Some(existing) => existing.clone(),
+                .Some(existing) => existing,
                 .None => [],
             }
-            for entry in entries.clone() {
+            for entry in entries {
                 upsert_opt_pair(mut current, entry.0, entry.1)
             }
             base.labels = .Some(current)
         }
         .None => {}
     }
-    match overlay.contexts.clone() {
+    match overlay.contexts {
         .Some(entries) => {
             let current: Vec<(str, str)> = match base.contexts.clone() {
-                .Some(existing) => existing.clone(),
+                .Some(existing) => existing,
                 .None => [],
             }
-            for entry in entries.clone() {
+            for entry in entries {
                 upsert_str_pair(mut current, entry.0, entry.1)
             }
             base.contexts = .Some(current)
         }
         .None => {}
     }
-    match overlay.tags.clone() {
+    match overlay.tags {
         .Some(value) => base.tags = .Some(value.clone()),
         .None => {}
     }
-    match overlay.platforms.clone() {
+    match overlay.platforms {
         .Some(value) => base.platforms = .Some(value.clone()),
         .None => {}
     }
-    match overlay.target.clone() {
+    match overlay.target {
         .Some(value) => base.target = .Some(value.clone()),
         .None => {}
     }
@@ -873,10 +967,87 @@ priv fn merge_definition(mut base: BakeTargetDefinition, overlay: BakeTargetDefi
         .Some(value) => base.pull = .Some(value),
         .None => {}
     }
-    match overlay.description.clone() {
+    match overlay.description {
         .Some(value) => base.description = .Some(value.clone()),
         .None => {}
     }
+}
+
+/// Total bytes of every string in a merged definition, including the
+/// (never expanded) description. This is the unit charged against
+/// `MAX_EXPANDED_BYTES`: an inherited multi-KiB description is charged
+/// to every target that inherits it, so a small document cannot expand
+/// into unbounded resolved definitions.
+priv fn definition_bytes(definition: BakeTargetDefinition) -> u64 {
+    let total = 0u64
+    match definition.context {
+        .Some(text) => total = total + text.len(),
+        .None => {}
+    }
+    match definition.dockerfile {
+        .Some(text) => total = total + text.len(),
+        .None => {}
+    }
+    match definition.args {
+        .Some(entries) => {
+            for entry in entries {
+                total = total + entry.0.len()
+                match entry.1 {
+                    .Some(text) => total = total + text.len(),
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    match definition.labels {
+        .Some(entries) => {
+            for entry in entries {
+                total = total + entry.0.len()
+                match entry.1 {
+                    .Some(text) => total = total + text.len(),
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    match definition.contexts {
+        .Some(entries) => {
+            for entry in entries {
+                total = total + entry.0.len() + entry.1.len()
+            }
+        }
+        .None => {}
+    }
+    match definition.tags {
+        .Some(items) => {
+            for item in items {
+                total = total + item.len()
+            }
+        }
+        .None => {}
+    }
+    match definition.platforms {
+        .Some(items) => {
+            for item in items {
+                total = total + item.len()
+            }
+        }
+        .None => {}
+    }
+    match definition.target {
+        .Some(text) => total = total + text.len(),
+        .None => {}
+    }
+    match definition.description {
+        .Some(text) => total = total + text.len(),
+        .None => {}
+    }
+    for name in definition.inherits {
+        total = total + name.len()
+    }
+    total
 }
 
 /// Returns the cycle trace for `repeated` in `stack`, repeated at both ends.
@@ -901,12 +1072,15 @@ priv fn cycle_trace(stack: Vec<str>, repeated: str) -> Vec<str> {
 }
 
 /// Resolves one target's merged definition recursively, memoizing into
-/// `resolved` and detecting cycles via `stack`.
-priv fn resolve_one(name: str, document: BakeDocument, mut resolved: Vec<(str, BakeTargetDefinition)>, mut stack: Vec<str>) -> BakeTargetDefinition fails { BakeError } {
-    for pair in resolved.clone() {
-        if pair.0 == name {
-            return pair.1.clone()
-        }
+/// `resolved` (indexed by `resolved_index`) and detecting cycles via
+/// `stack`. Each newly merged definition — inherited descriptions
+/// included — is charged against `MAX_EXPANDED_BYTES` at memoize time,
+/// before it is stored or materialized, so unbounded inheritance
+/// fan-out fails early instead of after allocating every merge.
+priv fn resolve_one(name: str, document: BakeDocument, target_index: std.SecureMap<str, u64>, mut resolved: Vec<(str, BakeTargetDefinition)>, mut resolved_index: std.SecureMap<str, u64>, mut stack: Vec<str>, mut expanded_total: u64) -> BakeTargetDefinition fails { BakeError } {
+    match resolved_index.get_cloned_str(name) {
+        .Some(slot) => return resolved[slot].1.clone(),
+        .None => {}
     }
     if pair_list_contains(stack, name) {
         fail BakeError.InheritanceCycle { trace: cycle_trace(stack, name) }
@@ -914,88 +1088,94 @@ priv fn resolve_one(name: str, document: BakeDocument, mut resolved: Vec<(str, B
     if stack.len() >= MAX_INHERITANCE_DEPTH {
         fail BakeError.DepthLimitExceeded { graph: "inheritance", limit: MAX_INHERITANCE_DEPTH }
     }
-    let declaration = match document.target(name) {
-        .Some(definition) => definition,
+    let declaration: BakeTargetDefinition = match target_index.get_cloned_str(name) {
+        .Some(slot) => document.targets[slot].1.clone(),
         .None => fail BakeError.MissingTarget(name.clone()),
     }
     stack.push(name.clone())
     let merged_holder = BakeTargetDefinition.empty()
     let merged = merged_holder
     for base_name in declaration.inherits.clone() {
-        if document.target(base_name).is_none() {
+        if !target_index.contains_str(base_name) {
             fail BakeError.MissingInheritance { target: name.clone(), base: base_name.clone() }
         }
-        let base_definition = resolve_one(base_name, document, mut resolved, mut stack)?
+        let base_definition = resolve_one(base_name, document, target_index, mut resolved, mut resolved_index, mut stack, mut expanded_total)?
         merge_definition(mut merged, base_definition)
     }
     merge_definition(mut merged, declaration)
     let keep = stack.len() - 1u64
     stack.truncate(keep)
+    let charged = definition_bytes(merged) + name.len()
+    if charged > MAX_EXPANDED_BYTES - expanded_total {
+        fail BakeError.ResourceLimitExceeded { resource: "expanded bytes", limit: MAX_EXPANDED_BYTES }
+    }
+    expanded_total = expanded_total + charged
+    let slot = resolved.len()
+    resolved_index.insert(name.clone(), slot)
     resolved.push((name.clone(), merged.clone()))
     merged
 }
 
-/// Appends a piece under the substitution budget, returning the new output
-/// and the new total.
-priv fn append_bounded(output: str, piece: str, used: u64) -> (str, u64) fails { BakeError } {
-    let next = used + piece.len()
+/// Charges `piece_len` against the substitution budget, returning the
+/// new total. `total` never exceeds the budget on entry (every charge
+/// is checked), so the addition cannot overflow in practice.
+priv fn charge_substitution(total: u64, piece_len: u64) -> u64 fails { BakeError } {
+    let next = total + piece_len
     if next > MAX_SUBSTITUTION_BYTES {
         fail BakeError.ResourceLimitExceeded { resource: "variable substitution", limit: MAX_SUBSTITUTION_BYTES }
     }
-    ("${output}${piece}", next)
+    next
 }
 
 /// Expands `${NAME}` references in `value`. An unterminated `${` and an
 /// empty `${}` stay literal; an unknown name fails with
-/// `UnresolvedVariable`.
+/// `UnresolvedVariable`. Output accumulates into one `std.bytes.Bytes`
+/// buffer (no per-piece reallocation); all slice boundaries are at
+/// ASCII `$`/`}` bytes found by bytewise search, so multi-byte UTF-8
+/// elsewhere in the value is copied verbatim and can never trap.
 priv fn expand_string(value: str, values: VariableValues, used: u64) -> (str, u64) fails { BakeError } {
-    let out = ""
+    let buf = std.bytes.Bytes.new()
     let total = used
     let pos = 0u64
     while pos < value.len() {
-        let start_opt = find_from(value, "$${", pos)
-        if start_opt is .None {
-            let rest: view str = value[pos..value.len()]
-            let appended = append_bounded(out, rest.clone(), total)?
-            out = appended.0
-            total = appended.1
-            pos = value.len()
-        } else {
-            let start: u64 = match start_opt { .Some(found) => found, .None => fail BakeError.InvalidDocument("expansion scan") }
-            let literal: view str = value[pos..start]
-            let appended = append_bounded(out, literal.clone(), total)?
-            out = appended.0
-            total = appended.1
-            let after_start = start + 2u64
-            let end_opt = find_from(value, "}", after_start)
-            if end_opt is .None {
-                let rest: view str = value[start..value.len()]
-                let appended2 = append_bounded(out, rest.clone(), total)?
-                out = appended2.0
-                total = appended2.1
+        match find_from(value, "$${", pos) {
+            .None => {
+                total = charge_substitution(total, value.len() - pos)?
+                buf.push_str_range(value, pos, value.len() - pos)
                 pos = value.len()
-            } else {
-                let end: u64 = match end_opt { .Some(found) => found, .None => fail BakeError.InvalidDocument("expansion scan") }
-                let var_name: view str = value[after_start..end]
-                if var_name.is_empty() {
-                    let piece: view str = value[start..end + 1u64]
-                    let appended3 = append_bounded(out, piece.clone(), total)?
-                    out = appended3.0
-                    total = appended3.1
-                } else {
-                    let replacement: str = match values.get(var_name.clone()) {
-                        .Some(text) => text.clone(),
-                        .None => fail BakeError.UnresolvedVariable(var_name.to_owned()),
-                    }
-                    let appended4 = append_bounded(out, replacement, total)?
-                    out = appended4.0
-                    total = appended4.1
+            }
+            .Some(start) => {
+                if start > pos {
+                    total = charge_substitution(total, start - pos)?
+                    buf.push_str_range(value, pos, start - pos)
                 }
-                pos = end + 1u64
+                let after_start = start + 2u64
+                match find_from(value, "}", after_start) {
+                    .None => {
+                        total = charge_substitution(total, value.len() - start)?
+                        buf.push_str_range(value, start, value.len() - start)
+                        pos = value.len()
+                    }
+                    .Some(end) => {
+                        if end == after_start {
+                            total = charge_substitution(total, end + 1u64 - start)?
+                            buf.push_str_range(value, start, end + 1u64 - start)
+                        } else {
+                            let var_name: view str = value[after_start..end]
+                            let replacement: str = match values.get(var_name.clone()) {
+                                .Some(text) => text,
+                                .None => fail BakeError.UnresolvedVariable(var_name.to_owned()),
+                            }
+                            total = charge_substitution(total, replacement.len())?
+                            buf.push_str(replacement)
+                        }
+                        pos = end + 1u64
+                    }
+                }
             }
         }
     }
-    (out, total)
+    (buf.into_str_lossy(), total)
 }
 
 /// Expands an optional string under the shared budget.
@@ -1015,7 +1195,7 @@ priv fn expand_list(values: Option<Vec<str>>, variables: VariableValues, used: u
     let total = used
     match values {
         .Some(items) => {
-            for item in items.clone() {
+            for item in items {
                 let expanded = expand_string(item, variables, total)?
                 total = expanded.1
                 if !expanded.0.is_empty() && !out.contains(expanded.0.clone()) {
@@ -1034,8 +1214,8 @@ priv fn expand_opt_map(values: Option<Vec<(str, Option<str>)>>, variables: Varia
     let total = used
     match values {
         .Some(items) => {
-            for pair in items.clone() {
-                match pair.1.clone() {
+            for pair in items {
+                match pair.1 {
                     .Some(text) => {
                         let expanded = expand_string(text, variables, total)?
                         total = expanded.1
@@ -1056,7 +1236,7 @@ priv fn expand_str_map(values: Option<Vec<(str, str)>>, variables: VariableValue
     let total = used
     match values {
         .Some(items) => {
-            for pair in items.clone() {
+            for pair in items {
                 let expanded = expand_string(pair.1, variables, total)?
                 total = expanded.1
                 out.push((pair.0.clone(), expanded.0.clone()))
@@ -1143,7 +1323,7 @@ priv fn effective_values(document: BakeDocument, caller: VariableValues) -> Vari
     for pair in caller.entries() {
         effective.insert(pair.0, pair.1)
     }
-    for pair in document.variables.clone() {
+    for pair in document.variables {
         match pair.1.default_value.clone() {
             .Some(default_text) => {
                 if !caller.contains(pair.0) {
@@ -1158,14 +1338,19 @@ priv fn effective_values(document: BakeDocument, caller: VariableValues) -> Vari
 
 /// Returns the named-context dependencies of a resolved target in
 /// declaration order, validating each `target:` reference.
+///
+/// An invalid reference fails with `InvalidTargetReference` carrying
+/// the context key name only. The expanded reference value is never
+/// copied into the error: it may embed a variable expansion whose
+/// value must not leak into diagnostics.
 priv fn target_dependencies(target: BakeTarget) -> Vec<str> fails { BakeError } {
     let out: Vec<str> = []
-    for pair in target.contexts.clone() {
+    for pair in target.contexts {
         if pair.1.starts_with("target:") {
             let dependency = pair.1[7u64..pair.1.len()].clone()
             let valid: bool = try { validate_name("target", dependency)?; true } catch { BakeError.InvalidName { .. } => false, _ => ? }
             if !valid {
-                fail BakeError.InvalidTargetReference { target: target.name.clone(), reference: pair.1.clone() }
+                fail BakeError.InvalidTargetReference { target: target.name.clone(), reference: pair.0.clone() }
             }
             if !out.contains(dependency.clone()) {
                 out.push(dependency.clone())
@@ -1175,19 +1360,18 @@ priv fn target_dependencies(target: BakeTarget) -> Vec<str> fails { BakeError } 
     out
 }
 
-/// Finds a resolved target by name.
-priv fn resolved_named(resolved: Vec<BakeTarget>, name: str) -> Option<BakeTarget> {
-    for target in resolved.clone() {
-        if target.name == name {
-            return .Some(target.clone())
-        }
+/// Finds a resolved target by name via its `SecureMap` slot index.
+priv fn resolved_at(resolved: Vec<BakeTarget>, resolved_index: std.SecureMap<str, u64>, name: str) -> Option<BakeTarget> {
+    match resolved_index.get_cloned_str(name) {
+        .Some(slot) => .Some(resolved[slot].clone()),
+        .None => .None,
     }
-    .None
 }
 
-/// DFS-validates one target's context graph.
-priv fn check_context_target(name: str, resolved: Vec<BakeTarget>, mut stack: Vec<str>, mut done: Vec<str>) -> () fails { BakeError } {
-    if pair_list_contains(done, name) {
+/// DFS-validates one target's context graph. `done` memoizes visited
+/// targets so diamond-shaped context graphs stay linear.
+priv fn check_context_target(name: str, resolved: Vec<BakeTarget>, resolved_index: std.SecureMap<str, u64>, mut stack: Vec<str>, mut done: std.SecureMap<str, bool>) -> () fails { BakeError } {
+    if done.contains_str(name) {
         return ()
     }
     if pair_list_contains(stack, name) {
@@ -1196,27 +1380,28 @@ priv fn check_context_target(name: str, resolved: Vec<BakeTarget>, mut stack: Ve
     if stack.len() >= MAX_INHERITANCE_DEPTH {
         fail BakeError.DepthLimitExceeded { graph: "dependency", limit: MAX_INHERITANCE_DEPTH }
     }
-    let target = match resolved_named(resolved, name) {
+    let target = match resolved_at(resolved, resolved_index, name) {
         .Some(target) => target,
         .None => fail BakeError.MissingTarget(name.clone()),
     }
     let dependencies = target_dependencies(target)?
     stack.push(name.clone())
-    for dependency in dependencies.clone() {
-        if resolved_named(resolved, dependency).is_none() {
+    for dependency in dependencies {
+        if resolved_at(resolved, resolved_index, dependency).is_none() {
             fail BakeError.MissingTarget(dependency.clone())
         }
-        check_context_target(dependency, resolved, mut stack, mut done)?
+        check_context_target(dependency, resolved, resolved_index, mut stack, mut done)?
     }
     let keep = stack.len() - 1u64
     stack.truncate(keep)
-    done.push(name.clone())
+    done.insert(name.clone(), true)
     ()
 }
 
-/// DFS-validates one group (existence and cycles).
-priv fn check_group(name: str, document: BakeDocument, mut stack: Vec<str>, mut done: Vec<str>) -> () fails { BakeError } {
-    if pair_list_contains(done, name) {
+/// DFS-validates one group (existence and cycles). `done` memoizes
+/// visited groups so diamond-shaped group graphs stay linear.
+priv fn check_group(name: str, document: BakeDocument, group_index: std.SecureMap<str, u64>, target_index: std.SecureMap<str, u64>, mut stack: Vec<str>, mut done: std.SecureMap<str, bool>) -> () fails { BakeError } {
+    if done.contains_str(name) {
         return ()
     }
     if pair_list_contains(stack, name) {
@@ -1225,70 +1410,84 @@ priv fn check_group(name: str, document: BakeDocument, mut stack: Vec<str>, mut 
     if stack.len() >= MAX_INHERITANCE_DEPTH {
         fail BakeError.DepthLimitExceeded { graph: "group", limit: MAX_INHERITANCE_DEPTH }
     }
-    let group = match document.group(name) {
-        .Some(group) => group,
+    let group: BakeGroup = match group_index.get_cloned_str(name) {
+        .Some(slot) => document.groups[slot].1.clone(),
         .None => fail BakeError.MissingGroup(name.clone()),
     }
     stack.push(name.clone())
     for entry in group.targets.clone() {
-        if document.group(entry).is_some() {
-            check_group(entry, document, mut stack, mut done)?
-        } else if document.target(entry).is_none() {
+        if group_index.contains_str(entry) {
+            check_group(entry, document, group_index, target_index, mut stack, mut done)?
+        } else if !target_index.contains_str(entry) {
             fail BakeError.MissingTarget(entry.clone())
         }
     }
     let keep = stack.len() - 1u64
     stack.truncate(keep)
-    done.push(name.clone())
+    done.insert(name.clone(), true)
     ()
 }
 
 /// Resolves and materializes every declared target in declaration order,
-/// validating groups and named-context graphs. Caller-supplied values
+/// validating names, groups, and named-context graphs, and enforcing
+/// `MAX_GRAPH_TARGETS` and `MAX_EXPANDED_BYTES`. Caller-supplied values
 /// replace declared defaults.
 pub fn BakeDocument.resolve_with_values(document: BakeDocument, caller: VariableValues) -> Vec<BakeTarget> fails { BakeError } {
+    validate_document_names(document)?
+    if document.targets.len() > MAX_GRAPH_TARGETS {
+        fail BakeError.ResourceLimitExceeded { resource: "graph targets", limit: MAX_GRAPH_TARGETS }
+    }
     let values = effective_values(document, caller)?
+    let target_index = pair_index(document.targets)
+    let group_index = pair_index(document.groups)
     let resolved_defs: Vec<(str, BakeTargetDefinition)> = []
-    for pair in document.targets.clone() {
+    let resolved_index = fresh_name_index()
+    let expanded_total = 0u64
+    let i = 0u64
+    while i < document.targets.len() {
+        let name = document.targets[i].0.clone()
         let fresh_stack: Vec<str> = []
-        resolve_one(pair.0, document, mut resolved_defs, mut fresh_stack)?
+        resolve_one(name, document, target_index, mut resolved_defs, mut resolved_index, mut fresh_stack, mut expanded_total)?
+        i = i + 1u64
     }
     let out: Vec<BakeTarget> = []
     let used = 0u64
-    for pair in document.targets.clone() {
-        let definition = match document.pair_definition(pair.0, resolved_defs) {
-            .Some(definition) => definition,
-            .None => fail BakeError.MissingTarget(pair.0.clone()),
+    let j = 0u64
+    while j < document.targets.len() {
+        let name = document.targets[j].0.clone()
+        let definition: BakeTargetDefinition = match resolved_index.get_cloned_str(name) {
+            .Some(slot) => resolved_defs[slot].1.clone(),
+            .None => fail BakeError.MissingTarget(name.clone()),
         }
-        let declared = match document.target(pair.0) {
-            .Some(definition) => definition,
-            .None => fail BakeError.MissingTarget(pair.0.clone()),
-        }
-        let materialized = materialize_target(pair.0, declared.inherits, definition, values, used)?
+        let declared_inherits = document.targets[j].1.inherits.clone()
+        let materialized = materialize_target(name, declared_inherits, definition, values, used)?
         used = materialized.1
         out.push(materialized.0)
+        j = j + 1u64
     }
-    let done_groups: Vec<str> = []
-    for pair in document.groups.clone() {
+    let done_groups = fresh_name_set()
+    let g = 0u64
+    while g < document.groups.len() {
+        let name = document.groups[g].0.clone()
         let fresh_stack: Vec<str> = []
-        check_group(pair.0, document, mut fresh_stack, mut done_groups)?
+        check_group(name, document, group_index, target_index, mut fresh_stack, mut done_groups)?
+        g = g + 1u64
     }
-    let done_targets: Vec<str> = []
-    for target in out.clone() {
+    let out_index = fresh_name_index()
+    let oi = 0u64
+    while oi < out.len() {
+        out_index.insert(out[oi].name.clone(), oi)
+        oi = oi + 1u64
+    }
+    let done_targets = fresh_name_set()
+    let t = 0u64
+    while t < out.len() {
+        let name = out[t].name.clone()
         let fresh_stack: Vec<str> = []
-        check_context_target(target.name, out, mut fresh_stack, mut done_targets)?
+        check_context_target(name, out, out_index, mut fresh_stack, mut done_targets)?
+        t = t + 1u64
     }
     out
-}
-
-/// Returns a resolved definition from the memo list by name.
-priv fn BakeDocument.pair_definition(document: BakeDocument, name: str, defs: Vec<(str, BakeTargetDefinition)>) -> Option<BakeTargetDefinition> {
-    for pair in defs.clone() {
-        if pair.0 == name {
-            return .Some(pair.1.clone())
-        }
-    }
-    .None
 }
 
 /// Resolves every declared target using declared defaults only.
@@ -1327,7 +1526,7 @@ pub fn BakePlan.is_empty(plan: BakePlan) -> bool {
 
 /// Returns a planned target by name.
 pub fn BakePlan.target(plan: BakePlan, name: str) -> Option<BakeTarget> {
-    for target in plan.targets.clone() {
+    for target in plan.targets {
         if target.name == name {
             return .Some(target.clone())
         }
@@ -1335,24 +1534,38 @@ pub fn BakePlan.target(plan: BakePlan, name: str) -> Option<BakeTarget> {
     .None
 }
 
-/// Returns target names in execution (topological) order.
+/// Returns target names in execution (topological) order: every
+/// named-context dependency appears before its consumers. This is the
+/// order a builder should run.
 pub fn BakePlan.execution_order(plan: BakePlan) -> Vec<str> {
     let out: Vec<str> = []
-    for target in plan.targets.clone() {
+    for target in plan.targets {
         out.push(target.name.clone())
     }
     out
 }
 
-/// Returns target names in execution order. Alias for `execution_order`.
+/// Returns target names in insertion (selection) order: a selected
+/// target appears before the dependencies it pulled in.
+///
+/// This matches `TargetGraph::target_names()` in the Rust
+/// `neotales-docker-bake` crate. It previously returned execution
+/// order in this package; callers that need topological order should
+/// use `execution_order()` (the two are both provided, deliberately).
 pub fn BakePlan.target_names(plan: BakePlan) -> Vec<str> {
-    plan.execution_order()
+    plan.insertion_order.clone()
+}
+
+/// Returns target names in insertion (selection) order. Alias for
+/// `target_names`, named after the `insertion_order` field.
+pub fn BakePlan.insertion_order_names(plan: BakePlan) -> Vec<str> {
+    plan.insertion_order.clone()
 }
 
 /// Returns the named-context dependencies recorded for `name`, or an empty
 /// list when the target has none (or is not in the plan).
 pub fn BakePlan.dependencies(plan: BakePlan, name: str) -> Vec<str> {
-    for pair in plan.edges.clone() {
+    for pair in plan.edges {
         if pair.0 == name {
             return pair.1.clone()
         }
@@ -1361,23 +1574,30 @@ pub fn BakePlan.dependencies(plan: BakePlan, name: str) -> Vec<str> {
 }
 
 /// Matches `pattern` (with `*` and `?` wildcards) against `text`.
+/// Patterns or texts over `MAX_NAME_BYTES` never match, bounding the
+/// scan cost for oversized inputs.
 priv fn glob_matches(pattern: str, text: str) -> bool {
     let pattern_len = pattern.len()
     let text_len = text.len()
+    if pattern_len > MAX_NAME_BYTES || text_len > MAX_NAME_BYTES {
+        return false
+    }
+    let pattern_bytes: [u8] = pattern
+    let text_bytes: [u8] = text
     let star_at: Option<u64> = .None
     let star_text: Option<u64> = .None
     let p = 0u64
     let t = 0u64
     while t < text_len {
         if p < pattern_len {
-            let pc = pattern.byte(p)
+            let pc = pattern_bytes[p]
             if pc == 0x2au8 {
                 star_at = .Some(p)
                 star_text = .Some(t)
                 p = p + 1u64
                 continue
             }
-            if pc == 0x3fu8 || pc == text.byte(t) {
+            if pc == 0x3fu8 || pc == text_bytes[t] {
                 p = p + 1u64
                 t = t + 1u64
                 continue
@@ -1393,123 +1613,157 @@ priv fn glob_matches(pattern: str, text: str) -> bool {
             .None => return false,
         }
     }
-    while p < pattern_len && pattern.byte(p) == 0x2au8 {
+    while p < pattern_len && pattern_bytes[p] == 0x2au8 {
         p = p + 1u64
     }
     p == pattern_len
 }
 
-/// Appends `name` to `selected` when absent.
-priv fn push_selected(mut selected: Vec<str>, name: str) {
-    if !selected.contains(name.clone()) {
-        selected.push(name.clone())
+/// Appends `name` to `selected` when absent, tracking membership in
+/// `selected_index` so selection stays O(n) instead of O(n²).
+priv fn push_selected(mut selected: Vec<str>, mut selected_index: std.SecureMap<str, bool>, name: str) -> () fails { BakeError } {
+    if selected_index.contains_str(name) {
+        return ()
     }
+    if selected.len() >= MAX_GRAPH_TARGETS {
+        fail BakeError.ResourceLimitExceeded { resource: "graph targets", limit: MAX_GRAPH_TARGETS }
+    }
+    selected_index.insert(name.clone(), true)
+    selected.push(name.clone())
+    ()
 }
 
 /// Expands a group into `selected`, detecting cycles via `stack`.
-priv fn expand_group_into(name: str, document: BakeDocument, mut selected: Vec<str>, mut stack: Vec<str>) -> () fails { BakeError } {
+/// `done` memoizes fully expanded groups: without it, a diamond group
+/// DAG (`g0 -> [g1, g1]`, `g1 -> [g2, g2]`, ...) re-expands subtrees
+/// exponentially. Depth is capped at `MAX_INHERITANCE_DEPTH`.
+priv fn expand_group_into(name: str, document: BakeDocument, group_index: std.SecureMap<str, u64>, target_index: std.SecureMap<str, u64>, mut selected: Vec<str>, mut selected_index: std.SecureMap<str, bool>, mut stack: Vec<str>, mut done: std.SecureMap<str, bool>) -> () fails { BakeError } {
+    if done.contains_str(name) {
+        return ()
+    }
     if pair_list_contains(stack, name) {
         fail BakeError.GroupCycle { trace: cycle_trace(stack, name) }
     }
-    let group = match document.group(name) {
-        .Some(group) => group,
+    if stack.len() >= MAX_INHERITANCE_DEPTH {
+        fail BakeError.DepthLimitExceeded { graph: "group", limit: MAX_INHERITANCE_DEPTH }
+    }
+    let group: BakeGroup = match group_index.get_cloned_str(name) {
+        .Some(slot) => document.groups[slot].1.clone(),
         .None => fail BakeError.MissingGroup(name.clone()),
     }
     stack.push(name.clone())
     for entry in group.targets.clone() {
-        if document.group(entry).is_some() {
-            expand_group_into(entry, document, mut selected, mut stack)?
-        } else if document.target(entry).is_some() {
-            push_selected(mut selected, entry)
+        if group_index.contains_str(entry) {
+            expand_group_into(entry, document, group_index, target_index, mut selected, mut selected_index, mut stack, mut done)?
+        } else if target_index.contains_str(entry) {
+            push_selected(mut selected, mut selected_index, entry)?
         } else {
             fail BakeError.MissingTarget(entry.clone())
         }
     }
     let keep = stack.len() - 1u64
     stack.truncate(keep)
+    done.insert(name.clone(), true)
     ()
 }
 
 /// Expands one selector (group, target, or `*`/`?` glob) into `selected`.
 /// Group names take precedence over target names, matching Docker Bake.
-priv fn expand_selector_into(selector: str, document: BakeDocument, mut selected: Vec<str>) -> () fails { BakeError } {
+/// `done_groups` is shared across all selectors in one plan so a group
+/// reached repeatedly (directly, via a glob, or via nesting) expands once.
+priv fn expand_selector_into(selector: str, document: BakeDocument, group_index: std.SecureMap<str, u64>, target_index: std.SecureMap<str, u64>, mut selected: Vec<str>, mut selected_index: std.SecureMap<str, bool>, mut done_groups: std.SecureMap<str, bool>) -> () fails { BakeError } {
     if selector.len() > MAX_NAME_BYTES {
         fail BakeError.UnknownSelection(selector.clone())
     }
     let is_glob = selector.contains("*") || selector.contains("?")
     if is_glob {
         let matches: Vec<str> = []
-        for pair in document.groups.clone() {
-            if glob_matches(selector, pair.0) && !matches.contains(pair.0.clone()) {
-                matches.push(pair.0.clone())
+        let seen_matches = fresh_name_set()
+        let gi = 0u64
+        while gi < document.groups.len() {
+            let candidate = document.groups[gi].0.clone()
+            if glob_matches(selector, candidate) && !seen_matches.contains_str(candidate) {
+                seen_matches.insert(candidate.clone(), true)
+                matches.push(candidate)
             }
+            gi = gi + 1u64
         }
-        for pair in document.targets.clone() {
-            if glob_matches(selector, pair.0) && !matches.contains(pair.0.clone()) {
-                matches.push(pair.0.clone())
+        let ti = 0u64
+        while ti < document.targets.len() {
+            let candidate = document.targets[ti].0.clone()
+            if glob_matches(selector, candidate) && !seen_matches.contains_str(candidate) {
+                seen_matches.insert(candidate.clone(), true)
+                matches.push(candidate)
             }
+            ti = ti + 1u64
         }
         if matches.is_empty() {
             fail BakeError.UnknownSelection(selector.clone())
         }
         for name in matches.clone() {
-            if document.group(name).is_some() {
+            if group_index.contains_str(name) {
                 let fresh_stack: Vec<str> = []
-                expand_group_into(name, document, mut selected, mut fresh_stack)?
+                expand_group_into(name, document, group_index, target_index, mut selected, mut selected_index, mut fresh_stack, mut done_groups)?
             } else {
-                push_selected(mut selected, name)
+                push_selected(mut selected, mut selected_index, name)?
             }
         }
         return ()
     }
-    if document.group(selector).is_some() {
+    if group_index.contains_str(selector) {
         let fresh_stack: Vec<str> = []
-        expand_group_into(selector, document, mut selected, mut fresh_stack)?
+        expand_group_into(selector, document, group_index, target_index, mut selected, mut selected_index, mut fresh_stack, mut done_groups)?
         return ()
     }
-    if document.target(selector).is_some() {
-        push_selected(mut selected, selector)
+    if target_index.contains_str(selector) {
+        push_selected(mut selected, mut selected_index, selector)?
         return ()
     }
     fail BakeError.UnknownSelection(selector.clone())
 }
 
-/// Adds `name` and its named-context closure to `insertion` (pre-order).
-priv fn add_closure(name: str, resolved: Vec<BakeTarget>, mut insertion: Vec<str>, mut visiting: Vec<str>) -> () fails { BakeError } {
-    if insertion.contains(name.clone()) {
+/// Adds `name` and its named-context closure to `insertion` (pre-order),
+/// memoizing membership in `insertion_index`.
+priv fn add_closure(name: str, resolved: Vec<BakeTarget>, resolved_index: std.SecureMap<str, u64>, mut insertion: Vec<str>, mut insertion_index: std.SecureMap<str, bool>, mut visiting: Vec<str>) -> () fails { BakeError } {
+    if insertion_index.contains_str(name) {
         return ()
     }
     if pair_list_contains(visiting, name) {
         fail BakeError.DependencyCycle { trace: cycle_trace(visiting, name) }
     }
-    let target = match resolved_named(resolved, name) {
+    if visiting.len() >= MAX_INHERITANCE_DEPTH {
+        fail BakeError.DepthLimitExceeded { graph: "dependency", limit: MAX_INHERITANCE_DEPTH }
+    }
+    let target = match resolved_at(resolved, resolved_index, name) {
         .Some(target) => target,
         .None => fail BakeError.MissingTarget(name.clone()),
     }
+    insertion_index.insert(name.clone(), true)
     insertion.push(name.clone())
     visiting.push(name.clone())
     let dependencies = target_dependencies(target)?
-    for dependency in dependencies.clone() {
-        add_closure(dependency, resolved, mut insertion, mut visiting)?
+    for dependency in dependencies {
+        add_closure(dependency, resolved, resolved_index, mut insertion, mut insertion_index, mut visiting)?
     }
     let keep = visiting.len() - 1u64
     visiting.truncate(keep)
     ()
 }
 
-/// Post-order visit: appends dependencies before their consumer.
-priv fn visit_execution(name: str, resolved: Vec<BakeTarget>, mut order: Vec<str>, mut visited: Vec<str>) -> () fails { BakeError } {
-    if visited.contains(name.clone()) {
+/// Post-order visit: appends dependencies before their consumer,
+/// memoizing visited targets in `visited`.
+priv fn visit_execution(name: str, resolved: Vec<BakeTarget>, resolved_index: std.SecureMap<str, u64>, mut order: Vec<str>, mut visited: std.SecureMap<str, bool>) -> () fails { BakeError } {
+    if visited.contains_str(name) {
         return ()
     }
-    visited.push(name.clone())
-    let target = match resolved_named(resolved, name) {
+    visited.insert(name.clone(), true)
+    let target = match resolved_at(resolved, resolved_index, name) {
         .Some(target) => target,
         .None => fail BakeError.MissingTarget(name.clone()),
     }
     let dependencies = target_dependencies(target)?
-    for dependency in dependencies.clone() {
-        visit_execution(dependency, resolved, mut order, mut visited)?
+    for dependency in dependencies {
+        visit_execution(dependency, resolved, resolved_index, mut order, mut visited)?
     }
     order.push(name.clone())
     ()
@@ -1527,14 +1781,21 @@ pub fn BakeDocument.plan(document: BakeDocument, requested: [str]) -> BakePlan f
 /// Plans a build with caller-supplied variable values.
 pub fn BakeDocument.plan_with_values(document: BakeDocument, requested: [str], caller: VariableValues) -> BakePlan fails { BakeError } {
     let resolved = document.resolve_with_values(caller)?
+    if requested.len() > MAX_GRAPH_TARGETS {
+        fail BakeError.ResourceLimitExceeded { resource: "graph targets", limit: MAX_GRAPH_TARGETS }
+    }
+    let group_index = pair_index(document.groups)
+    let target_index = pair_index(document.targets)
     let selectors_in: Vec<str> = []
+    let seen_selectors = fresh_name_set()
     for selector in requested {
-        if !selectors_in.contains(selector.clone()) {
+        if !seen_selectors.contains_str(selector) {
+            seen_selectors.insert(selector.clone(), true)
             selectors_in.push(selector.clone())
         }
     }
     let selectors: Vec<str> = if selectors_in.is_empty() {
-        if document.group(DEFAULT_NAME).is_some() || document.target(DEFAULT_NAME).is_some() {
+        if group_index.contains_str(DEFAULT_NAME) || target_index.contains_str(DEFAULT_NAME) {
             [DEFAULT_NAME.clone()]
         } else {
             document.target_names()
@@ -1543,22 +1804,37 @@ pub fn BakeDocument.plan_with_values(document: BakeDocument, requested: [str], c
         selectors_in.clone()
     }
     let selected: Vec<str> = []
+    let selected_index = fresh_name_set()
+    let done_groups = fresh_name_set()
     for selector in selectors.clone() {
-        expand_selector_into(selector, document, mut selected)?
+        expand_selector_into(selector, document, group_index, target_index, mut selected, mut selected_index, mut done_groups)?
+    }
+    if selected.len() > MAX_GRAPH_TARGETS {
+        fail BakeError.ResourceLimitExceeded { resource: "graph targets", limit: MAX_GRAPH_TARGETS }
+    }
+    let resolved_index = fresh_name_index()
+    let ri = 0u64
+    while ri < resolved.len() {
+        resolved_index.insert(resolved[ri].name.clone(), ri)
+        ri = ri + 1u64
     }
     let insertion: Vec<str> = []
+    let insertion_index = fresh_name_set()
     for name in selected.clone() {
         let fresh_stack: Vec<str> = []
-        add_closure(name, resolved, mut insertion, mut fresh_stack)?
+        add_closure(name, resolved, resolved_index, mut insertion, mut insertion_index, mut fresh_stack)?
+    }
+    if insertion.len() > MAX_GRAPH_TARGETS {
+        fail BakeError.ResourceLimitExceeded { resource: "graph targets", limit: MAX_GRAPH_TARGETS }
     }
     let order: Vec<str> = []
-    let visited: Vec<str> = []
+    let visited = fresh_name_set()
     for name in insertion.clone() {
-        visit_execution(name, resolved, mut order, mut visited)?
+        visit_execution(name, resolved, resolved_index, mut order, mut visited)?
     }
     let exec_targets: Vec<BakeTarget> = []
     for name in order.clone() {
-        match resolved_named(resolved, name) {
+        match resolved_at(resolved, resolved_index, name) {
             .Some(target) => exec_targets.push(target.clone()),
             .None => fail BakeError.MissingTarget(name.clone()),
         }
@@ -1566,7 +1842,7 @@ pub fn BakeDocument.plan_with_values(document: BakeDocument, requested: [str], c
     let edges: Vec<(str, Vec<str>)> = []
     let inheritance: Vec<(str, Vec<str>)> = []
     for name in insertion.clone() {
-        let target = match resolved_named(resolved, name) {
+        let target = match resolved_at(resolved, resolved_index, name) {
             .Some(target) => target,
             .None => fail BakeError.MissingTarget(name.clone()),
         }
