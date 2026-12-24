@@ -18,10 +18,15 @@
  *
  * Status codes: 0 ok, 1 unsupported, 2 not found, 3 access denied,
  * 4 invalid target, 5 payload too large, 6 locked, 7 buffer too small,
- * negative = -(Win32 error code) for CredError.SystemError.
+ * negative = -(Win32 error code) for CredError.SystemError. Win32 codes
+ * that are 0 or do not fit a positive i32 magnitude saturate to
+ * -INT32_MAX (Blood maps that to SystemError(2147483647)) so they can
+ * never collide with the positive sentinels 1..7 or report success.
  *
  * No secret byte is ever copied into a diagnostic; error paths return
- * only the numeric status.
+ * only the numeric status. Credential blobs returned by CredReadW /
+ * CredEnumerateW are wiped with SecureZeroMemory before CredFree,
+ * because CredFree does not guarantee zeroing them.
  */
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0600
@@ -29,6 +34,7 @@
 #include <windows.h>
 #include <wincred.h>
 
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -43,8 +49,15 @@
 #define ST_LOCKED 6
 #define ST_BUFFER_TOO_SMALL 7
 
-/* CRED_MAX_CREDENTIAL_BLOB_SIZE from wincred.h (2560). */
+/* The SDK's `CRED_MAX_CREDENTIAL_BLOB_SIZE` is 512 (one block); the
+ * Win32 cap on a credential blob is 5 blocks: 5 * 512 == 2560. */
+#ifdef CRED_MAX_CREDENTIAL_BLOB_SIZE
+#define BLOOD_CRED_MAX_BLOB (5 * CRED_MAX_CREDENTIAL_BLOB_SIZE)
+#else
 #define BLOOD_CRED_MAX_BLOB 2560u
+#endif
+_Static_assert(BLOOD_CRED_MAX_BLOB == 2560u,
+               "BLOOD_CRED_MAX_BLOB must stay tied to CRED_MAX_CREDENTIAL_BLOB_SIZE (5 * 512)");
 
 /* The SDK has no ERROR_RPC_SERVER_UNAVAILABLE / ERROR_RPC_SERVER_NOT_AVAILABLE
  * macros; the RPC status codes are RPC_S_SERVER_UNAVAILABLE (1722) and
@@ -55,6 +68,9 @@
 #endif
 #ifndef RPC_S_NOT_LISTENING
 #define RPC_S_NOT_LISTENING 1715L
+#endif
+#ifndef ERROR_NO_SUCH_LOGON_SESSION
+#define ERROR_NO_SUCH_LOGON_SESSION 1312L
 #endif
 
 static int32_t map_error(DWORD err) {
@@ -70,11 +86,28 @@ static int32_t map_error(DWORD err) {
     case ERROR_NOT_SUPPORTED:
         return ST_UNSUPPORTED;
     case ERROR_LOCK_VIOLATION:
+    case ERROR_NO_SUCH_LOGON_SESSION:
     case RPC_S_SERVER_UNAVAILABLE:
     case RPC_S_NOT_LISTENING:
         return ST_LOCKED;
     default:
-        return -(int32_t)err;
+        break;
+    }
+    /* err == 0 would otherwise report success on a failure path, and
+     * err > INT32_MAX (SEC_E_* / NTE_* / HRESULTs) would negate to a
+     * positive value colliding with sentinels 1..7 (and negating
+     * 0x80000000 as int32_t is UB). Saturate to -INT32_MAX. */
+    if (err == 0 || err > (DWORD)INT32_MAX) {
+        return -INT32_MAX;
+    }
+    return -(int32_t)err;
+}
+
+/* Zero a credential blob before CredFree (which does not guarantee
+ * zeroing). Safe on NULL credentials / NULL or empty blobs. */
+static void wipe_cred_blob(PCREDENTIALW cred) {
+    if (cred != NULL && cred->CredentialBlob != NULL && cred->CredentialBlobSize > 0) {
+        SecureZeroMemory(cred->CredentialBlob, cred->CredentialBlobSize);
     }
 }
 
@@ -89,9 +122,15 @@ static wchar_t *utf8_to_wide(const uint8_t *bytes, size_t len) {
         }
         return wide;
     }
+    if (bytes == NULL || len > (size_t)INT_MAX) {
+        return NULL;
+    }
     wide_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
                                    (const char *)bytes, (int)len, NULL, 0);
     if (wide_len <= 0) {
+        return NULL;
+    }
+    if ((size_t)wide_len + 1 > SIZE_MAX / sizeof(wchar_t)) {
         return NULL;
     }
     wide = (wchar_t *)malloc(((size_t)wide_len + 1) * sizeof(wchar_t));
@@ -110,6 +149,9 @@ static wchar_t *utf8_to_wide(const uint8_t *bytes, size_t len) {
 
 static int has_nul(const uint8_t *bytes, size_t len) {
     size_t i;
+    if (bytes == NULL) {
+        return len > 0 ? 1 : 0;
+    }
     for (i = 0; i < len; i++) {
         if (bytes[i] == 0) {
             return 1;
@@ -124,24 +166,35 @@ typedef struct {
     uint8_t *buf;
     size_t cap;
     size_t pos;
-    int overflow;
+    int overflow;      /* buffer too small: pos keeps counting the need */
+    int size_overflow; /* a length / total would exceed UINT32_MAX */
+    int32_t error;     /* sticky conversion failure (ST_INVALID / OOM) */
 } writer_t;
 
-static void wr_u32(writer_t *w, uint32_t value) {
-    if (w->pos + 4 > w->cap) {
-        w->overflow = 1;
-        w->pos += 4;
-        return;
-    }
-    w->buf[w->pos] = (uint8_t)(value & 0xffu);
-    w->buf[w->pos + 1] = (uint8_t)((value >> 8) & 0xffu);
-    w->buf[w->pos + 2] = (uint8_t)((value >> 16) & 0xffu);
-    w->buf[w->pos + 3] = (uint8_t)((value >> 24) & 0xffu);
-    w->pos += 4;
+static void writer_init(writer_t *w, uint8_t *buf, size_t cap) {
+    w->buf = buf;
+    w->cap = cap;
+    w->pos = 0;
+    w->overflow = 0;
+    w->size_overflow = 0;
+    w->error = ST_OK;
 }
 
+/* Account for `len` bytes without copying when they do not fit. Uses
+ * subtraction form (never `pos + len`) so the check cannot wrap, and
+ * rejects lengths that would push the packed total past UINT32_MAX
+ * (the on-wire length fields are u32). */
 static void wr_bytes(writer_t *w, const void *data, size_t len) {
-    if (w->pos + len > w->cap) {
+    if (w->size_overflow) {
+        w->overflow = 1;
+        return;
+    }
+    if (len > (size_t)UINT32_MAX || w->pos > (size_t)UINT32_MAX - len) {
+        w->size_overflow = 1;
+        w->overflow = 1;
+        return;
+    }
+    if (w->pos > w->cap || len > w->cap - w->pos) {
         w->overflow = 1;
         w->pos += len;
         return;
@@ -152,12 +205,33 @@ static void wr_bytes(writer_t *w, const void *data, size_t len) {
     w->pos += len;
 }
 
+static void wr_u32(writer_t *w, uint32_t value) {
+    uint8_t bytes[4];
+    bytes[0] = (uint8_t)(value & 0xffu);
+    bytes[1] = (uint8_t)((value >> 8) & 0xffu);
+    bytes[2] = (uint8_t)((value >> 16) & 0xffu);
+    bytes[3] = (uint8_t)((value >> 24) & 0xffu);
+    wr_bytes(w, bytes, sizeof(bytes));
+}
+
 static void wr_field_bytes(writer_t *w, const void *data, size_t len) {
+    if (len > (size_t)UINT32_MAX) {
+        w->size_overflow = 1;
+        w->overflow = 1;
+        return;
+    }
     wr_u32(w, (uint32_t)len);
+    /* On the overflow path wr_bytes does not dereference `data`, so a
+     * placeholder pointer is safe when the field does not fit. */
     wr_bytes(w, data, len);
 }
 
-/* Wide string -> UTF-8 bytes appended as a length-prefixed field. */
+/* Wide string -> UTF-8 bytes appended as a length-prefixed field.
+ * Conversion failure (including lone surrogates, via
+ * WC_ERR_INVALID_CHARS) or OOM sets a sticky writer error instead of
+ * silently writing "" — a blank field would corrupt the credential
+ * Blood hands back. When the buffer already overflowed, only the
+ * length is needed for the retry size, so no copy is allocated. */
 static void wr_field_wide(writer_t *w, const wchar_t *text) {
     int needed;
     char *tmp;
@@ -165,30 +239,51 @@ static void wr_field_wide(writer_t *w, const wchar_t *text) {
         wr_field_bytes(w, "", 0);
         return;
     }
-    needed = WideCharToMultiByte(CP_UTF8, 0, text, -1, NULL, 0, NULL, NULL);
+    if (w->error != ST_OK || w->size_overflow) {
+        wr_field_bytes(w, "", 0);
+        return;
+    }
+    needed = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, -1,
+                                 NULL, 0, NULL, NULL);
     if (needed <= 0) {
-        wr_field_bytes(w, "", 0);
-        return;
-    }
-    tmp = (char *)malloc((size_t)needed);
-    if (tmp == NULL) {
-        wr_field_bytes(w, "", 0);
-        return;
-    }
-    if (WideCharToMultiByte(CP_UTF8, 0, text, -1, tmp, needed, NULL,
-                            NULL) <= 0) {
-        free(tmp);
+        w->error = ST_INVALID;
         wr_field_bytes(w, "", 0);
         return;
     }
     /* `needed` includes the NUL terminator; drop it. */
+    if (w->overflow) {
+        wr_field_bytes(w, "", (size_t)needed - 1);
+        return;
+    }
+    tmp = (char *)malloc((size_t)needed);
+    if (tmp == NULL) {
+        w->error = -(int32_t)ERROR_OUTOFMEMORY;
+        wr_field_bytes(w, "", 0);
+        return;
+    }
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, -1, tmp,
+                            needed, NULL, NULL) <= 0) {
+        SecureZeroMemory(tmp, (size_t)needed);
+        free(tmp);
+        w->error = ST_INVALID;
+        wr_field_bytes(w, "", 0);
+        return;
+    }
     wr_field_bytes(w, tmp, (size_t)needed - 1);
+    SecureZeroMemory(tmp, (size_t)needed);
     free(tmp);
 }
 
 static int32_t finish_pack(writer_t *w) {
+    if (w->size_overflow) {
+        return ST_TOO_LARGE;
+    }
+    if (w->error != ST_OK) {
+        return w->error;
+    }
     if (w->overflow) {
         if (w->cap >= 4) {
+            /* pos <= UINT32_MAX here (size_overflow was rejected). */
             uint32_t need = (uint32_t)w->pos;
             w->buf[0] = (uint8_t)(need & 0xffu);
             w->buf[1] = (uint8_t)((need >> 8) & 0xffu);
@@ -214,11 +309,19 @@ int32_t blood_win_cred_available(void) {
     /* CredEnumerateW returns an array of pointers to credentials. */
     PCREDENTIALW *creds = NULL;
     DWORD count = 0;
+    DWORD i;
     /* A successful enumerate (or "no credentials", ERROR_NOT_FOUND) proves
      * the Credential Manager API is callable in this session. A locked /
      * non-interactive session fails with access-denied / RPC errors and
      * probes cleanly as unavailable instead of crashing. */
     if (CredEnumerateW(NULL, 0, &count, &creds)) {
+        /* The probe populates CredentialBlob for every entry: wipe
+         * before freeing even though no secret is used here. */
+        if (creds != NULL) {
+            for (i = 0; i < count; i++) {
+                wipe_cred_blob(creds[i]);
+            }
+        }
         CredFree(creds);
         return 1;
     }
@@ -235,6 +338,9 @@ int32_t blood_win_cred_read(const uint8_t *target, size_t target_len,
     if (target == NULL || target_len == 0 || has_nul(target, target_len)) {
         return ST_INVALID;
     }
+    if (out == NULL && out_cap > 0) {
+        return ST_INVALID;
+    }
     wide_target = utf8_to_wide(target, target_len);
     if (wide_target == NULL) {
         return ST_INVALID;
@@ -245,11 +351,24 @@ int32_t blood_win_cred_read(const uint8_t *target, size_t target_len,
         return mapped;
     }
     free(wide_target);
+    if (cred == NULL) {
+        return ST_NOT_FOUND;
+    }
+    /* Generic / domain-password blobs are capped at
+     * CRED_MAX_CREDENTIAL_BLOB_SIZE by the OS; a larger blob for those
+     * types is not a credential this package can faithfully return.
+     * Certificate blobs may legitimately be larger and are bounded by
+     * the writer's u32 total (and Blood's 16 MiB packed cap on retry). */
+    if ((cred->Type == CRED_TYPE_GENERIC ||
+         cred->Type == CRED_TYPE_DOMAIN_PASSWORD ||
+         cred->Type == CRED_TYPE_DOMAIN_VISIBLE_PASSWORD) &&
+        cred->CredentialBlobSize > BLOOD_CRED_MAX_BLOB) {
+        wipe_cred_blob(cred);
+        CredFree(cred);
+        return ST_TOO_LARGE;
+    }
 
-    w.buf = out;
-    w.cap = out_cap;
-    w.pos = 0;
-    w.overflow = 0;
+    writer_init(&w, out, out_cap);
     wr_u32(&w, 0); /* total_len placeholder */
     wr_u32(&w, (uint32_t)cred->Type);
     wr_u32(&w, (uint32_t)cred->Persist);
@@ -262,6 +381,7 @@ int32_t blood_win_cred_read(const uint8_t *target, size_t target_len,
         wr_field_bytes(&w, "", 0);
     }
     status = finish_pack(&w);
+    wipe_cred_blob(cred);
     CredFree(cred);
     return status;
 }
@@ -278,6 +398,9 @@ int32_t blood_win_cred_write(const uint8_t *target, size_t target_len,
     int32_t status = ST_OK;
 
     if (target == NULL || target_len == 0 || has_nul(target, target_len) ||
+        (user_len > 0 && user_name == NULL) ||
+        (comment_len > 0 && comment == NULL) ||
+        (secret_len > 0 && secret == NULL) ||
         has_nul(user_name, user_len) || has_nul(comment, comment_len)) {
         return ST_INVALID;
     }
@@ -339,10 +462,14 @@ int32_t blood_win_cred_enumerate(const uint8_t *filter, size_t filter_len,
     /* CredEnumerateW returns an array of pointers to credentials. */
     PCREDENTIALW *creds = NULL;
     DWORD count = 0;
+    DWORD written = 0;
     DWORD i;
     writer_t w;
     int32_t status;
 
+    if (out == NULL && out_cap > 0) {
+        return ST_INVALID;
+    }
     if (filter_len > 0) {
         if (filter == NULL || has_nul(filter, filter_len)) {
             return ST_INVALID;
@@ -358,10 +485,7 @@ int32_t blood_win_cred_enumerate(const uint8_t *filter, size_t filter_len,
         free(wide_filter);
         if (err == ERROR_NOT_FOUND) {
             /* No matches: a successful empty enumeration, not an error. */
-            w.buf = out;
-            w.cap = out_cap;
-            w.pos = 0;
-            w.overflow = 0;
+            writer_init(&w, out, out_cap);
             wr_u32(&w, 0);
             wr_u32(&w, 0);
             return finish_pack(&w);
@@ -370,20 +494,42 @@ int32_t blood_win_cred_enumerate(const uint8_t *filter, size_t filter_len,
     }
     free(wide_filter);
 
-    w.buf = out;
-    w.cap = out_cap;
-    w.pos = 0;
-    w.overflow = 0;
+    if (creds == NULL && count > 0) {
+        return ST_INVALID;
+    }
+    /* Count only non-NULL entries so the packed count matches the rows
+     * actually written (a NULL entry is skipped, never dereferenced). */
+    if (creds != NULL) {
+        for (i = 0; i < count; i++) {
+            if (creds[i] != NULL) {
+                written++;
+            }
+        }
+    }
+
+    writer_init(&w, out, out_cap);
     wr_u32(&w, 0); /* total_len placeholder */
-    wr_u32(&w, (uint32_t)count);
-    for (i = 0; i < count; i++) {
-        wr_u32(&w, (uint32_t)creds[i]->Type);
-        wr_u32(&w, (uint32_t)creds[i]->Persist);
-        wr_field_wide(&w, creds[i]->TargetName);
-        wr_field_wide(&w, creds[i]->UserName);
-        wr_field_wide(&w, creds[i]->Comment);
+    wr_u32(&w, (uint32_t)written);
+    if (creds != NULL) {
+        for (i = 0; i < count; i++) {
+            if (creds[i] == NULL) {
+                continue;
+            }
+            wr_u32(&w, (uint32_t)creds[i]->Type);
+            wr_u32(&w, (uint32_t)creds[i]->Persist);
+            wr_field_wide(&w, creds[i]->TargetName);
+            wr_field_wide(&w, creds[i]->UserName);
+            wr_field_wide(&w, creds[i]->Comment);
+        }
     }
     status = finish_pack(&w);
+    /* CredEnumerateW populates CredentialBlob for every entry even
+     * though only metadata is packed: wipe all blobs before freeing. */
+    if (creds != NULL) {
+        for (i = 0; i < count; i++) {
+            wipe_cred_blob(creds[i]);
+        }
+    }
     CredFree(creds);
     return status;
 }

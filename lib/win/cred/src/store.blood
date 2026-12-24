@@ -30,8 +30,11 @@ pub service WinCredStore {
     fn write(cred: Credential) fails { CredError }
     /// Deletes the credential, failing with `NotFound` when none exists.
     fn delete(target_name: str, cred_type: CredType) fails { CredError }
-    /// Lists secret-free metadata matching `filter` (a wildcard pattern
-    /// such as `"myapp/*"`, or `None` for everything visible).
+    /// Lists secret-free metadata matching `filter` (a Credential
+    /// Manager filter: a literal prefix followed by a trailing `*`,
+    /// such as `"myapp/*"`, or `None` for everything visible). The
+    /// `Memory` layer additionally honors full-glob `*` patterns;
+    /// `Live` does not.
     fn enumerate(filter: Option<str>) -> Vec<CredentialMeta> fails { CredError }
 }
 
@@ -56,23 +59,30 @@ pub layer WinCredStore.Live: WinCredStore needs { Sys } {
     }
 }
 
-/// ASCII case-folds text the way Credential Manager target matching
-/// does: `A-Z` become `a-z`, every other byte (including UTF-8
-/// continuation bytes) is kept, so non-ASCII targets still compare
-/// byte-exactly apart from ASCII case.
-priv fn fold_ascii(s: str) -> str {
-    let bs = std.bytes.of_str(s)
-    let out: Vec<u8> = []
-    for b in bs {
-        out.push(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
-    }
-    std.text.from_utf8_lossy(out)
+/// ASCII-lowercases one byte: `A-Z` become `a-z`, every other byte
+/// (including UTF-8 continuation bytes) is kept, so non-ASCII targets
+/// still compare byte-exactly apart from ASCII case. Comparing bytes
+/// directly avoids building folded copies of both strings per compare.
+priv fn lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
 }
 
 /// Whether two target names name the same credential slot, ignoring
 /// ASCII case (Credential Manager targets are case-insensitive).
 priv fn same_target(a: str, b: str) -> bool {
-    fold_ascii(a) == fold_ascii(b)
+    let aa = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if aa.len() != bb.len() {
+        return false
+    }
+    let i = 0u64
+    while i < aa.len() {
+        if lower_byte(aa[i]) != lower_byte(bb[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
 }
 
 /// Whether `cred` is the slot addressed by (`target_name`, `cred_type`).
@@ -80,19 +90,23 @@ priv fn same_slot(cred: Credential, target_name: str, cred_type: CredType) -> bo
     cred.cred_type == cred_type && same_target(cred.target_name, target_name)
 }
 
-/// Matches `text` against a Credential Manager style wildcard filter:
+/// Matches `text` against a wildcard filter in the `Memory` layer:
 /// `*` matches any (possibly empty) run of characters, everything else
-/// matches literally, ASCII case-insensitively.
+/// matches literally, ASCII case-insensitively. NOTE: this full-glob
+/// matching is a `Memory`-only superset. On Windows, `CredEnumerateW`
+/// only honors a literal prefix followed by a trailing `*`
+/// (e.g. `"myapp/*"`); a non-trailing `*` such as `"*/three"` will not
+/// match there, so portable code must use trailing-`*` filters only.
 priv fn glob_match(pattern: str, text: str) -> bool {
-    let p = std.bytes.of_str(fold_ascii(pattern))
-    let t = std.bytes.of_str(fold_ascii(text))
+    let p = std.bytes.of_str(pattern)
+    let t = std.bytes.of_str(text)
     let pi = 0u64
     let ti = 0u64
     let star_pi = 0u64
     let star_ti = 0u64
     let has_star = false
     while ti < t.len() {
-        if pi < p.len() && p[pi] == t[ti] {
+        if pi < p.len() && lower_byte(p[pi]) == lower_byte(t[ti]) {
             pi += 1u64
             ti += 1u64
         } else if pi < p.len() && p[pi] == 42u8 {
@@ -114,39 +128,46 @@ priv fn glob_match(pattern: str, text: str) -> bool {
     pi == p.len()
 }
 
-/// Clones every stored credential out of the mutex (the memory layer is
-/// a test double; production secrets belong behind `Live`).
-priv fn mem_snapshot(state: view std.sync.Shared<std.sync.Mutex<Vec<Credential>>>) -> Vec<Credential> {
-    std.sync.Shared.with_mutex(state, { mut v => v.clone() })
-}
-
 priv fn mem_read(state: view std.sync.Shared<std.sync.Mutex<Vec<Credential>>>, target_name: str, cred_type: CredType) -> Credential fails { CredError } {
     validate_target(target_name)?
-    let all = mem_snapshot(state)
-    for cred in all {
-        if same_slot(cred, target_name, cred_type) {
-            return cred.clone()
+    // Scan inside the mutex and clone only the matched credential:
+    // cloning the whole store would duplicate every secret on every read.
+    let found: Option<Credential> = std.sync.Shared.with_mutex(state, { mut v => {
+        let out: Option<Credential> = .None
+        let i = 0u64
+        while i < v.len() {
+            if same_slot(v[i], target_name, cred_type) {
+                out = .Some(v[i].clone())
+                break
+            }
+            i += 1u64
         }
+        out
+    }})
+    match found {
+        .Some(cred) => cred,
+        .None => fail .NotFound,
     }
-    fail .NotFound
 }
 
 priv fn mem_write(state: view std.sync.Shared<std.sync.Mutex<Vec<Credential>>>, cred: Credential) -> () fails { CredError } {
     validate_credential(cred)?
-    let stored = cred.clone()
+    // Clone the incoming credential exactly once, inside the mutex.
     std.sync.Shared.with_mutex(state, { mut v => {
         let i = 0u64
         let replaced = false
         while i < v.len() {
-            if same_slot(v[i], stored.target_name, stored.cred_type) {
-                v[i] = stored.clone()
+            if same_slot(v[i], cred.target_name, cred.cred_type) {
+                // Zero the replaced secret before overwriting the slot.
+                v[i].wipe()
+                v[i] = cred.clone()
                 replaced = true
                 break
             }
             i += 1u64
         }
         if !replaced {
-            v.push(stored.clone())
+            v.push(cred.clone())
         }
         ()
     }})
@@ -161,6 +182,8 @@ priv fn mem_delete(state: view std.sync.Shared<std.sync.Mutex<Vec<Credential>>>,
             if same_slot(v[i], target_name, cred_type) {
                 let last = v.len() - 1u64
                 v.swap(i, last)
+                // Zero the removed secret before truncating it away.
+                v[last].wipe()
                 v.truncate(last)
                 found = true
                 break
@@ -178,25 +201,31 @@ priv fn mem_enumerate(state: view std.sync.Shared<std.sync.Mutex<Vec<Credential>
     if filter is .Some(p) && p.contains("\0") {
         fail .InvalidTarget
     }
-    let all = mem_snapshot(state)
-    let out: Vec<CredentialMeta> = []
-    for cred in all {
-        let keep = match filter {
-            .Some(pattern) => glob_match(pattern, cred.target_name),
-            .None => true,
+    // Build metadata inside the mutex: no stored secret is cloned (or
+    // even read beyond its slot identity) just to enumerate.
+    std.sync.Shared.with_mutex(state, { mut v => {
+        let out: Vec<CredentialMeta> = []
+        let i = 0u64
+        while i < v.len() {
+            let keep = match filter {
+                .Some(pattern) => glob_match(pattern, v[i].target_name),
+                .None => true,
+            }
+            if keep {
+                out.push(v[i].meta())
+            }
+            i += 1u64
         }
-        if keep {
-            out.push(cred.meta())
-        }
-    }
-    out
+        out
+    }})
 }
 
 /// The deterministic in-memory layer: same validation, blob limit, and
 /// error shapes as `Live`, stored in a mutex-guarded list. Target names
-/// match ASCII case-insensitively, and `enumerate` filters use `*`
-/// wildcards, mirroring Credential Manager semantics. Secrets are kept
-/// in plain memory — tests and development only.
+/// match ASCII case-insensitively.
+/// `enumerate` filters here use full-glob `*` wildcards — a `Memory`-only
+/// superset of the Windows prefix-then-trailing-`*` filter. Secrets are
+/// kept in plain memory — tests and development only.
 pub layer WinCredStore.Memory: WinCredStore {
     let state: std.sync.Shared<std.sync.Mutex<Vec<Credential>>> = std.sync.Shared.new_mutex(Vec.new<Credential>())
     fn is_available() -> bool {
@@ -222,6 +251,18 @@ pub fn get(target: str) -> Credential needs { WinCredStore } fails { CredError }
     WinCredStore.read(target, .Generic)?
 }
 
+/// Reads the generic credential's secret decoded as UTF-8 text, or
+/// `None` when it is not valid UTF-8. Fails with `NotFound` when no
+/// credential exists. The `Credential` copy this reads through is wiped
+/// before returning, so callers do not have to remember `cred.wipe()`;
+/// the returned text itself is a copy the caller owns.
+pub fn get_text(target: str) -> Option<str> needs { WinCredStore } fails { CredError } {
+    let cred = get(target)?
+    let text = cred.secret_text()
+    cred.wipe()
+    text
+}
+
 /// Stores (or replaces) the generic credential for `target` with a
 /// raw-byte secret under the provided `WinCredStore`.
 pub fn set(target: str, username: str, secret: Vec<u8>) -> () needs { WinCredStore } fails { CredError } {
@@ -242,10 +283,11 @@ pub fn remove(target: str) -> () needs { WinCredStore } fails { CredError } {
 
 /// Lists secret-free metadata for credentials whose target starts with
 /// the prefix `prefix_filter` (a trailing `*` in the argument is
-/// honored as-is), or every visible credential when `None`.
+/// honored as-is; only a trailing `*` is treated specially, matching
+/// `CredEnumerateW`), or every visible credential when `None`.
 pub fn list(prefix_filter: Option<str>) -> Vec<CredentialMeta> needs { WinCredStore } fails { CredError } {
     let filter: Option<str> = match prefix_filter {
-        .Some(prefix) => .Some(if prefix.contains("*") { prefix.clone() } else { "${prefix}*" }),
+        .Some(prefix) => .Some(if prefix.ends_with("*") { prefix.clone() } else { "${prefix}*" }),
         .None => .None,
     }
     WinCredStore.enumerate(filter)?

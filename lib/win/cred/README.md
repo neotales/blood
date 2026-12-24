@@ -60,10 +60,16 @@ decodes the blob back to text.
 pub fn store_key() -> str needs { neotales.win.cred.WinCredStore } fails { neotales.win.cred.CredError } {
     neotales.win.cred.set_text("myapp/api-key", "alice", "s3cr3t")?
     let cred = neotales.win.cred.get("myapp/api-key")?
-    cred.secret_text() ?? ""
+    let text = cred.secret_text() ?? ""
+    cred.wipe()
+    text
 }
 // store_key()? == "s3cr3t"
 ```
+
+Prefer `get_text(target)` when you only need the text: it decodes the
+secret and wipes the intermediate `Credential` copy before returning,
+so there is no copy to remember to wipe.
 
 ### 2. Raw-byte secrets and wiping
 
@@ -97,9 +103,11 @@ pub fn my_targets() -> Vec<str> needs { neotales.win.cred.WinCredStore } fails {
 ```
 
 The lower-level `WinCredStore.enumerate(filter)` accepts a Credential
-Manager wildcard filter (`*` matches any run of characters, matching is
-ASCII case-insensitive), e.g. `.Some("myapp/*")` or `.Some("*/api-key")`;
-`.None` enumerates everything visible in the session.
+Manager filter: a literal prefix followed by a trailing `*` (matching
+is ASCII case-insensitive), e.g. `.Some("myapp/*")`; `.None` enumerates
+everything visible in the session. `CredEnumerateW` does **not** honor a
+non-trailing `*` such as `.Some("*/api-key")` — that full-glob form works
+only on the `Memory` layer, which is a documented superset for tests.
 
 ### 4. Remove a credential
 
@@ -119,6 +127,14 @@ pub fn drop_key() -> () needs { neotales.win.cred.WinCredStore } fails { neotale
 target names match ASCII case-insensitively and each
 (target, type) pair is a distinct slot.
 
+> **Windows caveat:** `CredReadW` for `CRED_TYPE_DOMAIN_PASSWORD`
+> returns `CredentialBlob == NULL` — LSASS withholds domain-password
+> blobs from user-mode callers — so on real Windows reading a
+> `DomainPassword` credential back yields an *empty* secret (the
+> metadata is still returned). The round-trip below returns `"hunter2"`
+> only on `WinCredStore.Memory`. For a secret you can read back on
+> Windows, use `.Generic` (the `get` / `set` helpers).
+
 ```blood
 pub fn store_domain() -> str needs { neotales.win.cred.WinCredStore } fails { neotales.win.cred.CredError } {
     let cred = neotales.win.cred.Credential {
@@ -131,7 +147,9 @@ pub fn store_domain() -> str needs { neotales.win.cred.WinCredStore } fails { ne
     }
     neotales.win.cred.WinCredStore.write(cred)?
     let back = neotales.win.cred.WinCredStore.read("corp/vpn", .DomainPassword)?
+    // "" on real Windows (LSASS withholds the blob); "hunter2" on Memory.
     let secret = back.secret_text() ?? ""
+    back.wipe()
     secret
 }
 ```
@@ -159,8 +177,10 @@ an error value is safe to log. `CredError.describe()` renders a short,
 secret-free message.
 
 Validation happens before any native call on every layer: empty or
-NUL-containing targets are `InvalidTarget`, and secrets over 2560 bytes
-are `PayloadTooLarge`.
+NUL-containing targets are `InvalidTarget` (a NUL in the user name,
+comment, or enumerate filter is also `InvalidTarget`), and secrets over
+2560 bytes are `PayloadTooLarge`. `Credential` has a redacted
+`std.Show` (`secret: <redacted len=N>`) — never derive `Show` on it.
 
 Interop note: text secrets written by `set_text` are stored as raw
 UTF-8 bytes. They round-trip through this package, but other tools may
@@ -173,8 +193,9 @@ The Credential Manager vault is per interactive logon session. In a
 non-interactive session — notably a Windows Server reached over SSH,
 where the process may run without an interactive desktop token — the
 vault is locked and native calls fail (`AccessDenied`, or `Locked` for
-the lock-violation/RPC-unavailable errors), and `is_available()`
-reports `false` instead of crashing. To use the native store for real,
+the lock-violation/RPC-unavailable errors and for Win32 error
+`1312` (`ERROR_NO_SUCH_LOGON_SESSION`), common in SSH/network-logon
+sessions), and `is_available()` reports `false` instead of crashing. To use the native store for real,
 run the process in an interactive logon session (console, RDP, or a
 scheduled task configured to run only when the user is logged on).
 For service code that must run headless, provision `WinCredStore.Memory`
@@ -198,15 +219,15 @@ asserts that the native surface and `Live` layer report
 
 | Symbol | Kind | Notes |
 | --- | --- | --- |
-| `CredError` | enum | `UnsupportedPlatform`, `NotFound`, `AccessDenied`, `InvalidTarget`, `PayloadTooLarge`, `Locked`, `SystemError(i32)`; `describe()` is secret-free |
-| `CredType` | enum | `Generic`, `DomainPassword`, `DomainVisiblePassword`, `GenericCertificate` |
-| `Persist` | enum | `Session`, `LocalMachine`, `Enterprise` |
-| `Credential` | struct | `target_name`, `user_name`, `comment`, `secret: Vec<u8>`, `cred_type`, `persist`; `generic`, `generic_text`, `secret_text()`, `wipe()`, `meta()` |
+| `CredError` | enum | `UnsupportedPlatform`, `NotFound`, `AccessDenied`, `InvalidTarget`, `PayloadTooLarge`, `Locked`, `SystemError(i32)`; `describe()` and `std.Show` are secret-free |
+| `CredType` | enum | `Generic`, `DomainPassword`, `DomainVisiblePassword`, `GenericCertificate`; `std.Show` derived |
+| `Persist` | enum | `Session`, `LocalMachine`, `Enterprise`; `std.Show` derived |
+| `Credential` | struct | `target_name`, `user_name`, `comment`, `secret: Vec<u8>`, `cred_type`, `persist`; `generic`, `generic_text`, `secret_text()`, `wipe()`, `meta()`; redacted `std.Show` (never derive it) |
 | `CredentialMeta` | struct | Secret-free metadata returned by `enumerate` / `list` |
 | `MAX_SECRET_BYTES` | const | 2560 (`CRED_MAX_CREDENTIAL_BLOB_SIZE`) |
 | `WinCredStore` | service | `is_available`, `read`, `write`, `delete`, `enumerate` |
 | `WinCredStore.Live` | layer | Native store; needs `Sys` provided alongside |
 | `WinCredStore.Memory` | layer | Deterministic in-memory store (tests only) |
-| `get` / `set` / `set_text` / `remove` / `list` | helpers | Generic-credential conveniences over the provided store |
+| `get` / `get_text` / `set` / `set_text` / `remove` / `list` | helpers | Generic-credential conveniences over the provided store (`get_text` wipes its intermediate copy) |
 | `is_available` / `read` / `write` / `delete` / `enumerate` | native fns | Direct `Sys` surface behind `Live` |
 | `Sys` | extern service | The `blood_win_cred_*` C entry points; provide at an authorized root |
