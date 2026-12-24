@@ -93,6 +93,12 @@ non-empty `target datalayout` lines across shards agree.
   (Zig `0.14.1` produced Mach-O `x86_64` binaries that crashed with
   `SIGSEGV addr=0x0` at runtime due to Mach-O TLV descriptor handling; Zig
   `0.17.1` fixes this).
+- **Known `x86_64-apple-darwin` `std.sys.Fs.make_dir_all` quirk (`v0.0.19`):**
+  Blood `v0.0.19` `std` calls `_stat` without `$INODE64` on `x86_64-apple-darwin`,
+  which causes `std.sys.Fs.make_dir_all` / `std.test.TempDir.with_prefix` to fail
+  on Intel macOS while file `read`/`write` and `arm64-apple-darwin` work normally.
+  Pre-create work directories or guard `make_dir_all` on existing dirs until
+  upstream fixes `$INODE64` on `x86_64-apple-darwin`.
 - **Code signing:** Cross-linked `arm64` Mach-O binaries may have a linker
   ad-hoc signature while `x86_64` has none, and post-link `strip` invalidates
   Mach-O signatures. On Apple Silicon (`macos-15`), run
