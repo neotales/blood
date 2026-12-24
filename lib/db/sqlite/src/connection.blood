@@ -12,6 +12,11 @@ pub linear struct SqliteConnection {
     priv db: bsqlite.Database,
     priv config_state: SqliteConfig,
     priv read_only_flag: bool,
+    /// Owning-pool provenance tag (0 = not pooled). `SqlitePool`
+    /// stamps its own process-unique tag onto the connections it
+    /// opens so `release` can tell its handles from foreign ones
+    /// even when the configs are identical.
+    priv pool_tag: u64,
 }
 
 /// Opens the database named by `config`:
@@ -26,20 +31,27 @@ pub linear struct SqliteConnection {
 /// configuration and before every statement, `busy_timeout` is
 /// applied through `bsqlite`'s native setter, and the configured
 /// `journal_mode` / `foreign_keys` pragmas are applied outside any
-/// transaction. Fails with `Connection` when the file cannot be
-/// opened and with `Query` when a pragma is rejected.
+/// transaction. When `config.hash_key` is set the keyed `bsqlite`
+/// constructors are used; otherwise the plain (all-zero key)
+/// constructors keep existing callers working — prefer
+/// `open_with_key` for untrusted data (see README). Fails with
+/// `InvalidConfig` for a bad config, `Connection` when the file
+/// cannot be opened, and `Query`/`UnsupportedDialect` when a pragma
+/// is rejected.
 pub fn SqliteConnection.open(config: SqliteConfig) -> SqliteConnection needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
     config.validate()?
-    let db = if config.is_memory() {
-        try { bsqlite.Database.open_memory_rw()? } catch { e => fail map_error(e) }
-    } else if config.read_only {
-        try { bsqlite.Database.open(config.path)? } catch { e => fail map_error(e) }
-    } else {
-        try { bsqlite.Database.open_rw(config.path)? } catch { e => fail map_error(e) }
-    }
-    errdefer bsqlite.Database.close(move db)
-    configure(mut db, config)?
-    SqliteConnection { db: move db, config_state: config.clone(), read_only_flag: config.read_only }
+    let key = config.hash_key
+    open_with_optional_key(config, key)?
+}
+
+/// Opens the database named by `config` using `key` for `bsqlite`'s
+/// keyed query hash tables. This is the HashDoS-safe open for
+/// queries over untrusted data: the caller supplies the key (for
+/// example from `std.crypto.SipKey.random()`, which needs
+/// `std.sys.Random` in the caller's scope) so this function keeps
+/// the plain `{ Fs, Clock }` effect set of `open`.
+pub fn SqliteConnection.open_with_key(config: SqliteConfig, key: std.crypto.SipKey) -> SqliteConnection needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
+    SqliteConnection.open(config.clone().with_hash_key(key))?
 }
 
 /// Opens a fresh private in-memory (`:memory:`) read-write database
@@ -48,11 +60,51 @@ pub fn SqliteConnection.open_memory() -> SqliteConnection needs { std.sys.Fs, st
     SqliteConnection.open(SqliteConfig.in_memory())?
 }
 
+/// Opens a fresh private in-memory (`:memory:`) database using
+/// `key` for `bsqlite`'s keyed query hash tables.
+pub fn SqliteConnection.open_memory_with_key(key: std.crypto.SipKey) -> SqliteConnection needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
+    SqliteConnection.open_with_key(SqliteConfig.in_memory(), key)?
+}
+
 /// Opens (or creates) the file-backed database at `path` read-write,
 /// with the default `SqliteConfig.new(path)` settings (WAL journal,
 /// foreign keys on, 5 second busy timeout).
 pub fn SqliteConnection.open_file(path: str) -> SqliteConnection needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
     SqliteConnection.open(SqliteConfig.new(path))?
+}
+
+/// Opens (or creates) the file-backed database at `path` read-write
+/// using `key` for `bsqlite`'s keyed query hash tables.
+pub fn SqliteConnection.open_file_with_key(path: str, key: std.crypto.SipKey) -> SqliteConnection needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
+    SqliteConnection.open_with_key(SqliteConfig.new(path), key)?
+}
+
+/// Opens `config` through the plain or keyed `bsqlite` constructor
+/// selected by `key`, applies the pragmas, and wraps the handle.
+priv fn open_with_optional_key(config: SqliteConfig, key: Option<std.crypto.SipKey>) -> SqliteConnection needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
+    let db = match key {
+        .Some(k) => {
+            if config.is_memory() {
+                try { bsqlite.Database.open_memory_rw_with_key(k)? } catch { e => fail map_error(e) }
+            } else if config.read_only {
+                try { bsqlite.Database.open_with_key(config.path, k)? } catch { e => fail map_error(e) }
+            } else {
+                try { bsqlite.Database.open_rw_with_key(config.path, k)? } catch { e => fail map_error(e) }
+            }
+        }
+        .None => {
+            if config.is_memory() {
+                try { bsqlite.Database.open_memory_rw()? } catch { e => fail map_error(e) }
+            } else if config.read_only {
+                try { bsqlite.Database.open(config.path)? } catch { e => fail map_error(e) }
+            } else {
+                try { bsqlite.Database.open_rw(config.path)? } catch { e => fail map_error(e) }
+            }
+        }
+    }
+    errdefer bsqlite.Database.close(move db)
+    configure(mut db, config)?
+    SqliteConnection { db: move db, config_state: config.clone(), read_only_flag: config.read_only, pool_tag: 0u64 }
 }
 
 /// The configuration this connection was opened with.
@@ -63,6 +115,32 @@ pub fn SqliteConnection.config(conn: SqliteConnection) -> SqliteConfig {
 /// Whether this connection was opened read-only.
 pub fn SqliteConnection.is_read_only(conn: SqliteConnection) -> bool {
     conn.read_only_flag
+}
+
+/// Whether the underlying pager is poisoned after an unrecoverable
+/// fault (close-only; the connection must not be reused).
+pub fn SqliteConnection.is_poisoned(conn: SqliteConnection) -> bool {
+    conn.db.is_poisoned()
+}
+
+/// Whether an explicit transaction (or outer savepoint) is open.
+pub fn SqliteConnection.is_in_transaction(conn: SqliteConnection) -> bool {
+    conn.db.is_in_transaction()
+}
+
+/// Rows changed by the most recently completed INSERT/UPDATE/DELETE.
+pub fn SqliteConnection.changes(conn: SqliteConnection) -> i64 {
+    conn.db.changes()
+}
+
+/// Rows changed by all completed DML since this connection opened.
+pub fn SqliteConnection.total_changes(conn: SqliteConnection) -> i64 {
+    conn.db.total_changes()
+}
+
+/// Rowid most recently inserted by a top-level INSERT here.
+pub fn SqliteConnection.last_insert_rowid(conn: SqliteConnection) -> i64 {
+    conn.db.last_insert_rowid()
 }
 
 /// Runs a single parameterless statement and returns its rows
@@ -102,33 +180,102 @@ pub fn SqliteConnection.execute_script(mut conn: SqliteConnection, script: str) 
         fail neotales.db.DbError.Query { message: "read-only connection" }
     }
     stamp_clock(mut conn)
-    let outcome = try { conn.db.exec(script)? } catch { e => fail map_error(e) }
-    outcome.changes.to_u64()
+    let outcome = try { conn.db.exec(script)? } catch { e => fail map_error_with_db(conn.db, e) }
+    changes_u64(outcome.changes)
 }
 
 /// Opens a transaction (`BEGIN`). Fails when one is already open.
 pub fn SqliteConnection.begin(mut conn: SqliteConnection) -> () needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
     stamp_clock(mut conn)
-    let _ = try { conn.db.exec("BEGIN")? } catch { e => fail map_error(e) }
+    let _ = try { conn.db.exec("BEGIN")? } catch { e => fail map_error_with_db(conn.db, e) }
+}
+
+/// Opens a transaction acquiring the write lock up front
+/// (`BEGIN IMMEDIATE`). Fails when one is already open, and on a
+/// read-only connection.
+pub fn SqliteConnection.begin_immediate(mut conn: SqliteConnection) -> () needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
+    if conn.read_only_flag {
+        fail neotales.db.DbError.Query { message: "read-only connection" }
+    }
+    stamp_clock(mut conn)
+    let _ = try { conn.db.exec("BEGIN IMMEDIATE")? } catch { e => fail map_error_with_db(conn.db, e) }
 }
 
 /// Commits the open transaction (`COMMIT`).
 pub fn SqliteConnection.commit(mut conn: SqliteConnection) -> () needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
     stamp_clock(mut conn)
-    let _ = try { conn.db.exec("COMMIT")? } catch { e => fail map_error(e) }
+    let _ = try { conn.db.exec("COMMIT")? } catch { e => fail map_error_with_db(conn.db, e) }
 }
 
 /// Rolls back the open transaction (`ROLLBACK`).
 pub fn SqliteConnection.rollback(mut conn: SqliteConnection) -> () needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
     stamp_clock(mut conn)
-    let _ = try { conn.db.exec("ROLLBACK")? } catch { e => fail map_error(e) }
+    let _ = try { conn.db.exec("ROLLBACK")? } catch { e => fail map_error_with_db(conn.db, e) }
+}
+
+/// Opens a savepoint named `name` (`SAVEPOINT "name"`). The name is
+/// quoted as an identifier (embedded quotes are doubled), never
+/// interpolated raw. Fails on a read-only connection.
+pub fn SqliteConnection.savepoint(mut conn: SqliteConnection, name: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
+    if conn.read_only_flag {
+        fail neotales.db.DbError.Query { message: "read-only connection" }
+    }
+    if name.is_empty() {
+        fail neotales.db.DbError.InvalidConfig { message: "savepoint name is empty" }
+    }
+    stamp_clock(mut conn)
+    let _ = try { conn.db.exec("SAVEPOINT ${quote_ident(name)}")? } catch { e => fail map_error_with_db(conn.db, e) }
+}
+
+/// Releases the savepoint named `name` (`RELEASE "name"`).
+pub fn SqliteConnection.release_savepoint(mut conn: SqliteConnection, name: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
+    if conn.read_only_flag {
+        fail neotales.db.DbError.Query { message: "read-only connection" }
+    }
+    if name.is_empty() {
+        fail neotales.db.DbError.InvalidConfig { message: "savepoint name is empty" }
+    }
+    stamp_clock(mut conn)
+    let _ = try { conn.db.exec("RELEASE ${quote_ident(name)}")? } catch { e => fail map_error_with_db(conn.db, e) }
+}
+
+/// Rolls back to the savepoint named `name` (`ROLLBACK TO "name"`),
+/// keeping the savepoint (and the transaction) open.
+pub fn SqliteConnection.rollback_to_savepoint(mut conn: SqliteConnection, name: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
+    if conn.read_only_flag {
+        fail neotales.db.DbError.Query { message: "read-only connection" }
+    }
+    if name.is_empty() {
+        fail neotales.db.DbError.InvalidConfig { message: "savepoint name is empty" }
+    }
+    stamp_clock(mut conn)
+    let _ = try { conn.db.exec("ROLLBACK TO ${quote_ident(name)}")? } catch { e => fail map_error_with_db(conn.db, e) }
 }
 
 /// Closes the connection, consuming it. An open transaction is
 /// rolled back by `bsqlite` on close; committed work is durable.
+/// Closing a pooled connection directly (instead of returning it
+/// with `SqlitePool.release`/`discard`) leaks the pool's in-use
+/// count — see the pool documentation.
 pub fn SqliteConnection.close(move conn: SqliteConnection) needs { std.sys.Fs } {
     let SqliteConnection { db, .. } = move conn
     bsqlite.Database.close(move db)
+}
+
+/// Quotes `name` as a SQLite identifier: wrapped in double quotes
+/// with embedded quotes doubled, so a hostile name cannot break
+/// out of the identifier position.
+priv fn quote_ident(name: str) -> str {
+    let out: str = "\""
+    for ch in name.chars() {
+        if ch == 34u32 {
+            out.push("\"\"")
+        } else {
+            out.push_scalar(ch)
+        }
+    }
+    out.push("\"")
+    out
 }
 
 /// Applies the configured pragmas to a freshly opened database:
@@ -139,29 +286,74 @@ pub fn SqliteConnection.close(move conn: SqliteConnection) needs { std.sys.Fs } 
 /// write lock, which Windows file locking can reject (with
 /// `Query`) when another handle to the same file is already open,
 /// so a second connection to a database already in the requested
-/// mode must not re-assert it.
+/// mode must not re-assert it. `JournalMode.Memory` is never
+/// emitted (unsupported on files, ignored in memory).
 priv fn configure(mut db: bsqlite.Database, config: SqliteConfig) -> () needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
     db.set_clock_wall_ns(std.sys.Clock.wall().ns)
     db.set_busy_timeout(busy_duration(config.busy_timeout_ms))
-    if !config.read_only && !config.is_memory() {
-        let mode = config.journal_mode.name().clone()
-        let queried = try { db.returning("PRAGMA journal_mode")? } catch { e => fail map_error(e) }
+    if !config.read_only && !config.is_memory() && config.journal_mode != .Memory {
+        let mode = config.journal_mode.name()
+        let queried = try { db.returning("PRAGMA journal_mode")? } catch { e => fail map_error_with_db(db, e) }
         let current_rows = rowset_to_rows(queried)?
         let already_configured = false
-        if !current_rows.is_empty() {
-            let current = current_rows[0].clone().get_str("journal_mode")?
-            already_configured = current.upper() == mode.upper()
+        for row in current_rows {
+            already_configured = row.get_str("journal_mode")?.upper() == mode
+            break
         }
         if !already_configured {
-            let _ = try { db.exec("PRAGMA journal_mode = ${mode}")? } catch { e => fail map_error(e) }
+            let _ = try { db.exec("PRAGMA journal_mode = ${mode}")? } catch { e => fail map_error_with_db(db, e) }
         }
     }
     let fk = if config.foreign_keys { "ON" } else { "OFF" }
-    let _ = try { db.exec("PRAGMA foreign_keys = ${fk}")? } catch { e => fail map_error(e) }
+    let _ = try { db.exec("PRAGMA foreign_keys = ${fk}")? } catch { e => fail map_error_with_db(db, e) }
+}
+
+/// Re-applies the per-connection pragmas a borrower could have
+/// drifted (`foreign_keys`, `busy_timeout`) so a pooled/layer
+/// connection is handed on in its configured state. Returns false
+/// when the pragma write fails (the caller then quarantines the
+/// connection instead of reusing it).
+priv fn restore_pragmas(mut conn: SqliteConnection, config: SqliteConfig) -> bool needs { std.sys.Fs } {
+    conn.db.set_busy_timeout(busy_duration(config.busy_timeout_ms))
+    let fk = if config.foreign_keys { "ON" } else { "OFF" }
+    let applied = try { conn.db.exec("PRAGMA foreign_keys = ${fk}")? }
+    applied is .Ok(_)
+}
+
+/// Rolls back any open transaction on `conn` without failing.
+/// Returns false when a rollback was needed but did not complete.
+priv fn rollback_quiet(mut conn: SqliteConnection) -> bool needs { std.sys.Fs } {
+    if !conn.db.is_in_transaction() {
+        return true
+    }
+    let rolled = try { conn.db.exec("ROLLBACK")? }
+    if rolled is .Err(_) {
+        return false
+    }
+    !conn.db.is_in_transaction()
+}
+
+/// Makes `conn` safe to hand to the next borrower: false when the
+/// connection is poisoned, stuck in a transaction that cannot roll
+/// back, or its pragmas cannot be restored. Pool and layer return
+/// paths quarantine `false` connections instead of recycling them.
+priv fn sanitize_for_reuse(mut conn: SqliteConnection) -> bool needs { std.sys.Fs } {
+    if conn.db.is_poisoned() {
+        return false
+    }
+    if conn.db.is_in_transaction() && !rollback_quiet(mut conn) {
+        return false
+    }
+    if conn.db.is_poisoned() {
+        return false
+    }
+    restore_pragmas(mut conn, conn.config_state.clone())
 }
 
 /// The `std.time.Duration` for a busy timeout in milliseconds,
-/// clamped to `i64` range for `std.time.millis`.
+/// clamped to `i32::MAX` milliseconds for `std.time.millis`
+/// (`SqliteConfig.validate` rejects larger values first; the clamp
+/// is defense in depth).
 priv fn busy_duration(ms: u64) -> std.time.Duration {
     let clamped = if ms > 2147483647u64 { 2147483647u64 } else { ms }
     std.time.millis(clamped.to_i64())
@@ -174,17 +366,53 @@ priv fn stamp_clock(mut conn: SqliteConnection) needs { std.sys.Clock } {
     conn.db.set_clock_wall_ns(std.sys.Clock.wall().ns)
 }
 
-/// Maps a `bsqlite` failure onto the `neotales.db` taxonomy.
-/// Messages come from `bsqlite.error_text` (fixed strings plus, for
-/// syntax errors, a byte offset) and never echo SQL or values.
+/// Maps a `bsqlite` failure onto the `neotales.db` taxonomy when no
+/// live database is available for constraint sub-classification.
 priv fn map_error(e: bsqlite.Error) -> neotales.db.DbError {
+    map_error_with_kind(e, .None)
+}
+
+/// Maps a live-database `bsqlite` failure, preserving the
+/// constraint sub-kind from `Database.last_constraint_kind()` (for
+/// example `"constraint failed: unique"`), distinguishing retryable
+/// lock contention (`.Busy`, a `Connection` error whose message
+/// says the database is locked) from corruption, and classifying
+/// `.Unsupported` as `UnsupportedDialect`. Messages come from
+/// `bsqlite.error_text` (fixed strings plus, for syntax errors, a
+/// byte offset) and never echo SQL or values.
+priv fn map_error_with_db(db: bsqlite.Database, e: bsqlite.Error) -> neotales.db.DbError {
+    map_error_with_kind(e, db.last_constraint_kind())
+}
+
+/// The shared `map_error` body for a pre-classified constraint kind.
+priv fn map_error_with_kind(e: bsqlite.Error, kind: Option<bsqlite.ConstraintKind>) -> neotales.db.DbError {
     let message = bsqlite.error_text(e)
     match e {
-        .Constraint => neotales.db.DbError.ConstraintViolation { message },
-        .Io | .Busy | .BrokenPipe | .Full | .InvalidHeader | .Corrupt | .Truncated => neotales.db.DbError.Connection { message },
+        .Constraint => {
+            let sub = match kind {
+                .Some(.Check) => "check",
+                .Some(.ForeignKey) => "foreign_key",
+                .Some(.NotNull) => "not_null",
+                .Some(.PrimaryKey) => "primary_key",
+                .Some(.Trigger) => "trigger",
+                .Some(.Unique) => "unique",
+                .Some(.RowId) => "rowid",
+                .Some(.DataType) => "datatype",
+                .None => "",
+            }
+            if sub.is_empty() {
+                neotales.db.DbError.ConstraintViolation { message }
+            } else {
+                neotales.db.DbError.ConstraintViolation { message: "constraint failed: ${sub}" }
+            }
+        }
+        .Busy => neotales.db.DbError.Connection { message: "database is locked (busy; retryable)" },
+        .Io | .BrokenPipe | .Full => neotales.db.DbError.Connection { message },
+        .InvalidHeader | .Corrupt | .Truncated => neotales.db.DbError.Connection { message: "${message} (corrupt database; not retryable)" },
         .NotFound => neotales.db.DbError.NotFound { message },
         .Mismatch => neotales.db.DbError.TypeMismatch { message },
-        .Sql { .. } | .Transaction | .Usage | .Unsupported | .Ambiguous | .IntegerOverflow | .ResourceLimit => neotales.db.DbError.Query { message },
+        .Unsupported => neotales.db.DbError.UnsupportedDialect { message },
+        .Sql { .. } | .Transaction | .Usage | .Ambiguous | .IntegerOverflow | .ResourceLimit => neotales.db.DbError.Query { message },
     }
 }
 
@@ -219,7 +447,8 @@ priv fn owned_to_value(v: bsqlite.OwnedVal) -> neotales.db.Value fails { neotale
     }
 }
 
-/// Converts every parameter to its bound `bsqlite` form.
+/// Converts every parameter to its bound `bsqlite` form. Callers
+/// skip this entirely for parameterless statements.
 priv fn params_to_owned(params: Vec<neotales.db.Value>) -> Vec<bsqlite.OwnedVal> {
     let out: Vec<bsqlite.OwnedVal> = []
     for p in params {
@@ -229,7 +458,10 @@ priv fn params_to_owned(params: Vec<neotales.db.Value>) -> Vec<bsqlite.OwnedVal>
 }
 
 /// Converts a `bsqlite.RowSet` to `neotales.db.Row`s with parallel
-/// column names and values.
+/// column names and values. Each `Row` owns its column-name list
+/// (the `neotales.db.Row` shape), so names are cloned per row;
+/// TEXT payloads copy once for UTF-8 validation and BLOB payloads
+/// clone once out of the borrowed row-set view.
 priv fn rowset_to_rows(rs: bsqlite.RowSet) -> Vec<neotales.db.Row> fails { neotales.db.DbError } {
     let names: Vec<str> = []
     for col in rs.columns {
@@ -246,43 +478,270 @@ priv fn rowset_to_rows(rs: bsqlite.RowSet) -> Vec<neotales.db.Row> fails { neota
     out
 }
 
-/// The first alphabetic word of `sql`, uppercased (empty when the
-/// statement starts with punctuation such as `(` or a quote).
-priv fn first_word(sql: str) -> str {
-    let bytes = std.bytes.of_str(sql)
-    let i = 0u64
-    while i < bytes.len() && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 10u8 || bytes[i] == 13u8) {
-        i += 1u64
+/// A change counter as `u64` (negative counters, which the engine
+/// should never report, clamp to 0 instead of wrapping).
+priv fn changes_u64(changes: i64) -> u64 {
+    if changes < 0i64 { 0u64 } else { changes.to_u64() }
+}
+
+// ---------------------------------------------------------------------
+// Statement classification (read-only guard + query routing)
+// ---------------------------------------------------------------------
+
+/// Whether byte `b` is SQL whitespace (space, tab, LF, CR, FF, VT).
+priv fn is_sql_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8
+}
+
+/// Whether byte `b` may appear in a bare SQL keyword/identifier.
+priv fn is_sql_word_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+/// Skips SQL whitespace and comments (`--` to end of line and
+/// `/* ... */` blocks) starting at `i`; returns the new offset.
+priv fn skip_sql_ws_comments(bytes: Vec<u8>, i0: u64) -> u64 {
+    let i = i0
+    while true {
+        while i < bytes.len() && is_sql_ws(bytes[i]) {
+            i += 1u64
+        }
+        if i + 1u64 < bytes.len() && bytes[i] == 45u8 && bytes[i + 1u64] == 45u8 {
+            i += 2u64
+            while i < bytes.len() && bytes[i] != 10u8 {
+                i += 1u64
+            }
+            continue
+        }
+        if i + 1u64 < bytes.len() && bytes[i] == 47u8 && bytes[i + 1u64] == 42u8 {
+            i += 2u64
+            while i + 1u64 < bytes.len() && !(bytes[i] == 42u8 && bytes[i + 1u64] == 47u8) {
+                i += 1u64
+            }
+            if i + 1u64 < bytes.len() {
+                i += 2u64
+            } else {
+                i = bytes.len()
+            }
+            continue
+        }
+        break
     }
-    let start = i
+    i
+}
+
+/// Skips a quoted string/identifier starting at `i` (`'…'` with
+/// `''` escapes, `"…"`, `` `…` ``, or `[…]`); returns the offset
+/// just past it (or end of input for an unterminated quote).
+priv fn skip_sql_quoted(bytes: Vec<u8>, i0: u64) -> u64 {
+    let i = i0
+    let q = bytes[i]
+    i += 1u64
+    if q == 91u8 {
+        while i < bytes.len() && bytes[i] != 93u8 {
+            i += 1u64
+        }
+        if i < bytes.len() {
+            i += 1u64
+        }
+        return i
+    }
     while i < bytes.len() {
-        let b = bytes[i]
-        let is_word = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
-        if !is_word {
-            break
+        if bytes[i] == q {
+            if i + 1u64 < bytes.len() && bytes[i + 1u64] == q {
+                i += 2u64
+                continue
+            }
+            i += 1u64
+            return i
         }
         i += 1u64
     }
-    sql[start..i].clone().upper()
+    i
+}
+
+/// Skips a parenthesized block starting at the `(` at `i`
+/// (handling nesting, quotes, and comments); returns the offset
+/// just past the matching `)` (or end of input).
+priv fn skip_sql_parens(bytes: Vec<u8>, i0: u64) -> u64 {
+    let i = i0
+    let depth = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 39u8 || b == 34u8 || b == 96u8 || b == 91u8 {
+            i = skip_sql_quoted(bytes, i)
+            continue
+        }
+        if b == 45u8 || b == 47u8 {
+            let after_comment = skip_sql_ws_comments(bytes, i)
+            if after_comment != i {
+                i = after_comment
+                continue
+            }
+        }
+        if b == 40u8 {
+            depth += 1u64
+        } else if b == 41u8 {
+            depth -= 1u64
+            i += 1u64
+            if depth == 0u64 {
+                return i
+            }
+            continue
+        }
+        i += 1u64
+    }
+    i
+}
+
+/// Reads the bare word at or after `i` (skipping whitespace and
+/// comments first); returns it uppercased plus the offset past it.
+/// Quoted words read as empty (callers treat them as non-keywords).
+priv fn read_sql_word(sql: str, bytes: Vec<u8>, i0: u64) -> (str, u64) {
+    let i = skip_sql_ws_comments(bytes, i0)
+    let start = i
+    while i < bytes.len() && is_sql_word_byte(bytes[i]) {
+        i += 1u64
+    }
+    (sql[start..i].clone().upper(), i)
+}
+
+/// Skips one identifier at or after `i` (bare or quoted).
+priv fn skip_sql_identifier(bytes: Vec<u8>, i0: u64) -> u64 {
+    let i = skip_sql_ws_comments(bytes, i0)
+    if i < bytes.len() {
+        let b = bytes[i]
+        if b == 39u8 || b == 34u8 || b == 96u8 || b == 91u8 {
+            return skip_sql_quoted(bytes, i)
+        }
+    }
+    while i < bytes.len() && is_sql_word_byte(bytes[i]) {
+        i += 1u64
+    }
+    i
+}
+
+/// The effective main verb of a `WITH …` statement: scans past the
+/// CTE definitions (names, optional column lists, `AS`, optional
+/// `MATERIALIZED`/`NOT MATERIALIZED`, and balanced bodies) and
+/// returns the verb that follows. Empty when the shape is off —
+/// the engine will reject the statement itself.
+priv fn with_main_verb(sql: str, bytes: Vec<u8>, start: u64) -> str {
+    let i = skip_sql_ws_comments(bytes, start)
+    let (first, after_first) = read_sql_word(sql, bytes, i)
+    if first == "RECURSIVE" {
+        i = after_first
+    }
+    while true {
+        i = skip_sql_identifier(bytes, i)
+        i = skip_sql_ws_comments(bytes, i)
+        if i < bytes.len() && bytes[i] == 40u8 {
+            i = skip_sql_parens(bytes, i)
+            i = skip_sql_ws_comments(bytes, i)
+        }
+        let (as_word, after_as) = read_sql_word(sql, bytes, i)
+        if as_word != "AS" {
+            return ""
+        }
+        i = skip_sql_ws_comments(bytes, after_as)
+        let (mat_word, after_mat) = read_sql_word(sql, bytes, i)
+        if mat_word == "MATERIALIZED" {
+            i = after_mat
+        } else if mat_word == "NOT" {
+            let (not_mat, after_not_mat) = read_sql_word(sql, bytes, after_mat)
+            if not_mat == "MATERIALIZED" {
+                i = after_not_mat
+            } else {
+                i = after_mat
+            }
+        }
+        i = skip_sql_ws_comments(bytes, i)
+        if i >= bytes.len() || bytes[i] != 40u8 {
+            return ""
+        }
+        i = skip_sql_parens(bytes, i)
+        i = skip_sql_ws_comments(bytes, i)
+        if i < bytes.len() && bytes[i] == 44u8 {
+            i += 1u64
+            continue
+        }
+        break
+    }
+    let (verb, _) = read_sql_word(sql, bytes, i)
+    verb
+}
+
+/// The effective verb of `sql`, uppercased: comments and all SQL
+/// whitespace (including form-feed) are skipped, a leading `(` is
+/// unwrapped, `EXPLAIN [QUERY PLAN]` prefixes resolve to the
+/// explained verb, and `WITH …` resolves to the main statement
+/// verb after the CTE definitions.
+priv fn statement_verb(sql: str) -> str {
+    let bytes = std.bytes.of_str(sql)
+    let i = skip_sql_ws_comments(bytes, 0u64)
+    while i < bytes.len() && bytes[i] == 40u8 {
+        i = skip_sql_ws_comments(bytes, i + 1u64)
+    }
+    let (word, after) = read_sql_word(sql, bytes, i)
+    if word == "EXPLAIN" {
+        let (next, after_next) = read_sql_word(sql, bytes, after)
+        if next == "QUERY" {
+            let (plan, after_plan) = read_sql_word(sql, bytes, after_next)
+            if plan == "PLAN" {
+                let (verb, _) = read_sql_word(sql, bytes, after_plan)
+                return verb
+            }
+            return "QUERY"
+        }
+        if next.is_empty() {
+            return word
+        }
+        return next
+    }
+    if word == "WITH" {
+        return with_main_verb(sql, bytes, after)
+    }
+    word
+}
+
+/// Whether `sql` is a `PRAGMA name = value` setter (a write),
+/// as opposed to a `PRAGMA name` read.
+priv fn is_pragma_setter(sql: str) -> bool {
+    let bytes = std.bytes.of_str(sql)
+    let (_, after) = read_sql_word(sql, bytes, 0u64)
+    let i = skip_sql_ws_comments(bytes, after)
+    // The pragma name (schema-qualified names keep their dot).
+    while i < bytes.len() && (is_sql_word_byte(bytes[i]) || bytes[i] == 46u8) {
+        i += 1u64
+    }
+    i = skip_sql_ws_comments(bytes, i)
+    i < bytes.len() && bytes[i] == 61u8
 }
 
 /// Whether `sql` is a read statement routed to `bsqlite`'s query
-/// path. Everything else (writes, `PRAGMA`, `WITH ...`) goes
-/// through the prepared RETURNING path, which collects rows from
-/// any single statement; `bsqlite`'s query path rejects some
+/// path. Everything else (writes, `PRAGMA`, `WITH … INSERT`, …)
+/// goes through the prepared RETURNING path, which collects rows
+/// from any single statement; `bsqlite`'s query path rejects some
 /// `PRAGMA` forms that the prepared path accepts.
 priv fn is_query_statement(sql: str) -> bool {
-    let word = first_word(sql)
-    word == "SELECT" || word == "VALUES"
+    let verb = statement_verb(sql)
+    verb == "SELECT" || verb == "VALUES"
 }
 
-/// Whether `sql` starts with a write verb (`INSERT`, `UPDATE`,
-/// `DELETE`, `REPLACE`) — such statements are refused on a
-/// read-only connection even through the query path (for example
-/// `INSERT ... RETURNING ...`, which `execute` never sees).
+/// Whether `sql` mutates the database: DML (`INSERT`, `UPDATE`,
+/// `DELETE`, `REPLACE`, including behind `WITH …` and `EXPLAIN`),
+/// DDL (`CREATE`, `DROP`, `ALTER`, `VACUUM`, `REINDEX`, `ANALYZE`),
+/// transaction control and savepoints, `ATTACH`/`DETACH`, and
+/// `PRAGMA` setters. Leading comments and form-feed do not hide a
+/// write. Such statements are refused on a read-only connection
+/// even through the query path (for example
+/// `INSERT … RETURNING …`, which `execute` never sees).
 priv fn is_write_statement(sql: str) -> bool {
-    let word = first_word(sql)
-    word == "INSERT" || word == "UPDATE" || word == "DELETE" || word == "REPLACE"
+    let verb = statement_verb(sql)
+    if verb == "PRAGMA" {
+        return is_pragma_setter(sql)
+    }
+    verb == "INSERT" || verb == "UPDATE" || verb == "DELETE" || verb == "REPLACE" || verb == "CREATE" || verb == "DROP" || verb == "ALTER" || verb == "VACUUM" || verb == "REINDEX" || verb == "ANALYZE" || verb == "ATTACH" || verb == "DETACH" || verb == "BEGIN" || verb == "COMMIT" || verb == "ROLLBACK" || verb == "END" || verb == "SAVEPOINT" || verb == "RELEASE"
 }
 
 /// Runs `sql` and returns its rows as `neotales.db.Row`s.
@@ -291,13 +750,18 @@ priv fn run_query_rows(mut conn: SqliteConnection, sql: str, params: Vec<neotale
         fail neotales.db.DbError.Query { message: "read-only connection" }
     }
     stamp_clock(mut conn)
-    let owned = params_to_owned(params)
     let rs = if is_query_statement(sql) {
-        try { conn.db.query_params(sql, owned.view_of())? } catch { e => fail map_error(e) }
-    } else if owned.is_empty() {
-        try { conn.db.returning(sql)? } catch { e => fail map_error(e) }
+        if params.is_empty() {
+            try { conn.db.query(sql)? } catch { e => fail map_error_with_db(conn.db, e) }
+        } else {
+            let owned = params_to_owned(params)
+            try { conn.db.query_params(sql, owned.view_of())? } catch { e => fail map_error_with_db(conn.db, e) }
+        }
+    } else if params.is_empty() {
+        try { conn.db.returning(sql)? } catch { e => fail map_error_with_db(conn.db, e) }
     } else {
-        try { conn.db.returning_params(sql, owned.view_of())? } catch { e => fail map_error(e) }
+        let owned = params_to_owned(params)
+        try { conn.db.returning_params(sql, owned.view_of())? } catch { e => fail map_error_with_db(conn.db, e) }
     }
     rowset_to_rows(rs)?
 }
@@ -311,12 +775,12 @@ priv fn run_execute(mut conn: SqliteConnection, sql: str, params: Vec<neotales.d
     }
     stamp_clock(mut conn)
     if params.is_empty() {
-        let outcome = try { conn.db.exec(sql)? } catch { e => fail map_error(e) }
-        return neotales.db.QueryResult { rows: [], rows_affected: outcome.changes.to_u64() }
+        let outcome = try { conn.db.exec(sql)? } catch { e => fail map_error_with_db(conn.db, e) }
+        return neotales.db.QueryResult { rows: [], rows_affected: changes_u64(outcome.changes) }
     }
     let owned = params_to_owned(params)
-    let changes = try { conn.db.exec_params(sql, owned.view_of())? } catch { e => fail map_error(e) }
-    neotales.db.QueryResult { rows: [], rows_affected: changes.to_u64() }
+    let changes = try { conn.db.exec_params(sql, owned.view_of())? } catch { e => fail map_error_with_db(conn.db, e) }
+    neotales.db.QueryResult { rows: [], rows_affected: changes_u64(changes) }
 }
 
 // ---------------------------------------------------------------------
@@ -337,8 +801,39 @@ priv fn run_execute(mut conn: SqliteConnection, sql: str, params: Vec<neotales.d
 /// (per the `Db` service contract); use `query` to keep them.
 /// The connection is closed when the `provide` block exits
 /// (rolling back any still-open transaction).
+///
+/// Return-path hygiene: a poisoned connection is never silently
+/// recycled. For a `:memory:` layer the poisoned handle stays
+/// parked in the channel, so every later statement fails
+/// explicitly with `Connection` instead of the layer silently
+/// swapping in a fresh empty database (or blocking forever on an
+/// empty channel). For a file-backed layer a poisoned handle is
+/// replaced by a freshly opened connection to the same file when
+/// that reopen succeeds; committed work on disk is preserved in
+/// either case. A connection returned mid-transaction is rolled
+/// back, and drifted `foreign_keys`/`busy_timeout` pragmas are
+/// restored before the next borrower.
 pub layer SqliteDb(config: SqliteConfig): neotales.db.Db needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
     let ch: std.sync.Channel<SqliteConnection> = layer_open_channel(config)?
+    defer close_layer_channel(move ch)
+    fn dialect() -> neotales.db.Dialect {
+        neotales.db.Dialect.Sqlite
+    }
+    fn execute(sql: str, params: Vec<neotales.db.Value>) -> neotales.db.QueryResult fails { neotales.db.DbError } {
+        layer_execute(ch, sql, params)?
+    }
+    fn query(sql: str, params: Vec<neotales.db.Value>) -> neotales.db.QueryResult fails { neotales.db.DbError } {
+        layer_query(ch, sql, params)?
+    }
+}
+
+/// The `neotales.db.Db` layer like `SqliteDb`, but opening the
+/// connection with SipHash `key` for `bsqlite`'s keyed query hash
+/// tables (HashDoS protection on untrusted data). The key is kept
+/// in the layer config, so a file-backed reopen after poisoning
+/// uses the same key.
+pub layer SqliteDbWithKey(config: SqliteConfig, key: std.crypto.SipKey): neotales.db.Db needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
+    let ch: std.sync.Channel<SqliteConnection> = layer_open_channel_with_key(config, key)?
     defer close_layer_channel(move ch)
     fn dialect() -> neotales.db.Dialect {
         neotales.db.Dialect.Sqlite
@@ -359,16 +854,17 @@ priv fn layer_open_channel(config: SqliteConfig) -> std.sync.Channel<SqliteConne
     layer_channel_new(move conn)
 }
 
+/// Opens the connection for `config` with SipHash `key` applied
+/// and creates the one-slot layer channel holding it.
+priv fn layer_open_channel_with_key(config: SqliteConfig, key: std.crypto.SipKey) -> std.sync.Channel<SqliteConnection> needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
+    let conn = SqliteConnection.open_with_key(config, key)?
+    layer_channel_new(move conn)
+}
+
 /// Creates the one-slot layer channel holding `conn`.
 priv fn layer_channel_new(move conn: SqliteConnection) -> std.sync.Channel<SqliteConnection> needs { std.sys.Fs } {
     let ch: std.sync.Channel<SqliteConnection> = std.sync.Channel.new<SqliteConnection>(1u64)
-    match move std.sync.Channel.try_send<SqliteConnection>(ch, move conn) {
-        std.Result.Ok { .. } => (),
-        std.Result.Err { error } => match move error {
-            std.sync.SendError.Full { item } => SqliteConnection.close(move item),
-            std.sync.SendError.Closed { item } => SqliteConnection.close(move item),
-        },
-    }
+    channel_put(ch, move conn)
     ch
 }
 
@@ -379,15 +875,41 @@ priv fn layer_take(ch: std.sync.Channel<SqliteConnection>) -> SqliteConnection f
     }
 }
 
-/// Returns the connection to the layer channel, closing it if the
+/// Puts `conn` back into the one-slot channel, closing it when the
 /// channel cannot take it back.
-priv fn layer_put(ch: std.sync.Channel<SqliteConnection>, move conn: SqliteConnection) needs { std.sys.Fs } {
+priv fn channel_put(ch: std.sync.Channel<SqliteConnection>, move conn: SqliteConnection) needs { std.sys.Fs } {
     match move std.sync.Channel.try_send<SqliteConnection>(ch, move conn) {
         std.Result.Ok { .. } => (),
         std.Result.Err { error } => match move error {
             std.sync.SendError.Full { item } => SqliteConnection.close(move item),
             std.sync.SendError.Closed { item } => SqliteConnection.close(move item),
         },
+    }
+}
+
+/// Returns the connection to the layer channel after sanitizing
+/// it for the next borrower (rollback of a leftover transaction
+/// and pragma restore). A connection that cannot be sanitized is
+/// quarantined: parked as-is for `:memory:` (later statements fail
+/// explicitly) or replaced by a fresh file-backed connection when
+/// the reopen succeeds; the old handle is closed only once its
+/// replacement exists, so the channel never sits empty.
+priv fn layer_put(ch: std.sync.Channel<SqliteConnection>, move conn: SqliteConnection) needs { std.sys.Fs, std.sys.Clock } {
+    if sanitize_for_reuse(mut conn) {
+        channel_put(ch, move conn)
+        return ()
+    }
+    if conn.config_state.is_memory() {
+        channel_put(ch, move conn)
+        return ()
+    }
+    let fresh = try SqliteConnection.open(conn.config_state)
+    match fresh {
+        .Ok(new_conn) => {
+            SqliteConnection.close(move conn)
+            channel_put(ch, move new_conn)
+        }
+        .Err(_) => channel_put(ch, move conn),
     }
 }
 
@@ -409,13 +931,18 @@ priv fn layer_execute(ch: std.sync.Channel<SqliteConnection>, sql: str, params: 
 }
 
 /// Queries through the checked-out layer connection, returning
-/// the connection even when the statement fails.
+/// the connection even when the statement fails. The result is
+/// built by moving `rows` once (no `QueryResult.from_rows` clone
+/// of the whole result set).
 priv fn layer_query(ch: std.sync.Channel<SqliteConnection>, sql: str, params: Vec<neotales.db.Value>) -> neotales.db.QueryResult needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
     let conn = layer_take(ch)?
     let res = try run_query_rows(mut conn, sql, params)
     layer_put(ch, move conn)
     match move res {
-        .Ok(rows) => neotales.db.QueryResult.from_rows(rows),
+        .Ok(rows) => {
+            let affected = rows.len()
+            neotales.db.QueryResult { rows_affected: affected, rows }
+        }
         .Err(e) => fail e,
     }
 }
