@@ -297,9 +297,22 @@ priv const STREAM_CHANNEL_CAP: u64 = 16u64;
 /// released on every exit path, which is what sends EOF downstream;
 /// if a send reports `Closed` the downstream stage is gone, so this
 /// stage stops (marked cancelled) instead of pumping forever. Every
-/// stage shares a `CancelSource` with its siblings: a failure (or a
-/// clean early exit that left input unconsumed) cancels it, stopping
-/// the other stages in both directions. On error or cancellation the
+/// stage shares a `CancelSource` with its siblings: a real failure
+/// cancels it, stopping the other stages in both directions, while
+/// a cancelled or downstream-closed outcome does not (its effect is
+/// already spent upstream, and re-cancelling could abort a
+/// downstream stage still draining buffered input). A clean early
+/// exit likewise does not cancel the shared source: upstream is
+/// stopped by the sink release above and by the ancestor frame's
+/// scope-token cancel in `run_stages_from`, never by aborting
+/// downstream stages that have yet to finish. Slice-timed pipe
+/// operations can fail `EINTR` (the stdlib surfaces a cancelled task
+/// scope that way, and a signal such as `SIGCHLD` from a sibling's
+/// exit can interrupt a poll the same way): `Interrupted` results
+/// are spurious wakeups here, retried like a timed-out slice — the
+/// loop-top checks for scope/shared cancellation, the shared
+/// source, and the deadline are what turn a genuinely cancelled
+/// stage into a cancelled outcome. On error or cancellation the
 /// child is aborted (killed and reaped, process group included via
 /// `SpawnOptions.piped()`); otherwise it is reaped with `wait` after
 /// both pipes reach EOF. The stage's share of the source is closed on
@@ -353,7 +366,7 @@ priv fn run_stage(cmd: Command, in_ch: std.sync.Channel<Vec<u8>>, out_ch: std.sy
         if failure.is_some() {
             break
         }
-        if tok.is_cancelled() || shared.is_cancelled() {
+        if tok.is_cancelled() || shared.is_cancelled() || std.tasks.scope_cancelled() {
             was_cancelled = true
             failure = .Some(ExecError.IoError { program: prog.clone(), message: "pipeline cancelled" })
             break
@@ -394,7 +407,13 @@ priv fn run_stage(cmd: Command, in_ch: std.sync.Channel<Vec<u8>>, out_ch: std.sy
                     input_done = true
                 }
                 .Err(std.sys.IoKind.TimedOut) => failure = .Some(ExecError.Timeout { program: prog.clone() }),
-                .Err(kind) => failure = .Some(map_pipe_error(prog, kind)),
+                .Err(kind) => {
+                    // `Interrupted` (EINTR) wrote nothing: retry on a
+                    // later iteration (the loop top re-checks cancel).
+                    if !kind.is_interrupted() {
+                        failure = .Some(map_pipe_error(prog, kind))
+                    }
+                },
             }
         }
         if failure.is_none() && out_pending_ready {
@@ -455,7 +474,13 @@ priv fn run_stage(cmd: Command, in_ch: std.sync.Channel<Vec<u8>>, out_ch: std.sy
                     }
                 }
                 .Err(std.sys.IoKind.TimedOut) => {},
-                .Err(kind) => failure = .Some(map_pipe_error(prog, kind)),
+                .Err(kind) => {
+                    // `Interrupted` (EINTR) read nothing: retry like
+                    // a timed-out slice (loop top re-checks cancel).
+                    if !kind.is_interrupted() {
+                        failure = .Some(map_pipe_error(prog, kind))
+                    }
+                },
             }
         }
         if failure.is_none() && !stderr_done {
@@ -477,7 +502,13 @@ priv fn run_stage(cmd: Command, in_ch: std.sync.Channel<Vec<u8>>, out_ch: std.sy
                     }
                 }
                 .Err(std.sys.IoKind.TimedOut) => {},
-                .Err(kind) => failure = .Some(map_pipe_error(prog, kind)),
+                .Err(kind) => {
+                    // `Interrupted` (EINTR) read nothing: retry like
+                    // a timed-out slice (loop top re-checks cancel).
+                    if !kind.is_interrupted() {
+                        failure = .Some(map_pipe_error(prog, kind))
+                    }
+                },
             }
         }
         if failure.is_none() && !exited {
@@ -494,7 +525,13 @@ priv fn run_stage(cmd: Command, in_ch: std.sync.Channel<Vec<u8>>, out_ch: std.sy
                     .Ok(.Some(_)) => exited = true,
                     .Ok(.None) => {},
                     .Err(std.sys.IoKind.TimedOut) => failure = .Some(ExecError.Timeout { program: prog.clone() }),
-                    .Err(kind) => failure = .Some(map_pipe_error(prog, kind)),
+                    .Err(kind) => {
+                        // `Interrupted` (EINTR): still running, retry
+                        // like `.Ok(.None)` (loop top re-checks cancel).
+                        if !kind.is_interrupted() {
+                            failure = .Some(map_pipe_error(prog, kind))
+                        }
+                    },
                 }
             } else {
                 let tr: Result<std.Option<std.sys.Exit>, std.sys.IoKind> = try {
@@ -506,15 +543,27 @@ priv fn run_stage(cmd: Command, in_ch: std.sync.Channel<Vec<u8>>, out_ch: std.sy
                     .Ok(.Some(_)) => exited = true,
                     .Ok(.None) => {},
                     .Err(std.sys.IoKind.TimedOut) => failure = .Some(ExecError.Timeout { program: prog.clone() }),
-                    .Err(kind) => failure = .Some(map_pipe_error(prog, kind)),
+                    .Err(kind) => {
+                        // `Interrupted` (EINTR): still running, retry
+                        // like `.Ok(.None)` (loop top re-checks cancel).
+                        if !kind.is_interrupted() {
+                            failure = .Some(map_pipe_error(prog, kind))
+                        }
+                    },
                 }
             }
         }
     }
     match failure {
         .Some(e) => {
-            let sibling_cancelled = was_cancelled || tok.is_cancelled() || shared.is_cancelled()
-            shared.cancel()
+            let sibling_cancelled = was_cancelled || tok.is_cancelled() || shared.is_cancelled() || std.tasks.scope_cancelled()
+            // Only a real failure cancels siblings: a cancelled or
+            // downstream-closed stage has no new failure to propagate,
+            // and cancelling the shared source would abort downstream
+            // stages still draining buffered input.
+            if !sibling_cancelled && !downstream_closed {
+                shared.cancel()
+            }
             child.abort()
             std.sync.Sink.release(move sink)
             shared.close()
@@ -528,12 +577,18 @@ priv fn run_stage(cmd: Command, in_ch: std.sync.Channel<Vec<u8>>, out_ch: std.sy
             }
         }
         .None => {
-            if !input_done {
-                // This stage exited cleanly before consuming all of
-                // its input (e.g. `head`): stop the upstream producer
-                // instead of leaving it pumping into a closed sink.
-                shared.cancel()
-            }
+            // This stage may have exited cleanly before consuming all
+            // of its input (e.g. `head`, or `blood --version`, which
+            // never reads stdin), but it must NOT cancel the shared
+            // source: that would abort downstream stages still
+            // draining buffered input (the last stage included) and
+            // fail a pipeline whose stages all exited cleanly. The
+            // upstream producer is still stopped promptly: this
+            // stage's sink release below closes its output (Closed
+            // for a producer still sending, EOF for a downstream
+            // stage still reading), and the ancestor frame in
+            // `run_stages_from` cancels the producer's scope token
+            // and joins it as soon as the downstream stages finish.
             let waited: Result<std.sys.Exit, std.sys.IoKind> = try {
                 .Ok(child.wait()?)
             } catch {
@@ -555,7 +610,7 @@ priv fn run_stage(cmd: Command, in_ch: std.sync.Channel<Vec<u8>>, out_ch: std.sy
                         stdout: failed.stdout,
                         stderr: failed.stderr,
                         error: failed.error,
-                        cancelled: tok.is_cancelled() || shared.is_cancelled(),
+                        cancelled: tok.is_cancelled() || shared.is_cancelled() || std.tasks.scope_cancelled(),
                     }
                 }
             }
