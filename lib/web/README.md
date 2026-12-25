@@ -240,7 +240,10 @@ status, wire token, and RFC 9457 problem title:
 An `ApiError` carries the closed `code`, a stable machine-readable
 `reason` (`area.specific`, e.g. `"resource.not_found"`), a safe `message`
 (capped at 512 bytes on the wire), an optional `target`, up to 100
-`details` (`ApiErrorDetail`, recursive, `innererror` bounded to depth 3),
+top-level `details` (`ApiErrorDetail`, recursive; `details` nesting
+bounded to depth 2, `innererror` bounded to depth 3 counting the outer
+`error` object — and never reset when recursing through `details` — with
+a total budget of 200 serialized detail nodes per error),
 an optional `docs` link, plus `activity_id` and an RFC 3339 `timestamp`.
 The last two travel together as an `ApiTrace`
 (`ApiTrace.new(activity_id, timestamp)`) — passed to `ApiError.new`,
@@ -270,10 +273,15 @@ neotales.web.Reply.api_error(err)
 ```
 
 `to_json_envelope()` always emits all nine `error` fields (no outer
-`meta`). For `InternalServerError`, the message is always redacted to
-`"An internal server error occurred."` and `docs` is always `null` — on
-construction, in `with_docs_base`, and on serialization even if the
-fields were mutated.
+`meta`). For every `5xx` code (`500`/`501`/`503`), the message is always
+redacted to `"An internal server error occurred."` — on construction
+and on serialization even if the field was mutated. For
+`InternalServerError` (`500`) specifically, `target` is additionally
+forced to `null`, `details` to `[]` (`errors` to `[]` in problem+json),
+`innererror` to `null`, and `docs` to `null` (`type` to `null` in
+problem+json) on serialization even if those fields were set via
+builders or mutated; `with_docs_base` likewise keeps `docs` unset for
+`500`.
 
 Most handlers do not build `ApiError` by hand. `ApiError.from_web_error`
 maps every `WebError` onto the closed codes (`BadRequest`/`BadJson` →
@@ -315,9 +323,12 @@ instance)` picks the format for a hand-built error.
 always, plus optional `pageSize`, `hasMore`, `totalCount`, `warnings`
 (omitted when empty), `preferenceApplied` (omitted when empty),
 `rateLimit`, `replayed`, `pollAfterMs`, `durationMs`, `edition`, and
-`schemaVersion`. `ApiLinks` always emits `self`, `next`, and `prev`
+`schemaVersion` (warning `message`s are capped at 512 bytes on the
+wire). `ApiLinks` always emits `self`, `next`, and `prev`
 (`null` when unset), and `ApiCollection.new` auto-syncs `pageSize` /
-`hasMore` from the data and `links.next`:
+`hasMore` from the data and `links.next` (`ApiCollection.to_json_str`
+re-syncs them on a local meta copy, so post-construction mutation can
+never desync `hasMore` and `links.next`):
 
 ```blood
 let meta = neotales.web.ApiMeta.from_trace(
@@ -360,7 +371,10 @@ Lifecycle helpers cover the standard statuses:
 `phase`/`message`. `ApiOperation` carries `id`, `kind`, `status`,
 optional `state_reason`, `created_at`, `started_at`, `finished_at`,
 `expires_at`, `progress`, a raw-JSON `result_json` fragment (embedded
-verbatim), an optional `error`, and its poll `location`:
+verbatim under the wire key `result`), an optional `error`, and its poll
+`location`. Its JSON shape is monomorphic: every field is always
+present, with unset optionals (`stateReason`, `startedAt`, `finishedAt`,
+`expiresAt`, `progress`, `result`, `error`) serialized as `null`:
 
 ```blood
 let op = neotales.web.ApiOperation.new(
@@ -370,8 +384,10 @@ let op = neotales.web.ApiOperation.new(
     .with_progress(neotales.web.OperationProgress.new(40u8).with_phase("indexing"))
 neotales.web.Reply.api_operation(op, meta)
 // 200 + Location: <op.location> + ActivityId
-// {"data":{"id":"op-1","kind":"export","status":"running","createdAt":"...",
-//   "progress":{"percent":40,"phase":"indexing"},"location":"..."},
+// {"data":{"id":"op-1","kind":"export","status":"running","stateReason":null,
+//   "createdAt":"...","startedAt":null,"finishedAt":null,"expiresAt":null,
+//   "progress":{"percent":40,"phase":"indexing"},"result":null,"error":null,
+//   "location":"..."},
 //  "meta":{...}}
 ```
 
@@ -551,7 +567,7 @@ Everything is testable without sockets: `TestClient` (wraps
 `http.TestServer`) or `http.call_exchange`, fixed
 `std.sys.Clock.Fixed` / `std.sys.Random.Fixed`, `SessionStore.Memory`,
 `EventSink.Memory`, and `http.Client.Stub` for outbound calls. The
-package's own `src/web_tests.blood` (51 tests, plus the 23-test Microsoft
+package's own `src/web_tests.blood` (51 tests, plus the 28-test Microsoft
 REST suite in `src/rest_tests.blood`) is the reference —
 including cookie extraction across calls (headers are not auto-carried)
 and the Inertia assertion matrix. Patterns:
