@@ -203,93 +203,175 @@ Never put secrets, paths, SQL, or driver text in client-visible fields.
 
 ## Microsoft REST API responses
 
-For JSON APIs that follow the
-[Microsoft REST API Guidelines](https://github.com/microsoft/api-guidelines)
-rather than RFC 9457, `src/rest.blood` provides structured error,
-collection, and long-running-operation primitives. The RFC 9457
+For JSON APIs, `src/rest.blood` implements the canonical REST design
+(Microsoft REST API Guidelines + content-negotiated RFC 9457 + structured
+response envelopes): a closed error-code set, one monomorphic error value
+that renders as either `application/json` or
+`application/problem+json`, success envelopes with a closed `meta`
+registry, and long-running operations. The RFC 9457
 `Reply.problem` / `Reply.problem_default` APIs above are unchanged and
 remain the default for HTML-oriented stacks; pick one error shape per API
 surface and stay consistent.
 
-### Errors (§7.10.2)
+### Errors: one `ApiError`, two wire formats
 
-`ApiError` is the `{"error": {...}}` envelope: `code` (canonical
-PascalCase), `message`, optional `target`, optional `details`, and an
-optional recursive `innererror` chain (`ApiInnerError`, boxed):
+`ApiErrorCode` is a closed enum of 16 codes. Each variant fixes its HTTP
+status, wire token, and RFC 9457 problem title:
+
+| Variant | Status | Wire `code` | Problem `title` |
+|---|---|---|---|
+| `BadRequest` | 400 | `"BadRequest"` | `"Bad request"` |
+| `Unauthorized` | 401 | `"Unauthorized"` | `"Authentication required"` |
+| `Forbidden` | 403 | `"Forbidden"` | `"Forbidden"` |
+| `NotFound` | 404 | `"NotFound"` | `"Resource not found"` |
+| `MethodNotAllowed` | 405 | `"MethodNotAllowed"` | `"Method not allowed"` |
+| `Conflict` | 409 | `"Conflict"` | `"Conflict"` |
+| `Gone` | 410 | `"Gone"` | `"Resource gone"` |
+| `PreconditionFailed` | 412 | `"PreconditionFailed"` | `"Precondition failed"` |
+| `RequestEntityTooLarge` | 413 | `"RequestEntityTooLarge"` | `"Request entity too large"` |
+| `UnsupportedMediaType` | 415 | `"UnsupportedMediaType"` | `"Unsupported media type"` |
+| `UnprocessableEntity` | 422 | `"UnprocessableEntity"` | `"Unprocessable entity"` |
+| `PreconditionRequired` | 428 | `"PreconditionRequired"` | `"Precondition required"` |
+| `TooManyRequests` | 429 | `"TooManyRequests"` | `"Too many requests"` |
+| `InternalServerError` | 500 | `"InternalServerError"` | `"Internal server error"` |
+| `NotImplemented` | 501 | `"NotImplemented"` | `"Not implemented"` |
+| `ServiceUnavailable` | 503 | `"ServiceUnavailable"` | `"Service unavailable"` |
+
+An `ApiError` carries the closed `code`, a stable machine-readable
+`reason` (`area.specific`, e.g. `"resource.not_found"`), a safe `message`
+(capped at 512 bytes on the wire), an optional `target`, up to 100
+`details` (`ApiErrorDetail`, recursive, `innererror` bounded to depth 3),
+an optional `docs` link, plus `activity_id` and an RFC 3339 `timestamp`.
+`ApiErrorDetail.target` is always serialized (`null` when unset), while
+its `details`/`innererror` are omitted when empty/`None`:
 
 ```blood
-let err = neotales.web.ApiError.new("NotFound", "No widget with that id.")
+let err = neotales.web.ApiError.new(
+    neotales.web.ApiErrorCode.NotFound,
+    "resource.not_found",
+    "No widget with that id.",
+    "act-1",
+    "2026-01-01T00:00:00Z",
+)
+    .with_target("widget-9")
     .with_detail("InvalidField", "The widget field is required.", .Some("name"))
-    .with_inner_error(neotales.web.ApiInnerError.new("DbError")
-        .with_inner(neotales.web.ApiInnerError.new("ConnectionFailed")))
-neotales.web.Reply.api_error(404u16, err)
-// {"error":{"code":"NotFound","message":"No widget with that id.",
-//  "details":[{"code":"InvalidField","message":"...","target":"name"}],
-//  "innererror":{"code":"DbError","innererror":{"code":"ConnectionFailed"}}}}
+    .with_docs_base("https://api.example/errors")
+neotales.web.Reply.api_error(err)
+// 404 application/json + Vary: Accept + ActivityId: act-1
+// {"error":{"code":"NotFound","reason":"resource.not_found",
+//   "message":"No widget with that id.","target":"widget-9",
+//   "details":[{"code":"InvalidField","message":"The widget field is required.","target":"name"}],
+//   "innererror":null,"docs":"https://api.example/errors/resource.not_found",
+//   "activityId":"act-1","timestamp":"2026-01-01T00:00:00Z"}}
 ```
 
-`target`, `details`, and `innererror` are omitted from the JSON when
-absent. `ApiError.to_json_value()` renders the inner object and
-`to_json_envelope()` the full envelope.
+`to_json_envelope()` always emits all nine `error` fields (no outer
+`meta`). For `InternalServerError`, the message is always redacted to
+`"An internal server error occurred."` and `docs` is always `null` — on
+construction, in `with_docs_base`, and on serialization even if the
+fields were mutated.
 
-Most handlers do not build `ApiError` by hand: `Reply.rest_error(err)`
-maps any `WebError` onto the canonical codes (`BadRequest`,
-`Unauthorized`, `Forbidden`, `NotFound`, `MethodNotAllowed`, `Conflict`,
-`PayloadTooLarge`, `ValidationError`, `TooManyRequests`,
-`InternalError`, plus `CsrfMismatch`/`MisdirectedRequest`), sets
-`Retry-After` on `429` and `Allow` on `405`, and — like the RFC 9457
-path — **always redacts `5xx` messages** to
-`"An internal server error occurred."`, so internal paths, SQL, and
-secrets never reach clients. Validation failures become one
-`InvalidField` detail per message, targeted at its field:
+Most handlers do not build `ApiError` by hand. `ApiError.from_web_error`
+maps every `WebError` onto the closed codes (`BadRequest`/`BadJson` →
+`400`, `Unauthorized` → `401`, `Forbidden`/`CsrfMismatch` → `403`,
+`NotFound` → `404`, `MethodNotAllowed` → `405`, `Conflict` → `409`,
+`PayloadTooLarge` → `413`, `Validation` → `422` with one `InvalidField`
+detail per message (message `"One or more fields failed validation."`),
+`TooManyRequests` → `429`, `MisdirectedRequest` → `400`, `Internal` →
+a fully redacted `500`), and `Reply.rest_error` converts, negotiates,
+and decorates in one call:
 
 ```blood
-let bag = neotales.web.ValidationErrors.new()
-bag.add("email", "The email field is required.")
-neotales.web.Reply.rest_error(neotales.web.WebError.Validation(bag))
-// 422 {"error":{"code":"ValidationError","message":"Validation failed",
-//   "details":[{"code":"InvalidField","message":"The email field is required.","target":"email"}]}}
+neotales.web.Reply.rest_error(
+    neotales.web.WebError.Validation(bag),
+    accept,                       // Option<str> from the Accept header
+    "/api/v1/widgets",            // instance path (query stripped)
+    "act-1", "2026-01-01T00:00:00Z",
+)
+// 422, application/json or application/problem+json per negotiation,
+// + Vary: Accept + ActivityId; Retry-After on 429, Allow on 405.
 ```
 
-### Collections & pagination (§9.8)
+Negotiation (`negotiate_error_media_type`) returns
+`application/problem+json` **only** when it is explicitly present with
+`q > 0` and strictly higher quality than `application/json` (or
+`application/json` is absent). `application/json`, `*/*`, a missing or
+empty `Accept`, and `text/html` all stay `application/json`. The problem
+document is derived from the same `ApiError` — `type` carries `docs`,
+`title`/`status` come from the code, `detail` is the redacted/capped
+message, `instance` has any `?query` stripped so it never leaks, and
+`errors` is the details array. `Reply.api_error_negotiated(err, accept,
+instance)` picks the format for a hand-built error.
 
-`ApiPage<T>` renders `{"value":[...],"nextLink":"...","count":N}` with
-`nextLink`/`count` omitted when unset:
+### Success envelopes
+
+`ApiResponse<T>` renders `{"data": ..., "meta": {...}}` (no `links`);
+`ApiCollection<T>` renders `{"data": [...], "links": {...}, "meta":
+{...}}`. `ApiMeta` is a closed registry: `activityId` and `timestamp`
+always, plus optional `pageSize`, `hasMore`, `totalCount`, `warnings`
+(omitted when empty), `preferenceApplied` (omitted when empty),
+`rateLimit`, `replayed`, `pollAfterMs`, `durationMs`, `edition`, and
+`schemaVersion`. `ApiLinks` always emits `self`, `next`, and `prev`
+(`null` when unset), and `ApiCollection.new` auto-syncs `pageSize` /
+`hasMore` from the data and `links.next`:
 
 ```blood
-let page = neotales.web.ApiPage.new(items) // items: Vec<Widget>
-    .with_next_link("https://api.example/widgets?$skiptoken=abc")
-    .with_count(42u64)
-neotales.web.Reply.page(page) // 200 OK, application/json
+let meta = neotales.web.ApiMeta.new("act-1", "2026-01-01T00:00:00Z")
+    .with_total_count(42u64)
+let col = neotales.web.ApiCollection.new(
+    items, // Vec<Widget>
+    neotales.web.ApiLinks.new("/widgets").with_next("/widgets?$skiptoken=abc"),
+    meta,
+)
+neotales.web.Reply.api_collection(col)
+// 200 {"data":[...],
+//      "links":{"self":"/widgets","next":"/widgets?$skiptoken=abc","prev":null},
+//      "meta":{"activityId":"act-1","timestamp":"...","pageSize":<items.len()>,"hasMore":true,"totalCount":42}}
 ```
 
-`ApiPage.empty()` starts an empty page; `len()` / `is_empty()` /
-`has_more()` inspect it.
+Lifecycle helpers cover the standard statuses:
 
-### Long-running operations (§13)
+- `Reply.api_ok(location, resp)` — `200` + `Location` + `ActivityId`.
+- `Reply.api_created(location, resp)` — `201` + `Location` +
+  `ActivityId`; the first two also send `Idempotency-Replayed:
+  true|false` whenever `meta.replayed` is set.
+- `Reply.api_collection(col)` — `200` + `ActivityId`.
+- `Reply.api_accepted(operation_location, meta, retry_after_secs)` —
+  `202` + `Location` + `ActivityId`, optional `Retry-After` and
+  `Preference-Applied` (joined with `", "`); the body is
+  `{"meta": {...}}` with `data` omitted.
+- `Reply.api_no_content(activity_id)` — `204`, empty body, `ActivityId`.
+- `Reply.api_not_modified(etag, activity_id)` — `304`, empty body,
+  `ETag` + `ActivityId`.
+- Fluent setters on any reply: `with_etag`, `with_retry_after`,
+  `with_activity_id`, `with_location`.
 
-`OperationStatus` (`NotStarted`, `Running`, `Succeeded`, `Failed`,
-`Canceled`; `is_terminal()` on the last three) and `ApiOperation`
-(`id`, `status`, optional `percent_complete` clamped to `0..=100`,
-`resource_location`, `error`):
+### Long-running operations
+
+`OperationStatus` is `Queued` / `Running` / `Succeeded` / `Failed` /
+`Cancelled` (wire: lowercase; `is_terminal()` on the last three).
+`OperationProgress.new(percent)` clamps to `0..=100` and adds optional
+`phase`/`message`. `ApiOperation` carries `id`, `kind`, `status`,
+optional `state_reason`, `created_at`, `started_at`, `finished_at`,
+`expires_at`, `progress`, a raw-JSON `result_json` fragment (embedded
+verbatim), an optional `error`, and its poll `location`:
 
 ```blood
-let op = neotales.web.ApiOperation.new("op-1", neotales.web.OperationStatus.Running)
-    .with_percent_complete(40u8)
-neotales.web.Reply.accepted_operation("https://api.example/operations/op-1", op)
-// 202 Accepted + Operation-Location: …
-// {"id":"op-1","status":"Running","percentComplete":40}
+let op = neotales.web.ApiOperation.new(
+    "op-1", "export", neotales.web.OperationStatus.Running,
+    "2026-01-01T00:00:00Z", "https://api.example/operations/op-1",
+)
+    .with_progress(neotales.web.OperationProgress.new(40u8).with_phase("indexing"))
+neotales.web.Reply.api_operation(op, meta)
+// 200 + Location: <op.location> + ActivityId
+// {"data":{"id":"op-1","kind":"export","status":"running","createdAt":"...",
+//   "progress":{"percent":40,"phase":"indexing"},"location":"..."},
+//  "meta":{...}}
 ```
 
-### Lifecycle & caching helpers
-
-- `Reply.created(location, value)` — `201` + `Location` + JSON body.
-- `Reply.accepted(operation_location, value)` — `202` +
-  `Operation-Location` + JSON body.
-- `Reply.not_modified(etag)` — `304` + `ETag`, empty body.
-- `reply.with_etag(etag)`, `reply.with_retry_after(secs)`,
-  `reply.with_request_id(id)` — fluent header setters
-  (`ETag`, `Retry-After`, `X-Request-Id`).
+Start such work with `Reply.api_accepted` (`202`, `Location` at the
+operation, `meta`-only body); poll `Reply.api_operation` until the
+status is terminal.
 
 ## Sessions, flash, cookies
 
@@ -463,8 +545,8 @@ Everything is testable without sockets: `TestClient` (wraps
 `http.TestServer`) or `http.call_exchange`, fixed
 `std.sys.Clock.Fixed` / `std.sys.Random.Fixed`, `SessionStore.Memory`,
 `EventSink.Memory`, and `http.Client.Stub` for outbound calls. The
-package's own `src/web_tests.blood` (51 tests, plus the Microsoft REST suite in
-`src/rest_tests.blood`) is the reference —
+package's own `src/web_tests.blood` (51 tests, plus the 22-test Microsoft
+REST suite in `src/rest_tests.blood`) is the reference —
 including cookie extraction across calls (headers are not auto-carried)
 and the Inertia assertion matrix. Patterns:
 `docs/testing-and-workers.md`.
