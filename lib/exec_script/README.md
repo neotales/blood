@@ -24,15 +24,21 @@ assert out.text() == "hello world\n"
 
 `.args(["one", "two"])` appends several positional arguments. `.env(key, value)`
 adds or overrides one variable; `.env_clear()` removes inherited host
-variables. `.max_loop_iterations(n)`, `.max_output_bytes(n)`, and
+variables. Invalid environment entries (empty/`=`/NUL-containing keys,
+NUL-containing values, or read-only runtime names such as `VAEL_OS`) make
+`output`/`run` fail with `ScriptError.RuntimeError` before executing, and
+error messages never echo variable values. `.max_loop_iterations(n)`,
+`.max_output_bytes(n)`, and
 `.timeout_ms(ms)` set execution limits. `Runner.parse(source)` validates a
 script without executing it.
 
-**Timeouts default to 5 minutes.** Each external command a script runs is
-bounded by `DEFAULT_TIMEOUT_MS` (300,000 ms), so a hung child fails with
-`ScriptError.Timeout` instead of running forever. Read the bound back with
-`get_timeout_ms()`, change it with `.timeout_ms(ms)`, or remove it
-explicitly with `.no_timeout()` (equivalent to `.timeout_ms(0u64)`):
+**Timeouts default to 5 minutes.** The whole script run is bounded by a
+script-wide monotonic deadline of `DEFAULT_TIMEOUT_MS` (300,000 ms), so a
+hung child or an endless loop fails with `ScriptError.Timeout` instead of
+running forever (each external command gets at most the remaining budget).
+Read the bound back with `get_timeout_ms()`, change it with
+`.timeout_ms(ms)`, or remove it explicitly with `.no_timeout()`
+(equivalent to `.timeout_ms(0u64)`):
 
 ```blood
 assert Runner.new().get_timeout_ms() == 300000u64
@@ -79,7 +85,7 @@ syntax and option sets.
 ## Package
 
 This package is `lib/exec_script` in the `neotales/blood` workspace. It depends
-on `neotales.args`, `neotales.dotenv`, `neotales.os.env`, and `neotales.exec`. In another Blood project:
+on `neotales.dotenv`, `neotales.os.env`, and `neotales.exec`. In another Blood project:
 
 ```sh
 blood pkg add github:neotales/blood@v0.1.0 --path lib/exec_script
