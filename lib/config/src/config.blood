@@ -10,7 +10,28 @@ namespace neotales.config
 // String values from env/dotenv/INI sources are coerced scalars
 // (`true`, integers, floats, `null`); JSON values keep their native
 // types. Interpolation `${path}` / `${path:-default}` is resolved once
-// at build time across the merged tree, with cycle detection.
+// at build time across the merged tree, with cycle detection,
+// memoization, and depth/step/output caps (see `resolve_string`).
+// `Secret` values are opaque: they are never interpolated, so a secret
+// containing `${...}` is preserved verbatim and can never leak into an
+// error or be corrupted by a referenced value.
+//
+// Note: `ConfigValue.Secret(str)` holds an ordinary immutable `str`
+// copy that cannot be volatile-zeroized on drop (unlike
+// `std.crypto.Secret<Vec<u8>>`). Snapshots therefore keep secret
+// plaintext in memory for their lifetime; only the redacted
+// renderings are safe to log or serialize.
+
+/// Maximum nesting depth accepted in any value tree.
+priv const MAX_DEPTH: u64 = 128u64
+/// Maximum `${...}` reference nesting depth during interpolation.
+priv const MAX_INTERPOLATION_DEPTH: u64 = 32u64
+/// Maximum total interpolation expansion steps per build.
+priv const MAX_INTERPOLATION_STEPS: u64 = 200000u64
+/// Maximum bytes produced by resolving one string.
+priv const MAX_INTERPOLATION_OUTPUT: u64 = 1048576u64
+/// Maximum aggregate interpolated output bytes per build.
+priv const MAX_INTERPOLATION_TOTAL: u64 = 16777216u64
 
 /// One configuration value.
 ///
@@ -37,9 +58,11 @@ pub enum ConfigValue {
     Secret(str),
 }
 
-/// Builds a map value from ordered pairs.
+/// Builds a map value from ordered pairs. Duplicate keys keep the
+/// last value (at the first occurrence's position), matching JSON
+/// object handling, so a map never carries shadowed duplicates.
 pub fn ConfigValue.map(pairs: Vec<(str, ConfigValue)>) -> ConfigValue {
-    .Map(pairs.clone())
+    .Map(dedup_pairs(pairs))
 }
 
 /// Builds a list value.
@@ -54,7 +77,20 @@ pub fn ConfigValue.secret(text: str) -> ConfigValue {
 
 /// Builds a map value from a flat pair list (alias for `map`).
 pub fn ConfigValue.from_pairs(pairs: Vec<(str, ConfigValue)>) -> ConfigValue {
-    .Map(pairs.clone())
+    ConfigValue.map(pairs)
+}
+
+/// Last-wins deduplication of map pairs: a repeated key replaces the
+/// earlier value in place, so lookups, merges, and lengths agree.
+priv fn dedup_pairs(pairs: Vec<(str, ConfigValue)>) -> Vec<(str, ConfigValue)> {
+    let out: Vec<(str, ConfigValue)> = []
+    for pair in pairs.clone() {
+        match find_key(out, pair.0) {
+            .Some(idx) => out[idx] = (pair.0.clone(), pair.1.clone()),
+            .None => out.push(pair.clone()),
+        }
+    }
+    out
 }
 
 /// Coerces a plain scalar string: `null` to `Null`, `true`/`false`
@@ -77,7 +113,13 @@ pub fn scalar(text: str) -> ConfigValue {
     }
     if text.contains(".") || text.contains("e") || text.contains("E") {
         match try_f64(text) {
-            .Some(n) => return .Float(n),
+            .Some(n) => {
+                // `1e400` parses but is not finite: keep it a string
+                // rather than manufacturing Infinity/NaN.
+                if std.f64.is_finite(n) {
+                    return .Float(n)
+                }
+            }
             .None => {}
         }
     }
@@ -138,7 +180,10 @@ pub fn ConfigValue.scalar_text(v: ConfigValue) -> Option<str> {
     match v {
         .Str(s) => .Some(s.clone()),
         .Int(n) => .Some("${n}"),
-        .Float(n) => .Some("${n}"),
+        .Float(n) => {
+            // Non-finite floats have no JSON/text representation.
+            if std.f64.is_finite(n) { .Some("${n}") } else { .None }
+        }
         .Bool(b) => .Some(if b { "true" } else { "false" }),
         _ => .None,
     }
@@ -147,11 +192,18 @@ pub fn ConfigValue.scalar_text(v: ConfigValue) -> Option<str> {
 /// A redacted one-line description. Secrets always render as `***`;
 /// strings render quoted with `"` and control characters escaped.
 pub fn ConfigValue.describe(v: ConfigValue) -> str {
+    describe_at(v, 0u64)
+}
+
+priv fn describe_at(v: ConfigValue, depth: u64) -> str {
+    if depth > MAX_DEPTH {
+        return "..."
+    }
     match v {
         .Null => "null",
         .Bool(b) => if b { "true" } else { "false" },
         .Int(n) => "${n}",
-        .Float(n) => "${n}",
+        .Float(n) => if std.f64.is_finite(n) { "${n}" } else { "null" },
         .Str(s) => quoted(s),
         .Secret(_) => "***",
         .List(items) => {
@@ -161,7 +213,7 @@ pub fn ConfigValue.describe(v: ConfigValue) -> str {
                 if i > 0u64 {
                     out.push(", ")
                 }
-                out.push(items[i].clone().describe())
+                out.push(describe_at(items[i].clone(), depth + 1u64))
                 i = i + 1u64
             }
             out.push("]")
@@ -174,9 +226,11 @@ pub fn ConfigValue.describe(v: ConfigValue) -> str {
                 if i > 0u64 {
                     out.push(", ")
                 }
-                out.push(pairs[i].0.clone())
+                // Keys are escaped so control bytes/newlines in a
+                // key cannot forge extra output lines.
+                out.push(escape_str(pairs[i].0.clone()))
                 out.push(" = ")
-                out.push(pairs[i].1.clone().describe())
+                out.push(describe_at(pairs[i].1.clone(), depth + 1u64))
                 i = i + 1u64
             }
             out.push("}")
@@ -218,35 +272,94 @@ pub enum ConfigError {
     SecretRequired { path: str },
 }
 
-/// Returns a secret-free, one-line description of an error.
+/// Returns a secret-free, one-line description of an error. Every
+/// interpolated field is log-escaped (control bytes, backslash, and
+/// backtick), so a hostile key/source name cannot inject terminal
+/// escape sequences or forge log lines.
 pub fn ConfigError.describe(err: ConfigError) -> str {
     match err {
-        .Missing { path } => "missing configuration key: ${path}",
-        .WrongType { path, expected, actual } => "configuration key ${path} is ${actual}, expected ${expected}",
-        .Parse { source, message } => "cannot parse ${source}: ${message}",
-        .Io { source } => "cannot read ${source}",
-        .InterpolationCycle { path } => "interpolation cycle involving ${path}",
-        .InterpolationMissing { path, reference } => "key ${path} references missing key ${reference}",
-        .InterpolationMalformed { path, reference } => "key ${path} has a malformed reference (${reference})",
-        .InvalidPath { path } => "invalid configuration path: ${path}",
-        .InvalidSource { source, message } => "invalid source ${source}: ${message}",
-        .Vault { kind } => "vault read failed (${kind})",
-        .KeePass { kind } => "keepass failed (${kind})",
-        .SecretRequired { path } => "configuration key ${path} is not a secret",
+        .Missing { path } => "missing configuration key: ${escape_log(path)}",
+        .WrongType { path, expected, actual } => "configuration key ${escape_log(path)} is ${escape_log(actual)}, expected ${escape_log(expected)}",
+        .Parse { source, message } => "cannot parse ${escape_log(source)}: ${escape_log(message)}",
+        .Io { source } => "cannot read ${escape_log(source)}",
+        .InterpolationCycle { path } => "interpolation cycle involving ${escape_log(path)}",
+        .InterpolationMissing { path, reference } => "key ${escape_log(path)} references missing key ${escape_log(reference)}",
+        .InterpolationMalformed { path, reference } => "key ${escape_log(path)} has a malformed reference (${escape_log(reference)})",
+        .InvalidPath { path } => "invalid configuration path: ${escape_log(path)}",
+        .InvalidSource { source, message } => "invalid source ${escape_log(source)}: ${escape_log(message)}",
+        .Vault { kind } => "vault read failed (${escape_log(kind)})",
+        .KeePass { kind } => "keepass failed (${escape_log(kind)})",
+        .SecretRequired { path } => "configuration key ${escape_log(path)} is not a secret",
     }
 }
 
 /// Deep-merges `overlay` onto `base`: two maps merge by key
 /// (recursively), any other pairing replaces. Pure, with no provenance.
+/// Duplicate map keys in either input are deduplicated last-wins.
+/// Trees deeper than `MAX_DEPTH` keep the overlay subtree untouched
+/// below the cap (builders reject such trees via `add_layer`).
 pub fn merge_values(base: ConfigValue, overlay: ConfigValue) -> ConfigValue {
-    let origins: Vec<(str, str)> = []
-    merge_at(base, overlay, "", "value", mut origins)
+    merge_plain(dedup_tree(base, 0u64), dedup_tree(overlay, 0u64), 0u64)
+}
+
+priv fn dedup_tree(v: ConfigValue, depth: u64) -> ConfigValue {
+    if depth > MAX_DEPTH {
+        return v.clone()
+    }
+    match v.clone() {
+        .Map(pairs) => {
+            let out: Vec<(str, ConfigValue)> = []
+            for pair in pairs.clone() {
+                let child = dedup_tree(pair.1, depth + 1u64)
+                match find_key(out, pair.0) {
+                    .Some(idx) => out[idx] = (pair.0.clone(), child),
+                    .None => out.push((pair.0.clone(), child)),
+                }
+            }
+            .Map(out)
+        }
+        .List(items) => {
+            let out: Vec<ConfigValue> = []
+            for item in items.clone() {
+                out.push(dedup_tree(item, depth + 1u64))
+            }
+            .List(out)
+        }
+        _ => v.clone(),
+    }
+}
+
+priv fn merge_plain(base: ConfigValue, overlay: ConfigValue, depth: u64) -> ConfigValue {
+    if depth > MAX_DEPTH {
+        return overlay.clone()
+    }
+    match base.clone() {
+        .Map(base_pairs) => {
+            match overlay.clone() {
+                .Map(overlay_pairs) => {
+                    let out: Vec<(str, ConfigValue)> = base_pairs.clone()
+                    for pair in overlay_pairs.clone() {
+                        match find_key(out, pair.0) {
+                            .Some(idx) => out[idx] = (pair.0.clone(), merge_plain(out[idx].1.clone(), pair.1, depth + 1u64)),
+                            .None => out.push(pair.clone()),
+                        }
+                    }
+                    .Map(out)
+                }
+                _ => overlay.clone(),
+            }
+        }
+        _ => overlay.clone(),
+    }
 }
 
 /// An immutable, interpolation-resolved configuration snapshot.
 pub struct Config {
     priv root: ConfigValue,
-    priv origins: Vec<(str, str)>,
+    // Provenance keyed by encoded path segments (`M<key>` for a map
+    // key, `I<index>` for a list index) so a literal `.` key or a
+    // map key `"0"` never collides with a nested/list path.
+    priv origins: Vec<(Vec<str>, str)>,
 }
 
 /// Creates an empty configuration.
@@ -256,9 +369,10 @@ pub fn Config.new() -> Config {
 
 /// Creates a configuration directly from root pairs, without
 /// interpolation. Prefer `ConfigBuilder.build()` so `${...}` references
-/// are resolved and cycles rejected.
+/// are resolved and cycles rejected. Duplicate keys keep the last
+/// value, matching layer merging.
 pub fn Config.from_pairs(pairs: Vec<(str, ConfigValue)>) -> Config {
-    Config { root: .Map(pairs.clone()), origins: [] }
+    Config { root: .Map(dedup_pairs(pairs)), origins: [] }
 }
 
 /// Returns the whole root map value.
@@ -268,7 +382,7 @@ pub fn Config.root(c: Config) -> ConfigValue {
 
 /// Returns the number of top-level keys.
 pub fn Config.len(c: Config) -> u64 {
-    match c.root.clone() {
+    match c.root {
         .Map(pairs) => pairs.len(),
         _ => 0u64,
     }
@@ -281,11 +395,14 @@ pub fn Config.is_empty(c: Config) -> bool {
 
 /// Splits a dotted path into segments, or fails on an empty path or
 /// segment. Segments traverse maps by key and lists by decimal index.
+/// A backslash escapes the next character, so `a\.b` addresses the
+/// literal key `a.b` and `a\\b` the key `a\b`; a trailing lone
+/// backslash is a literal backslash.
 pub fn split_path(path: str) -> Vec<str> fails { ConfigError } {
     if path.is_empty() {
         fail .InvalidPath { path: path.clone() }
     }
-    let parts = path.split(".")
+    let parts = split_escaped(path)
     for part in parts.clone() {
         if part.is_empty() {
             fail .InvalidPath { path: path.clone() }
@@ -294,11 +411,50 @@ pub fn split_path(path: str) -> Vec<str> fails { ConfigError } {
     parts
 }
 
+/// Splits `path` on unescaped `.`, resolving `\x` escapes to `x`.
+priv fn split_escaped(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let escaped = false
+    for ch in path.chars() {
+        if escaped {
+            cur.push_scalar(ch)
+            escaped = false
+        } else if ch == 92u32 {
+            escaped = true
+        } else if ch == 46u32 {
+            out.push(cur.clone())
+            cur = ""
+        } else {
+            cur.push_scalar(ch)
+        }
+    }
+    if escaped {
+        cur.push_scalar(92u32)
+    }
+    out.push(cur.clone())
+    out
+}
+
+/// Escapes a single map key for display in a dotted path: `\` and
+/// `.` are backslash-escaped so literal-dot keys stay distinct from
+/// nested paths in `flatten()`/`provenances()` output.
+priv fn escape_segment(key: str) -> str {
+    let out = ""
+    for ch in key.chars() {
+        if ch == 92u32 || ch == 46u32 {
+            out.push_scalar(92u32)
+        }
+        out.push_scalar(ch)
+    }
+    out
+}
+
 priv fn lookup_in(root: ConfigValue, path: str) -> Option<ConfigValue> {
     if path.is_empty() {
         return .None
     }
-    let segs = path.split(".")
+    let segs = split_escaped(path)
     for seg0 in segs.clone() {
         if seg0.is_empty() {
             return .None
@@ -308,14 +464,10 @@ priv fn lookup_in(root: ConfigValue, path: str) -> Option<ConfigValue> {
     for seg in segs.clone() {
         match cur.clone() {
             .Map(pairs) => {
-                let found: Option<ConfigValue> = .None
-                for pair in pairs.clone() {
-                    if pair.0 == seg {
-                        found = .Some(pair.1.clone())
-                    }
-                }
-                match found {
-                    .Some(v) => cur = v,
+                // First match wins; maps are deduplicated on entry,
+                // so first and last agree (no stale shadowing).
+                match find_key(pairs, seg) {
+                    .Some(idx) => cur = pairs[idx].1.clone(),
                     .None => return .None,
                 }
             }
@@ -421,17 +573,27 @@ pub fn Config.get_map(c: Config, path: str) -> Option<Vec<(str, ConfigValue)>> {
     }
 }
 
-/// Returns the string at `path`, or `fallback` when absent.
+/// Returns the string at `path`, or `fallback` when the value is
+/// absent, mistyped, secret, or the path invalid.
 pub fn Config.get_str_or(c: Config, path: str, fallback: str) -> str {
     c.get_str(path) ?? fallback.clone()
 }
 
-/// Returns the integer at `path`, or `fallback` when absent.
+/// Returns the integer at `path`, or `fallback` when the value is
+/// absent, mistyped, secret, or the path invalid.
 pub fn Config.get_i64_or(c: Config, path: str, fallback: i64) -> i64 {
     c.get_i64(path) ?? fallback
 }
 
-/// Returns the boolean at `path`, or `fallback` when absent.
+/// Returns the float at `path` (integers widen; see `require_f64` for
+/// the precision caveat), or `fallback` when the value is absent,
+/// mistyped, secret, or the path invalid.
+pub fn Config.get_f64_or(c: Config, path: str, fallback: f64) -> f64 {
+    c.get_f64(path) ?? fallback
+}
+
+/// Returns the boolean at `path`, or `fallback` when the value is
+/// absent, mistyped, secret, or the path invalid.
 pub fn Config.get_bool_or(c: Config, path: str, fallback: bool) -> bool {
     c.get_bool(path) ?? fallback
 }
@@ -459,6 +621,8 @@ pub fn Config.require_i64(c: Config, path: str) -> i64 fails { ConfigError } {
 }
 
 /// Returns the float at `path` (integers widen), failing when absent.
+/// Widening is lossy for `|n| > 2^53`: use `require_i64` when the
+/// exact integer matters.
 pub fn Config.require_f64(c: Config, path: str) -> f64 fails { ConfigError } {
     let v = require_lookup(c, path)?
     match v.clone() {
@@ -522,7 +686,16 @@ pub fn Config.keys(c: Config, path: str) -> Vec<str> {
 }
 
 /// Returns every leaf as `(dotted-path, value)` in tree order. Maps
-/// recurse (an empty map is a leaf); lists are leaves addressed by index.
+/// recurse (an empty map is a leaf); lists recurse by decimal index
+/// (an empty list is a leaf, and a root list emits the empty path).
+/// Map keys containing `.` or `\` are backslash-escaped in the path
+/// so they never collide with a nested path of the same spelling.
+///
+/// WARNING: leaf values are returned raw — including
+/// `ConfigValue.Secret` plaintext. This is deliberate (the
+/// `neotales.config.web` bridge relies on it to enforce secret
+/// placement); never log `flatten()` output directly. Use
+/// `dump_redacted()`/`to_json_redacted()` for display.
 pub fn Config.flatten(c: Config) -> Vec<(str, ConfigValue)> {
     let out: Vec<(str, ConfigValue)> = []
     flatten_into(c.root, "", mut out)
@@ -530,6 +703,14 @@ pub fn Config.flatten(c: Config) -> Vec<(str, ConfigValue)> {
 }
 
 priv fn flatten_into(v: ConfigValue, prefix: str, mut out: Vec<(str, ConfigValue)>) {
+    flatten_at(v, prefix, mut out, 0u64)
+}
+
+priv fn flatten_at(v: ConfigValue, prefix: str, mut out: Vec<(str, ConfigValue)>, depth: u64) {
+    if depth > MAX_DEPTH {
+        out.push((prefix.clone(), v.clone()))
+        return ()
+    }
     match v.clone() {
         .Map(pairs) => {
             if pairs.is_empty() && !prefix.is_empty() {
@@ -537,8 +718,8 @@ priv fn flatten_into(v: ConfigValue, prefix: str, mut out: Vec<(str, ConfigValue
                 return ()
             }
             for pair in pairs.clone() {
-                let p = join_path(prefix, pair.0)
-                flatten_into(pair.1, p, mut out)
+                let p = join_path(prefix, escape_segment(pair.0))
+                flatten_at(pair.1, p, mut out, depth + 1u64)
             }
         }
         .List(items) => {
@@ -548,7 +729,7 @@ priv fn flatten_into(v: ConfigValue, prefix: str, mut out: Vec<(str, ConfigValue
             }
             let i: u64 = 0u64
             while i < items.len() {
-                flatten_into(items[i].clone(), "${prefix}.${i}", mut out)
+                flatten_at(items[i].clone(), "${prefix}.${i}", mut out, depth + 1u64)
                 i = i + 1u64
             }
             if items.is_empty() {
@@ -561,14 +742,66 @@ priv fn flatten_into(v: ConfigValue, prefix: str, mut out: Vec<(str, ConfigValue
 
 /// Returns the name of the layer that introduced or last replaced the
 /// node at `path`, or `None` when unknown (for example a `Config`
-/// built with `from_pairs`).
+/// built with `from_pairs`). `path` uses the same dotted (and
+/// `\`-escaped) spelling as `flatten()` output, so literal-`.` keys
+/// and list indices resolve to their own provenance.
 pub fn Config.provenance(c: Config, path: str) -> Option<str> {
+    if path.is_empty() {
+        return .None
+    }
+    let segs = split_escaped(path)
+    for seg in segs.clone() {
+        if seg.is_empty() {
+            return .None
+        }
+    }
+    let encoded = encode_lookup_path(c.root, segs)
     for pair in c.origins.clone() {
-        if pair.0 == path {
+        if pair.0 == encoded {
             return .Some(pair.1.clone())
         }
     }
     .None
+}
+
+/// Encodes user path segments by walking the tree: map steps become
+/// `M<segment>`, list steps `I<index>` (canonicalized). Steps past a
+/// leaf or a missing key fall back to map encoding.
+priv fn encode_lookup_path(root: ConfigValue, segs: Vec<str>) -> Vec<str> {
+    let encoded: Vec<str> = []
+    let cur: Option<ConfigValue> = .Some(root.clone())
+    for seg in segs.clone() {
+        match cur.clone() {
+            .Some(.List(items)) => {
+                match try_u64(seg) {
+                    .Some(idx) => {
+                        encoded.push("I${idx}")
+                        if idx < items.len() {
+                            cur = .Some(items[idx].clone())
+                        } else {
+                            cur = .None
+                        }
+                    }
+                    .None => {
+                        encoded.push("M${seg}")
+                        cur = .None
+                    }
+                }
+            }
+            .Some(.Map(pairs)) => {
+                encoded.push("M${seg}")
+                match find_key(pairs, seg) {
+                    .Some(idx) => cur = .Some(pairs[idx].1.clone()),
+                    .None => cur = .None,
+                }
+            }
+            _ => {
+                encoded.push("M${seg}")
+                cur = .None
+            }
+        }
+    }
+    encoded
 }
 
 /// Alias for `provenance`.
@@ -576,9 +809,61 @@ pub fn Config.origin(c: Config, path: str) -> Option<str> {
     c.provenance(path)
 }
 
-/// Returns every recorded `(path, layer)` provenance pair.
+/// Returns every recorded `(path, layer)` provenance pair, with
+/// paths in the same escaped dotted spelling as `flatten()`.
 pub fn Config.provenances(c: Config) -> Vec<(str, str)> {
-    c.origins.clone()
+    let out: Vec<(str, str)> = []
+    for pair in c.origins.clone() {
+        out.push((decode_origin_path(pair.0), pair.1.clone()))
+    }
+    out
+}
+
+priv fn decode_origin_path(encoded: Vec<str>) -> str {
+    let out = ""
+    let first = true
+    for seg in encoded.clone() {
+        if !first {
+            out.push(".")
+        }
+        first = false
+        if seg.starts_with("I") && seg.len() >= 1u64 {
+            out.push(seg[1..].clone())
+        } else if seg.starts_with("M") && seg.len() >= 1u64 {
+            out.push(escape_segment(seg[1..].clone()))
+        } else {
+            out.push(escape_segment(seg))
+        }
+    }
+    out
+}
+
+priv fn segments_equal(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn path_is_prefix(prefix: Vec<str>, path: Vec<str>) -> bool {
+    if prefix.len() > path.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if prefix[i] != path[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
 }
 
 /// Returns a redacted one-line description of the whole tree.
@@ -595,19 +880,26 @@ pub fn Config.snapshot_redacted(c: Config) -> ConfigValue {
 }
 
 priv fn redact_value(v: ConfigValue) -> ConfigValue {
+    redact_at(v, 0u64)
+}
+
+priv fn redact_at(v: ConfigValue, depth: u64) -> ConfigValue {
+    if depth > MAX_DEPTH {
+        return v.clone()
+    }
     match v.clone() {
         .Secret(_) => .Str("***"),
         .List(items) => {
             let out: Vec<ConfigValue> = []
             for item in items.clone() {
-                out.push(redact_value(item))
+                out.push(redact_at(item, depth + 1u64))
             }
             .List(out)
         }
         .Map(pairs) => {
             let out: Vec<(str, ConfigValue)> = []
             for pair in pairs.clone() {
-                out.push((pair.0.clone(), redact_value(pair.1)))
+                out.push((pair.0.clone(), redact_at(pair.1, depth + 1u64)))
             }
             .Map(out)
         }
@@ -619,7 +911,7 @@ priv fn redact_value(v: ConfigValue) -> ConfigValue {
 /// secrets redacted as `***`. This is a display snapshot, not a
 /// re-readable document format.
 pub fn Config.dump_redacted(c: Config) -> str {
-    dump_redacted_value(c.snapshot_redacted(), "")
+    dump_redacted_value(c.root, "")
 }
 
 /// Alias for `dump_redacted` (output is always redacted).
@@ -628,24 +920,40 @@ pub fn Config.dump(c: Config) -> str {
 }
 
 priv fn dump_redacted_value(v: ConfigValue, prefix: str) -> str {
+    dump_at(v, prefix, 0u64)
+}
+
+priv fn dump_at(v: ConfigValue, prefix: str, depth: u64) -> str {
     let out = ""
+    if depth > MAX_DEPTH {
+        if !prefix.is_empty() {
+            out.push("${escape_str(prefix)} = ...\n")
+        }
+        return out
+    }
     match v.clone() {
+        .Secret(_) => {
+            if !prefix.is_empty() {
+                out.push("${escape_str(prefix)} = \"***\"\n")
+            }
+            out
+        }
         .Map(pairs) => {
             if pairs.is_empty() {
                 if !prefix.is_empty() {
-                    out.push("${prefix} = {}\n")
+                    out.push("${escape_str(prefix)} = {}\n")
                 }
                 return out
             }
             for pair in pairs.clone() {
-                let text = dump_redacted_value(pair.1, join_path(prefix, pair.0))
+                let text = dump_at(pair.1, join_path(prefix, escape_segment(pair.0)), depth + 1u64)
                 out.push(text)
             }
             out
         }
         _ => {
             if !prefix.is_empty() {
-                out.push("${prefix} = ${v.describe()}\n")
+                out.push("${escape_str(prefix)} = ${v.describe()}\n")
             }
             out
         }
@@ -656,15 +964,24 @@ priv fn dump_redacted_value(v: ConfigValue, prefix: str) -> str {
 /// This is the only JSON rendering offered, so a snapshot can never
 /// accidentally serialize a secret.
 pub fn Config.to_json_redacted(c: Config) -> str {
-    encode_json_value(c.snapshot_redacted())
+    // `encode_json_value` renders secrets as `"***"` itself, so no
+    // redacted deep copy of the tree is needed here.
+    encode_json_value(c.root)
 }
 
 priv fn encode_json_value(v: ConfigValue) -> str {
+    encode_json_at(v, 0u64)
+}
+
+priv fn encode_json_at(v: ConfigValue, depth: u64) -> str {
+    if depth > MAX_DEPTH {
+        return "null"
+    }
     match v.clone() {
         .Null => "null",
         .Bool(b) => if b { "true" } else { "false" },
         .Int(n) => "${n}",
-        .Float(n) => "${n}",
+        .Float(n) => if std.f64.is_finite(n) { "${n}" } else { "null" },
         .Str(s) => quoted(s),
         .Secret(_) => quoted("***"),
         .List(items) => {
@@ -674,7 +991,7 @@ priv fn encode_json_value(v: ConfigValue) -> str {
                 if i > 0u64 {
                     out.push(",")
                 }
-                out.push(encode_json_value(items[i].clone()))
+                out.push(encode_json_at(items[i].clone(), depth + 1u64))
                 i = i + 1u64
             }
             out.push("]")
@@ -689,7 +1006,7 @@ priv fn encode_json_value(v: ConfigValue) -> str {
                 }
                 out.push(quoted(pairs[i].0.clone()))
                 out.push(":")
-                out.push(encode_json_value(pairs[i].1.clone()))
+                out.push(encode_json_at(pairs[i].1.clone(), depth + 1u64))
                 i = i + 1u64
             }
             out.push("}")
@@ -703,7 +1020,7 @@ priv fn encode_json_value(v: ConfigValue) -> str {
 /// names must be unique and non-empty.
 pub struct ConfigBuilder {
     priv root: ConfigValue,
-    priv origins: Vec<(str, str)>,
+    priv origins: Vec<(Vec<str>, str)>,
     priv layers: Vec<str>,
 }
 
@@ -717,7 +1034,17 @@ pub fn ConfigBuilder.layer_names(b: ConfigBuilder) -> Vec<str> {
     b.layers.clone()
 }
 
-priv fn apply_layer(mut b: ConfigBuilder, name: str, value: ConfigValue) -> () fails { ConfigError } {
+/// Pre-read guard for file sources: only emptiness is checked up
+/// front (a `required: false` missing file adds no layer, so a
+/// duplicate name must not fail before the read); uniqueness is
+/// enforced by `apply_layer` when the layer is actually added.
+priv fn check_layer_name_nonempty(name: str) -> () fails { ConfigError } {
+    if name.is_empty() {
+        fail .InvalidSource { source: name.clone(), message: "layer name must not be empty" }
+    }
+}
+
+priv fn check_layer_name(b: ConfigBuilder, name: str) -> () fails { ConfigError } {
     if name.is_empty() {
         fail .InvalidSource { source: name.clone(), message: "layer name must not be empty" }
     }
@@ -726,11 +1053,53 @@ priv fn apply_layer(mut b: ConfigBuilder, name: str, value: ConfigValue) -> () f
             fail .InvalidSource { source: name.clone(), message: "duplicate layer name" }
         }
     }
+}
+
+/// Validates a layer tree before merging: depth is capped at
+/// `MAX_DEPTH`, non-finite floats are rejected, and duplicate map
+/// keys are deduplicated last-wins at every level.
+priv fn validate_layer(value: ConfigValue, source: str, depth: u64) -> ConfigValue fails { ConfigError } {
+    if depth > MAX_DEPTH {
+        fail .InvalidSource { source: source.clone(), message: "maximum nesting depth exceeded" }
+    }
+    match value.clone() {
+        .Float(n) => {
+            if !std.f64.is_finite(n) {
+                fail .InvalidSource { source: source.clone(), message: "non-finite float value" }
+            }
+            value.clone()
+        }
+        .List(items) => {
+            let out: Vec<ConfigValue> = []
+            for item in items.clone() {
+                out.push(validate_layer(item, source, depth + 1u64)?)
+            }
+            .List(out)
+        }
+        .Map(pairs) => {
+            let out: Vec<(str, ConfigValue)> = []
+            for pair in pairs.clone() {
+                let child = validate_layer(pair.1, source, depth + 1u64)?
+                match find_key(out, pair.0) {
+                    .Some(idx) => out[idx] = (pair.0.clone(), child),
+                    .None => out.push((pair.0.clone(), child)),
+                }
+            }
+            .Map(out)
+        }
+        _ => value.clone(),
+    }
+}
+
+priv fn apply_layer(mut b: ConfigBuilder, name: str, value: ConfigValue) -> () fails { ConfigError } {
+    check_layer_name(b, name)?
     match value.clone() {
         .Map(_) => {}
         _ => fail .InvalidSource { source: name.clone(), message: "layer root must be a map" },
     }
-    b.root = merge_at(b.root.clone(), value, "", name, mut b.origins)
+    let validated = validate_layer(value, name, 0u64)?
+    let empty_path: Vec<str> = []
+    b.root = merge_at(b.root.clone(), validated, empty_path, name, mut b.origins, 0u64)
     b.layers.push(name.clone())
 }
 
@@ -762,10 +1131,10 @@ pub fn ConfigBuilder.build(b: ConfigBuilder) -> Config fails { ConfigError } {
     Config { root: resolved, origins: b.origins.clone() }
 }
 
-priv fn upsert_origin(mut origins: Vec<(str, str)>, path: str, layer: str) {
+priv fn upsert_origin(mut origins: Vec<(Vec<str>, str)>, path: Vec<str>, layer: str) {
     let i: u64 = 0u64
     while i < origins.len() {
-        if origins[i].0 == path {
+        if segments_equal(origins[i].0.clone(), path) {
             origins[i] = (path.clone(), layer.clone())
             return ()
         }
@@ -774,29 +1143,35 @@ priv fn upsert_origin(mut origins: Vec<(str, str)>, path: str, layer: str) {
     origins.push((path.clone(), layer.clone()))
 }
 
-priv fn drop_origins_under(mut origins: Vec<(str, str)>, path: str) {
-    let kept: Vec<(str, str)> = []
+priv fn drop_origins_under(mut origins: Vec<(Vec<str>, str)>, path: Vec<str>) {
+    let kept: Vec<(Vec<str>, str)> = []
     for pair in origins.clone() {
-        let p = pair.0.clone()
-        if p != path && !p.starts_with("${path}.") {
+        if !path_is_prefix(path, pair.0) {
             kept.push(pair.clone())
         }
     }
     origins = kept
 }
 
-priv fn record_subtree(mut origins: Vec<(str, str)>, v: ConfigValue, path: str, layer: str) {
+priv fn record_subtree(mut origins: Vec<(Vec<str>, str)>, v: ConfigValue, path: Vec<str>, layer: str, depth: u64) {
+    if depth > MAX_DEPTH {
+        return ()
+    }
     upsert_origin(mut origins, path, layer)
     match v.clone() {
         .Map(pairs) => {
             for pair in pairs.clone() {
-                record_subtree(mut origins, pair.1, join_path(path, pair.0), layer)
+                let child = path.clone()
+                child.push("M${pair.0}")
+                record_subtree(mut origins, pair.1, child, layer, depth + 1u64)
             }
         }
         .List(items) => {
             let i: u64 = 0u64
             while i < items.len() {
-                record_subtree(mut origins, items[i].clone(), "${path}.${i}", layer)
+                let child = path.clone()
+                child.push("I${i}")
+                record_subtree(mut origins, items[i].clone(), child, layer, depth + 1u64)
                 i = i + 1u64
             }
         }
@@ -804,7 +1179,10 @@ priv fn record_subtree(mut origins: Vec<(str, str)>, v: ConfigValue, path: str, 
     }
 }
 
-priv fn merge_at(base: ConfigValue, overlay: ConfigValue, path: str, layer: str, mut origins: Vec<(str, str)>) -> ConfigValue {
+priv fn merge_at(base: ConfigValue, overlay: ConfigValue, path: Vec<str>, layer: str, mut origins: Vec<(Vec<str>, str)>, depth: u64) -> ConfigValue {
+    if depth > MAX_DEPTH {
+        return overlay.clone()
+    }
     match base.clone() {
         .Map(base_pairs) => {
             match overlay.clone() {
@@ -813,14 +1191,15 @@ priv fn merge_at(base: ConfigValue, overlay: ConfigValue, path: str, layer: str,
                     let i: u64 = 0u64
                     while i < overlay_pairs.len() {
                         let key = overlay_pairs[i].0.clone()
-                        let child_path = join_path(path, key)
+                        let child_path = path.clone()
+                        child_path.push("M${key}")
                         let existing: Option<u64> = find_key(out, key)
                         match existing {
                             .Some(idx) => {
-                                out[idx] = (key.clone(), merge_at(out[idx].1.clone(), overlay_pairs[i].1.clone(), child_path, layer, mut origins))
+                                out[idx] = (key.clone(), merge_at(out[idx].1.clone(), overlay_pairs[i].1.clone(), child_path, layer, mut origins, depth + 1u64))
                             }
                             .None => {
-                                record_subtree(mut origins, overlay_pairs[i].1.clone(), child_path, layer)
+                                record_subtree(mut origins, overlay_pairs[i].1.clone(), child_path, layer, depth + 1u64)
                                 out.push((key.clone(), overlay_pairs[i].1.clone()))
                             }
                         }
@@ -831,7 +1210,7 @@ priv fn merge_at(base: ConfigValue, overlay: ConfigValue, path: str, layer: str,
                 _ => {
                     if !path.is_empty() {
                         drop_origins_under(mut origins, path)
-                        record_subtree(mut origins, overlay, path, layer)
+                        record_subtree(mut origins, overlay, path, layer, depth)
                     }
                     overlay.clone()
                 }
@@ -840,7 +1219,7 @@ priv fn merge_at(base: ConfigValue, overlay: ConfigValue, path: str, layer: str,
         _ => {
             if !path.is_empty() {
                 drop_origins_under(mut origins, path)
-                record_subtree(mut origins, overlay, path, layer)
+                record_subtree(mut origins, overlay, path, layer, depth)
             }
             overlay.clone()
         }
@@ -868,13 +1247,44 @@ priv fn join_path(prefix: str, segment: str) -> str {
 
 // --- Interpolation -------------------------------------------------------
 
+/// Mutable interpolation state shared across one `build()`: resolved
+/// string memo (by reference path), plus step/output budgets guarding
+/// against exponential ("Billion Laughs") diamond-DAG expansion.
+priv struct InterpState {
+    cache: Vec<(str, (str, bool))>,
+    steps: u64,
+    total_out: u64,
+}
+
+priv fn cache_find(state: InterpState, path: str) -> Option<(str, bool)> {
+    for entry in state.cache.clone() {
+        if entry.0 == path {
+            return .Some(entry.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn cache_put(mut state: InterpState, path: str, value: (str, bool)) {
+    let i: u64 = 0u64
+    while i < state.cache.len() {
+        if state.cache[i].0 == path {
+            state.cache[i] = (path.clone(), value.clone())
+            return ()
+        }
+        i = i + 1u64
+    }
+    state.cache.push((path.clone(), value.clone()))
+}
+
 priv fn resolve_root(root: ConfigValue) -> ConfigValue fails { ConfigError } {
+    let state0 = InterpState { cache: [], steps: 0u64, total_out: 0u64 }
     match root.clone() {
         .Map(pairs) => {
             let out: Vec<(str, ConfigValue)> = []
             for pair in pairs.clone() {
                 let visiting: Vec<str> = [pair.0.clone()]
-                out.push((pair.0.clone(), resolve_value(pair.1, root, pair.0, mut visiting)?))
+                out.push((pair.0.clone(), resolve_value(pair.1, root, pair.0, mut visiting, mut state0, 0u64)?))
             }
             .Map(out)
         }
@@ -882,21 +1292,32 @@ priv fn resolve_root(root: ConfigValue) -> ConfigValue fails { ConfigError } {
     }
 }
 
-priv fn resolve_value(v: ConfigValue, root: ConfigValue, path: str, mut visiting: Vec<str>) -> ConfigValue fails { ConfigError } {
+priv fn resolve_value(v: ConfigValue, root: ConfigValue, path: str, mut visiting: Vec<str>, mut state: InterpState, depth: u64) -> ConfigValue fails { ConfigError } {
+    if depth > MAX_DEPTH {
+        fail .InterpolationMalformed { path: path.clone(), reference: "(maximum depth exceeded)" }
+    }
     match v.clone() {
         .Str(s) => {
-            let (text, was_secret) = resolve_string(s, root, path, mut visiting)?
-            if was_secret { .Secret(text) } else { .Str(text) }
+            match cache_find(state, path) {
+                .Some((text, was_secret)) => {
+                    if was_secret { .Secret(text) } else { .Str(text) }
+                }
+                .None => {
+                    let (text, was_secret) = resolve_string(s, root, path, mut visiting, mut state, 0u64)?
+                    cache_put(mut state, path, (text.clone(), was_secret))
+                    if was_secret { .Secret(text) } else { .Str(text) }
+                }
+            }
         }
-        .Secret(s) => {
-            let (text, _secret) = resolve_string(s, root, path, mut visiting)?
-            .Secret(text)
-        }
+        // Secrets are opaque literal text: never interpolated, so a
+        // secret containing `${...}` survives verbatim and can never
+        // leak into an error or be rewritten by another layer.
+        .Secret(_) => v.clone(),
         .List(items) => {
             let out: Vec<ConfigValue> = []
             let i: u64 = 0u64
             while i < items.len() {
-                out.push(resolve_value(items[i].clone(), root, "${path}.${i}", mut visiting)?)
+                out.push(resolve_value(items[i].clone(), root, "${path}.${i}", mut visiting, mut state, depth + 1u64)?)
                 i = i + 1u64
             }
             .List(out)
@@ -904,7 +1325,7 @@ priv fn resolve_value(v: ConfigValue, root: ConfigValue, path: str, mut visiting
         .Map(pairs) => {
             let out: Vec<(str, ConfigValue)> = []
             for pair in pairs.clone() {
-                out.push((pair.0.clone(), resolve_value(pair.1, root, join_path(path, pair.0), mut visiting)?))
+                out.push((pair.0.clone(), resolve_value(pair.1, root, join_path(path, pair.0), mut visiting, mut state, depth + 1u64)?))
             }
             .Map(out)
         }
@@ -925,7 +1346,14 @@ priv fn dollar_dollar_brace() -> str {
     s
 }
 
-priv fn resolve_string(text: str, root: ConfigValue, path: str, mut visiting: Vec<str>) -> (str, bool) fails { ConfigError } {
+priv fn resolve_string(text: str, root: ConfigValue, path: str, mut visiting: Vec<str>, mut state: InterpState, depth: u64) -> (str, bool) fails { ConfigError } {
+    if depth > MAX_INTERPOLATION_DEPTH {
+        fail .InterpolationMalformed { path: path.clone(), reference: "(maximum interpolation depth exceeded)" }
+    }
+    state.steps = state.steps + 1u64
+    if state.steps > MAX_INTERPOLATION_STEPS {
+        fail .InterpolationMalformed { path: path.clone(), reference: "(interpolation limit exceeded)" }
+    }
     let out = ""
     let secret = false
     let pos: u64 = 0u64
@@ -944,15 +1372,25 @@ priv fn resolve_string(text: str, root: ConfigValue, path: str, mut visiting: Ve
                     pos = at + 3u64
                 } else if str_starts_at(text, dollar_brace(), at) {
                     match find_substr_at(text, "}", at + 2u64) {
-                        .None => fail .InterpolationMalformed { path: path.clone(), reference: text[at..].clone() },
+                        // Fixed labels only: never echo string
+                        // contents (which may be secret-adjacent)
+                        // into an error.
+                        .None => fail .InterpolationMalformed { path: path.clone(), reference: "(unterminated reference)" },
                         .Some(close) => {
                             let inner = text[at + 2u64..close].clone()
-                            let (reference, fallback): (str, Option<str>) = match find_substr(inner, ":-") {
-                                .Some(split) => (inner[0..split].clone(), .Some(inner[split + 2u64..].clone())),
-                                .None => (inner.clone(), .None),
+                            let reference = ""
+                            let fallback: Option<str> = .None
+                            match find_substr(inner, ":-") {
+                                .Some(split) => {
+                                    reference = inner[0..split].clone()
+                                    fallback = .Some(inner[split + 2u64..].clone())
+                                }
+                                .None => {
+                                    reference = inner.clone()
+                                }
                             }
                             if reference.is_empty() {
-                                fail .InterpolationMalformed { path: path.clone(), reference: inner.clone() }
+                                fail .InterpolationMalformed { path: path.clone(), reference: "(empty reference)" }
                             }
                             for seen in visiting.clone() {
                                 if seen == reference {
@@ -969,20 +1407,31 @@ priv fn resolve_string(text: str, root: ConfigValue, path: str, mut visiting: Ve
                                 .Some(target) => {
                                     match target.clone() {
                                         .Str(s) => {
-                                            visiting.push(reference.clone())
-                                            let (resolved, was_secret) = resolve_string(s, root, reference, mut visiting)?
-                                            let _popped: str = try { visiting.pop()? } catch { std.NotFound { .. } => reference.clone() }
-                                            if was_secret {
-                                                secret = true
+                                            match cache_find(state, reference) {
+                                                .Some((resolved, was_secret)) => {
+                                                    if was_secret {
+                                                        secret = true
+                                                    }
+                                                    out.push(resolved)
+                                                }
+                                                .None => {
+                                                    visiting.push(reference.clone())
+                                                    let (resolved, was_secret) = resolve_string(s, root, reference, mut visiting, mut state, depth + 1u64)?
+                                                    let _popped: str = try { visiting.pop()? } catch { std.NotFound { .. } => reference.clone() }
+                                                    cache_put(mut state, reference, (resolved.clone(), was_secret))
+                                                    if was_secret {
+                                                        secret = true
+                                                    }
+                                                    out.push(resolved)
+                                                }
                                             }
-                                            out.push(resolved)
                                         }
+                                        // A referenced secret is
+                                        // appended verbatim: never
+                                        // recursively interpolated.
                                         .Secret(s) => {
-                                            visiting.push(reference.clone())
-                                            let (resolved, _was) = resolve_string(s, root, reference, mut visiting)?
-                                            let _popped: str = try { visiting.pop()? } catch { std.NotFound { .. } => reference.clone() }
                                             secret = true
-                                            out.push(resolved)
+                                            out.push(s)
                                         }
                                         .Int(_) => out.push(target.scalar_text() ?? ""),
                                         .Float(_) => out.push(target.scalar_text() ?? ""),
@@ -990,6 +1439,9 @@ priv fn resolve_string(text: str, root: ConfigValue, path: str, mut visiting: Ve
                                         _ => fail .InterpolationMalformed { path: path.clone(), reference: reference.clone() },
                                     }
                                 }
+                            }
+                            if out.len() > MAX_INTERPOLATION_OUTPUT {
+                                fail .InterpolationMalformed { path: path.clone(), reference: "(interpolation output limit exceeded)" }
                             }
                             pos = close + 1u64
                         }
@@ -1001,11 +1453,18 @@ priv fn resolve_string(text: str, root: ConfigValue, path: str, mut visiting: Ve
             }
         }
     }
+    if out.len() > MAX_INTERPOLATION_OUTPUT {
+        fail .InterpolationMalformed { path: path.clone(), reference: "(interpolation output limit exceeded)" }
+    }
+    state.total_out = state.total_out + out.len()
+    if state.total_out > MAX_INTERPOLATION_TOTAL {
+        fail .InterpolationMalformed { path: path.clone(), reference: "(interpolation output limit exceeded)" }
+    }
     (out.clone(), secret)
 }
 
 priv fn str_starts_at(text: str, needle: str, at: u64) -> bool {
-    if at + needle.len() > text.len() {
+    if at > text.len() || needle.len() > text.len() - at {
         return false
     }
     text[at..at + needle.len()].clone() == needle
@@ -1037,6 +1496,26 @@ priv fn quoted(text: str) -> str {
     out
 }
 
+priv fn hex_digit(n: u32) -> u32 {
+    if n < 10u32 {
+        48u32 + n
+    } else {
+        87u32 + n
+    }
+}
+
+priv fn push_unicode_escape(mut out: str, c: u32) {
+    out.push_scalar(92u32)
+    out.push("u")
+    out.push_scalar(hex_digit((c / 4096u32) % 16u32))
+    out.push_scalar(hex_digit((c / 256u32) % 16u32))
+    out.push_scalar(hex_digit((c / 16u32) % 16u32))
+    out.push_scalar(hex_digit(c % 16u32))
+}
+
+/// JSON string escaping (RFC 8259): quotes, backslashes, and every
+/// control character `U+0000..=U+001F` plus `U+007F` are escaped, so
+/// the result is always valid JSON.
 priv fn escape_str(text: str) -> str {
     let out = ""
     for c in text.chars() {
@@ -1055,6 +1534,50 @@ priv fn escape_str(text: str) -> str {
         } else if c == 9u32 {
             out.push_scalar(92u32)
             out.push("t")
+        } else if c == 8u32 {
+            out.push_scalar(92u32)
+            out.push("b")
+        } else if c == 12u32 {
+            out.push_scalar(92u32)
+            out.push("f")
+        } else if c < 32u32 || c == 127u32 {
+            push_unicode_escape(mut out, c)
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+/// Log-line escaping for error descriptions: like `escape_str`, plus
+/// backtick, so interpolated fields cannot break out of a log line
+/// or inject terminal escapes.
+priv fn escape_log(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c == 92u32 {
+            out.push_scalar(92u32)
+            out.push_scalar(92u32)
+        } else if c == 96u32 {
+            out.push_scalar(92u32)
+            out.push_scalar(96u32)
+        } else if c == 10u32 {
+            out.push_scalar(92u32)
+            out.push("n")
+        } else if c == 13u32 {
+            out.push_scalar(92u32)
+            out.push("r")
+        } else if c == 9u32 {
+            out.push_scalar(92u32)
+            out.push("t")
+        } else if c == 8u32 {
+            out.push_scalar(92u32)
+            out.push("b")
+        } else if c == 12u32 {
+            out.push_scalar(92u32)
+            out.push("f")
+        } else if c < 32u32 || c == 127u32 {
+            push_unicode_escape(mut out, c)
         } else {
             out.push_scalar(c)
         }
@@ -1067,12 +1590,15 @@ priv fn find_substr(text: str, needle: str) -> Option<u64> {
 }
 
 priv fn find_substr_at(text: str, needle: str, from: u64) -> Option<u64> {
-    if needle.is_empty() {
-        return .Some(from)
-    }
     let hay = std.bytes.of_str(text)
+    if needle.is_empty() {
+        if from <= hay.len() {
+            return .Some(from)
+        }
+        return .None
+    }
     let pin = std.bytes.of_str(needle)
-    if pin.len() > hay.len() {
+    if pin.len() > hay.len() || from > hay.len() {
         return .None
     }
     let i: u64 = from
@@ -1082,6 +1608,7 @@ priv fn find_substr_at(text: str, needle: str, from: u64) -> Option<u64> {
         while j < pin.len() {
             if hay[i + j] != pin[j] {
                 matched = false
+                break
             }
             j = j + 1u64
         }
@@ -1098,43 +1625,123 @@ priv fn try_i64(text: str) -> Option<i64> {
 }
 
 priv fn try_f64(text: str) -> Option<f64> {
-    try { .Some(std.num.parse_f64(text)?) } catch { std.Malformed { .. } => .None }
+    let parsed: Option<f64> = try { .Some(std.num.parse_f64(text)?) } catch { std.Malformed { .. } => .None }
+    match parsed {
+        .Some(n) => {
+            if std.f64.is_finite(n) { .Some(n) } else { .None }
+        }
+        .None => .None,
+    }
 }
 
 priv fn try_u64(text: str) -> Option<u64> {
     try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
 }
 
+/// Sets `value` at `segments[idx..]`, descending into existing maps.
+/// Returns `false` (without overwriting) on a scalar/list/map shape
+/// conflict or when the path exceeds `MAX_DEPTH`; a final-segment
+/// assignment over an existing scalar is last-wins, but assigning a
+/// scalar over an existing map/list is a conflict. Callers that must
+/// not lose data check the result (see `set_dotted_strict`).
+priv fn set_dotted_at(mut pairs: Vec<(str, ConfigValue)>, segments: Vec<str>, idx: u64, value: ConfigValue) -> bool {
+    if idx >= segments.len() || idx > MAX_DEPTH {
+        return false
+    }
+    let key = segments[idx].clone()
+    if key.is_empty() {
+        return false
+    }
+    let last = idx + 1u64 >= segments.len()
+    match find_key(pairs, key) {
+        .Some(existing_idx) if last => {
+            match pairs[existing_idx].1.clone() {
+                .Map(_) => return false,
+                .List(_) => return false,
+                _ => {
+                    pairs[existing_idx] = (key.clone(), value.clone())
+                    true
+                }
+            }
+        }
+        .Some(existing_idx) => {
+            match pairs[existing_idx].1.clone() {
+                .Map(child) => {
+                    let child_mut = child.clone()
+                    if set_dotted_at(mut child_mut, segments, idx + 1u64, value) {
+                        pairs[existing_idx] = (key.clone(), .Map(child_mut))
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        }
+        .None => {
+            if last {
+                pairs.push((key.clone(), value.clone()))
+                true
+            } else {
+                let child_mut: Vec<(str, ConfigValue)> = []
+                let child_owned = child_mut
+                if set_dotted_at(mut child_owned, segments, idx + 1u64, value) {
+                    pairs.push((key.clone(), .Map(child_owned)))
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+}
+
+/// Lenient legacy setter: conflicts overwrite scalars with maps (the
+/// historical behavior). Strict callers use `set_dotted_at` directly.
 priv fn set_dotted(mut pairs: Vec<(str, ConfigValue)>, segments: Vec<str>, value: ConfigValue) {
     if segments.is_empty() {
         return ()
     }
-    let key = segments[0].clone()
+    let _applied: bool = set_dotted_lenient(mut pairs, segments, 0u64, value)
+}
+
+priv fn set_dotted_lenient(mut pairs: Vec<(str, ConfigValue)>, segments: Vec<str>, idx: u64, value: ConfigValue) -> bool {
+    if idx >= segments.len() || idx > MAX_DEPTH {
+        return false
+    }
+    let key = segments[idx].clone()
+    let last = idx + 1u64 >= segments.len()
     match find_key(pairs, key) {
-        .Some(idx) if segments.len() == 1u64 => {
-            pairs[idx] = (key.clone(), value.clone())
+        .Some(existing_idx) if last => {
+            pairs[existing_idx] = (key.clone(), value.clone())
+            true
         }
-        .Some(idx) => {
-            match pairs[idx].1.clone() {
-                .Map(child) => {
-                    let child_mut = child.clone()
-                    set_dotted(mut child_mut, segments.slice(1u64, segments.len()), value)
-                    pairs[idx] = (key.clone(), .Map(child_mut))
-                }
-                _ => {
-                    let child_mut: Vec<(str, ConfigValue)> = []
-                    set_dotted(mut child_mut, segments.slice(1u64, segments.len()), value)
-                    pairs[idx] = (key.clone(), .Map(child_mut))
-                }
+        .Some(existing_idx) => {
+            let child_mut: Vec<(str, ConfigValue)> = match pairs[existing_idx].1.clone() {
+                .Map(child) => child.clone(),
+                _ => [],
+            }
+            let child_owned = child_mut.clone()
+            if set_dotted_lenient(mut child_owned, segments, idx + 1u64, value) {
+                pairs[existing_idx] = (key.clone(), .Map(child_owned))
+                true
+            } else {
+                false
             }
         }
         .None => {
-            if segments.len() == 1u64 {
+            if last {
                 pairs.push((key.clone(), value.clone()))
+                true
             } else {
                 let child_mut: Vec<(str, ConfigValue)> = []
-                set_dotted(mut child_mut, segments.slice(1u64, segments.len()), value)
-                pairs.push((key.clone(), .Map(child_mut)))
+                let child_owned = child_mut
+                if set_dotted_lenient(mut child_owned, segments, idx + 1u64, value) {
+                    pairs.push((key.clone(), .Map(child_owned)))
+                    true
+                } else {
+                    false
+                }
             }
         }
     }
