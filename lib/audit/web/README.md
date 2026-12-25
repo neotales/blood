@@ -64,8 +64,29 @@ values would otherwise bypass it, so the bridge handles them itself:
 - **Rate-limit keys** land in dimensions, which the pipeline does not
   scrub. An IPv4 key is formatted per the config IP mode (`/24` under
   `Subnet`, `[redacted]` under `Omitted`); an email-shaped key is
-  masked as an email. Keep `AuditWebConfig.privacy` in step with the
-  pipeline's policy.
+  masked as an email — even under `PiiLogMode.Full`, dimension keys
+  are never recorded verbatim. Keep `AuditWebConfig.privacy` in step
+  with the pipeline's policy: its default is fail-safe
+  (`Masked`/`Subnet`) because the bridge cannot read the pipeline's
+  policy back, so a *stricter* pipeline policy (for example
+  `ip_mode: .Omitted`) must be mirrored here explicitly or a
+  rate-limit IP key would land in dimensions at `/24` granularity.
+
+### Bounded request fields (no silent suppression)
+
+Every request-controlled value is bounded/sanitized before it is
+stamped onto a record, on a UTF-8 codepoint boundary: `User-Agent`
+and `tracestate` to 2048 B (CR/LF/NUL stripped from `tracestate`),
+`client_ip` to a parseable IP/`/24`/`/48` network or absent (an
+untrusted `X-Forwarded-For` hop is otherwise echoed verbatim),
+principal to 128 B (`user_id`) / 320 B (`user_name`), and `path` to
+2048 B wherever it lands in metadata/dimensions. Without this, one
+oversized header would make `AuditRecord.validate()` reject the
+whole record — and the hook layers, which cannot fail the request
+they observe, would silently drop it. Numeric dimensions
+(`retry_after_secs`, `duration_ms`, `status`) encode as unsigned
+(`std.json.Value.from_u64`), never wrapped negative above
+`i64::MAX`.
 
 ## Quickstart
 
@@ -113,6 +134,27 @@ while `WebAuditEventSink` is provided, do **not** hand-emit
 would record them) — use `record_http_audit` for handler-level
 events. Hand-written layers that only use `emit_event` need just
 `WebAuditHook`.
+
+> **⚠ Synchronous sinks block the reactor.** Both layers run
+> `AuditPipeline.emit` **synchronously under the bridge mutex on the
+> calling thread** — in an `AsExchange` spine that is the reactor
+> thread (`check_head`/`handle`). A synchronous `DbAuditSink` (the
+> Quickstart shape above) therefore performs SQL `INSERT` I/O inline
+> during request handling and serializes concurrent requests behind
+> database latency; the `worker: true` guidance for `GET /audit`
+> does not cover this write path. For live reactors, put a
+> `BufferedSink` in the pipeline and drain it off-reactor (a worker
+> lane or shutdown hook) through the bridge passthroughs below.
+
+The bridge forwards the pipeline lifecycle the handle otherwise
+traps: `bridge.flush()` and `bridge.shutdown()` drain buffered
+queues (returning `FlushReport` totals), `bridge.chain_state()`
+inspects a `HashChainSink`, `bridge.reconcile_chain(head_hash,
+confirmed_count)` reconciles a halted chain, and
+`bridge.buffered_failures()` / `bridge.buffered_waits_ms()` expose
+poison pills and recorded retry waits. Call `flush()`/`shutdown()`
+on your drain/shutdown path so buffered records are never stranded
+in the bridged pipeline.
 
 ## Handler helper: `record_http_audit`
 
@@ -170,9 +212,9 @@ Query parameters (`parse_audit_query`):
 |---|---|
 | `tenant_id` | exact tenant filter; must equal `forced_tenant` when forced (`403` otherwise) |
 | `user_id`, `name` | exact-match filters |
-| `outcome` | `ok` / `denied` / `error` (anything else: `400`) |
-| `since`, `until` | Unix seconds; values above `10^12` are taken as nanoseconds. `since` inclusive, `until` exclusive; inverted or malformed: `400`. Aliases: `since_unix`, `until_unix` |
-| `limit` | page size, clamped to `1..=max_page_limit` (default `50`, max `200`, audit ceiling `1000`) |
+| `outcome` | `ok` / `denied` / `error`, any case (anything else: `400`) |
+| `since`, `until` | Unix seconds; values above `10^12` are taken as nanoseconds. `since` inclusive, `until` exclusive; inverted or malformed: `400`. Aliases: `since_unix`, `until_unix` (both spellings are validated when present; the primary wins) |
+| `limit` | page size, clamped to `1..=max_page_limit` (default `50`, max `200`, audit ceiling `1000`). One page is assembled in memory, so size `max_page_limit` for your concurrent worker threads (`1000` records can mean ~64 MiB of JSON) |
 | `cursor` | previous page's last record ID (from `next_cursor`); unknown cursors are `400`, never a silent restart |
 
 Response `200 application/json`:
@@ -182,7 +224,9 @@ newest-first. Each item carries `id`, `name`, `outcome`,
 `user_agent`, `node`, the W3C fields, and `metadata`/`dimensions` as
 embedded canonical JSON. Failures are redacted RFC 9457 problems
 (`400` invalid query, `403` tenant mismatch, `500` store failure)
-with fixed messages.
+with fixed messages. Error responses carry `Cache-Control: no-store`
+like the `200` path. Blank query values (`?since=`, `?limit=`, …)
+count as absent for every key.
 
 Two handler forms exist: `handle_audit_list` over a
 `neotales.audit.DbAuditSink` (production) and
@@ -197,10 +241,13 @@ Two handler forms exist: `handle_audit_list` over a
 key/value pairs (last wins, unknown keys ignored, malformed values
 keep defaults):
 
-`service_name`, `node`, `emit_access_events`,
-`skip_paths` (comma list; present-empty clears defaults),
-`audit_route_prefix`, `default_page_limit`, `max_page_limit`,
-`pii_mode`/`privacy.pii_mode`, `ip_mode`/`privacy.ip_mode`.
+`service_name`, `node` (trimmed), `emit_access_events`,
+`skip_paths` (comma list; present-empty clears defaults; trailing
+`/` on entries is stripped), `audit_route_prefix` (leading `/`
+ensured), `default_page_limit`, `max_page_limit`,
+`pii_mode`/`privacy.pii_mode`, `ip_mode`/`privacy.ip_mode` (mode
+values are case-insensitive; unrecognized values keep the default —
+`Masked`/`Subnet`).
 
 ## Zero-socket test template
 
@@ -243,7 +290,7 @@ pipeline needs a static `neotales.db.Db` even for memory sinks
 | `src/hook.blood` | `WebAuditBridge`, `record_from_web_event`, `forward_web_event`, outcome-by-status helpers, layer `WebAuditHook` |
 | `src/middleware.blood` | `record_http_audit` (+ tenant variant), `is_sink_only_event`, layer `WebAuditEventSink` |
 | `src/routes.blood` | `parse_audit_query`, `mount_audit_routes`/`_at`, `AuditRouteIds`, `handle_audit_list`/`_sink`, `dispatch_audit_route`/`_sink`, JSON rendering |
-| `src/audit_web_tests.blood` | 10 zero-socket tests (see below) |
+| `src/audit_web_tests.blood` | 14 zero-socket tests (see below) |
 
 Tests cover: pure mapping for all four event variants (incl.
 message non-leakage and trace parsing), spine CSRF + opt-in access +
@@ -252,10 +299,14 @@ default, spine rate-limit/host-error capture via
 `WebAuditEventSink`, email masking + IPv4 `/24` truncation on
 recorded entries, `record_http_audit` context extraction (principal,
 IP via trusted proxy, request ID, `traceparent`, user agent,
-metadata fallbacks), mount/mask compilation, and `GET /audit` over
+metadata fallbacks), mount/mask compilation (incl. `u32.MAX`
+saturating ids), oversized request fields bounded rather than
+suppressing their records, bridge flush/shutdown/chain
+passthroughs, config decoding edge cases (mixed-case modes, blank
+query params, trailing-slash skip paths), and `GET /audit` over
 SQLite `:memory:` (forced-tenant `403`, filters, seconds/nanosecond
 windows, limit clamping, cursor pagination, `400` cases) plus a
-memory-sink pass.
+memory-sink pass through the real `dispatch_audit_route_sink`.
 
 ## Verification
 
