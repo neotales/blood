@@ -3,9 +3,14 @@
 The unified facade over every `neotales.ospm.*` backend: one `Manager`
 enum covering all 15 system package managers (Linux, macOS/Unix, and
 Windows) and all 17 language-tool backends, with host detection on top.
-A Blood port of the unified surface of
-[`rs-ospm`](https://github.com/neotales/rs-ospm)'s `neotales-ospm`
-facade crate, built on the validated types in `neotales.ospm.core`
+A Blood-side unified facade over the
+[`rs-ospm`](https://github.com/neotales/rs-ospm) workspace backends.
+Note the shape differs from the Rust layout: `rs-ospm`'s
+`neotales-ospm` crate is only a feature-gated re-export of its
+backend crates, while this package adds the unified `Manager`
+dispatch enum, `HostOs` families, and `detect_*` probing that the
+Rust workspace does not have. Built on the validated types in
+`neotales.ospm.core`
 and structured process execution in `neotales.exec`. No shell is ever
 involved: every operation delegates to the owning backend, which
 builds a `neotales.exec.Command` argv vector from a validated
@@ -16,7 +21,9 @@ builds a `neotales.exec.Command` argv vector from a validated
 
 This package lives at `lib/ospm/facade` in the `neotales/blood`
 workspace (picked up automatically by the root `workspace.blood`
-`members: ["lib/**"]`) and depends on every ospm backend:
+`members: ["lib/**"]`) and depends on the four ospm backend packages
+it dispatches to (plus `neotales.exec`; `neotales.ospm.archives` is
+deliberately not a dependency — no `Manager` maps to it):
 
 ```blood
 Package {
@@ -27,7 +34,6 @@ Package {
         Dep { name: "neotales.ospm.unix" }
         Dep { name: "neotales.ospm.windows" }
         Dep { name: "neotales.ospm.lang_tools" }
-        Dep { name: "neotales.ospm.archives" }
         Dep { name: "neotales.exec" }
     ]
 }
@@ -48,7 +54,7 @@ verified against Blood 0.0.19 (`blood check` / `blood test` /
 | `neotales.ospm.unix` | `lib/ospm/unix/` | macOS/BSD backends: `Brew`, `MacPorts`, `FreeBsdPkg`, `FreeBsdPorts`, `Pkgin` |
 | `neotales.ospm.windows` | `lib/ospm/windows/` | Windows backends: `Winget`, `Chocolatey`, `Scoop` (plus `WinInstaller`) |
 | `neotales.ospm.lang_tools` | `lib/ospm/lang_tools/` | 17 language-tool backends behind the `LangTool` enum |
-| `neotales.ospm.archives` | `lib/ospm/archives/` | Checksum parsing/verification, archive-format detection, member-path safety, validated release download recipes |
+| `neotales.ospm.archives` | `lib/ospm/archives/` | Checksum parsing/verification, archive-format detection, member-path safety, validated release download recipes (not a facade dependency — see below) |
 
 The facade owns no package-manager logic of its own. Each `Manager`
 operation is a delegation match to exactly one backend entry point,
@@ -61,14 +67,22 @@ facade when the manager is a runtime choice (detected host
 managers, a config string mapped through `ManagerKind`). The
 facade's `search`/`update` dispatch covers every system backend;
 what "update" means is each backend's own (an index refresh for
-most, a full upgrade for others — see `update_command` below).
+most, a full upgrade for three — see `update_command` below).
 
-The `archives` backend is a dependency of the facade package (it is
-part of the `neotales.ospm.*` family this facade presents), but no
-`Manager` variant maps to it: `ManagerKind.Archive` is a verified
-local/remote archive, not a package manager, so
+Timeouts: `InstallOptions.timeout_ms: 0` (and the `RemoveOptions`
+twin) means "the backend's default timeout" — since the backend
+hardening that is a bounded 300 s on every backend, including the
+`list`/`search` commands, which carry that default even though they
+take no options. (Before hardening, `0` disabled the timeout
+entirely; that behavior is gone.)
+
+No `Manager` variant maps to `neotales.ospm.archives`, and the
+facade package does not depend on it: `ManagerKind.Archive` is a
+verified local/remote archive, not a package manager, so
 `Manager.from_kind(ManagerKind.Archive)` is `.None` and archive
-recipes are used through `neotales.ospm.archives` directly.
+recipes are used through `neotales.ospm.archives` directly. Cargo,
+`cargo-binstall`, Aqua, and friends stay backend-level concerns,
+exactly as in `rs-ospm`.
 
 ## The `Manager` enum
 
@@ -99,12 +113,28 @@ also dispatches `search_command(query)` / `search(query)` and
 `update_command(opts)` / `update(opts)` to its backend. There is no
 `UpdateOptions` type in `neotales.ospm.core`: every backend's
 `update` takes `InstallOptions`, so the facade does too. The
-language-tool backends have no search or update command at all, so
-their arms fail with `OspmError.NotAvailable` before anything runs.
-What "update" means stays each backend's own: an index refresh for
-most (`apt-get update`, `dnf makecache`, `port sync`,
-`winget source update`, ...), a full upgrade for others
-(`pacman -Syu`, `choco upgrade all`, `pkgin -y upgrade`).
+Blood language-tool backends have no search or update command at
+all, so their arms fail with `OspmError.NotAvailable` before
+anything runs — note this is narrower than `rs-ospm/lang-tools`,
+where several tools (cargo, npm, gem, …) do implement search and
+per-tool update; those stay backend-level in Rust and are simply
+absent here.
+
+"What `update` means" is the one place the uniform signature hides
+two operations, so ask first: `Manager.update_behavior()` returns
+`UpdateBehavior.RefreshSources` (index refresh only —
+`apt-get update`, `dnf makecache`, `port sync`, `pkgin update`,
+`winget source update`, …; twelve managers), `FullUpgrade`
+(`pacman -Syu`, `choco upgrade all`, and `scoop update`, which
+updates Scoop itself plus every installed app; three managers), or
+`Unsupported` (the 17 language tools). `Pkgin` is a refresh: its
+backend now runs `pkgin update`, never `pkgin -y upgrade` (that
+bulk operation lives on the `neotales.ospm.unix.Pkgin` backend as
+`upgrade_all`). Capability predicates — `is_system()`,
+`is_lang_tool()`, `supports_search()`, `supports_update()`,
+`supports_remove()`, `supports_list()`, and `to_lang_tool()` —
+answer the same questions statically, without matching
+`NotAvailable` errors.
 
 ```blood
 pub fn apt_search_cmd() -> neotales.exec.Command fails { neotales.ospm.core.OspmError } {
@@ -176,10 +206,21 @@ asserting `Manager.Cabal.list_command()`,
 `update_command` / `search` / `update` for every language tool all
 produce it.
 
-**Detect what this host offers.** Detection probes `PATH` through
-each backend's `is_available` (`neotales.exec.which`), so under
-`std.sys.Env.Test` + `std.sys.MemFs` the outcome depends only on the
-seeded test filesystem — never on the host `PATH`:
+**Detect what this host offers.** Detection reads `PATH` from
+`Env` once per call, splits it once (and validates `PATHEXT` once on
+Windows), and probes every candidate through that one
+`neotales.exec.PathFinder` — the same resolution
+`Manager.is_available` performs per manager, without re-reading the
+environment per candidate. `detect_primary_system_manager()`
+short-circuits at the first hit instead of probing (and allocating)
+the whole list. The `*_on(os)` entry points take their family
+explicitly, so under `std.sys.Env.Test` + `std.sys.MemFs` their
+outcome depends only on the seeded test environment — never on the
+host `PATH` or build target (the no-suffix `detect_*` wrappers add
+the compile-time `HostOs.current()` family). Detection trusts the
+configured `PATH`: entries are used as written (relative entries
+resolve relative to the current directory, as in
+`neotales.exec.which`), so keep untrusted directories off `PATH`:
 
 ```blood
 pub fn primary() -> Option<neotales.ospm.Manager> needs { std.sys.Env, std.sys.Fs } {
@@ -201,6 +242,17 @@ hit. `detect_lang_tools()` probes all 17 language tools in
 `LangTool.all()` order, regardless of host family.
 `detect_all()` is the system hits followed by the language-tool hits.
 
+On Linux there is one refinement, applied before probing: when
+`/etc/os-release` is readable through the provided `Fs`, its `ID`
+(falling back to the space-separated `ID_LIKE` tokens, in order)
+promotes the owning distro family's manager to the front of the
+candidate list — so an Arch host that happens to carry `dnf`
+tooling reports `Pacman` primary, and a derivative with
+`ID_LIKE=rhel` reports `Dnf`. A missing/unreadable file or an
+unrecognized distro leaves the deterministic order above untouched;
+the hint only ever reorders candidates that are already in the
+Linux list, never adds one.
+
 ## Host detection and `HostOs`
 
 Blood's `std.os.target()` (v0.0.19) distinguishes only Linux, macOS,
@@ -210,12 +262,13 @@ adds `FreeBsd`/`NetBsd` for the BSD candidate lists:
 - `HostOs.current()` maps `std.os.target()`: Linux → `Linux`,
   MacOs → `MacOs`, Windows → `Windows`, Wasm → `Other` (probes no
   system managers).
-- `detect_system_managers_on(os)` probes an explicit family. This
-  is the testable core of `detect_system_managers()` — and the only
+- `detect_system_managers_on(os)`, `detect_primary_system_manager_on(os)`,
+  and `detect_all_on(os)` probe an explicit family. These are the
+  testable cores of their no-suffix counterparts — and the only
   way to reach the BSD lists until Blood gains BSD targets: on a
   BSD host (or in a test), `detect_system_managers_on(HostOs.FreeBsd)`
-  probes `freebsd-pkg`/`freebsd-ports` through the same
-  `is_available` path as every other family.
+  probes `freebsd-pkg`/`freebsd-ports` through the same `PATH`
+  resolution as every other family.
 
 Note the FreeBSD Ports availability check inherited from its
 backend is "`make` is on `PATH`", which is exactly why probing is
@@ -231,6 +284,12 @@ any developer machine with a compiler toolchain.
   - `from_kind(kind)` → `Option<Manager>` (`.None` only for `Archive`)
   - `all()` → every manager, in declaration order
   - `is_available()` (`needs { std.sys.Env, std.sys.Fs }`) → backend program found on `PATH`
+  - `is_system()` / `is_lang_tool()` → the 15 system managers vs the 17 language tools
+  - `supports_search()` / `supports_update()` → system managers only
+  - `supports_remove()` → all but `Cabal`/`Go`; `supports_list()` → all but `Cabal`/`Deno`/`Go`
+  - `update_behavior()` → `UpdateBehavior` (`RefreshSources` ×12, `FullUpgrade` ×3, `Unsupported` ×17)
+  - `to_lang_tool()` → `Option<LangTool>` (`.None` for system managers)
+- `UpdateBehavior` (`Copy` + `Eq`): `RefreshSources` | `FullUpgrade` | `Unsupported`
 - Builders (pure — nothing runs; all
   `-> neotales.exec.Command fails { neotales.ospm.core.OspmError }`):
   - `install_command(pkg: PackageRef, opts: InstallOptions)`
@@ -248,9 +307,9 @@ any developer machine with a compiler toolchain.
   `update(opts: InstallOptions) -> ()` (system managers only)
 - Detection (all `needs { std.sys.Env, std.sys.Fs }`):
   - `detect_system_managers()` / `detect_system_managers_on(os: HostOs)`
-  - `detect_primary_system_manager()` → `Option<Manager>`
+  - `detect_primary_system_manager()` / `detect_primary_system_manager_on(os)` → `Option<Manager>` (short-circuits at the first hit)
   - `detect_lang_tools()`
-  - `detect_all()`
+  - `detect_all()` / `detect_all_on(os)`
   - `HostOs.current()` → `HostOs` for this build target
 
 ## Develop
@@ -261,14 +320,22 @@ blood check lib/ospm/facade
 blood lint lib/ospm/facade
 ```
 
-Tests cover `kind`/`from_kind` round-trips for all 32 managers (and
-that `Archive` alone has no manager), exact command dispatch across
-the Linux, Unix, Windows, and language-tool backends (including
-propagated validation failures for Go/Mint, `NotAvailable` for
-Cabal/Deno/Go listing and Cabal/Go removal, exact
-`search_command`/`update_command` argv for all 15 system managers,
-and `NotAvailable` for search/update on all 17 language tools),
-execution delegation under `std.sys.Process.Test` (including
-`search`/`update`), and deterministic detection of every host
-family and the language tools under `std.sys.MemFs` +
-`std.sys.Env.Test` with a seeded `/bin`.
+Tests cover `kind`/`from_kind` round-trips and `program()` for all
+32 managers against their owning backends (and that `Archive` alone
+has no manager), the capability predicates and `update_behavior()`
+partition, exact command dispatch for all 32 managers — pinned
+literals for the hardened argv (`Brew --formula`, `Pkgin update`,
+`Winget --disable-interactivity`) plus arg-for-arg equality with
+each owning backend for install/remove/list (all 32) and
+search/update (all 15 system managers), including rich-option
+forwarding (`allow_elevated`, `force`, `global`, `purge`,
+`timeout_ms`) and propagated validation failures (Go/Mint builders,
+Pkgin pinned-version install) — execution delegation for every
+manager under `std.sys.Process.Test` (run codes match builder codes,
+including `NotAvailable` for Cabal/Deno/Go listing, Cabal/Go
+removal, and search/update on all 17 language tools), and
+deterministic detection of every host family (full seven-manager
+Linux priority order, primary short-circuit, `/etc/os-release`
+distro-hint reordering) and the language tools under
+`std.sys.MemFs` + `std.sys.Env.Test` with a seeded `/bin`, using the
+explicit `*_on(os)` entry points rather than host-guarded skips.
