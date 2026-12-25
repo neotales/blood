@@ -211,8 +211,9 @@ explicit name-to-path bindings that `register_on` copies into a finder.
 before `PATH`, `with_path(path_var)` replaces the host `PATH`,
 `with_extensions(exts)` replaces the Windows suffix list (validated like
 `PATHEXT`), and `with_windows(bool)` forces the platform rules (handy for
-deterministic cross-platform tests). `which_first(name, options)` returns
-the first match under those options; `which_all(pattern)` /
+deterministic cross-platform tests). `which_with(name, options)` returns
+the first match under those options and `which(name)` is
+`which_with(name, WhichOptions.new())`; `which_all(pattern)` /
 `which_all_with(pattern, options)` return every match in search order,
 deduplicated. A pattern may be an exact name or a glob (`*`, `?`, `[...]`;
 case-insensitive on Windows, where on Windows entries must carry an allowed
@@ -272,7 +273,7 @@ test "find with which options and globs" {
 
         // prepend_path wins over PATH; with_path replaces PATH entirely.
         let opts = neotales.exec.WhichOptions.new().with_windows(false).prepend_path("/opt/bin")
-        assert neotales.exec.which_first("tool", opts) == .Some("/opt/bin/tool")
+        assert neotales.exec.which_with("tool", opts) == .Some("/opt/bin/tool")
         assert neotales.exec.which_all_with("tool", opts) == ["/opt/bin/tool", "/bin/tool"]
         assert neotales.exec.which_all_with("to*", opts) == ["/opt/bin/tool", "/bin/tool"]
         assert neotales.exec.which_all_with("/bin/to*", opts) == ["/bin/tool"]
@@ -438,7 +439,8 @@ running anything, for callers that source their own reporting.
   `extensions`, `is_windows`): `new()`, `prepend_path(dir)`,
   `with_path(path_var)`, `with_extensions(exts)`, `with_windows(bool)`
   (each builder consumes and returns the options).
-  `which_first(name, options)` needs `{ std.sys.Env, std.sys.Fs }` —
+  `which(name)` is `which_with(name, WhichOptions.new())`;
+  `which_with(name, options)` needs `{ std.sys.Env, std.sys.Fs }` —
   first match across `prepend_paths` then the effective `PATH`
   (`path_override` when set, else host `PATH`); explicit paths bypass
   both. `which_all(pattern)` is `which_all_with(pattern,
