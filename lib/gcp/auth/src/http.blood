@@ -16,13 +16,20 @@ pub fn lower_ascii(s: str) -> str {
     std.text.from_utf8_lossy(buf.view_of().to_vec())
 }
 
-/// Whether `b` is an ASCII letter or digit (internal helper for
-/// header-name validation in the wire codec).
+/// Whether `b` is an RFC 9110 `tchar` (token) byte, valid in
+/// header names and methods: `!#$%&'*+-.^_`|~` plus letters and
+/// digits.
 priv fn http_is_token_byte(b: u8) -> bool {
-    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) ||
+        b == 33u8 || b == 35u8 || b == 36u8 || b == 37u8 || b == 38u8 || b == 39u8 ||
+        b == 42u8 || b == 43u8 || b == 45u8 || b == 46u8 || b == 94u8 || b == 95u8 ||
+        b == 96u8 || b == 124u8 || b == 126u8
 }
 
-/// The default GCE metadata server host.
+/// The default GCE metadata server host. The name is mapped to
+/// the link-local metadata address (`169.254.169.254`) at dial
+/// time (see `resolve_host_addr`); the `Host` header keeps the
+/// canonical name.
 pub const DEFAULT_METADATA_HOST: str = "metadata.google.internal"
 
 /// The default GCE metadata server endpoint (plain HTTP on the
@@ -32,10 +39,38 @@ pub const DEFAULT_METADATA_ENDPOINT: str = "http://metadata.google.internal"
 /// The default service account queried on the metadata server.
 pub const DEFAULT_METADATA_ACCOUNT: str = "default"
 
-/// Maximum HTTP response size accepted from a TCP peer (32 MiB).
-/// Reading past this cap fails with `Protocol` instead of buffering
-/// an unbounded response from a malicious or broken server.
-pub const MAX_HTTP_RESPONSE_BYTES: u64 = 33554432u64
+/// The link-local GCE metadata server address `metadata.google.internal`
+/// (and the short name `metadata`) resolve to at dial time. No DNS
+/// resolution is performed in the credential path, so this avoids a
+/// `std.sys.Dns` need on every public entry point (callers such as
+/// `lib/vaults` keep their existing `needs` rows).
+pub const METADATA_SERVER_IP: str = "169.254.169.254"
+
+/// Maximum HTTP response size accepted from a TCP peer (1 MiB):
+/// every Gcp auth response is a small token payload, so the cap
+/// stays tight. Reading past it fails with `Protocol` instead of
+/// buffering an unbounded response from a malicious or broken
+/// server.
+pub const MAX_HTTP_RESPONSE_BYTES: u64 = 1048576u64
+
+/// Maximum response size for token-endpoint exchanges (1 MiB).
+pub const MAX_TOKEN_RESPONSE_BYTES: u64 = 1048576u64
+
+/// Maximum HTTP head (status line + headers) size accepted in a
+/// parsed response or request (64 KiB).
+pub const MAX_HTTP_HEAD_BYTES: u64 = 65536u64
+
+/// Maximum number of header lines accepted in one HTTP message.
+pub const MAX_HTTP_HEADERS: u64 = 128u64
+
+/// TCP connect timeout for credential-provider requests (2s): a
+/// missing metadata endpoint on a non-GCE host fails fast instead
+/// of waiting out the OS TCP SYN timeout (~127s on Linux).
+pub const HTTP_CONNECT_TIMEOUT_MS: u64 = 2000u64
+
+/// Total send/read deadline for one credential-provider HTTP
+/// exchange (20s), after which the request fails with `Io`.
+pub const HTTP_IO_TIMEOUT_MS: u64 = 20000u64
 
 /// A parsed Gcp endpoint: scheme, host, port, and base path.
 pub struct GcpEndpoint {
@@ -46,16 +81,30 @@ pub struct GcpEndpoint {
     /// Port (explicit, or the scheme default 80/443).
     pub port: u64,
     /// Base path with no trailing slash (`""` for a bare origin);
-    /// may carry a `?query` when the endpoint URL has one.
+    /// may carry a `?query` when the endpoint URL has one. Trailing
+    /// slashes are stripped from the path part only, never from a
+    /// query value.
     pub base_path: str,
 }
 
 /// Parses `endpoint`, requiring an `http://` or `https://` scheme
-/// and a non-empty host. Fails with `InvalidConfig` on bad input;
-/// the endpoint text beyond its shape is never echoed.
+/// and a non-empty host. Rejects control characters and spaces,
+/// `#fragment`s, `@` userinfo, a `?query` before any `/`, malformed
+/// IPv6 authorities (garbage after `]`), and non-digit ports
+/// (including a leading `+`). Fails with `InvalidConfig` on bad
+/// input; the endpoint text beyond its shape is never echoed.
 pub fn GcpEndpoint.parse(endpoint: str) -> GcpEndpoint fails { GcpAuthError } {
-    if http_contains_crlf(endpoint) {
-        fail GcpAuthError.InvalidConfig { message: "gcp endpoint contains CR/LF" }
+    let raw = std.bytes.of_str(endpoint)
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b <= 32u8 || b == 127u8 {
+            fail GcpAuthError.InvalidConfig { message: "gcp endpoint contains control characters or spaces" }
+        }
+        if b == 35u8 {
+            fail GcpAuthError.InvalidConfig { message: "gcp endpoint must not contain a fragment" }
+        }
+        i = i + 1u64
     }
     let scheme: str = ""
     let rest: str = ""
@@ -71,17 +120,36 @@ pub fn GcpEndpoint.parse(endpoint: str) -> GcpEndpoint fails { GcpAuthError } {
     if rest.is_empty() {
         fail GcpAuthError.InvalidConfig { message: "gcp endpoint has no host" }
     }
+    // The authority ends at the first `/` or `?`.
     let authority: str = rest.clone()
-    let base_path: str = ""
-    match find_byte_in_str_gchttp(rest, 47u8) {
-        .Some(at) => {
-            authority = rest[0u64..at].clone()
-            base_path = strip_trailing_slashes_gchttp(rest[at..].clone())
+    let base_raw: str = ""
+    let scan = std.bytes.of_str(rest)
+    let j = 0u64
+    while j < scan.len() {
+        if scan[j] == 47u8 || scan[j] == 63u8 {
+            authority = rest[0u64..j].clone()
+            base_raw = rest[j..].clone()
+            break
         }
-        .None => (),
+        j = j + 1u64
     }
     if authority.is_empty() {
         fail GcpAuthError.InvalidConfig { message: "gcp endpoint has no host" }
+    }
+    if authority.contains("@") {
+        fail GcpAuthError.InvalidConfig { message: "gcp endpoint must not contain userinfo" }
+    }
+    // Strip trailing slashes from the path part only; a trailing
+    // slash inside the query value is data, not a path separator.
+    let base_path: str = ""
+    match find_byte_in_str_gchttp(base_raw, 63u8) {
+        .Some(atq) => {
+            let path_only: str = base_raw[0u64..atq].clone()
+            base_path = "${strip_trailing_slashes_gchttp(path_only)}${base_raw[atq..]}"
+        }
+        .None => {
+            base_path = strip_trailing_slashes_gchttp(base_raw)
+        }
     }
     let host: str = ""
     let port: u64 = if scheme == "https" { 443u64 } else { 80u64 }
@@ -90,16 +158,27 @@ pub fn GcpEndpoint.parse(endpoint: str) -> GcpEndpoint fails { GcpAuthError } {
             .Some(close_at) => {
                 host = authority[1u64..close_at].clone()
                 let tail: str = authority[close_at + 1u64..].clone()
-                if tail.starts_with(":") {
+                if tail.is_empty() {
+                    // Default port.
+                } else if tail.starts_with(":") {
                     port = parse_port_gchttp(tail[1u64..].clone())?
+                } else {
+                    fail GcpAuthError.InvalidConfig { message: "gcp endpoint has a malformed host" }
                 }
             }
             .None => fail GcpAuthError.InvalidConfig { message: "gcp endpoint has a malformed host" },
         }
     } else {
+        if authority.contains("[") || authority.contains("]") {
+            fail GcpAuthError.InvalidConfig { message: "gcp endpoint has a malformed host" }
+        }
         match find_last_byte_gchttp(authority, 58u8) {
             .Some(at) => {
-                host = authority[0u64..at].clone()
+                let host_part: str = authority[0u64..at].clone()
+                if host_part.contains(":") {
+                    fail GcpAuthError.InvalidConfig { message: "gcp endpoint has a malformed host" }
+                }
+                host = host_part
                 port = parse_port_gchttp(authority[at + 1u64..].clone())?
             }
             .None => {
@@ -140,31 +219,193 @@ pub fn GcpEndpoint.address(e: GcpEndpoint) -> str {
 }
 
 /// Fails closed with `UnsupportedTls` when `endpoint` is HTTPS:
-/// Blood 0.0.19 has no TLS transport, and downgrading to plaintext
-/// would leak credentials. The message never carries credentials.
+/// this package ships no TLS transport (Blood's bundled TLS 1.3
+/// packages are early pre-alpha and unaudited), and downgrading to
+/// plaintext would leak credentials. The message never carries
+/// credentials.
 pub fn require_plain_http(endpoint: GcpEndpoint) -> () fails { GcpAuthError } {
     if endpoint.is_https() {
-        fail GcpAuthError.UnsupportedTls { message: "endpoint uses https:// but blood has no TLS transport yet; refusing to downgrade to plaintext http" }
+        fail GcpAuthError.UnsupportedTls { message: "endpoint uses https:// but this package has no TLS transport; refusing to downgrade to plaintext http" }
     }
 }
 
-/// One HTTP/1.1 request to an Gcp (or metadata) endpoint.
+/// Which plaintext-HTTP hosts a credential flow may talk to.
+/// Plaintext HTTP carries client secrets, JWT assertions, and
+/// refresh tokens, so it stays strictly scoped: a literal
+/// loopback host for token endpoints, and the GCE metadata
+/// server (its canonical names or the link-local address) plus
+/// loopback for the metadata-server flow.
+@derive(Copy, Eq)
+pub enum PlainHttpPolicy {
+    /// Token endpoints: `http://` only for a literal loopback
+    /// host (`127.0.0.1`-style or `::1`). `localhost` is rejected
+    /// here; Google token endpoints are HTTPS in production and
+    /// fail closed with `UnsupportedTls` until Blood gains TLS.
+    LiteralLoopbackOnly,
+    /// Metadata server: `http://` only for the canonical metadata
+    /// names (`metadata.google.internal`, `metadata`), the exact
+    /// link-local metadata address (`169.254.169.254`), a literal
+    /// loopback host, or `localhost` (local test doubles; the
+    /// names map to link-local/loopback at dial time).
+    MetadataOrLiteralLoopback,
+    /// Loopback flows: a literal loopback host or the `localhost`
+    /// name (mapped to `127.0.0.1` at dial time).
+    LoopbackOrLocalhost,
+    /// Generic exchanges: literal loopback, `localhost`, the
+    /// canonical metadata names, or the exact link-local
+    /// metadata address.
+    LoopbackLocalhostOrMetadata,
+}
+
+/// Whether `host` names the GCE metadata server (canonical name,
+/// short name, or the link-local literal).
+pub fn is_metadata_host(host: str) -> bool {
+    let lower = lower_ascii(host)
+    lower == "metadata.google.internal" || lower == "metadata" || host == METADATA_SERVER_IP
+}
+
+/// Whether `host` is a literal loopback IP: `::1`, or a dotted
+/// quad in `127.0.0.0/8` with four numeric octets.
+pub fn is_loopback_literal_host(host: str) -> bool {
+    if host == "::1" {
+        return true
+    }
+    let parts = host.split(".")
+    if parts.len() != 4u64 {
+        return false
+    }
+    if parts[0u64] != "127" {
+        return false
+    }
+    let i = 1u64
+    while i < 4u64 {
+        let part = parts[i]
+        if part.is_empty() || part.len() > 3u64 {
+            return false
+        }
+        let bytes = std.bytes.of_str(part)
+        let j = 0u64
+        while j < bytes.len() {
+            if bytes[j] < 48u8 || bytes[j] > 57u8 {
+                return false
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Whether `host` is an IP literal (dotted quad or contains `:`).
+priv fn is_ip_literal_host(host: str) -> bool {
+    if host.contains(":") {
+        return true
+    }
+    if host.is_empty() {
+        return false
+    }
+    let bytes = std.bytes.of_str(host)
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if !(b >= 48u8 && b <= 57u8) && b != 46u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Fails with `InvalidConfig` when a plaintext (`http://`)
+/// endpoint is outside `policy`. HTTPS endpoints pass here and
+/// fail closed with `UnsupportedTls` in `require_plain_http`
+/// (call that first). The host text is never echoed.
+pub fn validate_plain_http_endpoint(endpoint: GcpEndpoint, policy: PlainHttpPolicy) -> () fails { GcpAuthError } {
+    if endpoint.is_https() {
+        return ()
+    }
+    let host_ok: bool = match policy {
+        .LiteralLoopbackOnly => is_loopback_literal_host(endpoint.host),
+        .MetadataOrLiteralLoopback => is_metadata_host(endpoint.host) || is_loopback_literal_host(endpoint.host) || lower_ascii(endpoint.host) == "localhost",
+        .LoopbackOrLocalhost => is_loopback_literal_host(endpoint.host) || lower_ascii(endpoint.host) == "localhost",
+        .LoopbackLocalhostOrMetadata => is_metadata_host(endpoint.host) || is_loopback_literal_host(endpoint.host) || lower_ascii(endpoint.host) == "localhost",
+    }
+    if !host_ok {
+        fail GcpAuthError.InvalidConfig { message: "plaintext http endpoint is not an allowed loopback or metadata host" }
+    }
+    ()
+}
+
+/// The dial-time host mapping: the GCE metadata names
+/// (`metadata.google.internal`, `metadata`) map to the link-local
+/// metadata address and `localhost` maps to `127.0.0.1`. Returns
+/// `""` for any other non-literal name. The `Host` header always
+/// keeps the configured name; only the dialled address changes.
+pub fn mapped_dial_host(host: str) -> str {
+    let lower = lower_ascii(host)
+    if lower == "metadata.google.internal" || lower == "metadata" {
+        METADATA_SERVER_IP.clone()
+    } else if lower == "localhost" {
+        "127.0.0.1"
+    } else if is_ip_literal_host(host) {
+        host.clone()
+    } else {
+        ""
+    }
+}
+
+/// Resolves `host`:$port to a dialable socket address. IP
+/// literals parse directly (`std.sys.SocketAddr.parse` accepts
+/// only literals). The metadata names map to `169.254.169.254`
+/// and `localhost` maps to `127.0.0.1` (RFC 6761 defines it as
+/// loopback) at dial time, so the default metadata endpoint
+/// works without DNS. No general DNS resolution is performed in
+/// the credential path: plaintext endpoints are already
+/// restricted to loopback / link-local hosts by
+/// `PlainHttpPolicy`, so a resolver would only add a rebinding
+/// surface (and a `std.sys.Dns` need on every public credential
+/// entry point, breaking callers such as `lib/vaults` whose
+/// `needs` rows do not include it). Any other host name fails
+/// with `Io`.
+priv fn resolve_host_addr(host: str, port: u64) -> std.sys.SocketAddr fails { GcpAuthError } {
+    if port == 0u64 || port > 65535u64 {
+        fail GcpAuthError.InvalidConfig { message: "invalid gcp tcp port" }
+    }
+    let mapped = mapped_dial_host(host)
+    let effective_host: str = if mapped.is_empty() {
+        fail GcpAuthError.Io { message: "gcp endpoint host is not an ip literal, metadata name, or localhost" }
+    } else {
+        mapped
+    }
+    let text: str = if effective_host.contains(":") { "[${effective_host}]:${port}" } else { "${effective_host}:${port}" }
+    let parsed: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse(text)?) } catch { std.Malformed { .. } => .None }
+    match parsed {
+        .Some(addr) => addr,
+        .None => fail GcpAuthError.InvalidConfig { message: "invalid gcp tcp address" },
+    }
+}
+
+/// One HTTP/1.1 request to a GCP (or metadata) endpoint.
 ///
-/// `host` is the `Host` header value; when empty the encoder falls
-/// back to the dialled authority's host for `127.0.0.1`-style
-/// endpoints (set it explicitly in production paths). Caller
-/// headers are written verbatim on the wire; `describe()` and
-/// `redacted_headers()` never carry credential values.
+/// `host` is the `Host` header value and must be set explicitly
+/// for dialled exchanges (`http_exchange` sets it from the
+/// endpoint; `tcp_round_trip` fails closed on an empty host).
+/// Caller headers are written on the wire only after outbound
+/// validation; `describe()` and `redacted_headers()` never carry
+/// credential values.
 @derive(Eq)
 pub struct GcpHttpRequest {
     /// HTTP method (`GET`, `PUT`, `POST`, ...).
     pub method: str = "GET",
     /// Request path including any query string.
     pub path: str = "/",
-    /// `Host` header value (empty = `127.0.0.1` fallback on the wire).
+    /// `Host` header value (empty = dial fails closed; the wire
+    /// encoder falls back to `127.0.0.1` for `to_bytes` callers).
     pub host: str = "",
     /// Ordered `(name, value)` headers, excluding `Host` and
     /// `Content-Length`, which the wire encoder supplies.
+    /// `Transfer-Encoding` and `Connection` headers are rejected
+    /// by outbound validation (the encoder owns framing).
     pub headers: Vec<(str, str)> = [],
     /// Raw request body bytes.
     pub body: Vec<u8> = [],
@@ -236,34 +477,63 @@ priv fn http_is_sensitive_header(name: str) -> bool {
         lower == "x-amz-security-token" || lower == "x-aws-ec2-metadata-token" ||
         lower == "cookie" || lower == "set-cookie" || lower == "proxy-authorization" ||
         lower == "x-api-key" || lower == "api-key" || lower == "x-goog-api-key" ||
+        lower == "x-goog-iam-authorization-token" || lower == "x-serverless-authorization" ||
         lower == "x-amz-signature" || lower == "ocp-apim-subscription-key"
 }
 
-/// Whether `text` contains a CR or LF byte (HTTP header/request-line
-/// injection guard: such bytes must never reach the wire verbatim).
-priv fn http_contains_crlf(text: str) -> bool {
-    let bytes = std.bytes.of_str(text)
-    let i = 0u64
-    while i < bytes.len() {
-        if bytes[i] == 13u8 || bytes[i] == 10u8 {
-            return true
-        }
-        i = i + 1u64
-    }
-    false
-}
-
-/// Fails with `Protocol` when `req` would inject CR/LF through its
-/// method, path, host, or any header name/value. Checked before any
+/// Fails with `Protocol` when `req` would produce a malformed or
+/// smuggling-capable HTTP/1.1 request: the method must be an RFC
+/// 9110 token, the path must start with `/` and carry no spaces,
+/// control bytes, DEL, or `#fragment`, the host (when set) must
+/// be printable ASCII with no delimiters, header names must be
+/// tokens, header values must carry no control bytes except
+/// HTAB, and caller `Transfer-Encoding`/`Connection` headers are
+/// rejected (the encoder owns framing). Checked before any
 /// dial/send so a poisoned request never reaches the wire; the
 /// offending text is never echoed into the message.
 priv fn http_validate_outbound(req: GcpHttpRequest) -> () fails { GcpAuthError } {
-    if http_contains_crlf(req.method) || http_contains_crlf(req.path) || http_contains_crlf(req.host) {
-        fail GcpAuthError.Protocol { message: "gcp request has CR/LF in method, path, or host" }
+    if !is_header_name(req.method) {
+        fail GcpAuthError.Protocol { message: "gcp request method is not a valid token" }
+    }
+    if req.path.is_empty() || !req.path.starts_with("/") {
+        fail GcpAuthError.Protocol { message: "gcp request path must start with /" }
+    }
+    let path_bytes = std.bytes.of_str(req.path)
+    let i = 0u64
+    while i < path_bytes.len() {
+        let b = path_bytes[i]
+        if b <= 32u8 || b == 127u8 || b == 35u8 {
+            fail GcpAuthError.Protocol { message: "gcp request path contains spaces, controls, or a fragment" }
+        }
+        i = i + 1u64
+    }
+    if !req.host.is_empty() {
+        let host_bytes = std.bytes.of_str(req.host)
+        let j = 0u64
+        while j < host_bytes.len() {
+            let b = host_bytes[j]
+            if b <= 32u8 || b == 127u8 || b == 47u8 || b == 64u8 || b == 35u8 || b == 63u8 {
+                fail GcpAuthError.Protocol { message: "gcp request host is malformed" }
+            }
+            j = j + 1u64
+        }
     }
     for header in req.headers.clone() {
-        if http_contains_crlf(header.0) || http_contains_crlf(header.1) {
-            fail GcpAuthError.Protocol { message: "gcp request header has CR/LF" }
+        if !is_header_name(header.0) {
+            fail GcpAuthError.Protocol { message: "gcp request header name is not a valid token" }
+        }
+        let lower = lower_ascii(header.0)
+        if lower == "transfer-encoding" || lower == "connection" {
+            fail GcpAuthError.Protocol { message: "gcp request header conflicts with encoder framing" }
+        }
+        let value_bytes = std.bytes.of_str(header.1)
+        let k = 0u64
+        while k < value_bytes.len() {
+            let b = value_bytes[k]
+            if (b < 32u8 && b != 9u8) || b == 127u8 {
+                fail GcpAuthError.Protocol { message: "gcp request header value contains controls" }
+            }
+            k = k + 1u64
         }
     }
     ()
@@ -283,16 +553,22 @@ pub fn GcpHttpRequest.redacted_headers(req: GcpHttpRequest) -> Vec<(str, str)> {
     out
 }
 
-/// A one-line, log-safe description: `METHOD path` (never a body or
-/// a credential header value).
+/// A one-line, log-safe description: `METHOD path` with any query
+/// string stripped (a query may carry credential parameters);
+/// never a body or a credential header value.
 pub fn GcpHttpRequest.describe(req: GcpHttpRequest) -> str {
-    "${req.method} ${req.path}"
+    let shown: str = match find_byte_in_str_gchttp(req.path, 63u8) {
+        .Some(at) => req.path[0u64..at].clone(),
+        .None => req.path.clone(),
+    }
+    "${req.method} ${shown}"
 }
 
-/// Encodes the request as HTTP/1.1 wire bytes: request line, `Host`,
-/// caller headers (written verbatim — redaction is only for
-/// descriptions), `Content-Length` when a body is present,
-/// `Connection: close`, then the body.
+/// Encodes the request as HTTP/1.1 wire bytes: request line,
+/// `Host`, caller headers (written verbatim — redaction is only
+/// for descriptions), `Content-Length` (always, including `0`
+/// for an empty `PUT`/`POST` body), `Connection: close`, then
+/// the body.
 pub fn GcpHttpRequest.to_bytes(req: GcpHttpRequest) -> Vec<u8> {
     let wire = std.bytes.Bytes.new()
     wire.push_str(req.to_wire_text())
@@ -303,23 +579,34 @@ pub fn GcpHttpRequest.to_bytes(req: GcpHttpRequest) -> Vec<u8> {
 }
 
 /// The request head (everything before the body) for `to_bytes`.
+/// Caller `Host`, `Content-Length`, `Transfer-Encoding`, and
+/// `Connection` headers are never emitted (the encoder owns
+/// them).
 pub fn GcpHttpRequest.to_wire_text(req: GcpHttpRequest) -> str {
     let host = if req.host.is_empty() { "127.0.0.1" } else { req.host.clone() }
-    let head = "${req.method} ${req.path} HTTP/1.1\r\nHost: ${host}\r\n"
+    let head = std.text.Builder.with_capacity(128u64 + req.headers.len() * 64u64)
+    head.push_str(req.method)
+    head.push_byte(32u8)
+    head.push_str(req.path)
+    head.push_str(" HTTP/1.1\r\nHost: ")
+    head.push_str(host)
+    head.push_str("\r\n")
     for header in req.headers.clone() {
-        if lower_ascii(header.0) != "host" && lower_ascii(header.0) != "content-length" {
-            head = "${head}${header.0}: ${header.1}\r\n"
+        let lower = lower_ascii(header.0)
+        if lower != "host" && lower != "content-length" && lower != "transfer-encoding" && lower != "connection" {
+            head.push_str(header.0)
+            head.push_str(": ")
+            head.push_str(header.1)
+            head.push_str("\r\n")
         }
     }
-    let head2 = if !req.body.is_empty() {
-        "${head}Content-Length: ${req.body.len()}\r\n"
-    } else {
-        head.clone()
-    }
-    "${head2}Connection: close\r\n\r\n"
+    head.push_str("Content-Length: ")
+    head.push_u64(req.body.len())
+    head.push_str("\r\nConnection: close\r\n\r\n")
+    head.finish()
 }
 
-/// An HTTP/1.1 response from an Gcp or metadata endpoint.
+/// An HTTP/1.1 response from a GCP or metadata endpoint.
 @derive(Eq)
 pub struct GcpHttpResponse {
     /// Numeric status code (200, 400, 401, ...).
@@ -355,6 +642,17 @@ pub fn GcpHttpResponse.header(resp: GcpHttpResponse, name: str) -> str {
         }
     }
     ""
+}
+
+/// All header values for `name` (case-insensitive), in order.
+pub fn GcpHttpResponse.headers_for(resp: GcpHttpResponse, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for header in resp.headers.clone() {
+        if lower_ascii(header.0) == lower_ascii(name) {
+            out.push(header.1.clone())
+        }
+    }
+    out
 }
 
 /// Returns the response headers with credential-bearing values
@@ -421,37 +719,167 @@ pub fn http_default_reason(status: u64) -> str {
     }
 }
 
-/// Dials `address` (`"127.0.0.1:2375"`-style), writes the request,
-/// reads until the peer closes, and parses one HTTP/1.1 response.
-/// I/O failures map to `Io` with fixed messages (never an echoed
-/// request line, header, or body).
+/// Whether an `IoError` just means "try again" (would block or
+/// interrupted) on a non-blocking socket.
+priv fn tcp_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+/// Fails with `Io` once `deadline_ns` (a `std.perf.now_ns()`
+/// reading) has passed.
+priv fn tcp_check_deadline(deadline_ns: u64) -> () fails { GcpAuthError } {
+    if std.perf.now_ns() >= deadline_ns {
+        fail GcpAuthError.Io { message: "gcp endpoint timed out" }
+    }
+}
+
+/// Splits a dial address (`"127.0.0.1:8787"`, `"localhost:8787"`,
+/// `"[::1]:80"`, `"metadata.google.internal:80"`) into `(host, port)`.
+priv fn split_dial_address(address: str) -> (str, u64) fails { GcpAuthError } {
+    if address.starts_with("[") {
+        match find_byte_in_str_gchttp(address, 93u8) {
+            .Some(close_at) => {
+                let host: str = address[1u64..close_at].clone()
+                let tail: str = address[close_at + 1u64..].clone()
+                if !tail.starts_with(":") || host.is_empty() {
+                    fail GcpAuthError.InvalidConfig { message: "invalid gcp tcp address" }
+                }
+                return (host, parse_port_gchttp(tail[1u64..].clone())?)
+            }
+            .None => fail GcpAuthError.InvalidConfig { message: "invalid gcp tcp address" },
+        }
+    }
+    match find_last_byte_gchttp(address, 58u8) {
+        .Some(at) => {
+            let host: str = address[0u64..at].clone()
+            if host.is_empty() || host.contains(":") {
+                fail GcpAuthError.InvalidConfig { message: "invalid gcp tcp address" }
+            }
+            (host, parse_port_gchttp(address[at + 1u64..].clone())?)
+        }
+        .None => fail GcpAuthError.InvalidConfig { message: "invalid gcp tcp address" },
+    }
+}
+
+/// Dials `address` (`"127.0.0.1:8787"`-style; `metadata.google.internal`
+/// maps to `169.254.169.254` and `localhost` to `127.0.0.1`), writes the request, reads until
+/// the peer closes, and parses one HTTP/1.1 response. I/O failures
+/// map to `Io` with fixed messages (never an echoed request line,
+/// header, or body).
 pub fn tcp_round_trip(address: str, request: GcpHttpRequest) -> GcpHttpResponse needs { std.sys.Net } fails { GcpAuthError } {
+    tcp_round_trip_limited(address, request, MAX_HTTP_RESPONSE_BYTES)?
+}
+
+/// Like `tcp_round_trip`, but accepts at most `max_bytes` of
+/// response. Connect is bounded by `HTTP_CONNECT_TIMEOUT_MS` and
+/// the whole exchange by `HTTP_IO_TIMEOUT_MS` via a
+/// non-blocking send/read loop on the monotonic clock, so a
+/// stalling peer fails with `Io` instead of hanging. The raw
+/// request and response buffers (which may carry credentials)
+/// are zeroized on every exit path.
+pub fn tcp_round_trip_limited(address: str, request: GcpHttpRequest, max_bytes: u64) -> GcpHttpResponse needs { std.sys.Net } fails { GcpAuthError } {
+    let (host, port) = split_dial_address(address)?
+    let addr = resolve_host_addr(host, port)?
+    tcp_exchange_on_addr(addr, request, max_bytes)?
+}
+
+/// The dialled core shared by `tcp_round_trip_limited` and the
+/// endpoint exchanges (see `tcp_round_trip_limited`).
+priv fn tcp_exchange_on_addr(addr: std.sys.SocketAddr, request: GcpHttpRequest, max_bytes: u64) -> GcpHttpResponse needs { std.sys.Net } fails { GcpAuthError } {
     http_validate_outbound(request)?
-    let addr = try { std.sys.SocketAddr.parse(address)? } catch { std.Malformed { .. } => fail GcpAuthError.InvalidConfig { message: "invalid gcp tcp address" } }
-    let fd = try { std.sys.Net.connect(addr, .None)? } catch { std.sys.IoError { .. } => fail GcpAuthError.Io { message: "could not connect to gcp endpoint" } }
+    if request.host.is_empty() {
+        fail GcpAuthError.Protocol { message: "gcp request host is empty" }
+    }
+    let deadline_ns = std.perf.now_ns() + HTTP_IO_TIMEOUT_MS * 1000000u64
+    let fd = try { std.sys.Net.connect(addr, std.sys.poll_timespec(.Some(HTTP_CONNECT_TIMEOUT_MS * 1000000u64)))? } catch { std.sys.IoError { .. } => fail GcpAuthError.Io { message: "could not connect to gcp endpoint" } }
     defer std.sys.Net.close_quiet(move fd)
-    try { std.sys.Net.send(fd, request.to_bytes())? } catch { std.sys.IoError { .. } => fail GcpAuthError.Io { message: "could not send gcp request" } }
+    let tx = std.bytes.Bytes.from_vec(request.to_bytes())
+    defer tx.zeroize()
+    let configured: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    match configured {
+        .Some(_) => fail GcpAuthError.Io { message: "could not configure gcp tcp socket" },
+        .None => (),
+    }
+    let sent_at = 0u64
+    while sent_at < tx.len() {
+        tcp_check_deadline(deadline_ns)?
+        let step: Option<u64> = try { .Some(std.sys.Net.send_from(fd, tx, sent_at)?) } catch {
+            err => {
+                if tcp_retryable(err) {
+                    .None
+                } else {
+                    fail GcpAuthError.Io { message: "could not send gcp request" }
+                }
+            }
+        }
+        match step {
+            .Some(n) => sent_at += n,
+            .None => (),
+        }
+    }
     let buf = std.bytes.Bytes.new()
+    defer buf.zeroize()
     loop (total: u64 = 0u64) {
-        let got = try { std.sys.Net.recv_upto(fd, mut buf, 65536u64)? } catch { std.sys.IoError { .. } => fail GcpAuthError.Io { message: "could not read gcp response" } }
-        if got == 0u64 {
-            break total
+        tcp_check_deadline(deadline_ns)?
+        let want: u64 = if total >= max_bytes {
+            1u64
+        } else {
+            let left = max_bytes - total + 1u64
+            if left > 65536u64 { 65536u64 } else { left }
         }
-        if total + got > MAX_HTTP_RESPONSE_BYTES {
-            fail GcpAuthError.Protocol { message: "gcp response exceeds maximum size" }
+        let step: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut buf, want)?) } catch {
+            err => {
+                if tcp_retryable(err) {
+                    .None
+                } else {
+                    fail GcpAuthError.Io { message: "could not read gcp response" }
+                }
+            }
         }
-        continue(total + got)
+        match step {
+            .None => continue(total),
+            .Some(0u64) => break total,
+            .Some(got) => {
+                if total + got > max_bytes {
+                    fail GcpAuthError.Protocol { message: "gcp response exceeds maximum size" }
+                }
+                if total + got > MAX_HTTP_HEAD_BYTES && find_head_end_gchttp(buf.view_of()).is_none() {
+                    fail GcpAuthError.Protocol { message: "gcp response head exceeds maximum size" }
+                }
+                continue(total + got)
+            }
+        }
     }
     parse_response(buf.view_of())?
 }
 
 /// Runs one request against `endpoint` over plain TCP, failing
 /// closed with `UnsupportedTls` on an HTTPS endpoint (never
-/// silently downgrading to plaintext).
+/// silently downgrading to plaintext) and with `InvalidConfig`
+/// when a plaintext endpoint is outside the generic allowlist
+/// (literal loopback, `localhost`, or the metadata link-local
+/// address).
 pub fn http_exchange(endpoint: GcpEndpoint, request: GcpHttpRequest) -> GcpHttpResponse needs { std.sys.Net } fails { GcpAuthError } {
-    require_plain_http(endpoint.clone())?
+    http_exchange_with_policy(endpoint, request, .LoopbackLocalhostOrMetadata, MAX_HTTP_RESPONSE_BYTES)?
+}
+
+/// Like `http_exchange`, under an explicit plaintext `policy`
+/// and response cap (`max_bytes`).
+pub fn http_exchange_with_policy(endpoint: GcpEndpoint, request: GcpHttpRequest, policy: PlainHttpPolicy, max_bytes: u64) -> GcpHttpResponse needs { std.sys.Net } fails { GcpAuthError } {
+    require_plain_http(endpoint)?
+    validate_plain_http_endpoint(endpoint, policy)?
+    let addr = resolve_host_addr(endpoint.host, endpoint.port)?
     let req = request.clone().with_host(endpoint.host_header())
-    tcp_round_trip(endpoint.address(), req)?
+    tcp_exchange_on_addr(addr, req, max_bytes)?
 }
 
 /// Runs one request against `url` (`http://host[:port]/path[?query]`)
@@ -459,17 +887,30 @@ pub fn http_exchange(endpoint: GcpEndpoint, request: GcpHttpRequest) -> GcpHttpR
 /// taken from `request`; its path is replaced by the URL's path and
 /// query. Fails closed with `UnsupportedTls` on `https://` URLs.
 pub fn http_request_url(url: str, request: GcpHttpRequest) -> GcpHttpResponse needs { std.sys.Net } fails { GcpAuthError } {
+    http_request_url_with_policy(url, request, .LoopbackLocalhostOrMetadata)?
+}
+
+/// Like `http_request_url`, under an explicit plaintext `policy`.
+pub fn http_request_url_with_policy(url: str, request: GcpHttpRequest, policy: PlainHttpPolicy) -> GcpHttpResponse needs { std.sys.Net } fails { GcpAuthError } {
+    http_request_url_limited(url, request, policy, MAX_TOKEN_RESPONSE_BYTES)?
+}
+
+/// Like `http_request_url_with_policy`, accepting at most
+/// `max_bytes` of response.
+pub fn http_request_url_limited(url: str, request: GcpHttpRequest, policy: PlainHttpPolicy, max_bytes: u64) -> GcpHttpResponse needs { std.sys.Net } fails { GcpAuthError } {
     let endpoint = GcpEndpoint.parse(url)?
     let path = if endpoint.base_path.is_empty() { "/" } else { endpoint.base_path.clone() }
     let req = GcpHttpRequest { method: request.method.clone(), path: path.clone(), host: endpoint.host_header(), headers: request.headers.clone(), body: request.body.clone() }
-    http_exchange(endpoint, req)?
+    http_exchange_with_policy(endpoint, req, policy, max_bytes)?
 }
 
 /// Parses one complete HTTP/1.1 response: status line, headers, and
 /// a body that is `Transfer-Encoding: chunked`, `Content-Length`
 /// bytes, or (connection-close framing) everything that remains.
-/// Fails with `Protocol` on malformed framing; header values are
-/// never echoed into the message.
+/// Status codes must be 100..=599 with ASCII digits only, the head
+/// is capped at `MAX_HTTP_HEAD_BYTES`/`MAX_HTTP_HEADERS`, and
+/// framing follows `decode_body_gchttp`. Fails with `Protocol` on
+/// malformed framing; header values are never echoed.
 pub fn parse_response(bytes: [u8]) -> GcpHttpResponse fails { GcpAuthError } {
     let split = find_head_end_gchttp(bytes)
     match split {
@@ -477,17 +918,23 @@ pub fn parse_response(bytes: [u8]) -> GcpHttpResponse fails { GcpAuthError } {
         .Some(at) => {
             let head_len = at.0
             let body_start = at.1
+            if head_len > MAX_HTTP_HEAD_BYTES {
+                fail GcpAuthError.Protocol { message: "gcp response head exceeds maximum size" }
+            }
             let head_text = std.text.from_utf8_lossy(bytes[0u64..head_len].to_vec())
             let lines = head_text.lines()
             if lines.is_empty() {
                 fail GcpAuthError.Protocol { message: "gcp response has empty head" }
+            }
+            if lines.len() > MAX_HTTP_HEADERS + 1u64 {
+                fail GcpAuthError.Protocol { message: "gcp response has too many headers" }
             }
             let status_parts = lines[0u64].trim().split(" ")
             if status_parts.len() < 2u64 || !lines[0u64].trim().starts_with("HTTP/") {
                 fail GcpAuthError.Protocol { message: "gcp response has bad status line" }
             }
             let status = parse_decimal_gchttp(status_parts[1u64]) ?? 0u64
-            if status == 0u64 {
+            if status < 100u64 || status > 599u64 {
                 fail GcpAuthError.Protocol { message: "gcp response has bad status code" }
             }
             let reason = if status_parts.len() > 2u64 { join_words_gchttp(status_parts, 2u64) } else { "" }
@@ -506,9 +953,8 @@ pub fn parse_response(bytes: [u8]) -> GcpHttpResponse fails { GcpAuthError } {
                 }
                 i = i + 1u64
             }
-            let resp = GcpHttpResponse { status, reason: reason.clone(), headers: headers.clone(), body: [] }
-            let body = decode_body_gchttp(resp, bytes[body_start..bytes.len()].to_vec())?
-            GcpHttpResponse { status, reason: reason.clone(), headers: headers.clone(), body }
+            let body = decode_body_gchttp(headers, bytes[body_start..bytes.len()])?
+            GcpHttpResponse { status, reason: reason.clone(), headers, body }
         }
     }
 }
@@ -519,7 +965,8 @@ pub fn parse_response_text(text: str) -> GcpHttpResponse fails { GcpAuthError } 
 }
 
 /// Parses one complete HTTP/1.1 request (used by local mock servers
-/// in tests): request line, headers, and a `Content-Length` body.
+/// in tests): request line, headers, and a body decoded per its
+/// framing headers.
 pub fn parse_request(bytes: [u8]) -> GcpHttpRequest fails { GcpAuthError } {
     let split = find_head_end_gchttp(bytes)
     match split {
@@ -527,10 +974,16 @@ pub fn parse_request(bytes: [u8]) -> GcpHttpRequest fails { GcpAuthError } {
         .Some(at) => {
             let head_len = at.0
             let body_start = at.1
+            if head_len > MAX_HTTP_HEAD_BYTES {
+                fail GcpAuthError.Protocol { message: "gcp request head exceeds maximum size" }
+            }
             let head_text = std.text.from_utf8_lossy(bytes[0u64..head_len].to_vec())
             let lines = head_text.lines()
             if lines.is_empty() {
                 fail GcpAuthError.Protocol { message: "gcp request has empty head" }
+            }
+            if lines.len() > MAX_HTTP_HEADERS + 1u64 {
+                fail GcpAuthError.Protocol { message: "gcp request has too many headers" }
             }
             let parts = lines[0u64].trim().split(" ")
             if parts.len() < 2u64 {
@@ -558,24 +1011,28 @@ pub fn parse_request(bytes: [u8]) -> GcpHttpRequest fails { GcpAuthError } {
                 }
                 i = i + 1u64
             }
-            let req = GcpHttpRequest { method: method.clone(), path: path.clone(), host: host_value.clone(), headers: headers.clone(), body: [] }
-            let body = decode_body_gchttp(req_response_view_gchttp(req), bytes[body_start..bytes.len()].to_vec())?
-            GcpHttpRequest { method: method.clone(), path: path.clone(), host: host_value.clone(), headers, body }
+            let body = decode_body_gchttp(headers, bytes[body_start..bytes.len()])?
+            GcpHttpRequest { method: method, path: path, host: host_value.clone(), headers, body }
         }
     }
 }
 
-/// A response-shaped view of a request's headers for body decoding.
-priv fn req_response_view_gchttp(req: GcpHttpRequest) -> GcpHttpResponse {
-    GcpHttpResponse { status: 200u64, reason: "", headers: req.headers.clone(), body: [] }
-}
-
-/// Decodes a chunked transfer body.
+/// Decodes a chunked transfer body. Every chunk-size line, chunk
+/// data block, and the terminating zero chunk (plus its trailer
+/// section) must be CRLF-terminated. Fails with `Protocol` on any
+/// deviation or when the decoded body exceeds
+/// `MAX_HTTP_RESPONSE_BYTES`.
 pub fn decode_chunked(bytes: [u8]) -> Vec<u8> fails { GcpAuthError } {
     let out = std.bytes.Bytes.new()
     let at = 0u64
     while at < bytes.len() {
-        let line_end = find_crlf_gchttp(bytes, at) ?? bytes.len()
+        let line_end = match find_crlf_gchttp(bytes, at) {
+            .Some(end) => end,
+            .None => fail GcpAuthError.Protocol { message: "gcp response has unterminated chunk size line" },
+        }
+        if line_end == at || bytes[line_end] != 13u8 {
+            fail GcpAuthError.Protocol { message: "gcp response chunk size line is not CRLF terminated" }
+        }
         let size_text = std.text.from_utf8_lossy(bytes[at..line_end].to_vec())
         let size_part = size_text.split(";")[0u64].trim().clone()
         let size = match parse_hex_gchttp(size_part) {
@@ -585,28 +1042,66 @@ pub fn decode_chunked(bytes: [u8]) -> Vec<u8> fails { GcpAuthError } {
         if size_part.is_empty() || (size == 0u64 && !is_zero_hex_gchttp(size_part)) {
             fail GcpAuthError.Protocol { message: "gcp response has bad chunk size" }
         }
-        let data_start = skip_crlf_gchttp(bytes, line_end)
+        let data_start = line_end + 2u64
         if size == 0u64 {
-            return out.into_vec()
+            // Trailer section: header lines (each CRLF-terminated)
+            // followed by an empty line, or the empty line at once.
+            let t = data_start
+            while t < bytes.len() {
+                if t + 1u64 < bytes.len() && bytes[t] == 13u8 && bytes[t + 1u64] == 10u8 {
+                    return out.into_vec()
+                }
+                match find_crlf_gchttp(bytes, t) {
+                    .Some(end) => {
+                        if bytes[end] != 13u8 {
+                            fail GcpAuthError.Protocol { message: "gcp response chunk trailer is not CRLF terminated" }
+                        }
+                        t = end + 2u64
+                    }
+                    .None => fail GcpAuthError.Protocol { message: "gcp response has unterminated chunk trailer" },
+                }
+            }
+            fail GcpAuthError.Protocol { message: "gcp response has unterminated chunked body" }
         }
         if data_start > bytes.len() || size > bytes.len() - data_start {
             fail GcpAuthError.Protocol { message: "gcp response has truncated chunk" }
         }
-        out.push_bytes(bytes[data_start..data_start + size].to_vec())
-        at = skip_crlf_gchttp(bytes, data_start + size)
+        let data_end = data_start + size
+        if data_end + 1u64 >= bytes.len() || bytes[data_end] != 13u8 || bytes[data_end + 1u64] != 10u8 {
+            fail GcpAuthError.Protocol { message: "gcp response chunk data is not CRLF terminated" }
+        }
+        out.push_bytes(bytes[data_start..data_end].to_vec())
+        if out.len() > MAX_HTTP_RESPONSE_BYTES {
+            fail GcpAuthError.Protocol { message: "gcp response exceeds maximum size" }
+        }
+        at = data_end + 2u64
     }
     fail GcpAuthError.Protocol { message: "gcp response has unterminated chunked body" }
 }
 
 /// Decodes a body per `Transfer-Encoding`/`Content-Length` headers
-/// (connection-close framing returns everything that remains).
-priv fn decode_body_gchttp(resp: GcpHttpResponse, rest: Vec<u8>) -> Vec<u8> fails { GcpAuthError } {
-    let transfer = lower_ascii(resp.header("Transfer-Encoding"))
+/// over the borrowed `rest` bytes (connection-close framing
+/// returns everything that remains). `Transfer-Encoding` is
+/// accepted only as a sole `chunked` token across all such
+/// headers — compound, duplicate, or unknown codings (e.g.
+/// `gzip`, `x-not-chunked`) fail closed, as does any empty
+/// `Content-Length`.
+priv fn decode_body_gchttp(headers: Vec<(str, str)>, rest: [u8]) -> Vec<u8> fails { GcpAuthError } {
+    let transfer: str = ""
+    let transfer_count: u64 = 0u64
     let length_text: str = ""
     let has_length: bool = false
-    for header in resp.headers.clone() {
-        if lower_ascii(header.0) == "content-length" {
+    for header in headers.clone() {
+        let lower = lower_ascii(header.0)
+        if lower == "transfer-encoding" {
+            transfer_count += 1u64
+            transfer = header.1.trim().clone()
+        }
+        if lower == "content-length" {
             let value = header.1.trim().clone()
+            if value.is_empty() {
+                fail GcpAuthError.Protocol { message: "gcp response has empty Content-Length" }
+            }
             has_length = true
             if length_text.is_empty() {
                 length_text = value.clone()
@@ -615,12 +1110,15 @@ priv fn decode_body_gchttp(resp: GcpHttpResponse, rest: Vec<u8>) -> Vec<u8> fail
             }
         }
     }
-    let is_chunked = transfer.contains("chunked")
+    let is_chunked = transfer_count == 1u64 && lower_ascii(transfer) == "chunked"
+    if transfer_count > 0u64 && !is_chunked {
+        fail GcpAuthError.Protocol { message: "gcp response has unsupported Transfer-Encoding" }
+    }
     if is_chunked && has_length {
         fail GcpAuthError.Protocol { message: "gcp response has both Transfer-Encoding and Content-Length" }
     }
     if is_chunked {
-        return decode_chunked(rest.clone())?
+        return decode_chunked(rest)?
     }
     if has_length {
         let length = match parse_decimal_gchttp(length_text) {
@@ -632,42 +1130,71 @@ priv fn decode_body_gchttp(resp: GcpHttpResponse, rest: Vec<u8>) -> Vec<u8> fail
         }
         return rest[0u64..length].to_vec()
     }
-    rest.clone()
+    rest.to_vec()
 }
 
 /// Whether `bytes` hold a complete HTTP request head plus its
-/// `Content-Length` body (a mock server's read-loop stop check).
+/// body (a mock server's read-loop stop check): for
+/// `Content-Length` framing the declared length must be present
+/// and consistent, and for `Transfer-Encoding: chunked` the
+/// chunked body must decode.
 pub fn request_complete(bytes: [u8]) -> bool {
     match find_head_end_gchttp(bytes) {
         .None => false,
         .Some(at) => {
+            if at.1 > bytes.len() {
+                return false
+            }
             let head_text = std.text.from_utf8_lossy(bytes[0u64..at.0].to_vec())
             let length: u64 = 0u64
+            let seen_length: bool = false
             let bad_length: bool = false
+            let chunked: bool = false
             for line in head_text.lines() {
                 let trimmed = line.trim()
                 match find_byte_in_str_gchttp(trimmed, 58u8) {
                     .Some(at_colon) => {
                         let name = lower_ascii(trimmed[0u64..at_colon].trim().clone())
+                        let value = trimmed[at_colon + 1u64..trimmed.len()].trim().clone()
                         if name == "content-length" {
-                            match parse_decimal_gchttp(trimmed[at_colon + 1u64..trimmed.len()].trim().clone()) {
-                                .Some(n) => length = n,
+                            match parse_decimal_gchttp(value) {
+                                .Some(n) => {
+                                    if seen_length && length != n {
+                                        bad_length = true
+                                    }
+                                    length = n
+                                    seen_length = true
+                                }
                                 .None => bad_length = true,
                             }
+                        }
+                        if name == "transfer-encoding" && lower_ascii(value) == "chunked" {
+                            chunked = true
                         }
                     }
                     .None => (),
                 }
             }
-            if bad_length || at.1 > bytes.len() {
+            if bad_length {
                 return false
+            }
+            if chunked {
+                let done: bool = try {
+                    decode_chunked(bytes[at.1..bytes.len()])?
+                    true
+                } catch {
+                    GcpAuthError.Protocol { .. } | GcpAuthError.MissingCredentials { .. } | GcpAuthError.InvalidConfig { .. } | GcpAuthError.Http { .. } | GcpAuthError.Io { .. } | GcpAuthError.Signing { .. } | GcpAuthError.Cli { .. } | GcpAuthError.UnsupportedTls { .. } => false,
+                }
+                return done
             }
             length <= bytes.len() - at.1
         }
     }
 }
 
-/// Finds the head terminator; returns `(head_len, body_start)`.
+/// Finds the CRLF head terminator; returns `(head_len,
+/// body_start)`. A bare `\n\n` is not accepted (RFC 9112 requires
+/// `\r\n\r\n`).
 priv fn find_head_end_gchttp(bytes: [u8]) -> Option<(u64, u64)> {
     let i = 0u64
     while i + 3u64 < bytes.len() {
@@ -675,13 +1202,6 @@ priv fn find_head_end_gchttp(bytes: [u8]) -> Option<(u64, u64)> {
             return .Some((i, i + 4u64))
         }
         i = i + 1u64
-    }
-    let j = 0u64
-    while j + 1u64 < bytes.len() {
-        if bytes[j] == 10u8 && bytes[j + 1u64] == 10u8 {
-            return .Some((j, j + 2u64))
-        }
-        j = j + 1u64
     }
     .None
 }
@@ -695,16 +1215,6 @@ priv fn find_crlf_gchttp(bytes: [u8], from: u64) -> Option<u64> {
         i = i + 1u64
     }
     .None
-}
-
-priv fn skip_crlf_gchttp(bytes: [u8], at: u64) -> u64 {
-    if at + 1u64 < bytes.len() && bytes[at] == 13u8 && bytes[at + 1u64] == 10u8 {
-        return at + 2u64
-    }
-    if at < bytes.len() && bytes[at] == 10u8 {
-        return at + 1u64
-    }
-    at
 }
 
 priv fn find_byte_in_str_gchttp(s: str, byte: u8) -> Option<u64> {
@@ -732,24 +1242,38 @@ priv fn find_last_byte_gchttp(s: str, byte: u8) -> Option<u64> {
 
 /// Joins `parts[from..]` with single spaces (the reason phrase).
 priv fn join_words_gchttp(parts: Vec<str>, from: u64) -> str {
-    let out = ""
+    let out = std.text.Builder.with_capacity(32u64)
     let i = from
     while i < parts.len() {
         if i > from {
-            out = "${out} "
+            out.push_byte(32u8)
         }
-        out = "${out}${parts[i]}"
+        out.push_str(parts[i])
         i = i + 1u64
     }
-    out
+    out.finish()
 }
 
-/// Parses unsigned decimal text, or `.None` on any non-digit.
+/// Parses unsigned decimal text (ASCII digits only — a leading
+/// `+` is rejected), or `.None` on any non-digit or overflow.
 priv fn parse_decimal_gchttp(text: str) -> Option<u64> {
     if text.is_empty() {
         return .None
     }
-    try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+    let value = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        if value > 1844674407370955161u64 {
+            return .None
+        }
+        value = value * 10u64 + (b - 48u8).to_u64()
+        i = i + 1u64
+    }
+    .Some(value)
 }
 
 /// Parses unsigned hexadecimal text (a chunk size), or `.None`.
@@ -803,10 +1327,12 @@ priv fn strip_trailing_slashes_gchttp(s: str) -> str {
     }
 }
 
-/// Parses a decimal port, rejecting anything outside 1..=65535.
+/// Parses a decimal port (ASCII digits only), rejecting anything
+/// outside 1..=65535.
 priv fn parse_port_gchttp(s: str) -> u64 fails { GcpAuthError } {
-    let n = try { std.num.parse_u64(s)? } catch {
-        std.Malformed { .. } | std.Overflow { .. } => fail GcpAuthError.InvalidConfig { message: "invalid port in gcp endpoint" },
+    let n = match parse_decimal_gchttp(s) {
+        .Some(v) => v,
+        .None => fail GcpAuthError.InvalidConfig { message: "invalid port in gcp endpoint" },
     }
     if n == 0u64 || n > 65535u64 {
         fail GcpAuthError.InvalidConfig { message: "port out of range in gcp endpoint" }
@@ -814,8 +1340,8 @@ priv fn parse_port_gchttp(s: str) -> u64 fails { GcpAuthError } {
     n
 }
 
-/// Whether every byte of `name` is a valid HTTP header-name byte
-/// (exported for the mock-server tests' completeness checks).
+/// Whether every byte of `name` is a valid RFC 9110 header-name
+/// byte (`tchar`).
 pub fn is_header_name(name: str) -> bool {
     if name.is_empty() {
         return false

@@ -7,11 +7,16 @@ namespace neotales.gcp.auth
 // only — secrets, tokens, private keys, refresh tokens, client
 // secrets, and JWT assertions are never echoed (see `error.blood`).
 // Endpoints are configurable so local loopback HTTP mocks can drive
-// every flow; `https://` endpoints fail closed with
-// `UnsupportedTls` (no TLS transport in Blood 0.0.19 yet — never a
-// silent downgrade). Real Google endpoints are HTTPS, so against
-// them these providers fail closed until Blood gains TLS; loopback
-// HTTP emulators work today.
+// every flow; plaintext `http://` is restricted by SSRF policy to a
+// literal loopback host for token endpoints (a signed JWT assertion
+// or `client_secret` + `refresh_token` must never be sent in
+// cleartext to an arbitrary public host) and to the GCE metadata
+// server names/link-local address plus loopback for the metadata
+// flow, and `https://` endpoints fail closed with `UnsupportedTls`
+// (no TLS transport in Blood 0.0.19 yet — never a silent
+// downgrade). Real Google endpoints are HTTPS, so against them
+// these providers fail closed until Blood gains TLS; loopback HTTP
+// emulators and the metadata server work today.
 
 /// The default Google OAuth2 token endpoint.
 pub const DEFAULT_TOKEN_URI: str = "https://oauth2.googleapis.com/token"
@@ -20,13 +25,20 @@ pub const DEFAULT_TOKEN_URI: str = "https://oauth2.googleapis.com/token"
 /// Google service accounts).
 pub const JWT_BEARER_GRANT_TYPE: str = "urn:ietf:params:oauth:grant-type:jwt-bearer"
 
-/// Builds a `neotales.os.env.Environment` snapshot of the process
-/// environment, skipping entries that cannot be stored.
+/// Builds a `neotales.os.env.Environment` snapshot holding only
+/// the variables this package reads (never the whole process
+/// environment, which may carry unrelated secrets), via
+/// `std.sys.Env.var` per key instead of copying every variable.
 priv fn process_environment_snapshot() -> neotales.os.env.Environment needs { std.sys.Env } {
     let env = neotales.os.env.Environment.new(neotales.os.env.Platform.host())
-    for pair in std.sys.Env.vars() {
-        let inserted = env.insert(pair.0, pair.1) ?? .None
-        let _ = inserted
+    for key in ["GCE_METADATA_HOST", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG", "HOME", "APPDATA"] {
+        match std.sys.Env.var(key) {
+            .Some(value) => {
+                let inserted = env.insert(key, value) ?? .None
+                let _ = inserted
+            }
+            .None => (),
+        }
     }
     env
 }
@@ -36,14 +48,16 @@ priv fn env_nonempty(env: neotales.os.env.Environment, key: str) -> str {
     env.get(key) ?? ""
 }
 
-/// Strips trailing `/` and `\` characters from `s`.
+/// Strips trailing `/` and `\` characters from `s`, preserving a
+/// lone root (`"/"` stays `"/"`, so `CLOUDSDK_CONFIG=/` still
+/// resolves under the filesystem root).
 priv fn strip_trailing_seps_gcprov(s: str) -> str {
     let out: str = s.clone()
     while out.len() > 1u64 && (out.ends_with("/") || out.ends_with("\\")) {
         out = out[0u64..out.len() - 1u64].clone()
     }
     if out == "/" {
-        ""
+        "/"
     } else {
         out.clone()
     }
@@ -59,32 +73,40 @@ priv fn gc_is_unreserved(b: u8) -> bool {
 pub fn percent_encode(text: str) -> str {
     let bytes = std.bytes.of_str(text)
     let hex = "0123456789ABCDEF"
-    let out = ""
+    let out = std.bytes.Bytes.new()
     let i = 0u64
     while i < bytes.len() {
         let b = bytes[i]
         if gc_is_unreserved(b) {
-            out = "${out}${std.text.from_utf8_lossy([b])}"
+            out.push_byte(b)
         } else {
-            out = "${out}%${hex[(b / 16u8).to_u64()..(b / 16u8).to_u64() + 1u64]}${hex[(b % 16u8).to_u64()..(b % 16u8).to_u64() + 1u64]}"
+            out.push_byte(37u8)
+            out.push_byte(hex.byte((b / 16u8).to_u64()))
+            out.push_byte(hex.byte((b % 16u8).to_u64()))
         }
         i = i + 1u64
     }
-    out
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Encodes ordered OAuth2 form pairs as an
 /// `application/x-www-form-urlencoded` body (each key and value
 /// percent-encoded). The result carries credentials — never log it.
 pub fn form_encode(pairs: Vec<(str, str)>) -> str {
-    let out = ""
-    for pair in pairs.clone() {
-        if !out.is_empty() {
-            out = "${out}&"
+    let out = std.text.Builder.with_capacity(128u64)
+    let first = true
+    let i = 0u64
+    while i < pairs.len() {
+        if !first {
+            out.push_byte(38u8)
         }
-        out = "${out}${percent_encode(pair.0)}=${percent_encode(pair.1)}"
+        first = false
+        out.push_str(percent_encode(pairs[i].0))
+        out.push_byte(61u8)
+        out.push_str(percent_encode(pairs[i].1))
+        i = i + 1u64
     }
-    out
+    out.finish()
 }
 
 /// Whether `status` is a 2xx HTTP status.
@@ -92,19 +114,27 @@ priv fn http_status_ok(status: u64) -> bool {
     status >= 200u64 && status < 300u64
 }
 
-/// Reads `path` as UTF-8 text with a size bound (the file is read
-/// fully, then rejected when over `limit_bytes` — both paths keep
-/// the file's contents out of error messages).
+/// Reads `path` as UTF-8 text with a size bound, through
+/// `std.sys.Fs.read_regular_bounded_nofollow`: the file must be a
+/// bounded regular file opened non-blocking without following a
+/// symlink at the final component, so FIFOs/devices never hang in
+/// `open`, oversized files are refused before allocation, and a
+/// planted symlink is refused instead of followed. The raw bytes
+/// (key JSON) are zeroized after decoding on both paths. Error
+/// text is the caller-supplied fixed `failure` context, never file
+/// contents. (Credential files reached through a final-component
+/// symlink — e.g. some projected-volume mounts — are therefore
+/// refused; point the path at the target file directly.)
 priv fn read_text_bounded(path: str, limit_bytes: u64, failure: str) -> str needs { std.sys.Fs } fails { GcpAuthError } {
-    let bytes: Vec<u8> = try { std.sys.Fs.read(path.clone())? } catch {
-        std.sys.IoError { .. } => fail GcpAuthError.Io { message: failure.clone() },
+    let read_result: Option<std.bytes.Bytes> = try { .Some(std.sys.Fs.read_regular_bounded_nofollow(path, limit_bytes)?) } catch { std.sys.IoError { .. } => .None }
+    let bytes: std.bytes.Bytes = match read_result {
+        .Some(got) => got,
+        .None => fail GcpAuthError.Io { message: failure.clone() },
     }
-    if bytes.len() > limit_bytes {
-        fail GcpAuthError.Io { message: "credential file exceeds the size limit" }
-    }
-    let decoded: Option<str> = try { .Some(std.text.from_utf8_slice(bytes.clone())?) } catch {
+    let decoded: Option<str> = try { .Some(std.text.from_utf8_slice(bytes.view_of())?) } catch {
         std.Malformed { .. } => .None,
     }
+    bytes.zeroize()
     match decoded {
         .Some(text) => text,
         .None => fail GcpAuthError.Io { message: "credential file is not valid utf8" },
@@ -132,25 +162,50 @@ priv fn parse_json_root(text: str, what: str) -> std.json.Value fails { GcpAuthE
     }
 }
 
+/// Whether `text` is a printable-ASCII bearer token
+/// (`0x21..=0x7e`): no spaces, controls, DEL, or non-ASCII bytes
+/// may reach an `Authorization` header value.
+priv fn is_printable_token(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let bytes = std.bytes.of_str(text)
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] < 33u8 || bytes[i] > 126u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
 /// The expiry carried by a token-response JSON root: `expires_in`
 /// (seconds from `now_epoch_s`, number or string) wins, then
 /// `expires_on` (epoch number/string), else `now_epoch_s +
-/// default_ttl_s`.
+/// default_ttl_s`. Out-of-range values (numeric `expires_in`
+/// beyond ~316 years, `expires_on` beyond `i64::MAX`, negative
+/// TTLs) are ignored rather than wrapping or trapping, and all
+/// additions saturate.
 priv fn expiry_from_json(root: std.json.Value, now_epoch_s: i64, default_ttl_s: i64) -> i64 {
     match root.get_view("expires_in") {
         .Some(child) => match child.to_owned().as_u64() {
-            .Some(secs) => return now_epoch_s + secs.to_i64(),
+            .Some(secs) => {
+                if secs <= 10000000000u64 {
+                    return add_epoch_saturating(now_epoch_s, secs.to_i64())
+                }
+            }
             .None => (),
         },
         .None => (),
     }
-    match json_text_field(root.clone(), "expires_in") {
+    match json_text_field(root, "expires_in") {
         .Some(text) => {
             let parsed: Option<i64> = try { .Some(std.num.parse_i64(text.trim())?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
             match parsed {
                 .Some(secs) => {
                     if secs >= 0i64 && secs < 10000000000i64 {
-                        return now_epoch_s + secs
+                        return add_epoch_saturating(now_epoch_s, secs)
                     }
                 }
                 .None => (),
@@ -160,7 +215,11 @@ priv fn expiry_from_json(root: std.json.Value, now_epoch_s: i64, default_ttl_s: 
     }
     match root.get_view("expires_on") {
         .Some(child) => match child.to_owned().as_u64() {
-            .Some(epoch) => return epoch.to_i64(),
+            .Some(epoch) => {
+                if epoch <= 9223372036854775807u64 {
+                    return epoch.to_i64()
+                }
+            }
             .None => (),
         },
         .None => (),
@@ -175,35 +234,76 @@ priv fn expiry_from_json(root: std.json.Value, now_epoch_s: i64, default_ttl_s: 
         }
         .None => (),
     }
-    now_epoch_s + default_ttl_s
+    add_epoch_saturating(now_epoch_s, default_ttl_s)
 }
 
 /// Parses a JSON token response (`access_token`, `expires_in`,
 /// `token_type`) into a `GcpAccessToken` expiring relative to
 /// `now_epoch_s`, defaulting to a one-hour TTL and `"Bearer"` when
 /// the response carries no expiry/type. Fails with `Protocol` on
-/// malformed JSON or a missing/blank token; the body is never
-/// echoed.
+/// malformed JSON, a missing/blank/non-printable token, or a
+/// non-printable token type; the body is never echoed.
 pub fn parse_token_response(body: str, now_epoch_s: i64) -> GcpAccessToken fails { GcpAuthError } {
     let root = parse_json_root(body, "token response is not valid JSON")?
-    let token: str = json_text_field(root.clone(), "access_token") ?? ""
-    if token.trim().is_empty() || token.contains(" ") || token.contains("\n") || token.contains("\r") || token.contains("\t") {
+    let token: str = json_text_field(root, "access_token") ?? ""
+    if !is_printable_token(token) {
         fail GcpAuthError.Protocol { message: "token response is missing access_token" }
     }
-    let token_type: str = json_text_field(root.clone(), "token_type") ?? ""
-    GcpAccessToken.new_with_type(token.clone(), expiry_from_json(root, now_epoch_s, 3600i64), token_type)
+    let token_type: str = json_text_field(root, "token_type") ?? ""
+    if !token_type.trim().is_empty() && !is_printable_token(token_type.trim()) {
+        fail GcpAuthError.Protocol { message: "token response has invalid token_type" }
+    }
+    GcpAccessToken.new_with_type(token, expiry_from_json(root, now_epoch_s, 3600i64), token_type)
+}
+
+/// The OAuth2 `error` code of a non-2xx token response body, when
+/// it is one of the fixed allowlisted codes. The server's free
+/// text (`error_description`) is never surfaced — only the
+/// allowlisted code token, so callers can distinguish
+/// `invalid_client` / `invalid_grant` / `temporarily_unavailable`
+/// without string-parsing prose.
+priv fn oauth_error_code(body: str) -> str {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(body)?) } catch { std.json.Bad { .. } => .None }
+    let root = match parsed {
+        .Some(v) => v,
+        .None => return "",
+    }
+    let code: str = json_text_field(root, "error") ?? ""
+    for allowed in ["invalid_client", "unauthorized_client", "invalid_grant", "invalid_request", "temporarily_unavailable", "invalid_scope", "access_denied"] {
+        if code == allowed {
+            return code.clone()
+        }
+    }
+    ""
+}
+
+/// The fixed HTTP-failure message for a token request, including
+/// the allowlisted OAuth2 error code when the body carries one.
+priv fn http_failure_message(what: str, status: u64, body: str) -> str {
+    let code = oauth_error_code(body)
+    if code.is_empty() {
+        "${what} failed with http status ${status}"
+    } else {
+        "${what} failed with http status ${status} (${code})"
+    }
 }
 
 /// POSTs a form body to a Google token endpoint and parses the
-/// token response. HTTPS endpoints fail closed with
-/// `UnsupportedTls` in the HTTP layer.
+/// token response. The endpoint URL must carry no query, fragment,
+/// or userinfo; plaintext HTTP is scoped to literal loopback by
+/// SSRF policy (real Google endpoints are HTTPS and fail closed
+/// with `UnsupportedTls` in the HTTP layer); non-2xx answers
+/// surface only the status and an allowlisted OAuth2 error code.
 priv fn post_token_form(endpoint_url: str, body: str, now_epoch_s: i64, what: str) -> GcpAccessToken needs { std.sys.Net } fails { GcpAuthError } {
+    if endpoint_url.contains("?") || endpoint_url.contains("#") || endpoint_url.contains("@") {
+        fail GcpAuthError.InvalidConfig { message: "token endpoint url is malformed" }
+    }
     let req = GcpHttpRequest.post("/")
         .with_header("Content-Type", "application/x-www-form-urlencoded")
-        .with_text_body(body.clone())
-    let resp = http_request_url(endpoint_url.clone(), req)?
+        .with_text_body(body)
+    let resp = http_request_url_with_policy(endpoint_url, req, .LiteralLoopbackOnly)?
     if !http_status_ok(resp.status) {
-        fail GcpAuthError.Http { message: "${what} failed with http status ${resp.status}" }
+        fail GcpAuthError.Http { message: http_failure_message(what, resp.status, resp.body_text()) }
     }
     parse_token_response(resp.body_text(), now_epoch_s)?
 }
@@ -225,8 +325,9 @@ priv fn require_credential_type(root: std.json.Value, expected: str) -> () fails
 /// Google service-account credential: builds RS256 JWT bearer
 /// assertions (and self-signed JWTs) signed with the account's RSA
 /// private key, and exchanges assertions at the OAuth2 token
-/// endpoint. The private key is held either parsed, or as PEM text
-/// parsed lazily at signing time; it is never echoed.
+/// endpoint. The private key is held parsed when it parses at
+/// construction time (PEM text is then discarded), or as PEM text
+/// parsed at signing time; it is never echoed.
 pub struct ServiceAccountCredential {
     priv client_email: str,
     priv private_key_pem: str,
@@ -237,17 +338,64 @@ pub struct ServiceAccountCredential {
     priv impersonated_subject: str,
 }
 
-/// Creates a credential from a service-account email, PEM private
-/// key text (PKCS#8 `PRIVATE KEY` or PKCS#1 `RSA PRIVATE KEY`), key
-/// id, and token URI. The PEM is parsed at signing time.
-pub fn ServiceAccountCredential.new(client_email: str, private_key_pem: str, private_key_id: str, token_uri: str) -> ServiceAccountCredential {
-    ServiceAccountCredential { client_email: client_email.clone(), private_key_pem: private_key_pem.clone(), private_key: .None, private_key_id: private_key_id.clone(), token_uri: token_uri.clone(), project_id: "", impersonated_subject: "" }
+/// Construction inputs for a PEM-backed service-account
+/// credential, grouped so the string fields cannot be transposed.
+pub struct ServiceAccountConfig {
+    /// Service-account email (`iss` of its JWTs).
+    pub client_email: str,
+    /// PEM private key text (PKCS#8 `PRIVATE KEY` or PKCS#1
+    /// `RSA PRIVATE KEY`).
+    pub private_key_pem: str,
+    /// Key id (`kid` header; may be empty).
+    pub private_key_id: str,
+    /// OAuth2 token endpoint (also the JWT `aud`).
+    pub token_uri: str,
+}
+
+/// Creates a credential from `config`. A well-formed PEM is parsed
+/// eagerly and cached (the text is then dropped, so signing does
+/// not re-decode/re-parse/re-validate the key on every call); a
+/// malformed PEM is retained as text and fails cleanly at signing
+/// time with `Signing`.
+pub fn ServiceAccountCredential.new(config: ServiceAccountConfig) -> ServiceAccountCredential {
+    let parsed: Option<neotales.crypto.RsaPrivateKey> = try { .Some(rsa_private_key_from_pem(config.private_key_pem)?) } catch { GcpAuthError.MissingCredentials { .. } | GcpAuthError.InvalidConfig { .. } | GcpAuthError.Http { .. } | GcpAuthError.Protocol { .. } | GcpAuthError.Io { .. } | GcpAuthError.Signing { .. } | GcpAuthError.Cli { .. } | GcpAuthError.UnsupportedTls { .. } => .None }
+    match parsed {
+        .Some(key) => ServiceAccountCredential { client_email: config.client_email.clone(), private_key_pem: "", private_key: .Some(key), private_key_id: config.private_key_id.clone(), token_uri: config.token_uri.clone(), project_id: "", impersonated_subject: "" },
+        .None => ServiceAccountCredential { client_email: config.client_email.clone(), private_key_pem: config.private_key_pem.clone(), private_key: .None, private_key_id: config.private_key_id.clone(), token_uri: config.token_uri.clone(), project_id: "", impersonated_subject: "" },
+    }
 }
 
 /// Creates a credential from an already-parsed RSA private key
 /// (the "direct `RsaPrivateKey`" form).
 pub fn ServiceAccountCredential.from_rsa_key(client_email: str, private_key: neotales.crypto.RsaPrivateKey, private_key_id: str, token_uri: str) -> ServiceAccountCredential {
     ServiceAccountCredential { client_email: client_email.clone(), private_key_pem: "", private_key: .Some(private_key.clone()), private_key_id: private_key_id.clone(), token_uri: token_uri.clone(), project_id: "", impersonated_subject: "" }
+}
+
+/// Builds a service-account credential from a parsed JSON root
+/// (see `from_json`). The PEM text is zeroized after parsing.
+priv fn service_account_from_root(root: std.json.Value) -> ServiceAccountCredential fails { GcpAuthError } {
+    require_credential_type(root, "service_account")?
+    let client_email: str = json_text_field(root, "client_email") ?? ""
+    if client_email.trim().is_empty() {
+        fail GcpAuthError.InvalidConfig { message: "service account client_email is empty" }
+    }
+    let private_key: str = json_text_field(root, "private_key") ?? ""
+    defer std.text.zeroize(mut private_key)
+    if private_key.trim().is_empty() {
+        fail GcpAuthError.InvalidConfig { message: "service account private_key is empty" }
+    }
+    let key = rsa_private_key_from_pem(private_key)?
+    let token_uri_field: str = json_text_field(root, "token_uri") ?? ""
+    let token_uri = if token_uri_field.trim().is_empty() { DEFAULT_TOKEN_URI.clone() } else { token_uri_field.clone() }
+    ServiceAccountCredential {
+        client_email,
+        private_key_pem: "",
+        private_key: .Some(key),
+        private_key_id: json_text_field(root, "private_key_id") ?? "",
+        token_uri,
+        project_id: json_text_field(root, "project_id") ?? "",
+        impersonated_subject: "",
+    }
 }
 
 /// Parses a GCP service-account JSON keyfile: `type:
@@ -257,27 +405,7 @@ pub fn ServiceAccountCredential.from_rsa_key(client_email: str, private_key: neo
 /// key PEM is parsed eagerly; key material is never echoed.
 pub fn ServiceAccountCredential.from_json(text: str) -> ServiceAccountCredential fails { GcpAuthError } {
     let root = parse_json_root(text, "service account credential is not valid JSON")?
-    require_credential_type(root.clone(), "service_account")?
-    let client_email: str = json_text_field(root.clone(), "client_email") ?? ""
-    if client_email.trim().is_empty() {
-        fail GcpAuthError.InvalidConfig { message: "service account client_email is empty" }
-    }
-    let private_key: str = json_text_field(root.clone(), "private_key") ?? ""
-    if private_key.trim().is_empty() {
-        fail GcpAuthError.InvalidConfig { message: "service account private_key is empty" }
-    }
-    let key = rsa_private_key_from_pem(private_key)?
-    let token_uri_field: str = json_text_field(root.clone(), "token_uri") ?? ""
-    let token_uri = if token_uri_field.trim().is_empty() { DEFAULT_TOKEN_URI.clone() } else { token_uri_field.clone() }
-    ServiceAccountCredential {
-        client_email,
-        private_key_pem: "",
-        private_key: .Some(key),
-        private_key_id: json_text_field(root.clone(), "private_key_id") ?? "",
-        token_uri,
-        project_id: json_text_field(root.clone(), "project_id") ?? "",
-        impersonated_subject: "",
-    }
+    service_account_from_root(root)?
 }
 
 /// Reads and parses a service-account JSON keyfile at `path`.
@@ -314,6 +442,23 @@ pub fn ServiceAccountCredential.with_subject(move cred: ServiceAccountCredential
 pub fn ServiceAccountCredential.with_project_id(move cred: ServiceAccountCredential, project_id: str) -> ServiceAccountCredential {
     cred.project_id = project_id.clone()
     cred
+}
+
+/// Wipes the held private key (parsed key via
+/// `RsaPrivateKey.wipe`, and any retained PEM text) in place. The
+/// credential must not be used afterwards. Other copies made
+/// earlier are the caller's to wipe or drop promptly.
+pub fn ServiceAccountCredential.wipe(mut cred: ServiceAccountCredential) {
+    std.text.zeroize(mut cred.private_key_pem)
+    match move cred.private_key {
+        .Some(key) => {
+            neotales.crypto.RsaPrivateKey.wipe(mut key)
+            cred.private_key = .None
+        }
+        .None => {
+            cred.private_key = .None
+        }
+    }
 }
 
 /// The service-account email (`iss` of its JWTs).
@@ -355,7 +500,7 @@ priv fn service_account_key(cred: ServiceAccountCredential) -> neotales.crypto.R
             if cred.private_key_pem.trim().is_empty() {
                 fail GcpAuthError.Signing { message: "service account private key is not configured" }
             }
-            rsa_private_key_from_pem(cred.private_key_pem.clone())?
+            rsa_private_key_from_pem(cred.private_key_pem)?
         }
     }
 }
@@ -371,7 +516,7 @@ pub fn ServiceAccountCredential.jwt_bearer_assertion_at(cred: ServiceAccountCred
     }
     let aud = if cred.token_uri.trim().is_empty() { DEFAULT_TOKEN_URI.clone() } else { cred.token_uri.clone() }
     let sub = cred.impersonated_subject()
-    build_jwt_bearer_assertion(service_account_key(cred.clone())?, cred.private_key_id.clone(), cred.client_email.clone(), sub, aud, scopes, now_epoch_s)?
+    build_jwt_bearer_assertion(service_account_key(cred)?, move JwtAssertionInput { kid: cred.private_key_id.clone(), iss: cred.client_email.clone(), sub, aud, scopes: scopes.clone(), now_epoch_s })?
 }
 
 /// Builds the OAuth2 JWT bearer assertion for `scopes` at the
@@ -387,29 +532,33 @@ pub fn ServiceAccountCredential.build_self_signed_jwt_at(cred: ServiceAccountCre
     if cred.client_email.trim().is_empty() {
         fail GcpAuthError.InvalidConfig { message: "service account client_email is empty" }
     }
-    build_self_signed_jwt(service_account_key(cred.clone())?, cred.private_key_id.clone(), cred.client_email.clone(), cred.impersonated_subject(), target_audience, now_epoch_s)?
+    build_self_signed_jwt(service_account_key(cred)?, move JwtAssertionInput { kid: cred.private_key_id.clone(), iss: cred.client_email.clone(), sub: cred.impersonated_subject(), aud: target_audience.clone(), scopes: [], now_epoch_s })?
 }
 
 /// Produces a self-signed JWT for `target_audience` at
 /// `now_epoch_s` as a `GcpAccessToken` (the JWT itself is the
-/// token, expiring at `now_epoch_s + 3600`).
+/// token, expiring at `now_epoch_s + 3600`, saturating).
 pub fn ServiceAccountCredential.self_signed_jwt(cred: ServiceAccountCredential, target_audience: str, now_epoch_s: i64) -> GcpAccessToken fails { GcpAuthError } {
     let jwt = cred.build_self_signed_jwt_at(target_audience, now_epoch_s)?
-    GcpAccessToken.new(jwt, now_epoch_s + 3600i64)
+    GcpAccessToken.new(jwt, add_epoch_saturating(now_epoch_s, 3600i64))
 }
 
 /// Exchanges a JWT bearer assertion for an access token for
 /// `scopes` at `now_epoch_s`: form POST `grant_type=
 /// urn:ietf:params:oauth:grant-type:jwt-bearer&assertion=<jwt>`
-/// to the token URI. HTTPS token URIs fail closed with
-/// `UnsupportedTls`.
+/// to the token URI. Plaintext HTTP is scoped to literal
+/// loopback by SSRF policy; HTTPS token URIs fail closed with
+/// `UnsupportedTls`. The assertion and form body are zeroized
+/// after the exchange.
 pub fn ServiceAccountCredential.token_at(cred: ServiceAccountCredential, scopes: Vec<str>, now_epoch_s: i64) -> GcpAccessToken needs { std.sys.Net } fails { GcpAuthError } {
     let assertion = cred.jwt_bearer_assertion_at(scopes, now_epoch_s)?
+    defer std.text.zeroize(mut assertion)
     let aud = if cred.token_uri.trim().is_empty() { DEFAULT_TOKEN_URI.clone() } else { cred.token_uri.clone() }
     let body = form_encode([
         ("grant_type", JWT_BEARER_GRANT_TYPE.clone()),
         ("assertion", assertion.clone()),
     ])
+    defer std.text.zeroize(mut body)
     post_token_form(aud, body, now_epoch_s, "service account token request")?
 }
 
@@ -431,7 +580,10 @@ pub fn ServiceAccountCredential.token_for_scope_at(cred: ServiceAccountCredentia
 
 /// Google authorized-user credential (the `gcloud` user-login ADC
 /// shape): refreshes an access token from a stored refresh token.
-/// The client secret and refresh token are never echoed.
+/// The client secret and refresh token are never echoed. A
+/// rotated refresh token returned by the token endpoint is not
+/// adopted (the stored one is reused), matching the fixed-shape
+/// ADC file format.
 pub struct AuthorizedUserCredential {
     priv client_id: str,
     priv client_secret: str,
@@ -446,34 +598,40 @@ pub fn AuthorizedUserCredential.new(client_id: str, client_secret: str, refresh_
     AuthorizedUserCredential { client_id: client_id.clone(), client_secret: client_secret.clone(), refresh_token: refresh_token.clone(), quota_project_id: "", token_uri: DEFAULT_TOKEN_URI.clone() }
 }
 
+/// Builds an authorized-user credential from a parsed JSON root
+/// (see `from_json`).
+priv fn authorized_user_from_root(root: std.json.Value) -> AuthorizedUserCredential fails { GcpAuthError } {
+    require_credential_type(root, "authorized_user")?
+    let client_id: str = json_text_field(root, "client_id") ?? ""
+    if client_id.trim().is_empty() {
+        fail GcpAuthError.InvalidConfig { message: "authorized user client_id is empty" }
+    }
+    let client_secret: str = json_text_field(root, "client_secret") ?? ""
+    if client_secret.trim().is_empty() {
+        fail GcpAuthError.InvalidConfig { message: "authorized user client_secret is empty" }
+    }
+    let refresh_token: str = json_text_field(root, "refresh_token") ?? ""
+    if refresh_token.trim().is_empty() {
+        fail GcpAuthError.InvalidConfig { message: "authorized user refresh_token is empty" }
+    }
+    let token_uri_field: str = json_text_field(root, "token_uri") ?? ""
+    let token_uri = if token_uri_field.trim().is_empty() { DEFAULT_TOKEN_URI.clone() } else { token_uri_field.clone() }
+    AuthorizedUserCredential {
+        client_id,
+        client_secret,
+        refresh_token,
+        quota_project_id: json_text_field(root, "quota_project_id") ?? "",
+        token_uri,
+    }
+}
+
 /// Parses an authorized-user ADC JSON: `type: "authorized_user"`,
 /// `client_id`, `client_secret`, `refresh_token`, optional
 /// `quota_project_id`, and optional `token_uri` (defaulting to
 /// `DEFAULT_TOKEN_URI`).
 pub fn AuthorizedUserCredential.from_json(text: str) -> AuthorizedUserCredential fails { GcpAuthError } {
     let root = parse_json_root(text, "authorized user credential is not valid JSON")?
-    require_credential_type(root.clone(), "authorized_user")?
-    let client_id: str = json_text_field(root.clone(), "client_id") ?? ""
-    if client_id.trim().is_empty() {
-        fail GcpAuthError.InvalidConfig { message: "authorized user client_id is empty" }
-    }
-    let client_secret: str = json_text_field(root.clone(), "client_secret") ?? ""
-    if client_secret.is_empty() {
-        fail GcpAuthError.InvalidConfig { message: "authorized user client_secret is empty" }
-    }
-    let refresh_token: str = json_text_field(root.clone(), "refresh_token") ?? ""
-    if refresh_token.is_empty() {
-        fail GcpAuthError.InvalidConfig { message: "authorized user refresh_token is empty" }
-    }
-    let token_uri_field: str = json_text_field(root.clone(), "token_uri") ?? ""
-    let token_uri = if token_uri_field.trim().is_empty() { DEFAULT_TOKEN_URI.clone() } else { token_uri_field.clone() }
-    AuthorizedUserCredential {
-        client_id,
-        client_secret,
-        refresh_token,
-        quota_project_id: json_text_field(root.clone(), "quota_project_id") ?? "",
-        token_uri,
-    }
+    authorized_user_from_root(root)?
 }
 
 /// Reads and parses an authorized-user ADC JSON file at `path`.
@@ -493,6 +651,13 @@ pub fn AuthorizedUserCredential.with_token_uri(move cred: AuthorizedUserCredenti
 pub fn AuthorizedUserCredential.with_quota_project_id(move cred: AuthorizedUserCredential, quota_project_id: str) -> AuthorizedUserCredential {
     cred.quota_project_id = quota_project_id.clone()
     cred
+}
+
+/// Wipes the client secret and refresh token in place. The
+/// credential must not be used afterwards.
+pub fn AuthorizedUserCredential.wipe(mut cred: AuthorizedUserCredential) {
+    std.text.zeroize(mut cred.client_secret)
+    std.text.zeroize(mut cred.refresh_token)
 }
 
 /// The OAuth client id of this credential.
@@ -520,16 +685,18 @@ pub fn AuthorizedUserCredential.describe(cred: AuthorizedUserCredential) -> str 
 /// `grant_type=refresh_token&client_id=...&client_secret=...
 /// &refresh_token=...` to the token URI (`scopes` do not alter
 /// the refresh grant, whose scope was fixed at consent time).
-/// HTTPS token URIs fail closed with `UnsupportedTls`.
+/// Plaintext HTTP is scoped to literal loopback by SSRF policy;
+/// HTTPS token URIs fail closed with `UnsupportedTls`. The
+/// returned token carries this credential's `quota_project_id`.
 pub fn AuthorizedUserCredential.token_at(cred: AuthorizedUserCredential, scopes: Vec<str>, now_epoch_s: i64) -> GcpAccessToken needs { std.sys.Net } fails { GcpAuthError } {
     let _scope_count = scopes.len()
     if cred.client_id.trim().is_empty() {
         fail GcpAuthError.InvalidConfig { message: "authorized user client_id is empty" }
     }
-    if cred.client_secret.is_empty() {
+    if cred.client_secret.trim().is_empty() {
         fail GcpAuthError.InvalidConfig { message: "authorized user client_secret is empty" }
     }
-    if cred.refresh_token.is_empty() {
+    if cred.refresh_token.trim().is_empty() {
         fail GcpAuthError.InvalidConfig { message: "authorized user refresh_token is empty" }
     }
     let aud = if cred.token_uri.trim().is_empty() { DEFAULT_TOKEN_URI.clone() } else { cred.token_uri.clone() }
@@ -539,7 +706,9 @@ pub fn AuthorizedUserCredential.token_at(cred: AuthorizedUserCredential, scopes:
         ("client_secret", cred.client_secret.clone()),
         ("refresh_token", cred.refresh_token.clone()),
     ])
-    post_token_form(aud, body, now_epoch_s, "authorized user token request")?
+    defer std.text.zeroize(mut body)
+    let tok = post_token_form(aud, body, now_epoch_s, "authorized user token request")?
+    tok.with_quota_project_id(cred.quota_project_id)
 }
 
 /// Refreshes an access token at the current time.
@@ -577,16 +746,20 @@ pub fn credential_kind_from_json_text(text: str) -> str {
 }
 
 /// Auto-detects and parses ADC JSON by its `type` field
-/// (`"service_account"` / `"authorized_user"`). Fails with
-/// `InvalidConfig` on any other type; the type value is never
-/// echoed.
+/// (`"service_account"` / `"authorized_user"`), parsing the
+/// document once and dispatching on the parsed root. Fails with
+/// `InvalidConfig` on any other type (including the not-yet
+/// supported `external_account` workload-identity federation and
+/// `impersonated_service_account` shapes, which need TLS/STS
+/// support); the type value is never echoed.
 pub fn detect_credential_from_json(text: str) -> DetectedCredential fails { GcpAuthError } {
-    let kind = credential_kind_from_json_text(text)
+    let root = parse_json_root(text, "credential json is not valid JSON")?
+    let kind: str = json_text_field(root, "type") ?? ""
     if kind == "service_account" {
-        return .ServiceAccount(ServiceAccountCredential.from_json(text)?)
+        return .ServiceAccount(service_account_from_root(root)?)
     }
     if kind == "authorized_user" {
-        return .AuthorizedUser(AuthorizedUserCredential.from_json(text)?)
+        return .AuthorizedUser(authorized_user_from_root(root)?)
     }
     fail GcpAuthError.InvalidConfig { message: "credential json type is not supported" }
 }
@@ -618,12 +791,36 @@ pub fn DetectedCredential.token_at(det: DetectedCredential, scopes: Vec<str>, no
 // Metadata-server credential
 // ---------------------------------------------------------------------
 
+/// Whether `account` is usable as a single metadata-server path
+/// segment: printable ASCII with no `/`, `\`, `?`, `#`, `%`, `&`,
+/// `=`, whitespace, or controls, and not `.`/`..` (path
+/// traversal, query, or fragment injection).
+priv fn valid_metadata_account(account: str) -> bool {
+    let trimmed = account.trim()
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return false
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b <= 32u8 || b == 127u8 || b == 47u8 || b == 92u8 || b == 63u8 || b == 35u8 || b == 37u8 || b == 38u8 || b == 61u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
 /// Builds the metadata-server token URL for `host` (a bare host or
 /// `http(s)://host[:port]` base, e.g. a loopback emulator),
 /// `account`, and `scopes`: `http://<host>/computeMetadata/v1/
 /// instance/service-accounts/<account>/token`, with
 /// `?scopes=<comma-separated>` appended when scopes are given.
-/// Pure, for tests.
+/// The account is percent-encoded as one path segment, so a
+/// crafted account cannot traverse the path or inject a query or
+/// fragment; `token_at` additionally validates it. Pure, for
+/// tests.
 pub fn metadata_token_url_for(host: str, account: str, scopes: Vec<str>) -> str {
     let trimmed = strip_trailing_seps_gcprov(host.trim().clone())
     let base = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
@@ -633,30 +830,36 @@ pub fn metadata_token_url_for(host: str, account: str, scopes: Vec<str>) -> str 
     } else {
         "http://${trimmed}"
     }
-    let acct = if account.trim().is_empty() { DEFAULT_METADATA_ACCOUNT.clone() } else { account.trim().clone() }
+    let acct = if account.trim().is_empty() { DEFAULT_METADATA_ACCOUNT.clone() } else { percent_encode(account.trim()) }
     let url = "${base}/computeMetadata/v1/instance/service-accounts/${acct}/token"
     let joined = scopes_to_comma_string(scopes)
     if joined.is_empty() {
         return url
     }
-    let encoded = ""
+    let encoded = std.text.Builder.with_capacity(128u64)
+    let first = true
     for scope in joined.split(",") {
-        if !encoded.is_empty() {
-            encoded = "${encoded},"
+        if !first {
+            encoded.push_byte(44u8)
         }
-        encoded = "${encoded}${percent_encode(scope)}"
+        first = false
+        encoded.push_str(percent_encode(scope))
     }
-    "${url}?scopes=${encoded}"
+    "${url}?scopes=${encoded.finish()}"
 }
 
 /// GCE / Cloud Run / GKE Workload Identity metadata-server
 /// credential: `GET http://<host>/computeMetadata/v1/instance/
 /// service-accounts/<account>/token` with header
-/// `Metadata-Flavor: Google`. The host defaults to the
-/// `GCE_METADATA_HOST` environment variable or
-/// `metadata.google.internal`, the account to `"default"`; both
-/// are configurable (a loopback `http://127.0.0.1:<port>` base
-/// drives the emulator in tests).
+/// `Metadata-Flavor: Google`; the response must carry the same
+/// header (verified before its body is trusted). The host
+/// defaults to the `GCE_METADATA_HOST` environment variable or
+/// `metadata.google.internal` (dialled at the link-local
+/// metadata address — see `mapped_dial_host`), the account to
+/// `"default"`; both are configurable (a loopback
+/// `http://127.0.0.1:<port>` base drives the emulator in tests).
+/// Plaintext hosts outside the metadata/loopback allowlist are
+/// refused.
 pub struct MetadataServerCredential {
     priv host: str,
     priv account: str,
@@ -739,7 +942,7 @@ priv fn metadata_resolved_host(cred: MetadataServerCredential) -> str needs { st
 /// The fully-built metadata token URL for `scopes` (see
 /// `metadata_token_url_for`).
 pub fn MetadataServerCredential.metadata_url(cred: MetadataServerCredential, scopes: Vec<str>) -> str needs { std.sys.Env } {
-    metadata_token_url_for(metadata_resolved_host(cred.clone()), cred.account.clone(), scopes)
+    metadata_token_url_for(metadata_resolved_host(cred), cred.account, scopes)
 }
 
 /// Alias of `metadata_url`.
@@ -750,14 +953,24 @@ pub fn MetadataServerCredential.token_url(cred: MetadataServerCredential, scopes
 /// Fetches an access token from the metadata server for `scopes`
 /// at `now_epoch_s` (`GET .../token[?scopes=...]` with header
 /// `Metadata-Flavor: Google`). An empty scope list issues no
-/// `scopes` query. HTTPS hosts fail closed with `UnsupportedTls`.
+/// `scopes` query. HTTPS hosts fail closed with `UnsupportedTls`;
+/// plaintext hosts outside the metadata/loopback allowlist and
+/// malformed accounts fail with `InvalidConfig`; a 2xx response
+/// without `Metadata-Flavor: Google` is rejected with `Protocol`
+/// before its body is trusted.
 pub fn MetadataServerCredential.token_at(cred: MetadataServerCredential, scopes: Vec<str>, now_epoch_s: i64) -> GcpAccessToken needs { std.sys.Net, std.sys.Env } fails { GcpAuthError } {
+    if !valid_metadata_account(cred.account()) {
+        fail GcpAuthError.InvalidConfig { message: "metadata server account is malformed" }
+    }
     let url = cred.metadata_url(scopes)
     let req = GcpHttpRequest.get("/")
         .with_header("Metadata-Flavor", "Google")
-    let resp = http_request_url(url, req)?
+    let resp = http_request_url_with_policy(url, req, .MetadataOrLiteralLoopback)?
     if !http_status_ok(resp.status) {
         fail GcpAuthError.Http { message: "metadata server token request failed with http status ${resp.status}" }
+    }
+    if resp.header("Metadata-Flavor") != "Google" {
+        fail GcpAuthError.Protocol { message: "metadata server response missing Metadata-Flavor header" }
     }
     parse_token_response(resp.body_text(), now_epoch_s)?
 }
@@ -779,10 +992,11 @@ pub fn MetadataServerCredential.token_for_scope_at(cred: MetadataServerCredentia
 // ---------------------------------------------------------------------
 
 /// Parses `gcloud auth ... print-access-token` output into a
-/// `GcpAccessToken` expiring `now_epoch_s + 3600`: either a bare
-/// token (the usual shape) or a JSON token response. Fails with
-/// `Protocol` on empty/multi-token output; the output (which
-/// carries the token) is never echoed.
+/// `GcpAccessToken` expiring `now_epoch_s + 3600` (saturating):
+/// either a bare printable token (the usual shape) or a JSON
+/// token response. Fails with `Protocol` on empty/multi-token/
+/// non-printable output; the output (which carries the token) is
+/// never echoed.
 pub fn parse_gcloud_cli_output(text: str, now_epoch_s: i64) -> GcpAccessToken fails { GcpAuthError } {
     let trimmed = text.trim().clone()
     if trimmed.is_empty() {
@@ -791,18 +1005,21 @@ pub fn parse_gcloud_cli_output(text: str, now_epoch_s: i64) -> GcpAccessToken fa
     if trimmed.starts_with("{") {
         return parse_token_response(trimmed, now_epoch_s)?
     }
-    if trimmed.contains(" ") || trimmed.contains("\t") || trimmed.contains("\n") || trimmed.contains("\r") {
+    if !is_printable_token(trimmed) {
         fail GcpAuthError.Protocol { message: "gcloud cli output is not a single token" }
     }
-    GcpAccessToken.new(trimmed.clone(), now_epoch_s + 3600i64)
+    GcpAccessToken.new(trimmed, add_epoch_saturating(now_epoch_s, 3600i64))
 }
 
 /// `gcloud` CLI credential: runs `gcloud auth application-default
 /// print-access-token` (the default) or `gcloud auth
 /// print-access-token` via `neotales.exec.Command` and parses the
-/// printed token. A mock runner (canned stdout/exit code) can be
-/// injected for pure unit tests; the real runner records nothing
-/// and echoes nothing.
+/// printed token. Requested `scopes` do not alter the command:
+/// the scope of a `gcloud` ADC token is fixed by the logged-in
+/// credential, so callers must not rely on chain-level scope
+/// narrowing for this source. A mock runner (canned
+/// stdout/exit code) can be injected for pure unit tests; the
+/// real runner records nothing and echoes nothing.
 pub struct GcloudCliCredential {
     priv program: str,
     priv use_adc: bool,
@@ -889,8 +1106,10 @@ pub fn GcloudCliCredential.command_args(cred: GcloudCliCredential) -> Vec<str> {
 
 /// Acquires a token at `now_epoch_s` by running (or mocking)
 /// `gcloud ... print-access-token` (`scopes` do not alter the
-/// command). CLI failures map to `Cli` with fixed messages —
-/// captured output is never echoed.
+/// command — see the type docs). Stderr is discarded, stdout is
+/// capped at 256 KiB and zeroized with stderr after decoding.
+/// CLI failures map to `Cli` with fixed messages — captured
+/// output is never echoed.
 pub fn GcloudCliCredential.token_at(cred: GcloudCliCredential, scopes: Vec<str>, now_epoch_s: i64) -> GcpAccessToken needs { std.sys.Process } fails { GcpAuthError } {
     let _scope_count = scopes.len()
     if cred.program.trim().is_empty() {
@@ -901,9 +1120,11 @@ pub fn GcloudCliCredential.token_at(cred: GcloudCliCredential, scopes: Vec<str>,
         if cred.mock_code != 0i32 {
             fail GcpAuthError.Cli { message: "gcloud cli failed with exit code ${cred.mock_code}" }
         }
-        return parse_gcloud_cli_output(cred.mock_stdout.clone() ?? "", now_epoch_s)?
+        let text: str = cred.mock_stdout.clone() ?? ""
+        defer std.text.zeroize(mut text)
+        return parse_gcloud_cli_output(text, now_epoch_s)?
     }
-    let cmd = neotales.exec.Command.new(cred.program.clone()).args(args.clone()).timeout_ms(20000u64)
+    let cmd = neotales.exec.Command.new(cred.program).args(args).timeout_ms(20000u64).stderr(.Null)
     let outcome: Result<neotales.exec.Output, GcpAuthError> = try { .Ok(cmd.output()?) } catch {
         e => .Err(GcpAuthError.Cli { message: "gcloud cli could not be executed" }),
     }
@@ -912,9 +1133,21 @@ pub fn GcloudCliCredential.token_at(cred: GcloudCliCredential, scopes: Vec<str>,
         .Err(err) => fail err,
     }
     if output.code != 0i32 {
-        fail GcpAuthError.Cli { message: "gcloud cli failed with exit code ${output.code}" }
+        let code = output.code
+        std.Vec.zeroize(mut output.stdout)
+        std.Vec.zeroize(mut output.stderr)
+        fail GcpAuthError.Cli { message: "gcloud cli failed with exit code ${code}" }
     }
-    parse_gcloud_cli_output(std.text.from_utf8_lossy(output.stdout.clone()), now_epoch_s)?
+    if output.stdout.len() > 262144u64 {
+        std.Vec.zeroize(mut output.stdout)
+        std.Vec.zeroize(mut output.stderr)
+        fail GcpAuthError.Cli { message: "gcloud cli output exceeds the size limit" }
+    }
+    let text = std.text.from_utf8_lossy(output.stdout.clone())
+    defer std.text.zeroize(mut text)
+    std.Vec.zeroize(mut output.stdout)
+    std.Vec.zeroize(mut output.stderr)
+    parse_gcloud_cli_output(text, now_epoch_s)?
 }
 
 /// Acquires a token at the current time via the `gcloud` CLI (or
@@ -927,41 +1160,57 @@ pub fn GcloudCliCredential.token(cred: GcloudCliCredential, scopes: Vec<str>) ->
 // ADC file resolution
 // ---------------------------------------------------------------------
 
+/// Joins an ADC directory `base` (already separator-stripped,
+/// root preserved) with `rest` using `/` (or `\` on the Windows
+/// APPDATA shape when `rest` itself uses backslashes).
+priv fn adc_join(base: str, rest: str) -> str {
+    if base.ends_with("/") || base.ends_with("\\") {
+        "${base}${rest}"
+    } else if rest.starts_with("\\") {
+        "${base}${rest}"
+    } else {
+        "${base}/${rest}"
+    }
+}
+
 /// The well-known ADC file path for explicit config values:
 /// `$CLOUDSDK_CONFIG/application_default_credentials.json` when
 /// `cloudsdk_config` is set, else
 /// `$HOME/.config/gcloud/application_default_credentials.json`
 /// when `home` is set, else
 /// `%APPDATA%\gcloud\application_default_credentials.json` when
-/// `appdata` is set, else `""`. Pure, for unit tests.
+/// `appdata` is set, else `""`. A lone root (`"/"`) is preserved.
+/// Pure, for unit tests.
 pub fn well_known_adc_path(cloudsdk_config: str, home: str, appdata: str) -> str {
     let cs = strip_trailing_seps_gcprov(cloudsdk_config.trim().clone())
     if !cs.is_empty() {
-        return "${cs}/application_default_credentials.json"
+        return adc_join(cs, "application_default_credentials.json")
     }
     let h = strip_trailing_seps_gcprov(home.trim().clone())
     if !h.is_empty() {
-        return "${h}/.config/gcloud/application_default_credentials.json"
+        return adc_join(h, ".config/gcloud/application_default_credentials.json")
     }
     let a = strip_trailing_seps_gcprov(appdata.trim().clone())
     if !a.is_empty() {
-        return "${a}\\gcloud\\application_default_credentials.json"
+        return adc_join(a, "\\gcloud\\application_default_credentials.json")
     }
     ""
 }
 
 /// The well-known ADC file path for an `Environment` snapshot:
 /// `CLOUDSDK_CONFIG` first, then (Windows) `APPDATA`, then `HOME`
-/// (`.config/gcloud/...`). Empty when none is set.
+/// (`.config/gcloud/...`). `APPDATA` is honoured only on Windows.
+/// Empty when none is set.
 pub fn well_known_adc_path_from_env(env: neotales.os.env.Environment) -> str {
-    let cloudsdk = env_nonempty(env.clone(), "CLOUDSDK_CONFIG")
-    let home = env_nonempty(env.clone(), "HOME")
-    let appdata = env_nonempty(env.clone(), "APPDATA")
+    let cloudsdk = env_nonempty(env, "CLOUDSDK_CONFIG")
+    let home = env_nonempty(env, "HOME")
+    let appdata = env_nonempty(env, "APPDATA")
     let platform = env.platform()
     if platform == .Windows && cloudsdk.trim().is_empty() && !appdata.trim().is_empty() {
-        return well_known_adc_path("", "", appdata.clone())
+        return well_known_adc_path("", "", appdata)
     }
-    well_known_adc_path(cloudsdk, home, appdata)
+    let appdata_eff: str = if platform == .Windows { appdata } else { "" }
+    well_known_adc_path(cloudsdk, home, appdata_eff)
 }
 
 /// The `GOOGLE_APPLICATION_CREDENTIALS` value from an `Environment`
