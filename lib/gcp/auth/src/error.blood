@@ -4,23 +4,25 @@ namespace neotales.gcp.auth
 ///
 /// Messages must never carry credential material: producers in this
 /// package build messages from fixed text, HTTP statuses, and field
-/// names only — never from an access token, a private key, a
-/// refresh token, a client secret, or a JWT assertion. `describe()`
-/// additionally scrubs `key=value` / `key: value` credential shapes
-/// from the message (defense in depth against a buggy producer), so
-/// a description is safe to log even if a secret reached a message.
+/// names only — never from an access token, a client secret, a JWT
+/// assertion, a refresh token, or a response
+/// body that could echo one. `describe()` additionally
+/// scrubs `key=value` / `key: value` / quoted / JSON credential
+/// shapes from the message (defense in depth against a buggy
+/// producer), so a description is safe to log even if a secret
+/// reached a message.
 @derive(Eq)
 pub enum GcpAuthError {
     /// No credential source in the chain yielded a token.
     MissingCredentials { message: str },
-    /// Configuration is invalid (empty client, bad endpoint...).
+    /// Configuration is invalid (empty tenant/client, bad endpoint...).
     InvalidConfig { message: str },
     /// An HTTP endpoint answered with a non-success status.
     Http { message: str },
     /// A peer's bytes did not conform to the expected protocol
     /// (HTTP/1.1 framing or a JSON token response).
     Protocol { message: str },
-    /// Reading a credential file failed.
+    /// Reading a file or environment value failed.
     Io { message: str },
     /// JWT signing or RSA key parsing could not be performed.
     Signing { message: str },
@@ -32,93 +34,171 @@ pub enum GcpAuthError {
     UnsupportedTls { message: str },
 }
 
-/// Returns `text` with credential-bearing `key=value` / `key: value`
-/// shapes scrubbed: the value following any of `token`,
-/// `access_token`, `accessToken`, `private_key`, `refresh_token`,
-/// `client_secret`, `client_assertion`, `assertion`, or
-/// `authorization` (case-insensitive, `=` or `:` separator) is
-/// replaced by `[REDACTED]`, up to the next `&`, whitespace, comma,
-/// semicolon, or quote. Fixed producer messages contain none of
-/// these shapes; this is a backstop so `describe()` can never echo
-/// a secret that a future producer accidentally interpolated.
-priv fn sanitize_error_message(text: str) -> str {
-    let keys = ["private_key", "refresh_token", "client_secret", "client_assertion", "access_token", "accesstoken", "authorization", "assertion", "token"]
-    let bytes = std.bytes.of_str(lower_ascii(text))
-    let key_encodings: Vec<Vec<u8>> = []
-    for key_name in keys {
-        key_encodings.push(std.bytes.of_str(key_name))
+/// Whether `bytes[at..]` starts with `needle` (both lowercased
+/// forms for `bytes`).
+priv fn bytes_start_with_at(bytes: [u8], at: u64, needle: [u8]) -> bool {
+    if at + needle.len() > bytes.len() {
+        return false
     }
+    let j = 0u64
+    while j < needle.len() {
+        if bytes[at + j] != needle[j] {
+            return false
+        }
+        j = j + 1u64
+    }
+    true
+}
+
+/// The index just past a PEM block starting at `at` in the
+/// lowercased `bytes` (which starts with `-----begin`): through
+/// the `-----end ... -----` marker, or to the end of input when
+/// the block is unterminated (fail-safe: scrub it all).
+priv fn pem_block_end(bytes: [u8], n: u64, at: u64) -> u64 {
+    let end_marker = std.bytes.of_str("-----end")
+    let dashes = std.bytes.of_str("-----")
+    let m = at + std.bytes.of_str("-----begin").len()
+    while m + end_marker.len() <= n {
+        if bytes_start_with_at(bytes, m, end_marker) {
+            let after = m + end_marker.len()
+            let c = after
+            while c + dashes.len() <= n {
+                if bytes_start_with_at(bytes, c, dashes) {
+                    return c + dashes.len()
+                }
+                c = c + 1u64
+            }
+            return n
+        }
+        m = m + 1u64
+    }
+    n
+}
+
+/// Returns `text` with credential-bearing shapes scrubbed: the
+/// value following any sensitive key (see the module list:
+/// `client_secret`, `access_token`, `authorization`, …;
+/// case-insensitive) is replaced by `[REDACTED]`. Handles
+/// `key=value`, `key: value`, quoted (`access_token="secret"`,
+/// `'secret'`) and JSON (`{"access_token":"secret"}`) shapes, and
+/// skips an `Authorization: Basic`/`Bearer` scheme word so the
+/// credential after it is scrubbed. Fixed producer messages
+/// contain none of these shapes; this is a backstop so
+/// `describe()` can never echo a secret that a future producer
+/// accidentally interpolated.
+priv fn sanitize_error_message(text: str) -> str {
+    let lower = lower_ascii(text)
+    let bytes = std.bytes.of_str(lower)
     let raw = std.bytes.of_str(text)
+    let encodings: Vec<Vec<u8>> = []
+    // Sensitive key names (lowercase). Matching is anchored at a
+    // key start and requires a separator afterwards, so a short
+    // key like `sig` cannot fire inside an unrelated word.
+    let keys = [
+        "x-goog-iam-authorization-token", "x-serverless-authorization", "proxy-authorization",
+        "client_assertion_type", "client_certificate", "client_assertion", "client_secret",
+        "access_token", "refresh_token", "accesstoken", "authorization", "private_key",
+        "x-goog-api-key", "id_token", "set-cookie", "x-api-key", "api-key", "api_key",
+        "password", "secret", "cookie", "token", "sas", "sig",
+    ]
+    for key_name in keys {
+        encodings.push(std.bytes.of_str(key_name))
+    }
     let out = std.bytes.Bytes.new()
     let i = 0u64
     let n = bytes.len()
     while i < n {
-        let consumed = false
-        for key_bytes in key_encodings.clone() {
-            if i + key_bytes.len() <= n {
-                let same = true
-                let k = 0u64
-                while k < key_bytes.len() {
-                    if bytes[i + k] != key_bytes[k] {
-                        same = false
-                    }
+        // A key may start here, or just after an opening quote
+        // (JSON `"access_token": ...`).
+        let probe = if (bytes[i] == 34u8 || bytes[i] == 39u8) && i + 1u64 < n { i + 1u64 } else { i }
+        let key_len: Option<u64> = .None
+        let e = 0u64
+        while e < encodings.len() {
+            if bytes_start_with_at(bytes, probe, encodings[e]) {
+                key_len = .Some(encodings[e].len())
+                break
+            }
+            e = e + 1u64
+        }
+        let redacted = match key_len {
+            .Some(klen) => {
+                let j = probe + klen
+                let sep_at = j
+                let k = j
+                while k < n && bytes[k] == 32u8 {
                     k = k + 1u64
                 }
-                if same {
-                    let j = i + key_bytes.len()
-                    while j < n && bytes[j] == 32u8 {
-                        j = j + 1u64
-                    }
-                    if j < n && (bytes[j] == 61u8 || bytes[j] == 58u8) {
-                        j = j + 1u64
-                        while j < n && bytes[j] == 32u8 {
-                            j = j + 1u64
-                        }
-                        // `Authorization: Basic <key>` / `Bearer <t>`:
-                        // the scheme word is not the secret; skip it so
-                        // the following credential token is scrubbed.
-                        let prefixes = ["basic", "bearer"]
-                        for prefix in prefixes {
-                            let pb = std.bytes.of_str(prefix)
-                            if j + pb.len() < n {
-                                let same_prefix = true
-                                let q = 0u64
-                                while q < pb.len() {
-                                    if bytes[j + q] != pb[q] {
-                                        same_prefix = false
-                                    }
-                                    q = q + 1u64
-                                }
-                                if same_prefix && bytes[j + pb.len()] == 32u8 {
-                                    j = j + pb.len()
-                                    while j < n && bytes[j] == 32u8 {
-                                        j = j + 1u64
-                                    }
-                                }
-                            }
-                        }
-                        let p = i
-                        while p < i + key_bytes.len() {
-                            out.push_byte(raw[p])
-                            p = p + 1u64
-                        }
-                        out.push_byte(61u8)
-                        out.push_str("[REDACTED]")
-                        while j < n {
-                            let b = bytes[j]
-                            if b == 38u8 || b == 32u8 || b == 44u8 || b == 59u8 || b == 34u8 || b == 39u8 || b == 9u8 || b == 10u8 || b == 13u8 {
-                                break
-                            }
-                            j = j + 1u64
-                        }
-                        i = j
-                        consumed = true
-                        break
+                if k < n && (bytes[k] == 34u8 || bytes[k] == 39u8) {
+                    k = k + 1u64
+                    while k < n && bytes[k] == 32u8 {
+                        k = k + 1u64
                     }
                 }
+                if k < n && (bytes[k] == 61u8 || bytes[k] == 58u8) {
+                    sep_at = k
+                    k = k + 1u64
+                    while k < n && bytes[k] == 32u8 {
+                        k = k + 1u64
+                    }
+                    // `Authorization: Basic <key>` / `Bearer <t>`:
+                    // skip the scheme word so the credential token
+                    // after it is scrubbed.
+                    for prefix in ["basic", "bearer"] {
+                        let pb = std.bytes.of_str(prefix)
+                        if bytes_start_with_at(bytes, k, pb) && k + pb.len() < n && bytes[k + pb.len()] == 32u8 {
+                            k = k + pb.len()
+                            while k < n && bytes[k] == 32u8 {
+                                k = k + 1u64
+                            }
+                        }
+                    }
+                    // Copy the key (and any opening quote) verbatim,
+                    // then the replacement marker.
+                    let p = i
+                    while p <= sep_at {
+                        out.push_byte(raw[p])
+                        p = p + 1u64
+                    }
+                    out.push_str("[REDACTED]")
+                    // Consume the value: a quoted value runs to its
+                    // closing quote; a bare value runs to its
+                    // delimiter.
+                    if k < n && (bytes[k] == 34u8 || bytes[k] == 39u8) {
+                        let quote = bytes[k]
+                        k = k + 1u64
+                        while k < n && bytes[k] != quote {
+                            k = k + 1u64
+                        }
+                        if k < n {
+                            k = k + 1u64
+                        }
+                    } else if bytes_start_with_at(bytes, k, std.bytes.of_str("-----begin")) {
+                        // A PEM value (possibly unquoted, with
+                        // interior spaces/newlines) runs to its
+                        // END marker — scrub the whole block, not
+                        // just the first word after BEGIN.
+                        k = pem_block_end(bytes, n, k)
+                    } else {
+                        while k < n {
+                            let b = bytes[k]
+                            if b == 38u8 || b == 32u8 || b == 44u8 || b == 59u8 || b == 34u8 || b == 39u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 125u8 || b == 93u8 {
+                                break
+                            }
+                            k = k + 1u64
+                        }
+                    }
+                    i = k
+                    true
+                } else {
+                    false
+                }
             }
+            .None => false,
         }
-        if !consumed {
+        if !redacted && bytes_start_with_at(bytes, i, std.bytes.of_str("-----begin")) {
+            out.push_str("[REDACTED]")
+            i = pem_block_end(bytes, n, i)
+        } else if !redacted {
             out.push_byte(raw[i])
             i = i + 1u64
         }
@@ -157,7 +237,7 @@ pub fn GcpAuthError.kind(err: GcpAuthError) -> str {
     }
 }
 
-/// The message carried by a `GcpAuthError`, credential-scrubbed
+/// The message carried by an `GcpAuthError`, credential-scrubbed
 /// (see `describe`).
 pub fn GcpAuthError.message(err: GcpAuthError) -> str {
     match err {
@@ -172,6 +252,29 @@ pub fn GcpAuthError.message(err: GcpAuthError) -> str {
     }
 }
 
+/// Whether this failure means "no credential source was
+/// configured" (the chain may fall through to the next source).
+pub fn GcpAuthError.is_missing_credentials(err: GcpAuthError) -> bool {
+    match err {
+        .MissingCredentials { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether retrying later may succeed: transient I/O failures and
+/// HTTP `429`/`5xx` statuses (recognised from the fixed producer
+/// message shape `... failed with http status <code>`, optionally
+/// followed by an allowlisted OAuth2 error code). Terminal
+/// configuration, TLS, signing, and CLI failures are not retryable.
+pub fn GcpAuthError.is_retryable(err: GcpAuthError) -> bool {
+    match err {
+        .Io { .. } => true,
+        .Http { message } => message.contains("http status 429") || message.contains("http status 500") || message.contains("http status 502") || message.contains("http status 503") || message.contains("http status 504"),
+        .Protocol { .. } => true,
+        _ => false,
+    }
+}
+
 /// Replaces every occurrence of `secret` in `text` with `[REDACTED]`
 /// (defense in depth: server text is never trusted to be
 /// credential-free). An empty `secret` returns `text` unchanged.
@@ -179,7 +282,7 @@ pub fn redact_secret(text: str, secret: str) -> str {
     if secret.is_empty() {
         text.clone()
     } else if text.contains(secret) {
-        text.clone().replace(secret, "[REDACTED]")
+        text.replace(secret, "[REDACTED]")
     } else {
         text.clone()
     }
