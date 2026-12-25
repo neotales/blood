@@ -129,17 +129,31 @@ pub struct JwtVerifier {
     pub keys: Vec<VerifierKey>,
     /// Allowed algorithms (empty fails closed).
     pub allowed: Vec<JwtAlg>,
+    /// Clock-skew tolerance (seconds) applied to `exp`/`nbf`/`iat`.
+    pub clock_skew_secs: u64,
 }
 
-/// Builds a verifier allowing only `alg` over `keys`.
+/// Builds a verifier allowing only `alg` over `keys` (zero skew).
 pub fn JwtVerifier.only(keys: Vec<VerifierKey>, alg: JwtAlg) -> JwtVerifier {
-    JwtVerifier { keys: keys.clone(), allowed: [alg] }
+    JwtVerifier { keys: keys.clone(), allowed: [alg], clock_skew_secs: 0u64 }
 }
 
-/// Builds a verifier with an explicit multi-algorithm allowlist.
+/// Builds a verifier with an explicit multi-algorithm allowlist (zero skew).
 pub fn JwtVerifier.with_algorithms(keys: Vec<VerifierKey>, allowed: Vec<JwtAlg>) -> JwtVerifier {
-    JwtVerifier { keys: keys.clone(), allowed: allowed.clone() }
+    JwtVerifier { keys: keys.clone(), allowed: allowed.clone(), clock_skew_secs: 0u64 }
 }
+
+/// Returns a copy of `v` with the given clock-skew tolerance.
+pub fn JwtVerifier.with_clock_skew(v: JwtVerifier, clock_skew_secs: u64) -> JwtVerifier {
+    JwtVerifier { keys: v.keys.clone(), allowed: v.allowed.clone(), clock_skew_secs }
+}
+
+/// Maximum encoded compact token size accepted before any decoding.
+pub const MAX_JWT_TOKEN_BYTES: u64 = 16384u64
+/// Maximum decoded protected-header size.
+pub const MAX_JWT_HEADER_BYTES: u64 = 4096u64
+/// Maximum decoded payload size.
+pub const MAX_JWT_PAYLOAD_BYTES: u64 = 16384u64
 
 priv fn alg_allowed(v: JwtVerifier, alg: JwtAlg) -> bool {
     let allowed = v.allowed.clone()
@@ -166,7 +180,7 @@ priv fn split_token(token: str) -> Vec<str> fails { AuthError } {
         i = i + 1u64
     }
     parts.push(token[start..token.len()].clone())
-    if parts.len() != 3u64 || parts[0u64].is_empty() || parts[1u64].is_empty() {
+    if parts.len() != 3u64 || parts[0u64].is_empty() || parts[1u64].is_empty() || parts[2u64].is_empty() {
         fail .InvalidToken
     }
     parts
@@ -175,12 +189,6 @@ priv fn split_token(token: str) -> Vec<str> fails { AuthError } {
 priv fn opt_str_field(json: str, name: str) -> Option<str> {
     let c = std.json.Cursor.new(std.bytes.of_str(json))
     let r = try { c.opt_str(name)? } catch { std.json.Bad { .. } => return .None }
-    r
-}
-
-priv fn opt_u64_field(json: str, name: str) -> Option<u64> {
-    let c = std.json.Cursor.new(std.bytes.of_str(json))
-    let r = try { c.opt_u64(name)? } catch { std.json.Bad { .. } => return .None }
     r
 }
 
@@ -199,20 +207,267 @@ priv fn scopes_of(json: str) -> Vec<str> {
     }
 }
 
+/// Strictly parsed protected header: `alg` text plus optional `kid`.
+priv struct ParsedHeader {
+    priv alg_text: str,
+    priv kid: Option<str>,
+}
+
+/// Strictly parsed payload claims (ES256/ES384 path).
+priv struct ParsedPayload {
+    priv iss: Option<str>,
+    priv sub: Option<str>,
+    priv aud: Vec<str>,
+    priv exp: u64,
+    priv iat: Option<u64>,
+    priv nbf: Option<u64>,
+    priv jti: Option<str>,
+    priv tenant_id: Option<str>,
+    priv scopes: Vec<str>,
+}
+
+priv fn seen_contains(seen: Vec<str>, key: str) -> bool {
+    for s in seen {
+        if s == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Reads a strict string claim value (non-string is `InvalidToken`).
+priv fn read_strict_str(mut p: std.json.Pull) -> str fails { AuthError, std.json.Bad } {
+    if !(p.peek_kind()? is .Str) {
+        fail .InvalidToken
+    }
+    p.read_str()?
+}
+
+/// Reads a strict NumericDate: integer JSON number, non-negative.
+/// Floats, negatives, non-numbers, and out-of-range values fail
+/// (previously they were silently treated as absent claims).
+priv fn read_numeric_date_strict(mut p: std.json.Pull) -> u64 fails { AuthError, std.json.Bad } {
+    if !(p.peek_kind()? is .Number) {
+        fail .InvalidToken
+    }
+    let parsed: Option<i64> = try { .Some(p.read_i64()?) } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(n) => {
+            if n < 0i64 {
+                fail .InvalidToken
+            }
+            n.to_u64()
+        }
+        .None => fail .InvalidToken,
+    }
+}
+
+/// Strictly parses a JOSE header: single JSON object, no duplicate
+/// keys, no trailing garbage, string-typed `alg`/`kid`/`typ`/`cty`,
+/// and rejection of critical/extension parameters (`crit`, `b64`,
+/// `zip`, `enc`) per RFC 7515 §4.1.11 / RFC 8725. Mirrors the
+/// hardening `pkg/jwt` applies on the HS*/EdDSA path so ES256/ES384
+/// tokens cannot bypass it.
+priv fn parse_header_bytes(raw: [u8]) -> ParsedHeader fails { AuthError } {
+    let r = try { parse_header_inner(raw)? } catch { std.json.Bad { .. } => fail .InvalidToken, _ => ? }
+    r
+}
+
+priv fn parse_header_inner(raw: [u8]) -> ParsedHeader fails { AuthError, std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(raw, .Reject)
+    p.enter_object()?
+    let alg_text: Option<str> = .None
+    let kid: Option<str> = .None
+    let seen: Vec<str> = []
+    let fields: u64 = 0u64
+    while true {
+        let raw_key = match p.next_field_key()? {
+            .Some(k) => k,
+            .None => break,
+        }
+        fields = fields + 1u64
+        if fields > 64u64 {
+            fail .InvalidToken
+        }
+        let key = std.json.key_str(raw_key)?
+        if seen_contains(seen, key) {
+            fail .InvalidToken
+        }
+        seen.push(key.clone())
+        if key == "crit" || key == "b64" || key == "zip" || key == "enc" {
+            fail .InvalidToken
+        }
+        if key == "alg" {
+            alg_text = .Some(read_strict_str(mut p)?)
+        } else if key == "kid" {
+            kid = .Some(read_strict_str(mut p)?)
+        } else if key == "typ" || key == "cty" {
+            let _t = read_strict_str(mut p)?
+            let _ = _t
+        } else {
+            p.skip_value()?
+        }
+    }
+    if !p.at_end() {
+        fail .InvalidToken
+    }
+    let alg = match alg_text {
+        .Some(s) => s,
+        .None => fail .InvalidToken,
+    }
+    ParsedHeader { alg_text: alg, kid }
+}
+
+/// Strictly parses a JWT payload object: no duplicate keys, no
+/// trailing garbage, strict claim types, string-or-array `aud`
+/// (arrays are preserved, never dropped), and strict integer
+/// `exp`/`nbf`/`iat`.
+priv fn parse_payload_bytes(raw: [u8]) -> ParsedPayload fails { AuthError } {
+    let r = try { parse_payload_inner(raw)? } catch { std.json.Bad { .. } => fail .InvalidToken, _ => ? }
+    r
+}
+
+priv fn parse_payload_inner(raw: [u8]) -> ParsedPayload fails { AuthError, std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(raw, .Reject)
+    p.enter_object()?
+    let iss: Option<str> = .None
+    let sub: Option<str> = .None
+    let aud: Vec<str> = []
+    let exp: Option<u64> = .None
+    let iat: Option<u64> = .None
+    let nbf: Option<u64> = .None
+    let jti: Option<str> = .None
+    let tenant_id: Option<str> = .None
+    let scopes: Vec<str> = []
+    let seen: Vec<str> = []
+    let fields: u64 = 0u64
+    while true {
+        let raw_key = match p.next_field_key()? {
+            .Some(k) => k,
+            .None => break,
+        }
+        fields = fields + 1u64
+        if fields > 256u64 {
+            fail .InvalidToken
+        }
+        let key = std.json.key_str(raw_key)?
+        if seen_contains(seen, key) {
+            fail .InvalidToken
+        }
+        seen.push(key.clone())
+        if key == "exp" {
+            exp = .Some(read_numeric_date_strict(mut p)?)
+        } else if key == "nbf" {
+            nbf = .Some(read_numeric_date_strict(mut p)?)
+        } else if key == "iat" {
+            iat = .Some(read_numeric_date_strict(mut p)?)
+        } else if key == "iss" {
+            iss = .Some(read_strict_str(mut p)?)
+        } else if key == "sub" {
+            sub = .Some(read_strict_str(mut p)?)
+        } else if key == "jti" {
+            jti = .Some(read_strict_str(mut p)?)
+        } else if key == "tenant_id" {
+            tenant_id = .Some(read_strict_str(mut p)?)
+        } else if key == "scope" {
+            let s = read_strict_str(mut p)?
+            for part in s.split(" ") {
+                if !part.is_empty() {
+                    scopes.push(part.clone())
+                }
+            }
+        } else if key == "aud" {
+            match p.peek_kind()? {
+                .Str => {
+                    aud.push(p.read_str()?)
+                }
+                .Array => {
+                    p.enter_array()?
+                    while true {
+                        let ek = match p.next_elem_kind()? {
+                            .Some(k) => k,
+                            .None => break,
+                        }
+                        if !(ek is .Str) {
+                            fail .InvalidToken
+                        }
+                        if aud.len() >= 64u64 {
+                            fail .InvalidToken
+                        }
+                        aud.push(p.read_str()?)
+                    }
+                }
+                _ => fail .InvalidToken,
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    if !p.at_end() {
+        fail .InvalidToken
+    }
+    let exp_val = match exp {
+        .Some(n) => n,
+        .None => fail .InvalidToken,
+    }
+    ParsedPayload { iss, sub, aud, exp: exp_val, iat, nbf, jti, tenant_id, scopes }
+}
+
+/// Overflow-safe temporal checks with clock-skew tolerance:
+/// expired iff `now >= exp` beyond skew; `nbf`/`iat` in the future
+/// beyond skew are rejected.
+priv fn check_times_strict(parsed: ParsedPayload, now_unix: u64, skew_secs: u64) -> () fails { AuthError } {
+    if now_unix >= parsed.exp {
+        let diff = now_unix - parsed.exp
+        if diff >= skew_secs {
+            fail .Expired
+        }
+    }
+    match parsed.nbf {
+        .Some(n) => {
+            if n > now_unix && n - now_unix > skew_secs {
+                fail .InvalidToken
+            }
+        }
+        .None => (),
+    }
+    match parsed.iat {
+        .Some(n) => {
+            if n > now_unix && n - now_unix > skew_secs {
+                fail .InvalidToken
+            }
+        }
+        .None => (),
+    }
+    ()
+}
+
 /// Looks up the key for `kid`/`alg`: by `kid` when the token carries
 /// one, else the unique key pinned to `alg`.
 priv fn find_key(v: JwtVerifier, alg: JwtAlg, kid: Option<str>) -> VerifierKey fails { AuthError } {
     match kid.clone() {
         .Some(want) => {
+            let found: Option<VerifierKey> = .None
+            let count: u64 = 0u64
             for k in v.keys.clone() {
                 if k.kid == want {
                     if k.alg != alg {
                         fail .UnsupportedAlg
                     }
-                    return k.clone()
+                    if found.is_some() {
+                        fail .InvalidToken
+                    }
+                    found = .Some(k.clone())
+                    count = count + 1u64
                 }
             }
-            fail .InvalidToken
+            if count != 1u64 {
+                fail .InvalidToken
+            }
+            match found {
+                .Some(k) => k,
+                .None => fail .InvalidToken,
+            }
         }
         .None => {
             let found: Option<VerifierKey> = .None
@@ -284,35 +539,48 @@ priv fn aud_vec(aud: Option<jwt.Audience>) -> Vec<str> {
 }
 
 /// Verifies `token` at `now_unix` (caller-supplied, seconds).
-/// `exp` is required and must be in the future; `nbf`/`iat` in the
-/// future are rejected. Signature and algorithm failures never
-/// distinguish themselves beyond `InvalidToken`/`UnsupportedAlg`.
+/// `exp` is required and must be in the future (within
+/// `clock_skew_secs`); `nbf`/`iat` in the future beyond the skew
+/// are rejected, as are negative/float temporal claims. Signature
+/// and algorithm failures never distinguish themselves beyond
+/// `InvalidToken`/`UnsupportedAlg`. Size limits are enforced
+/// BEFORE any segment is decoded (including the header, on every
+/// algorithm), decoding is strict UTF-8, and duplicate JSON keys,
+/// trailing garbage, and `crit`/`b64`/`zip`/`enc` headers fail.
 pub fn JwtVerifier.verify(v: JwtVerifier, token: str, now_unix: u64) -> VerifiedToken fails { AuthError } {
-    let parts = split_token(token)?
-    let header_bytes = b64url_decode(parts[0u64].clone())?
-    let header_json: str = std.text.from_utf8_lossy(header_bytes)
-    let alg_text = match opt_str_field(header_json, "alg") {
-        .Some(s) => s,
-        .None => fail .InvalidToken,
+    if token.len() > MAX_JWT_TOKEN_BYTES {
+        fail .InvalidToken
     }
-    let alg = match JwtAlg.parse(alg_text) {
+    let parts = split_token(token)?
+    // Encoded header larger than the decoded cap can never pass:
+    // reject before decoding (pkg/jwt parity).
+    if parts[0u64].len() > MAX_JWT_HEADER_BYTES * 4u64 / 3u64 + 4u64 {
+        fail .InvalidToken
+    }
+    let header_bytes = b64url_decode(parts[0u64].clone())?
+    if header_bytes.len() > MAX_JWT_HEADER_BYTES {
+        fail .InvalidToken
+    }
+    let _utf8 = try { std.bytes.to_str(header_bytes.view_of())? } catch { std.Malformed { .. } => fail .InvalidToken }
+    let _ = _utf8
+    let parsed = parse_header_bytes(header_bytes.view_of())?
+    let alg = match JwtAlg.parse(parsed.alg_text) {
         .Some(a) => a,
         .None => fail .UnsupportedAlg,
     }
-    if !alg_allowed(v.clone(), alg) {
+    if !alg_allowed(v, alg) {
         fail .UnsupportedAlg
     }
-    let kid = opt_str_field(header_json, "kid")
-    let key = find_key(v.clone(), alg, kid.clone())?
+    let kid = parsed.kid.clone()
+    let key = find_key(v, alg, kid)?
     match alg {
-        .ES256 => verify_es256(token, parts.clone(), key, now_unix)?,
-        .ES384 => verify_es384(token, parts.clone(), key, now_unix)?,
-        _ => verify_pkg_jwt(v.clone(), token, alg, kid, key, now_unix)?,
+        .ES256 => verify_es256(parts, kid, key, now_unix, v.clock_skew_secs)?,
+        .ES384 => verify_es384(parts, kid, key, now_unix, v.clock_skew_secs)?,
+        _ => verify_pkg_jwt(v, token, alg, kid, key, now_unix)?,
     }
 }
 
 priv fn verify_pkg_jwt(v: JwtVerifier, token: str, alg: JwtAlg, kid: Option<str>, key: VerifierKey, now_unix: u64) -> VerifiedToken fails { AuthError } {
-    let _ = v
     let ja = jwt_algorithm(alg)?
     let vk = match alg {
         .HS256 => {
@@ -338,6 +606,8 @@ priv fn verify_pkg_jwt(v: JwtVerifier, token: str, alg: JwtAlg, kid: Option<str>
         allowed_algorithms: jwt.AlgorithmSet.only(ja),
         now: to_i64_checked(now_unix)?,
         require_exp: true,
+        leeway: v.clock_skew_secs,
+        reject_future_iat: true,
     }
     let tok = try { jwt.verify(token, vk, validation)? } catch { e => fail map_jwt_error(e) }
     let exp: u64 = match tok.claims.exp {
@@ -350,11 +620,21 @@ priv fn verify_pkg_jwt(v: JwtVerifier, token: str, alg: JwtAlg, kid: Option<str>
         .None => fail .InvalidToken,
     }
     let iat: Option<u64> = match tok.claims.iat {
-        .Some(n) => if n < 0i64 { .None } else { .Some(n.to_u64()) },
+        .Some(n) => {
+            if n < 0i64 {
+                fail .InvalidToken
+            }
+            .Some(n.to_u64())
+        }
         .None => .None,
     }
     let nbf: Option<u64> = match tok.claims.nbf {
-        .Some(n) => if n < 0i64 { .None } else { .Some(n.to_u64()) },
+        .Some(n) => {
+            if n < 0i64 {
+                fail .InvalidToken
+            }
+            .Some(n.to_u64())
+        }
         .None => .None,
     }
     VerifiedToken {
@@ -362,70 +642,44 @@ priv fn verify_pkg_jwt(v: JwtVerifier, token: str, alg: JwtAlg, kid: Option<str>
         kid: kid.clone(),
         iss: tok.claims.iss.clone(),
         sub: tok.claims.sub.clone(),
-        aud: aud_vec(tok.claims.aud.clone()),
+        aud: aud_vec(tok.claims.aud),
         exp,
         iat,
         nbf,
         jti: tok.claims.jti.clone(),
-        tenant_id: opt_str_field(tok.payload_json.clone(), "tenant_id"),
-        scopes: scopes_of(tok.payload_json.clone()),
+        tenant_id: opt_str_field(tok.payload_json, "tenant_id"),
+        scopes: scopes_of(tok.payload_json),
         payload_json: tok.payload_json.clone(),
     }
 }
 
-priv fn check_times(payload_json: str, now_unix: u64) -> (u64, Option<u64>, Option<u64>) fails { AuthError } {
-    let exp = match opt_u64_field(payload_json, "exp") {
-        .Some(n) => n,
-        .None => fail .InvalidToken,
+priv fn verified_from_payload(alg: JwtAlg, kid: Option<str>, payload_bytes: Vec<u8>, now_unix: u64, skew_secs: u64) -> VerifiedToken fails { AuthError } {
+    if payload_bytes.len() > MAX_JWT_PAYLOAD_BYTES {
+        fail .InvalidToken
     }
-    if exp <= now_unix {
-        fail .Expired
-    }
-    let nbf = opt_u64_field(payload_json, "nbf")
-    match nbf {
-        .Some(n) => {
-            if n > now_unix {
-                fail .InvalidToken
-            }
-        }
-        .None => (),
-    }
-    let iat = opt_u64_field(payload_json, "iat")
-    match iat {
-        .Some(n) => {
-            if n > now_unix {
-                fail .InvalidToken
-            }
-        }
-        .None => (),
-    }
-    (exp, iat, nbf)
-}
-
-priv fn verified_from_payload(alg: JwtAlg, kid: Option<str>, payload_json: str, now_unix: u64) -> VerifiedToken fails { AuthError } {
-    let (exp, iat, nbf) = check_times(payload_json, now_unix)?
-    let aud: Vec<str> = match opt_str_field(payload_json, "aud") {
-        .Some(s) => [s.clone()],
-        .None => [],
-    }
+    let payload_json: str = try { std.bytes.to_str(payload_bytes.view_of())? } catch { std.Malformed { .. } => fail .InvalidToken }
+    let parsed = parse_payload_bytes(payload_bytes.view_of())?
+    check_times_strict(parsed, now_unix, skew_secs)?
     VerifiedToken {
         alg,
         kid: kid.clone(),
-        iss: opt_str_field(payload_json, "iss"),
-        sub: opt_str_field(payload_json, "sub"),
-        aud,
-        exp,
-        iat,
-        nbf,
-        jti: opt_str_field(payload_json, "jti"),
-        tenant_id: opt_str_field(payload_json, "tenant_id"),
-        scopes: scopes_of(payload_json),
+        iss: parsed.iss.clone(),
+        sub: parsed.sub.clone(),
+        aud: parsed.aud.clone(),
+        exp: parsed.exp,
+        iat: parsed.iat,
+        nbf: parsed.nbf,
+        jti: parsed.jti.clone(),
+        tenant_id: parsed.tenant_id.clone(),
+        scopes: parsed.scopes.clone(),
         payload_json: payload_json.clone(),
     }
 }
 
-priv fn verify_es256(token: str, parts: Vec<str>, key: VerifierKey, now_unix: u64) -> VerifiedToken fails { AuthError } {
-    let _ = token
+priv fn verify_es256(parts: Vec<str>, kid: Option<str>, key: VerifierKey, now_unix: u64, skew_secs: u64) -> VerifiedToken fails { AuthError } {
+    if parts[1u64].len() > MAX_JWT_PAYLOAD_BYTES * 4u64 / 3u64 + 4u64 {
+        fail .InvalidToken
+    }
     let sig = b64url_decode(parts[2u64].clone())?
     if sig.len() != 64u64 {
         fail .InvalidToken
@@ -433,17 +687,18 @@ priv fn verify_es256(token: str, parts: Vec<str>, key: VerifierKey, now_unix: u6
     let sig_rec = try { neotales.crypto.P256Signature.from_bytes(sig.clone())? } catch { _ => fail .InvalidToken }
     let pk = try { neotales.crypto.P256PublicKey.from_sec1_bytes(key.material.clone())? } catch { _ => fail .InvalidToken }
     let signing_input: str = "${parts[0u64]}.${parts[1u64]}"
-    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(signing_input.clone()))
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(signing_input))
     if !pk.verify_prehash(digest, sig_rec) {
         fail .InvalidToken
     }
-    let payload_json: str = std.text.from_utf8_lossy(b64url_decode(parts[1u64].clone())?)
-    let kid = key.kid.clone()
-    verified_from_payload(.ES256, .Some(kid), payload_json, now_unix)?
+    let payload_bytes = b64url_decode(parts[1u64].clone())?
+    verified_from_payload(.ES256, kid, payload_bytes, now_unix, skew_secs)?
 }
 
-priv fn verify_es384(token: str, parts: Vec<str>, key: VerifierKey, now_unix: u64) -> VerifiedToken fails { AuthError } {
-    let _ = token
+priv fn verify_es384(parts: Vec<str>, kid: Option<str>, key: VerifierKey, now_unix: u64, skew_secs: u64) -> VerifiedToken fails { AuthError } {
+    if parts[1u64].len() > MAX_JWT_PAYLOAD_BYTES * 4u64 / 3u64 + 4u64 {
+        fail .InvalidToken
+    }
     let sig = b64url_decode(parts[2u64].clone())?
     if sig.len() != 96u64 {
         fail .InvalidToken
@@ -451,30 +706,59 @@ priv fn verify_es384(token: str, parts: Vec<str>, key: VerifierKey, now_unix: u6
     let sig_rec = try { neotales.crypto.P384Signature.from_bytes(sig.clone())? } catch { _ => fail .InvalidToken }
     let pk = try { neotales.crypto.P384PublicKey.from_sec1_bytes(key.material.clone())? } catch { _ => fail .InvalidToken }
     let signing_input: str = "${parts[0u64]}.${parts[1u64]}"
-    let digest: [u8; 48] = std.crypto.sha384(std.bytes.of_str(signing_input.clone()))
+    let digest: [u8; 48] = std.crypto.sha384(std.bytes.of_str(signing_input))
     if !pk.verify_prehash(digest, sig_rec) {
         fail .InvalidToken
     }
-    let payload_json: str = std.text.from_utf8_lossy(b64url_decode(parts[1u64].clone())?)
-    let kid = key.kid.clone()
-    verified_from_payload(.ES384, .Some(kid), payload_json, now_unix)?
+    let payload_bytes = b64url_decode(parts[1u64].clone())?
+    verified_from_payload(.ES384, kid, payload_bytes, now_unix, skew_secs)?
+}
+
+/// JSON-escapes a string for interpolation into a JOSE header
+/// (quotes, backslashes, and control characters are escaped so a
+/// `kid` can never break out of its JSON string).
+priv fn json_escape(s: str) -> str {
+    let out: str = ""
+    let digits = "0123456789abcdef"
+    let at: u64 = 0u64
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let b = s.byte(at)
+        if b == 34u8 {
+            out.push("\\\"")
+        } else if b == 92u8 {
+            out.push("\\\\")
+        } else if b < 32u8 {
+            out.push("\\u00")
+            let hi: u64 = (b >> 4u8).to_u64()
+            let lo: u64 = (b & 15u8).to_u64()
+            out.push(digits[hi..hi + 1u64].clone())
+            out.push(digits[lo..lo + 1u64].clone())
+        } else {
+            out.push(s[at..at + d.len].clone())
+        }
+        at = at + d.len
+    }
+    out
 }
 
 /// Builds `<b64url(header)>.<b64url(payload)>` for `alg`/`kid`.
+/// Always emits `"typ":"JWT"`; `kid` (when non-empty) is
+/// JSON-escaped.
 priv fn signing_input(alg: JwtAlg, kid: str, payload_json: str) -> str {
     let header: str = if kid.is_empty() {
-        "{\"alg\":\"${alg.name()}\"}"
+        "{\"alg\":\"${alg.name()}\",\"typ\":\"JWT\"}"
     } else {
-        "{\"alg\":\"${alg.name()}\",\"kid\":\"${kid}\",\"typ\":\"JWT\"}"
+        "{\"alg\":\"${alg.name()}\",\"kid\":\"${json_escape(kid)}\",\"typ\":\"JWT\"}"
     }
-    "${b64url(std.bytes.of_str(header.clone()))}.${b64url(std.bytes.of_str(payload_json.clone()))}"
+    "${b64url(std.bytes.of_str(header))}.${b64url(std.bytes.of_str(payload_json))}"
 }
 
 /// Signs `payload_json` with ES256 (test minting / IdP issuing).
 pub fn sign_es256(secret: [u8], kid: str, payload_json: str) -> str fails { AuthError } {
     let sk = try { neotales.crypto.P256SecretKey.from_bytes(secret)? } catch { _ => fail .Crypto }
     let input = signing_input(.ES256, kid, payload_json)
-    let sig = sk.sign(std.bytes.of_str(input.clone()))
+    let sig = sk.sign(std.bytes.of_str(input))
     "${input}.${b64url(sig.to_bytes())}"
 }
 
@@ -482,7 +766,7 @@ pub fn sign_es256(secret: [u8], kid: str, payload_json: str) -> str fails { Auth
 pub fn sign_es384(secret: [u8], kid: str, payload_json: str) -> str fails { AuthError } {
     let sk = try { neotales.crypto.P384SecretKey.from_bytes(secret)? } catch { _ => fail .Crypto }
     let input = signing_input(.ES384, kid, payload_json)
-    let sig = sk.sign(std.bytes.of_str(input.clone()))
+    let sig = sk.sign(std.bytes.of_str(input))
     "${input}.${b64url(sig.to_bytes())}"
 }
 
@@ -490,6 +774,22 @@ pub fn sign_es384(secret: [u8], kid: str, payload_json: str) -> str fails { Auth
 pub fn sign_hs256(secret: [u8], kid: str, payload_json: str) -> str fails { AuthError } {
     let key = try { jwt.SigningKey.hs256(secret)? } catch { e => fail map_jwt_error(e) }
     let header = jwt.Header.with_kid(.HS256, kid)
+    let r = try { jwt.sign_raw_payload(header, std.bytes.of_str(payload_json), key)? } catch { e => fail map_jwt_error(e) }
+    r
+}
+
+/// Signs `payload_json` with HS384 via `pkg/jwt`.
+pub fn sign_hs384(secret: [u8], kid: str, payload_json: str) -> str fails { AuthError } {
+    let key = try { jwt.SigningKey.hs384(secret)? } catch { e => fail map_jwt_error(e) }
+    let header = jwt.Header.with_kid(.HS384, kid)
+    let r = try { jwt.sign_raw_payload(header, std.bytes.of_str(payload_json), key)? } catch { e => fail map_jwt_error(e) }
+    r
+}
+
+/// Signs `payload_json` with HS512 via `pkg/jwt`.
+pub fn sign_hs512(secret: [u8], kid: str, payload_json: str) -> str fails { AuthError } {
+    let key = try { jwt.SigningKey.hs512(secret)? } catch { e => fail map_jwt_error(e) }
+    let header = jwt.Header.with_kid(.HS512, kid)
     let r = try { jwt.sign_raw_payload(header, std.bytes.of_str(payload_json), key)? } catch { e => fail map_jwt_error(e) }
     r
 }

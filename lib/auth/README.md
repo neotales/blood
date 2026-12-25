@@ -22,10 +22,15 @@ RBAC, an append-only audit log, and a unified offline JWT verifier
   daemons, workers, and tests against `SqliteDb(":memory:")`.
 - **One persistence port.** `AuthEngine` talks only to the `AuthStore`
   service. Provide `MemoryAuthStore` (tests) or `DbAuthStore` (any
-  `neotales.db` dialect). Both honour identical invariants.
+  `neotales.db` dialect). Both honour the same store invariants
+  (tenant isolation, `Conflict`/`NotFound` semantics, single-use
+  consumption, monotonic MFA counter, capped newest-first audit reads).
 - **Zero raw secrets at rest.** Sessions, proofs, invitation tokens,
   API-key secrets, and recovery codes are stored only as 32-byte
-  **keyed BLAKE3 digests**, domain-separated per purpose. TOTP seeds are
+  **keyed BLAKE3 digests** — `blake3_keyed(blake3_derive_key(ctx, key),
+  domain || 0x00 || raw)`, domain-separated per purpose (this two-step
+  derivation is *not* wire-compatible with `vaelx-auth`'s 33-byte
+  versioned digest format). TOTP seeds are
   AES-256-GCM sealed with the owning user id as AAD and a `key_id` for
   rotation. Raw values are returned to the caller **exactly once**.
 - **Explicit time.** Every workflow takes `now` (Unix seconds, `u64`)
@@ -38,8 +43,13 @@ RBAC, an append-only audit log, and a unified offline JWT verifier
   AuditHook.None` receives a secret-free `AuditHookEvent` after each
   committed mutation. Bridge it to `neotales.audit` in the application
   (Wave 2 `neotales.auth.web`); this package never imports audit.
-  Every engine mutation also appends to the store's own append-only
-  `auth_audit` log (UPDATE/DELETE triggers abort on all dialects).
+  Engine mutations also append to the store's own append-only
+  `auth_audit` log (UPDATE/DELETE triggers abort on all dialects;
+  `audit_events` reads newest-first, SQL-`LIMIT`-bounded at 1000).
+  Audit persistence is best-effort: `Conflict`/`Db` from
+  `append_audit` are swallowed so an audit-store outage cannot fail
+  the underlying mutation — monitor the hook if you need strict
+  delivery guarantees.
 - **IDs are `str`.** UUIDv7 hyphenated text everywhere (portable across
   dialects; `neotales.uuid.Uuid` values never cross the store boundary).
 
@@ -95,9 +105,20 @@ provide {
 `apply_auth_schema()` runs `auth_migration_module()` through
 `neotales.db.MigrationRunner.apply_modules` (ledger = whatever your
 runner is configured with; schema qualification is the app's choice).
-DDL differences per dialect are only identifier quoting, `IF NOT EXISTS`
-support, and trigger syntax — digests are hex `TEXT`, timestamps
-`BIGINT` Unix seconds, booleans 0/1, on every dialect. Tables:
+DDL differences per dialect are identifier quoting, `IF NOT EXISTS`
+support, and trigger syntax. Key/indexed columns are bounded where
+the dialect requires it for `PRIMARY KEY`/`UNIQUE` legality
+(MySQL `VARCHAR(255)`/`CHAR(64)` hex digests, MSSQL
+`NVARCHAR(255)`/`CHAR(64)` instead of `TEXT`/`NVARCHAR(MAX)`);
+digests are lowercase hex, timestamps `BIGINT` Unix seconds, booleans
+0/1. MSSQL scripts emit `GO` batch separators and all
+append-only triggers are dropped-if-exists first (idempotent
+re-apply); the Postgres down script also drops the
+`auth_audit_append_only()` function. **ClickHouse is unsupported**:
+`auth_schema_sql(.Clickhouse)` is a comment-only no-op. Existing
+deployments should re-apply the schema to pick up the
+`auth_session.mfa_verified_at` and `auth_audit.user_name` columns
+(reads tolerate their absence). Tables:
 `auth_tenant`, `auth_user`, `auth_password`, `auth_session`,
 `auth_one_time`, `auth_api_key`, `auth_service_account`, `auth_mfa`,
 `auth_recovery_code`, `auth_role`, `auth_permission`,
@@ -115,14 +136,14 @@ support, and trigger syntax — digests are hex `TEXT`, timestamps
 | `sign_in(tenant_id, email, password, now)` | `SignInOutcome` | lockout after `failure_limit`; dummy verify for unknown users; `.MfaRequired(challenge)` when MFA enabled |
 | `verify_mfa(challenge, code, now)` | `IssuedSession` | TOTP, 1-step skew, replay-guarded by stored counter |
 | `verify_recovery_code(challenge, code, now)` | `IssuedSession` | single-use codes |
-| `enroll_mfa(user_id, now)` / `confirm_mfa(user_id, code, now)` | `MfaEnrollment` / recovery codes | secret sealed, never stored raw |
-| `regenerate_recovery_codes(user_id, now)` | `Vec<str>` (10) | invalidates previous set |
+| `enroll_mfa(user_id, now)` / `confirm_mfa(user_id, code, now)` | `MfaEnrollment` / recovery codes | secret sealed, never stored raw; re-enroll overwrites an unconfirmed factor, `confirm_mfa` rejects disabled users, already-enabled factors, and `key_id` mismatches |
+| `regenerate_recovery_codes(user_id, now)` | `Vec<str>` (10) | 128-bit codes (8 groups of 4 hex); invalidates previous set |
 | `rotate_session(raw, now)` | `IssuedSession` | old token revoked atomically |
 | `sign_out(raw, now)` / `resolve_session(raw, now)` | `()` / `Session` | `Revoked`/`Expired` fail closed |
 | `list_sessions(user_id, current_id, now)` | `Vec<SessionInfo>` | digest-free summaries |
 | `magic_link(tenant_id, email, now)` / `sign_in_with_magic_link(raw, now)` | `str` / `IssuedSession` | unknown emails get an unstored decoy token |
 | `request_password_reset(...)` / `reset_password(raw, new_pw, now)` | `str` / `()` | reset revokes all sessions |
-| `create_api_key(tenant, user_id, sa_id, name, prefix, scopes, ttl, now)` | `(ApiKeySummary, presented)` | exactly one owner; `""` prefix = `nak`; presented shown once |
+| `create_api_key_for(ApiKeyRequest)` / `create_api_key(tenant, user_id, sa_id, name, prefix, scopes, ttl, now)` | `(ApiKeySummary, presented)` | exactly one owner (typed `ApiKeyOwner.User`/`ServiceAccount`, or legacy empty-string sentinel); empty prefix = `nak`; presented shown once |
 | `verify_api_key(presented, now)` | `ApiKeyPrincipal` | prefix-pinned, ct-verified, touches `last_used_at` |
 | `revoke_api_key(tenant_id, key_id, now)` | `()` | |
 | `create_service_account(tenant_id, name, now)` | `ServiceAccount` | owns keys independently of users |
@@ -147,7 +168,14 @@ lockout, 30 min proofs, 5 proof attempts, verified email not required
 - `needs_rehash(encoded)` flags PBKDF2 hashes and below-cost Argon2id;
   `sign_in` rehashes transparently on success.
 - `verify_dummy_password(password) -> bool` (always `false`) for
-  unknown/locked accounts.
+  unknown/locked accounts. The dummy PHC is synthesized at the
+  configured hasher's `m`/`t`/`p` costs, so unknown-user rejection
+  tracks a real verify at the configured cost.
+- `AuthEngine.try_new(digest_key, mfa_key, mfa_key_id)` validates
+  32-byte keys, a 1–64-byte `mfa_key_id`, and `AuthPolicy.validate()`
+  (all lifetimes/limits non-zero); `AuthEngine.new` stays infallible
+  for compatibility and trusts its inputs. Stored PHC costs are
+  bounded (`MAX_ARGON2_*`) before any KDF work.
 
 ## JWT verification (offline, no network)
 
@@ -166,11 +194,23 @@ let claims = verifier.verify(token, now_unix)?  // exp required
   `UnsupportedAlg`. `exp <= now` fails with `Expired`; missing `exp`,
   future `nbf`/`iat`, bad signatures, and unknown `kid` fail with
   `InvalidToken`.
+- Every algorithm goes through the same strict pre-parse: size
+  limits (`MAX_JWT_*`) are enforced before decoding any segment
+  (header included), UTF-8 is strict, duplicate JSON keys and
+  trailing garbage fail, `crit`/`b64`/`zip`/`enc` headers fail,
+  `alg`/`kid` must be strings, and `exp`/`nbf`/`iat` must be
+  non-negative integers (negative/float values fail rather than
+  being treated as absent). Array `aud` values are preserved in
+  `VerifiedToken.aud`; the token's original `kid` is preserved
+  (duplicate verifier `kid`s fail closed). Clock skew is opt-in via
+  `JwtVerifier.with_clock_skew(v, secs)` (default `0`). The verifier
+  does **not** check `iss`/`aud`/`token_use` — callers must.
+- Signing helpers JSON-escape `kid` and always emit `"typ":"JWT"`.
 - Key material: HMAC secret (HS*), 32-byte public key (EdDSA), SEC1
   uncompressed point (ES256 65 B / ES384 97 B). Fetch JWKS in the app
   (Wave 2 `neotales.auth.oidc`) — this verifier never touches the network.
-- Test minting helpers: `sign_hs256`, `sign_eddsa`, `sign_es256`,
-  `sign_es384`, `eddsa_public_material`.
+- Test minting helpers: `sign_hs256`, `sign_hs384`, `sign_hs512`,
+  `sign_eddsa`, `sign_es256`, `sign_es384`, `eddsa_public_material`.
 
 ## RBAC
 
@@ -199,6 +239,25 @@ it): `InvalidCredentials`, `Locked`, `Unverified`, `Expired`,
 `Revoked`, `MfaRequired`, `Forbidden`, `NotFound`, `Conflict`,
 `RateLimited`, `InvalidToken`, `UnsupportedAlg`, `Crypto`, `Db`.
 
+## Known residuals
+
+- MFA failure budgeting is per-step-up-proof (`max_proof_attempts`),
+  not account-level lockout: minting a fresh challenge needs a
+  valid password first, but does reset the per-proof budget.
+- Multi-step `DbAuthStore` writes are not wrapped in SQL
+  transactions (this layer requires only `Db`, no `TxDb` provider);
+  `db_rotate_session`, `db_create_user`, and `db_create_invitation`
+  compensate with deletes on failure. Single statements that must
+  be atomic (failure counter, recovery spend, proof consume, MFA
+  counter) are atomic in SQL.
+- `accept_invitation` rejects disabled users but does not require
+  `email_verified` (invitation possession + tenant/email match are
+  the gates); operators needing verified-email-only joins should
+  gate before calling.
+- Sessions carry `mfa_verified_at`; password-only and magic-link
+  sessions have it `None`. `confirm_mfa` does not revoke
+  pre-enrollment sessions itself (the web layer rotates them).
+
 ## Deferred / out of scope
 
 - Legacy bcrypt (`$2a$`/`$2b$`) verification — `neotales.crypto` has
@@ -216,13 +275,26 @@ it): `InvalidCredentials`, `Locked`, `Unverified`, `Expired`,
 ```sh
 blood check
 blood test lib/auth/
-blood lint   # 0 warnings under lib/auth/ (repo-wide advice pre-exists)
+blood lint lib/auth   # 0 findings under lib/auth/
 ```
 
-`src/auth_tests.blood` covers PHC/PBKDF2 roundtrips, lockout + dummy
-verify, BLAKE3 digest domain separation, RFC 4226/6238 vectors with
-skew + replay, AES-GCM sealing, recovery codes, privacy vectors,
-tenant-isolated RBAC, JWT HS/EdDSA/ES256/ES384 + `alg:none`/downgrade
-rejection + expiry, Memory and `SqliteDb(":memory:")` conformance
-(including the append-only `auth_audit` triggers), and DDL snapshots
-for SQLite/Postgres/MySQL/MSSQL.
+`blood test lib/auth/` runs 103 tests (32 in `neotales.auth`, plus
+`neotales.auth.oidc`/`neotales.auth.web`, whose APIs this package
+keeps compatible). The one lint allowance is in the workspace-root
+`blood-lint.json`: `swappable_str_params` for the legacy
+`create_api_key` string-parameter wrapper retained for
+oidc/web caller compatibility (prefer the typed
+`create_api_key_for`).
+
+`src/auth_tests.blood` (32 tests) covers PHC/PBKDF2 roundtrips and
+cost bounds, lockout + dummy verify, BLAKE3 digest domain
+separation, RFC 4226/6238 vectors with skew + replay + saturated
+counters, AES-GCM sealing, 128-bit recovery codes, privacy/IPv6
+masking edges, tenant-isolated RBAC, disabled/key-id/confirm/reset
+guards, JWT HS/EdDSA/ES256/ES384 + `alg:none`/downgrade/`crit`/
+duplicate-key/trailing-garbage/negative-and-float-claim rejection,
+array-`aud` preservation, clock skew, and Memory +
+`SqliteDb(":memory:")` conformance (including append-only
+`auth_audit` triggers, newest-first bounded audit reads with
+`user_name`, and missing-row `NotFound` parity), plus DDL snapshots
+for SQLite/Postgres/MySQL/MSSQL/ClickHouse.

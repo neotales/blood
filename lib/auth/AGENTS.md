@@ -27,6 +27,9 @@ Blood auth library (`lib/auth/`, `namespace neotales.auth`). Read
   key bytes, hostnames, or DSNs here; never read a credential — hand
   secret reads to `system-admin`. Rotating `digest_key` invalidates all
   digests; MFA keys rotate via `key_id` + `replace_mfa`.
+  `verify_mfa`/`confirm_mfa` pin `factor.key_id == engine.mfa_key_id`.
+  Sessions carry `mfa_verified_at` (`None` for password-only/magic-link).
+  Recovery codes are 128-bit, 39 chars (`XXXX-`x8).
 
 ## Layout
 
@@ -45,12 +48,13 @@ Blood auth library (`lib/auth/`, `namespace neotales.auth`). Read
 | `src/db_store.blood` | `DbAuthStore` layer over `neotales.db` (parameterized, hex digests) |
 | `src/schema.blood` | `auth_migration_module()` (`"vaelx_auth"`), `auth_schema_sql(dialect)`, `apply_auth_schema()` |
 | `src/service.blood` | `AuthEngine`, `AuthPolicy`, `IssuedSession`, `SignInOutcome`, `ApiKeyPrincipal`, `MfaEnrollment` |
-| `src/auth_tests.blood` | 18 tests (see README) |
+| `src/auth_tests.blood` | 32 tests (see README) |
 
 ## Exact signatures (most-used)
 
 ```blood
 AuthEngine.new(digest_key: Vec<u8>, mfa_key: Vec<u8>, mfa_key_id: str) -> AuthEngine
+AuthEngine.try_new(digest_key: Vec<u8>, mfa_key: Vec<u8>, mfa_key_id: str) -> AuthEngine fails { AuthError }  // validates 32-byte keys + key_id 1-64 + policy
 AuthEngine.create_tenant(engine, name: str, now: u64) -> Tenant needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError }
 AuthEngine.register(engine, tenant_id: str, email: str, password: str, now: u64) -> User  // same needs/fails
 AuthEngine.sign_in(engine, tenant_id: str, email: str, password: str, now: u64) -> SignInOutcome
@@ -60,7 +64,8 @@ AuthEngine.enroll_mfa(engine, user_id: str, now: u64) -> MfaEnrollment
 AuthEngine.confirm_mfa(engine, user_id: str, code: str, now: u64) -> Vec<str>  // recovery codes
 AuthEngine.rotate_session(engine, raw_token: str, now: u64) -> IssuedSession
 AuthEngine.resolve_session(engine, raw_token: str, now: u64) -> Session needs { AuthStore }
-AuthEngine.create_api_key(engine, tenant_id: str, user_id: str, service_account_id: str, name: str, prefix: str, scopes: Vec<str>, ttl_secs: u64, now: u64) -> (ApiKeySummary, str)
+AuthEngine.create_api_key_for(engine, request: ApiKeyRequest, now: u64) -> (ApiKeySummary, str)  // typed ApiKeyOwner.User/ServiceAccount (preferred)
+AuthEngine.create_api_key(engine, tenant_id: str, user_id: str, service_account_id: str, name: str, prefix: str, scopes: Vec<str>, ttl_secs: u64, now: u64) -> (ApiKeySummary, str)  // legacy wrapper, empty-string XOR sentinel
 AuthEngine.verify_api_key(engine, presented: str, now: u64) -> ApiKeyPrincipal needs { AuthStore }
 AuthEngine.check_permission(engine, tenant_id: str, user_id: str, permission: str) -> bool needs { AuthStore } fails { AuthError }
 AuthEngine.invite(engine, tenant_id: str, email: str, role_ids: Vec<str>, now: u64) -> (Invitation, str)
@@ -68,6 +73,7 @@ AuthEngine.accept_invitation(engine, raw_token: str, user_id: str, now: u64) -> 
 PasswordHasher.hash(h, password: [u8]) -> str needs { std.sys.Random } fails { AuthError }
 PasswordHasher.verify(h, password: [u8], encoded: str) -> bool fails { AuthError }
 JwtVerifier.verify(v, token: str, now_unix: u64) -> VerifiedToken fails { AuthError }
+JwtVerifier.with_clock_skew(v, secs: u64) -> JwtVerifier  // opt-in leeway; default 0; iss/aud/token_use are NOT checked by verify
 AuthStore.*  // see service definition in store.blood; all fail AuthError
 apply_auth_schema() -> () needs { neotales.db.Db } fails { AuthError }
 ```
@@ -138,8 +144,15 @@ layer (post-commit, secret-free events; `emit_audit` is best-effort).
 ```sh
 blood check
 blood test lib/auth/
-blood lint    # 0 warnings under lib/auth/; repo-wide advice pre-exists
+blood lint lib/auth    # 0 findings under lib/auth/
 ```
+
+`blood test lib/auth/` runs auth + oidc + web (103 tests at last
+count); keep `neotales.auth.oidc`/`neotales.auth.web` compiling —
+they consume `JwtVerifier.only/with_algorithms`, `sign_es256/384`,
+`create_api_key`, and `Session` fields. The workspace-root
+`blood-lint.json` allows only `swappable_str_params` (legacy
+`create_api_key` wrapper, kept for caller compatibility).
 
 Commit on the task branch (never `main`/`master`; default branch is
 `dev` upstream). Deferred: bcrypt verification, passkeys/WebAuthn,
