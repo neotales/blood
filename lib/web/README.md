@@ -5,10 +5,12 @@
 > and unaudited. Do not use `neotales.web` (or anything built on
 > `pkg/http`'s crypto/TLS paths) in production. APIs will change.
 
-A Blood-idiomatic web framework layer over `pkg/http`: typed errors,
-configuration, a request context with extractors, routing with route
-groups, sessions, CSRF protection, a middleware spine, Inertia.js v1/v2,
-static assets, health/metrics endpoints, and a resilient outbound client.
+A Blood-idiomatic web framework layer over `pkg/http`: typed errors
+(RFC 9457 problems plus Microsoft REST API Guidelines error/collection/
+long-running-operation primitives), configuration, a request context
+with extractors, routing with route groups, sessions, CSRF protection, a
+middleware spine, Inertia.js v1/v2, static assets, health/metrics
+endpoints, and a resilient outbound client.
 
 It deliberately has **zero** `neotales.db`, `neotales.crypto`,
 `neotales.config`, and FFI dependencies. Database access stays behind
@@ -199,6 +201,96 @@ Never put secrets, paths, SQL, or driver text in client-visible fields.
 `WebError.Validation(errors)` (rendered as a `422` problem with an
 `errors` extension member).
 
+## Microsoft REST API responses
+
+For JSON APIs that follow the
+[Microsoft REST API Guidelines](https://github.com/microsoft/api-guidelines)
+rather than RFC 9457, `src/rest.blood` provides structured error,
+collection, and long-running-operation primitives. The RFC 9457
+`Reply.problem` / `Reply.problem_default` APIs above are unchanged and
+remain the default for HTML-oriented stacks; pick one error shape per API
+surface and stay consistent.
+
+### Errors (§7.10.2)
+
+`ApiError` is the `{"error": {...}}` envelope: `code` (canonical
+PascalCase), `message`, optional `target`, optional `details`, and an
+optional recursive `innererror` chain (`ApiInnerError`, boxed):
+
+```blood
+let err = neotales.web.ApiError.new("NotFound", "No widget with that id.")
+    .with_detail("InvalidField", "The widget field is required.", .Some("name"))
+    .with_inner_error(neotales.web.ApiInnerError.new("DbError")
+        .with_inner(neotales.web.ApiInnerError.new("ConnectionFailed")))
+neotales.web.Reply.api_error(404u16, err)
+// {"error":{"code":"NotFound","message":"No widget with that id.",
+//  "details":[{"code":"InvalidField","message":"...","target":"name"}],
+//  "innererror":{"code":"DbError","innererror":{"code":"ConnectionFailed"}}}}
+```
+
+`target`, `details`, and `innererror` are omitted from the JSON when
+absent. `ApiError.to_json_value()` renders the inner object and
+`to_json_envelope()` the full envelope.
+
+Most handlers do not build `ApiError` by hand: `Reply.rest_error(err)`
+maps any `WebError` onto the canonical codes (`BadRequest`,
+`Unauthorized`, `Forbidden`, `NotFound`, `MethodNotAllowed`, `Conflict`,
+`PayloadTooLarge`, `ValidationError`, `TooManyRequests`,
+`InternalError`, plus `CsrfMismatch`/`MisdirectedRequest`), sets
+`Retry-After` on `429` and `Allow` on `405`, and — like the RFC 9457
+path — **always redacts `5xx` messages** to
+`"An internal server error occurred."`, so internal paths, SQL, and
+secrets never reach clients. Validation failures become one
+`InvalidField` detail per message, targeted at its field:
+
+```blood
+let bag = neotales.web.ValidationErrors.new()
+bag.add("email", "The email field is required.")
+neotales.web.Reply.rest_error(neotales.web.WebError.Validation(bag))
+// 422 {"error":{"code":"ValidationError","message":"Validation failed",
+//   "details":[{"code":"InvalidField","message":"The email field is required.","target":"email"}]}}
+```
+
+### Collections & pagination (§9.8)
+
+`ApiPage<T>` renders `{"value":[...],"nextLink":"...","count":N}` with
+`nextLink`/`count` omitted when unset:
+
+```blood
+let page = neotales.web.ApiPage.new(items) // items: Vec<Widget>
+    .with_next_link("https://api.example/widgets?$skiptoken=abc")
+    .with_count(42u64)
+neotales.web.Reply.page(page) // 200 OK, application/json
+```
+
+`ApiPage.empty()` starts an empty page; `len()` / `is_empty()` /
+`has_more()` inspect it.
+
+### Long-running operations (§13)
+
+`OperationStatus` (`NotStarted`, `Running`, `Succeeded`, `Failed`,
+`Canceled`; `is_terminal()` on the last three) and `ApiOperation`
+(`id`, `status`, optional `percent_complete` clamped to `0..=100`,
+`resource_location`, `error`):
+
+```blood
+let op = neotales.web.ApiOperation.new("op-1", neotales.web.OperationStatus.Running)
+    .with_percent_complete(40u8)
+neotales.web.Reply.accepted_operation("https://api.example/operations/op-1", op)
+// 202 Accepted + Operation-Location: …
+// {"id":"op-1","status":"Running","percentComplete":40}
+```
+
+### Lifecycle & caching helpers
+
+- `Reply.created(location, value)` — `201` + `Location` + JSON body.
+- `Reply.accepted(operation_location, value)` — `202` +
+  `Operation-Location` + JSON body.
+- `Reply.not_modified(etag)` — `304` + `ETag`, empty body.
+- `reply.with_etag(etag)`, `reply.with_retry_after(secs)`,
+  `reply.with_request_id(id)` — fluent header setters
+  (`ETag`, `Retry-After`, `X-Request-Id`).
+
 ## Sessions, flash, cookies
 
 `SessionStore` service, three layers:
@@ -371,7 +463,8 @@ Everything is testable without sockets: `TestClient` (wraps
 `http.TestServer`) or `http.call_exchange`, fixed
 `std.sys.Clock.Fixed` / `std.sys.Random.Fixed`, `SessionStore.Memory`,
 `EventSink.Memory`, and `http.Client.Stub` for outbound calls. The
-package's own `src/web_tests.blood` (51 tests) is the reference —
+package's own `src/web_tests.blood` (51 tests, plus the Microsoft REST suite in
+`src/rest_tests.blood`) is the reference —
 including cookie extraction across calls (headers are not auto-carried)
 and the Inertia assertion matrix. Patterns:
 `docs/testing-and-workers.md`.
