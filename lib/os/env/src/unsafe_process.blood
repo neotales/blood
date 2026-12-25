@@ -1,0 +1,215 @@
+namespace neotales.os.env
+
+/// Largest OS value [`unsafe_get_var`] will read back. A larger
+/// reported size fails with `OsError` instead of growing the retry
+/// buffer without bound.
+priv const UNSAFE_GET_MAX_BYTES: u64 = 1048576u64
+
+/// First [`unsafe_get_var`] buffer size. The common case fits without
+/// a retry; larger values retry at the size the shim reports.
+priv const UNSAFE_GET_INITIAL_BYTES: u64 = 1024u64
+
+/// Low-level operating-system process-environment calls, implemented
+/// by the C shims in `c/env_os_unix.c` (Linux/macOS) and
+/// `c/env_os_win.c` (Windows). Unlike every other operation in this
+/// package, these call the real OS APIs (`setenv`/`unsetenv`/`getenv`
+/// on Unix, `SetEnvironmentVariableW`/`GetEnvironmentVariableW` on
+/// Windows) and therefore mutate — or read — the actual process
+/// environment that external code and child processes observe.
+///
+/// Status codes shared by both shims: `0` ok, `1` not found,
+/// `2` invalid, `3` buffer too small (`*out_len` then holds the
+/// required byte count), `4` out of memory, `5` OS error,
+/// `6` invalid UTF-8 (Windows only: an unpaired UTF-16 surrogate
+/// in the OS value). The
+/// `mut out_len` parameter is a `size_t` out-pointer: passing a
+/// mutable `std.ffi.CSize` lowers to `size_t *` at the C boundary.
+///
+/// All calls are serialized inside the shims by a process-wide
+/// lock: an exclusive `pthread_mutex_t` on Unix (every operation),
+/// and an `SRWLOCK` on Windows (exclusive for writes, shared for
+/// reads; the OS environment block is also locked internally by
+/// the Win32 calls). That serialization
+/// only covers callers that go through these shims — see the
+/// `unsafe_` warning on [`unsafe_set_var`].
+///
+/// `Sys` is an opaque capability token: its methods are
+/// package-private, so external callers cannot invoke the raw
+/// `blood_env_os_*` entry points directly. Wire it at an authorized
+/// root: `provide { neotales.os.env.Sys }`. External consumers need
+/// `Dep { name: "neotales.os.env", allow_ffi: true }`. Use the free
+/// `unsafe_set_var` / `unsafe_unset_var` / `unsafe_get_var` helpers,
+/// which validate keys and values exactly like the rest of this
+/// package before crossing the FFI boundary.
+pub shareable extern service Sys {
+    priv fn blood_env_os_set(key: [u8], value: [u8]) -> i32 = "blood_env_os_set";
+    priv fn blood_env_os_unset(key: [u8]) -> i32 = "blood_env_os_unset";
+    priv fn blood_env_os_get(key: [u8], mut out: [u8], mut out_len: std.ffi.CSize) -> i32 = "blood_env_os_get";
+}
+
+/// Fails with `OsError` unless `status` is the shims' `0` (ok).
+/// `OsError` is redacted, so no key or value can leak through it.
+priv fn check_os_status(status: i32) -> () fails { EnvError } {
+    match status {
+        0i32 => (),
+        _ => fail EnvError { kind: .OsError },
+    }
+}
+
+/// Sets a variable in the real OS process environment.
+///
+/// This is the only setter in `neotales.os.env` that mutates the
+/// actual process environment: it calls `setenv` on Unix and
+/// `SetEnvironmentVariableW` on Windows, so external C libraries,
+/// later `getenv` calls, and child processes all observe the new
+/// binding. By contrast `MutableEnv.set_var` / `MutableEnv.set` and
+/// `Environment.insert` (and `Environment.remove`, the unset
+/// equivalent) are **in-memory only** — they never call any OS
+/// environment API, and after `set_var("K", "v")` the OS environment
+/// still has no `K` unless the process already had one.
+///
+/// All `unsafe_*` calls are serialized by an internal process-wide
+/// lock in the C shim (an exclusive `pthread_mutex_t` on Unix;
+/// `SRWLOCK` on Windows — exclusive for writes, shared for reads —
+/// where the OS process-environment block is also locked
+/// internally), so concurrent `unsafe_*` calls from this package
+/// cannot interleave.
+///
+/// Why `unsafe_`: on POSIX, `setenv`/`unsetenv` mutate the global
+/// `char **environ`, which cannot be synchronized against concurrent
+/// `getenv()` calls inside external C libraries or Blood's runtime
+/// — any of those may be walking `environ` when it is rewritten.
+/// Call this only during single-threaded startup, or when you know
+/// no other thread reads the OS environment. Everywhere else,
+/// prefer `MutableEnv` for in-process state or an explicit child
+/// `Command.env(...)` for process-local changes.
+///
+/// Needs `Sys` wired: `provide { neotales.os.env.Sys }`.
+///
+/// Fails with `InvalidKey` for an empty key or a key containing `=`
+/// or NUL, with `NulValue` for a value containing NUL (both raised
+/// in Blood before the FFI call, exactly as elsewhere in this
+/// package), and with `OsError` when the OS call itself fails.
+pub fn unsafe_set_var(key: str, value: str) -> () needs { Sys } fails { EnvError } {
+    if !valid_key(key) {
+        fail EnvError { kind: .InvalidKey { key: key.clone(), reason: InvalidKeyReason.of(key) } }
+    }
+    check_value(value)?
+    check_os_status(Sys.blood_env_os_set(key, value))?
+}
+
+/// Removes a variable from the real OS process environment.
+///
+/// This is the only remover in `neotales.os.env` that mutates the
+/// actual process environment: it calls `unsetenv` on Unix and
+/// `SetEnvironmentVariableW` with a null value on Windows (on
+/// Windows, removing a variable that does not exist is treated as
+/// success here, matching POSIX `unsetenv` idempotency). By
+/// contrast `MutableEnv.unset_var` / `MutableEnv.unset` and
+/// `Environment.remove` are **in-memory only** and never call any
+/// OS environment API.
+///
+/// All `unsafe_*` calls are serialized by an internal process-wide
+/// lock in the C shim (an exclusive `pthread_mutex_t` on Unix;
+/// `SRWLOCK` on Windows — exclusive for writes, shared for reads —
+/// where the OS process-environment block is also locked
+/// internally), so concurrent `unsafe_*` calls from this package
+/// cannot interleave.
+///
+/// Why `unsafe_`: on POSIX, `unsetenv` mutates the global
+/// `char **environ`, which cannot be synchronized against
+/// concurrent `getenv()` calls inside external C libraries or
+/// Blood's runtime. Call this only during single-threaded startup,
+/// or when you know no other thread reads the OS environment.
+/// Everywhere else, prefer `MutableEnv` for in-process state or an
+/// explicit child `Command.env(...)` for process-local changes.
+///
+/// Needs `Sys` wired: `provide { neotales.os.env.Sys }`.
+///
+/// Fails with `InvalidKey` for an empty key or a key containing `=`
+/// or NUL (raised in Blood before the FFI call), and with `OsError`
+/// when the OS call itself fails. Removing a missing key succeeds.
+pub fn unsafe_unset_var(key: str) -> () needs { Sys } fails { EnvError } {
+    if !valid_key(key) {
+        fail EnvError { kind: .InvalidKey { key: key.clone(), reason: InvalidKeyReason.of(key) } }
+    }
+    check_os_status(Sys.blood_env_os_unset(key))?
+}
+
+/// Reads a variable directly from the real OS process environment.
+///
+/// This reads through the shim's locked `getenv` (Unix) /
+/// `GetEnvironmentVariableW` (Windows) call, copying the value bytes
+/// into a private buffer while the shim lock is held, so the
+/// result is a snapshot that no later OS mutation can affect. It
+/// therefore observes bindings made by [`unsafe_set_var`], by other
+/// C code, or inherited at process start — unlike the free
+/// `get_var`, which reads `std.sys.Env` (and so does **not** observe
+/// `MutableEnv.set_var`, which is in-memory only), and unlike
+/// `MutableEnv.get`, which reads only the in-memory view.
+///
+/// All `unsafe_*` calls are serialized by an internal process-wide
+/// lock in the C shim (an exclusive `pthread_mutex_t` on Unix;
+/// `SRWLOCK` on Windows — exclusive for writes, shared for reads —
+/// where the OS process-environment block is also locked
+/// internally). That lock does not protect against external C code
+/// calling `getenv`/`setenv` concurrently — POSIX `environ` cannot
+/// be synchronized against code that ignores the lock, which is why
+/// the mutating operations are named `unsafe_*`; prefer
+/// `MutableEnv` or an explicit child `Command.env(...)` everywhere
+/// except single-threaded startup.
+///
+/// Needs `Sys` wired: `provide { neotales.os.env.Sys }`.
+///
+/// Returns `.None` for a missing binding and `.Some("")` for a
+/// present-but-empty one. Fails with `InvalidKey` for an empty key
+/// or a key containing `=` or NUL (raised in Blood before the FFI
+/// call), with `NonUnicode { target: .Value }` when the OS value is
+/// not valid UTF-8, and with `OsError` when the OS call itself
+/// fails or the value exceeds 1 MiB.
+pub fn unsafe_get_var(key: str) -> Option<str> needs { Sys } fails { EnvError } {
+    if !valid_key(key) {
+        fail EnvError { kind: .InvalidKey { key: key.clone(), reason: InvalidKeyReason.of(key) } }
+    }
+    let cap: u64 = UNSAFE_GET_INITIAL_BYTES
+    let attempts = 0u64
+    while attempts < 5u64 {
+        attempts += 1u64
+        let buf: Vec<u8> = Vec.zeroed_u8(cap)
+        let needed = std.ffi.CSize.from_u64(0u64)
+        let status = Sys.blood_env_os_get(key, mut buf, mut needed)
+        match status {
+            0i32 => {
+                let len = needed.to_u64()
+                if len > cap {
+                    fail EnvError { kind: .OsError }
+                }
+                match utf8_or_none(buf[0u64..len]) {
+                    .Some(value) => return .Some(value),
+                    .None => fail EnvError { kind: .NonUnicode { target: .Value } },
+                }
+            }
+            1i32 => return .None,
+            6i32 => fail EnvError { kind: .NonUnicode { target: .Value } },
+            3i32 => {
+                let need = needed.to_u64()
+                if need == 0u64 || need > UNSAFE_GET_MAX_BYTES {
+                    fail EnvError { kind: .OsError }
+                }
+                if need > cap {
+                    cap = need
+                } else if cap >= UNSAFE_GET_MAX_BYTES {
+                    fail EnvError { kind: .OsError }
+                } else {
+                    cap = cap * 2u64
+                    if cap > UNSAFE_GET_MAX_BYTES {
+                        cap = UNSAFE_GET_MAX_BYTES
+                    }
+                }
+                continue
+            }
+            _ => fail EnvError { kind: .OsError },
+        }
+    }
+    fail EnvError { kind: .OsError }
+}

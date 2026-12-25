@@ -1,7 +1,8 @@
 # neotales.os.env
 
 Expand environment templates and build PATH and shell edits without changing
-the parent process. A faithful Blood port of
+the parent process (the startup-only `unsafe_*` OS mutators in §7a are
+the one deliberate exception). A faithful Blood port of
 [`neotales-env`](https://github.com/neotales/rs-env) (zero external
 dependencies; Blood `std` only), with a few documented additions described
 below.
@@ -262,7 +263,10 @@ test "process access goes through env only" {
 ### 7. Mutate a copy-on-write view, never the process
 
 `std.sys.Env` is read-only, so this package offers in-process mutation
-that never touches the real environment. `ProcessEnv` is lazy: reads go
+that never touches the real environment — `ProcessEnv` writes,
+`MutableEnv.set_var`/`unset_var` (and `MutableEnv.set`/`unset`), and
+`Environment.insert`/`remove` are all **in-memory only** and never call
+any OS environment API (see §7a for the only exceptions). `ProcessEnv` is lazy: reads go
 straight to `std.sys.Env` until the first `set_var`/`unset_var` snapshots
 the process bindings into a private `Environment` (first occurrence wins
 on duplicate keys); `is_cloned()` reports whether that snapshot has been
@@ -322,6 +326,39 @@ test "mutable env service" {
     }
 }
 ```
+
+### 7a. Mutate the real OS environment with `unsafe_*` (startup only)
+
+For the rare case where the *actual* process environment must change —
+so external C libraries, later `getenv` calls, or child processes
+observe it — `unsafe_set_var(key, value)`, `unsafe_unset_var(key)`, and
+`unsafe_get_var(key)` call the real OS APIs (`setenv`/`unsetenv`/`getenv`
+on Unix, `SetEnvironmentVariableW`/`GetEnvironmentVariableW` on Windows)
+through tiny lock-serialized C shims (`c/env_os_unix.c`,
+`c/env_os_win.c`). All `unsafe_*` calls are serialized by an internal
+process-wide lock: an exclusive `pthread_mutex_t` on Unix (every
+operation), and an `SRWLOCK` on Windows (exclusive for writes, shared
+for reads; the OS environment block is also locked internally), and
+`unsafe_get_var` copies the value out while holding the lock. They are
+prefixed `unsafe_` because on POSIX `setenv`/`unsetenv` mutate the
+global `char **environ`, which cannot be synchronized against concurrent
+`getenv()` calls in external C libraries or Blood's runtime: call them
+only during single-threaded startup, or when no other thread reads the
+OS environment. Everywhere else prefer `MutableEnv` (in-memory only,
+above) or an explicit child `Command.env(...)`.
+
+```blood
+pub fn configure_os() -> Option<str> needs { neotales.os.env.Sys } fails { neotales.os.env.EnvError } {
+    neotales.os.env.unsafe_set_var("APP_MODE", "dev")?
+    neotales.os.env.unsafe_get_var("APP_MODE")?
+}
+```
+
+The shims sit behind the `Sys` extern service, wired at an authorized
+root with `provide { neotales.os.env.Sys }` (consumers need
+`Dep { name: "neotales.os.env", allow_ffi: true }`). Keys and values are
+validated in Blood before the FFI call (`InvalidKey` / `NulValue`, as
+elsewhere); OS failures surface as the redacted `OsError`.
 
 ## API overview
 
@@ -387,11 +424,23 @@ test "mutable env service" {
   `MutableEnv.Live` (lazy over `std.sys.Env`) and
   `MutableEnv.FromEnv(move initial)` (explicit starting `Environment`, no
   `needs`); `Live` needs `std.sys.Env`. Free helpers `set_var`/`unset_var` take
-  `needs { MutableEnv }`; free `get_var`/`has_var` are unchanged.
+  `needs { MutableEnv }`; free `get_var`/`has_var` are unchanged. All of
+  these — and `Environment.insert`/`remove` — are **in-memory only** and
+  never call OS environment APIs.
+- **Unsafe OS process environment** (`unsafe_process.blood`): the only
+  operations that call the real OS APIs — `unsafe_set_var(key, value)`,
+  `unsafe_unset_var(key)` (idempotent for a missing key), and
+  `unsafe_get_var(key)` (`.None` when missing, `.Some("")` when empty;
+  `NonUnicode` on a non-UTF-8 value), all `needs { Sys }` and
+  `fails { EnvError }`, serialized by a process-wide shim lock
+  (exclusive `pthread_mutex_t` on Unix; `SRWLOCK` on Windows,
+  exclusive for writes and shared for reads). Startup-only; see §7a
+  for why `unsafe_`.
 - **Errors** (`error.blood`): `EnvError.kind()` returns the structured
   `EnvErrorKind` (`InvalidKey`, `Syntax`, `Required`, `SetFailed`,
   `CommandFailed`, `NulValue`, `InvalidPathEntry`, `NushellKeyCollision`,
-  `NonUnicode`, `LimitExceeded`; `SetFailed` and
+  `NonUnicode`, `LimitExceeded`, `OsError` — the redacted failure of an
+  `unsafe_*` OS call; `SetFailed` and
   `SyntaxReason.PositionalAssignment` are reserved `rs-env` compatibility
   variants this crate never produces); `EnvError.describe()` and the
   `describe()` of each reason enum (`InvalidKeyReason`,
@@ -419,6 +468,15 @@ test "mutable env service" {
 - `EnvError.describe` redacts caller keys, values, and messages, and the
   `std.Show` impls are likewise redacted; read the structured payload with
   `EnvError.kind()` only at destinations authorised to receive caller data.
+  The `OsError` kind carries no key, value, or OS detail at all.
+- `unsafe_set_var`/`unsafe_unset_var` mutate the real process
+  environment for the whole process (including external C code and
+  children); they are serialized among themselves by the shims'
+  process-wide lock (exclusive `pthread_mutex_t` on Unix, `SRWLOCK`
+  on Windows) but cannot be synchronized against external
+  `getenv`/`setenv` callers, so use them only at single-threaded
+  startup. `MutableEnv`/`Environment` writes never touch the OS
+  environment.
 - PATH entries are rejected when empty, containing NUL, containing a
   newline, or containing the target platform's separator (the newline rule
   is stricter than `rs-env`). Empty fields already inside an existing PATH
