@@ -213,7 +213,13 @@ before `PATH`, `with_path(path_var)` replaces the host `PATH`,
 `PATHEXT`), and `with_windows(bool)` forces the platform rules (handy for
 deterministic cross-platform tests). `which_with(name, options)` returns
 the first match under those options and `which(name)` is
-`which_with(name, WhichOptions.new())`; `which_all(pattern)` /
+`which_with(name, WhichOptions.new())`. Both `which` and `which_with`
+accept either a simple command name (e.g. `which("pwsh")` — a fast exact
+lookup with no directory scanning) or a glob pattern (`*`, `?`, `[...]`,
+e.g. `which("python*")` — returning the first match in exactly the same
+search order as `which_all_with`, so `which("python*")` always agrees
+with the first element of `which_all("python*")` when one exists);
+`which_all(pattern)` /
 `which_all_with(pattern, options)` return every match in search order,
 deduplicated. A pattern may be an exact name or a glob (`*`, `?`, `[...]`;
 case-insensitive on Windows, where on Windows entries must carry an allowed
@@ -277,6 +283,11 @@ test "find with which options and globs" {
         assert neotales.exec.which_all_with("tool", opts) == ["/opt/bin/tool", "/bin/tool"]
         assert neotales.exec.which_all_with("to*", opts) == ["/opt/bin/tool", "/bin/tool"]
         assert neotales.exec.which_all_with("/bin/to*", opts) == ["/bin/tool"]
+        // `which_with` (and `which`) also accept globs, returning the
+        // first `which_all_with` match; simple names like "tool" above
+        // take the fast exact lookup with no directory scanning.
+        assert neotales.exec.which_with("to*", opts) == .Some("/opt/bin/tool")
+        assert neotales.exec.which_with("/bin/to*", opts) == .Some("/bin/tool")
         // which_all(pattern) is which_all_with with default options
         // (host PATH under host platform rules, Unix path shown).
         if !(std.os.target() is .Windows) {
@@ -443,8 +454,12 @@ running anything, for callers that source their own reporting.
   `which_with(name, options)` needs `{ std.sys.Env, std.sys.Fs }` —
   first match across `prepend_paths` then the effective `PATH`
   (`path_override` when set, else host `PATH`); explicit paths bypass
-  both. `which_all(pattern)` is `which_all_with(pattern,
-  WhichOptions.new())`, both needing `{ std.sys.Env, std.sys.Fs }` and
+  both. Both `which` and `which_with` accept a simple command name
+  (e.g. `which("pwsh")`, fast exact lookup, no directory scan) or a glob
+  pattern (`*`, `?`, `[...]`, e.g. `which("python*")`, the first match of
+  `which_all_with` in the same search order). `which_all(pattern)` is
+  `which_all_with(pattern, WhichOptions.new())`, both needing
+  `{ std.sys.Env, std.sys.Fs }` and
   returning every deduplicated match in search order: exact names yield
   all matching variants per directory (Windows suffixed variants in
   extension order; explicit extensionless paths last), and globs (`*`,
