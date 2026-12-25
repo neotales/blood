@@ -207,6 +207,40 @@ containing a separator is checked directly instead of searched. A
 a success cache (misses are not cached); an `Executables` registry records
 explicit name-to-path bindings that `register_on` copies into a finder.
 
+`WhichOptions` tunes a lookup: `prepend_path(dir)` searches a directory
+before `PATH`, `with_path(path_var)` replaces the host `PATH`,
+`with_extensions(exts)` replaces the Windows suffix list (validated like
+`PATHEXT`), and `with_windows(bool)` forces the platform rules (handy for
+deterministic cross-platform tests). `which_with(name, options)` returns
+the first match under those options and `which(name)` is
+`which_with(name, WhichOptions.new())`. Both `which` and `which_with`
+accept either a simple command name (e.g. `which("pwsh")` — a fast exact
+lookup with no directory scanning) or a glob pattern (`*`, `?`, `[...]`,
+e.g. `which("python*")` — returning the first match in exactly the same
+search order as `which_all_with`, so `which("python*")` always agrees
+with the first element of `which_all("python*")` when one exists);
+`which_all(pattern)` /
+`which_all_with(pattern, options)` return every match in search order,
+deduplicated. Within each directory, glob matches are sorted
+lexicographically by path (ASCII byte order), not by `extensions`
+precedence; directories themselves are visited in search order.
+A pattern may be an exact name or a glob (`*`, `?`, `[...]`;
+case-insensitive on Windows; entries there must carry an allowed
+extension and an extensionless pattern may match the stem, so `python*`
+matches `python3.exe`). Glob searches are capped at 1024 pattern bytes,
+10000 directory/entry visits, and 1024 results. A pattern containing a
+separator bypasses `prepend_paths` and `PATH`: an exact one yields its
+matching variants, a glob lists its parent directory against the leaf
+pattern.
+
+Windows explicit paths: for a path given explicitly (it contains a
+separator), an *extensionless* name with no suffixed variant also matches
+exactly as written — so `C:/tools/mybin` resolves to itself, matching
+`CreateProcessW` on an explicit extensionless PE binary — but suffixed
+variants are tried first, so `C:/tools/app` prefers `C:/tools/app.exe` when
+both exist. A *bare* name found via a `PATH` entry never matches an
+extensionless file, so one on `PATH` cannot shadow `name.exe`.
+
 ```blood
 test "find executables" {
     provide { std.sys.MemFs } {
@@ -235,6 +269,51 @@ test "find executables" {
 The last lookup resolves through the registry override (`/opt/special`),
 not the `/bin` directory search, because `register_on` copies each binding
 into the finder before any searching.
+
+```blood
+test "find with which options and globs" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("PATH", "/bin:/opt/bin")
+        std.sys.Fs.make_dir_all("/bin")?
+        std.sys.Fs.write("/bin/tool", std.bytes.of_str("x"))?
+        std.sys.Fs.write("/bin/other", std.bytes.of_str("x"))?
+        std.sys.Fs.make_dir_all("/opt/bin")?
+        std.sys.Fs.write("/opt/bin/tool", std.bytes.of_str("x"))?
+
+        // prepend_path wins over PATH; with_path replaces PATH entirely.
+        let opts = neotales.exec.WhichOptions.new().with_windows(false).prepend_path("/opt/bin")
+        assert neotales.exec.which_with("tool", opts) == .Some("/opt/bin/tool")
+        assert neotales.exec.which_all_with("tool", opts) == ["/opt/bin/tool", "/bin/tool"]
+        assert neotales.exec.which_all_with("to*", opts) == ["/opt/bin/tool", "/bin/tool"]
+        assert neotales.exec.which_all_with("/bin/to*", opts) == ["/bin/tool"]
+        // `which_with` (and `which`) also accept globs, returning the
+        // first `which_all_with` match; simple names like "tool" above
+        // take the fast exact lookup with no directory scanning.
+        assert neotales.exec.which_with("to*", opts) == .Some("/opt/bin/tool")
+        assert neotales.exec.which_with("/bin/to*", opts) == .Some("/bin/tool")
+        // which_all(pattern) is which_all_with with default options
+        // (host PATH under host platform rules, Unix path shown).
+        if !(std.os.target() is .Windows) {
+            assert neotales.exec.which_all("tool") == ["/bin/tool", "/opt/bin/tool"]
+        }
+    }
+}
+
+test "windows explicit extensionless paths" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("C:/tools")?
+        std.sys.Fs.write("C:/tools/mybin", std.bytes.of_str("x"))?
+        std.sys.Fs.write("C:/tools/app", std.bytes.of_str("x"))?
+        std.sys.Fs.write("C:/tools/app.exe", std.bytes.of_str("x"))?
+        // Explicit extensionless paths match exactly...
+        assert neotales.exec.which_in("C:/tools/mybin", "", true) == .Some("C:/tools/mybin")
+        // ...but suffixed variants are preferred when both exist...
+        assert neotales.exec.which_in("C:/tools/app", "", true) == .Some("C:/tools/app.exe")
+        // ...and a bare PATH name never matches an extensionless file.
+        assert neotales.exec.which_in("mybin", "C:/tools", true) == .None
+    }
+}
+```
 
 ### 6. Inspect `Output` and errors without leaking captured bytes
 
@@ -359,14 +438,41 @@ running anything, for callers that source their own reporting.
   reads `PATHEXT`, keeping only allowed executable suffixes — `.exe`,
   `.com`, `.cmd`, `.bat`, case-insensitive — and defaulting to those);
   `which_in(name, path_var, is_windows)` needs `{ std.sys.Fs }`. On
-  Windows a name without an extension resolves only via a configured
-  suffix (an extensionless file never shadows `name.exe`), a name with
-  an extension resolves only when that extension is allowed,
-  drive-relative (`C:foo`) and rooted (`\foo`) names are rejected, and
-  `PathFinder.with_pathext` drops malformed/arbitrary entries the same
-  way. A leading dot (`.tool`) is a dotfile, not an extension, so
-  suffix probing still applies. Names containing NUL never resolve on
-  any platform.
+  Windows a bare name without an extension resolves via a `PATH` entry
+  only via a configured suffix (an extensionless file there never
+  shadows `name.exe`), while an explicit path (one containing a
+  separator) also matches exactly as written when no suffixed variant
+  exists — suffixed variants are tried first, so `C:/tools/app` prefers
+  `C:/tools/app.exe`. A name with an extension resolves only when that
+  extension is allowed, drive-relative (`C:foo`) and rooted (`\foo`)
+  names are rejected, and `PathFinder.with_pathext` drops
+  malformed/arbitrary entries the same way. A leading dot (`.tool`) is
+  a dotfile, not an extension, so suffix probing still applies. Names
+  containing NUL never resolve on any platform.
+  `WhichOptions` (pub fields `prepend_paths`, `path_override`,
+  `extensions`, `is_windows`): `new()`, `prepend_path(dir)`,
+  `with_path(path_var)`, `with_extensions(exts)`, `with_windows(bool)`
+  (each builder consumes and returns the options).
+  `which(name)` is `which_with(name, WhichOptions.new())`;
+  `which_with(name, options)` needs `{ std.sys.Env, std.sys.Fs }` —
+  first match across `prepend_paths` then the effective `PATH`
+  (`path_override` when set, else host `PATH`); explicit paths bypass
+  both. Both `which` and `which_with` accept a simple command name
+  (e.g. `which("pwsh")`, fast exact lookup, no directory scan) or a glob
+  pattern (`*`, `?`, `[...]`, e.g. `which("python*")`, the first match of
+  `which_all_with` in the same search order). `which_all(pattern)` is
+  `which_all_with(pattern, WhichOptions.new())`, both needing
+  `{ std.sys.Env, std.sys.Fs }` and
+  returning every deduplicated match in search order: exact names yield
+  all matching variants per directory (Windows suffixed variants in
+  extension order; explicit extensionless paths last), and globs (`*`,
+  `?`, `[...]`; case-insensitive on Windows, allowed-extension-gated
+  there, stem matching for extensionless patterns; matches within each
+  directory sorted lexicographically by path in ASCII byte order, not
+  by `extensions` precedence) are capped at 1024
+  pattern bytes, 10000 visits, and 1024 results. Separator-bearing
+  patterns are handled directly (exact variants, or the parent
+  directory listed against the leaf glob).
   `PathFinder`: `new()`, `with_paths(dirs, is_windows)`, `add_dir`,
   `with_pathext`, `register(name, path)`, `forget(name)`, and
   `find(mut finder, name)` needs `{ std.sys.Fs }` — overrides first, then
