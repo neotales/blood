@@ -242,6 +242,11 @@ An `ApiError` carries the closed `code`, a stable machine-readable
 (capped at 512 bytes on the wire), an optional `target`, up to 100
 `details` (`ApiErrorDetail`, recursive, `innererror` bounded to depth 3),
 an optional `docs` link, plus `activity_id` and an RFC 3339 `timestamp`.
+The last two travel together as an `ApiTrace`
+(`ApiTrace.new(activity_id, timestamp)`) — passed to `ApiError.new`,
+`ApiError.from_web_error`, and `Reply.rest_error`, and turned into
+success metadata with `ApiMeta.from_trace(trace)` — so adjacent string
+arguments cannot be transposed.
 `ApiErrorDetail.target` is always serialized (`null` when unset), while
 its `details`/`innererror` are omitted when empty/`None`:
 
@@ -250,8 +255,7 @@ let err = neotales.web.ApiError.new(
     neotales.web.ApiErrorCode.NotFound,
     "resource.not_found",
     "No widget with that id.",
-    "act-1",
-    "2026-01-01T00:00:00Z",
+    neotales.web.ApiTrace.new("act-1", "2026-01-01T00:00:00Z"),
 )
     .with_target("widget-9")
     .with_detail("InvalidField", "The widget field is required.", .Some("name"))
@@ -286,7 +290,7 @@ neotales.web.Reply.rest_error(
     neotales.web.WebError.Validation(bag),
     accept,                       // Option<str> from the Accept header
     "/api/v1/widgets",            // instance path (query stripped)
-    "act-1", "2026-01-01T00:00:00Z",
+    neotales.web.ApiTrace.new("act-1", "2026-01-01T00:00:00Z"),
 )
 // 422, application/json or application/problem+json per negotiation,
 // + Vary: Accept + ActivityId; Retry-After on 429, Allow on 405.
@@ -316,7 +320,9 @@ always, plus optional `pageSize`, `hasMore`, `totalCount`, `warnings`
 `hasMore` from the data and `links.next`:
 
 ```blood
-let meta = neotales.web.ApiMeta.new("act-1", "2026-01-01T00:00:00Z")
+let meta = neotales.web.ApiMeta.from_trace(
+    neotales.web.ApiTrace.new("act-1", "2026-01-01T00:00:00Z"),
+)
     .with_total_count(42u64)
 let col = neotales.web.ApiCollection.new(
     items, // Vec<Widget>
@@ -545,7 +551,7 @@ Everything is testable without sockets: `TestClient` (wraps
 `http.TestServer`) or `http.call_exchange`, fixed
 `std.sys.Clock.Fixed` / `std.sys.Random.Fixed`, `SessionStore.Memory`,
 `EventSink.Memory`, and `http.Client.Stub` for outbound calls. The
-package's own `src/web_tests.blood` (51 tests, plus the 22-test Microsoft
+package's own `src/web_tests.blood` (51 tests, plus the 23-test Microsoft
 REST suite in `src/rest_tests.blood`) is the reference —
 including cookie extraction across calls (headers are not auto-carried)
 and the Inertia assertion matrix. Patterns:
