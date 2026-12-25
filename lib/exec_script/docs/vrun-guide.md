@@ -98,7 +98,8 @@ empty values and spaces). Embedded `$@` joins values with spaces. `$0` is the
 literal `vrun`. `shift [N]` drops N leading arguments (default 1); shifting
 past the available arguments fails with status 1.
 
-`$?` and `$EXIT_CODE` both expand to the most recent completed status.
+`$?` and `$EXIT_CODE` both expand to the most recent completed status
+(the spelling `$EXITCODE` without the underscore is not a variable).
 `$*` joins positional values with spaces. These are read-only runtime facts:
 `$VAEL_OS` (`linux`, `macos`, `windows`, or `wasm`), `$VAEL_ARCH`
 (`x86_64` or `aarch64`), `$VAEL_OS_FAMILY` (`unix` or `windows`),
@@ -211,9 +212,12 @@ constructs and command substitutions.
 The subject can be bare or parenthesized. Labels are exact string matches;
 comma-separated labels are accepted. Arms use either `case label:`
 followed by statements, or `case label { ... }`. `default:` and
-`default { ... }` are both supported. A matching arm stops unless it
-executes `fallthrough` or `break`. `fallthrough` proceeds to the next arm
-(including `default`) only when the arm's last status is zero.
+`default { ... }` are both supported, must appear at most once, and no
+`case` arm may follow it. A matching arm stops unless it executes
+`fallthrough` or `break`. `fallthrough` is only allowed as the last
+statement of an arm that is not the last arm; it proceeds to the next arm
+(including `default`) regardless of the arm's status, which is preserved
+until the next arm produces its own.
 
 ```sh
 switch (kind) {
@@ -244,7 +248,8 @@ try {
 
 `return [code]` and `exit [code]` stop the current script scope with the
 given expanded integer code; with no argument they use the last status.
-Invalid numeric text becomes code 1. `exit` ends the script, while `return`
+Non-numeric code text is a `ScriptError.RuntimeError`, not a silent
+code 1. `exit` ends the script, while `return`
 ends its current group/scope.
 
 ```sh
@@ -300,7 +305,9 @@ discard/empty input target.
 
 `<<< WORD` supplies the expanded word and a newline as stdin. `<<EOF`
 collects lines through an exact delimiter line and expands `$` references in
-the body. A quoted delimiter (`<<'EOF'` or `<<"EOF"`) disables body
+the body — variables, `$((...))` arithmetic, and `$(...)` command
+substitutions alike. A quoted delimiter (`<<'EOF'` or `<<"EOF"`, including
+mixed forms like `<<E'O'F`) disables body
 expansion. Here-documents are collected after the command line's newline;
 their terminating delimiter must occupy a line by itself.
 
@@ -327,14 +334,14 @@ Builtins always resolve before external programs and fallback utilities.
 | --- | --- |
 | `cd` | `cd [DIR|-]`; no operand uses `HOME`, `-` returns to the previous directory and prints it. Updates `PWD`. |
 | `pwd`, `cwd` | Print the runner's current directory (`.` when unset). |
-| `pushd` | `pushd DIR`; changes directory and remembers the previous directory; prints the new path. |
-| `popd` | Return to the remembered previous directory; prints it. |
-| `export` | `export NAME[=VALUE] ...`; `-n` unsets subsequent names; `-p` is accepted and ignored. |
-| `unset` | `unset NAME ...`; option-like arguments are skipped. |
+| `pushd` | `pushd DIR`; pushes the current directory onto a stack, changes directory, and prints the new path. |
+| `popd` | Pops the directory stack and returns to it; prints it. Fails with status 1 when the stack is empty. |
+| `export` | `export NAME[=VALUE] ...`; `-n` unsets subsequent names; `-p` is accepted and ignored; unknown options fail with status 1. |
+| `unset` | `unset NAME ...`; `--` ends option processing; unknown options and invalid names fail with status 1. |
 | `true`, `false`, `:` | Return status 0, 1, and 0 respectively. |
-| `set` | `set -e` enables fail-fast; `set +e` disables it. Other option letters are accepted but ignored. `--` ends option processing. |
+| `set` | `set -e` enables fail-fast; `set +e` disables it. Unknown option letters fail with status 1. `--` ends option processing. |
 | `shift` | `shift [N]`, default 1; invalid/excess count returns status 1. |
-| `dotenv` | `dotenv [FILE ...]`; loads valid entries from the workspace dotenv format, default `.env`. Missing files report an error/status 1. Runtime facts cannot be overwritten. |
+| `dotenv` | `dotenv [FILE ...]`; loads valid entries from the workspace dotenv format, default `.env`. Missing, oversized, or syntactically invalid files (and invalid/read-only entries) report an error/status 1 without echoing file contents. Runtime facts cannot be overwritten. |
 | `test`, `[` | `test EXPR` / `[ EXPR ]` (closing `]` required). See tests below. |
 
 The `test` builtin supports a single non-empty string, unary `!`, `-e`,
@@ -362,25 +369,33 @@ not promises of full GNU/BSD option compatibility.
 | --- | --- | --- |
 | `echo` | Combined `-n`, `-e`, `-E` flags before operands; escapes are interpreted only with `-e` (`\n`, `\t`, `\r`, `\\`, `\a`, `\b`, `\f`, `\v`, `\e`, `\0`, `\xHH`). Default adds newline. | `echo -ne 'a\nb'` |
 | `print` | Combined `-n`, `-r`, and `--`; interprets escapes unless `-r`; default adds newline. | `print -r 'raw\ntext'` |
-| `printf` | `printf FORMAT [ARG ...]`; supports `%%`, `%s`, `%c`, `%d`/`%i`, `%u`, `%x`/`%X`, `%o`, `%f`/`%F`, `%e`/`%E`, `%g`/`%G`, flags `-+ #0`, width, precision, and format reuse while values remain. | `printf '%04d %s\n' 7 item` |
-| `cat` | `[-n|-b] [-s] [-E] [--] [FILE ...]`; accepts combined `-n`, `-b`, `-s`, `-E`, `-e`, `-t`, `-v`, `-A` (the latter marking behavior is simplified to line-end `$`). Reads stdin with no file or for `-`. | `cat -n input.txt` |
-| `which` | `[-a] [-s] [--] NAME ...`; searches script `PATH`; `-a` prints all matches, `-s` suppresses output. | `which -a tool` |
-| `mkdir` | `[-p] [--] DIR ...`; `-p` creates parent directories. | `mkdir -p build/out` |
-| `rm` | `[-r] [-f] [--] PATH ...`; `-R` aliases `-r`; refuses root, `.` and `..`; without `-r`, directories fail. Symlinks are removed as entries, not followed. | `rm -rf build` |
-| `cp` | `[-r] [--] SRC ... DEST`; `-R` aliases `-r`; directories require recursive mode. Recursive copy supports regular files/directories and rejects symlinks. | `cp -r assets backup` |
-| `mv` | `[-f] [--] SRC ... DEST`; multiple sources are accepted; `-f` permits removing an existing destination after a failed rename. | `mv -f old new` |
-| `touch` | `[--] FILE ...`; creates empty missing files; existing regular files are left unchanged (timestamps are not updated). | `touch build/ready` |
-| `sleep` | One non-negative numeric operand in seconds, `s`, or `ms`; validates only and does not suspend in the fallback implementation. | `sleep 250ms` |
+| `printf` | `printf FORMAT [ARG ...]`; supports `%%`, `%s`, `%b`, `%c`, `%d`/`%i`, `%u`, `%x`/`%X`, `%o`, `%f`/`%F`, `%e`/`%E`, `%g`/`%G`, flags `-+ #0`, width and precision (including `*` taken from an argument), and format reuse while values remain. Width/precision are capped at 65,536; format escapes are interpreted in a single pass; invalid numeric operands format as 0 with exit status 1. `#` adds `0x`/`0X` for non-zero hex and a leading `0` for octal. | `printf '%04d %s\n' 7 item` |
+| `cat` | `[-n|-b] [-s] [-E] [--] [FILE ...]`; accepts combined `-n`, `-b`, `-s`, `-E` only (unknown options fail). Without formatting flags it emits operand bytes verbatim, binary-safe. `-E` marks lines that end in a newline with `$`. Reads stdin with no file or for `-`, consuming it at most once. | `cat -n input.txt` |
+| `which` | `[-a] [-s] [--] NAME ...`; searches script `PATH`; `-a` prints all matches, `-s` suppresses output (and the not-found diagnostic). Unknown options fail with status 1. | `which -a tool` |
+| `mkdir` | `[-p] [--] DIR ...`; `-p` creates parent directories. Unknown options fail with status 1. | `mkdir -p build/out` |
+| `rm` | `[-r] [-f] [--] PATH ...`; `-R` aliases `-r`; refuses filesystem roots (`/` and `C:/`), and operands whose final component is `.` or `..` (checked before normalization, so `sub/.` is refused too); `rm -f` with no operands succeeds; without `-r`, directories fail. Symlinks are removed as entries, not followed, and operating through a symlink parent is refused. Unknown options fail with status 1. | `rm -rf build` |
+| `cp` | `[-r] [--] SRC ... DEST`; `-R` aliases `-r`; directories require recursive mode; multiple sources require a directory destination; copying a tree into itself or overwriting/operating through a symlink destination is refused. Recursive copy supports regular files/directories and rejects symlinks. Unknown options fail with status 1. | `cp -r assets backup` |
+| `mv` | `[-f] [--] SRC ... DEST`; multiple sources require a directory destination; a directory destination is never removed, even with `-f` (only a regular file or symlink may be unlinked before a forced retry). Dangling-symlink sources move fine; operating through a symlink parent is refused. Unknown options fail with status 1. | `mv -f old new` |
+| `touch` | `[--] FILE ...`; creates empty missing files; existing regular files are left unchanged (timestamps are not updated); trailing separators and symlink parents are refused; unknown options fail. | `touch build/ready` |
+| `sleep` | One non-negative numeric operand in seconds, `s`, or `ms` (`ms` requires an unsigned integer; `inf`/overflow are rejected); validates only and does not suspend in the fallback implementation. | `sleep 250ms` |
 
 ## Limits and errors
 
 `Runner.new()` defaults to a 100,000 total loop-body-entry budget, unlimited
-captured output, and no external-command timeout. Set limits with
+captured output, and a 300,000 ms (5 minute, `DEFAULT_TIMEOUT_MS`)
+script-wide monotonic deadline: the budget runs from the start of
+`output`/`run`, is checked between statements, loop iterations, and
+pipeline stages, and each external command receives at most the remaining
+time. Set limits with
 `.max_loop_iterations(n)`, `.max_output_bytes(n)`, and `.timeout_ms(ms)`;
 zero output cap and zero timeout mean unlimited/no bound. Output caps apply
 independently to final captured stdout and stderr. `stdout_truncated` and
 `stderr_truncated` report discarded bytes. Redirected file output and
-pipeline transport are not capped.
+pipeline transport are not capped. Lexing enforces the 1 MiB source and
+65,536-token caps during the scan; parsing caps nesting depth at 64 and the
+AST at 100,000 nodes; arithmetic nesting is likewise capped at 64;
+`rm`/`cp`/`glob` traversals examine at most 100,000 entries, and glob
+patterns at most 4,096 bytes.
 
 `Runner.output()` returns non-zero command status in `ScriptOutput.code`;
 `Runner.run()` fails instead. `set -e` can stop execution on an unhandled
