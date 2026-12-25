@@ -221,8 +221,11 @@ search order as `which_all_with`, so `which("python*")` always agrees
 with the first element of `which_all("python*")` when one exists);
 `which_all(pattern)` /
 `which_all_with(pattern, options)` return every match in search order,
-deduplicated. A pattern may be an exact name or a glob (`*`, `?`, `[...]`;
-case-insensitive on Windows, where on Windows entries must carry an allowed
+deduplicated. Within each directory, glob matches are sorted
+lexicographically by path (ASCII byte order), not by `extensions`
+precedence; directories themselves are visited in search order.
+A pattern may be an exact name or a glob (`*`, `?`, `[...]`;
+case-insensitive on Windows; entries there must carry an allowed
 extension and an extensionless pattern may match the stem, so `python*`
 matches `python3.exe`). Glob searches are capped at 1024 pattern bytes,
 10000 directory/entry visits, and 1024 results. A pattern containing a
@@ -464,7 +467,9 @@ running anything, for callers that source their own reporting.
   all matching variants per directory (Windows suffixed variants in
   extension order; explicit extensionless paths last), and globs (`*`,
   `?`, `[...]`; case-insensitive on Windows, allowed-extension-gated
-  there, stem matching for extensionless patterns) are capped at 1024
+  there, stem matching for extensionless patterns; matches within each
+  directory sorted lexicographically by path in ASCII byte order, not
+  by `extensions` precedence) are capped at 1024
   pattern bytes, 10000 visits, and 1024 results. Separator-bearing
   patterns are handled directly (exact variants, or the parent
   directory listed against the leaf glob).
