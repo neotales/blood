@@ -7,12 +7,31 @@ namespace neotales.azure.auth
 /// description is always safe to log. The raw field exists to send
 /// as an `Authorization: Bearer` value — never interpolate it into
 /// strings you print or return in errors.
-@derive(Eq)
+///
+/// Note on secret storage: `token` is a plain `str` for public-API
+/// compatibility with `neotales.vaults`, and `str` is not
+/// `std.crypto.Wipe`, so token bytes cannot be zeroized in place
+/// when a value is dropped. Callers should minimize copies and drop
+/// tokens promptly; wire buffers on the send path are wiped (see
+/// `tcp_round_trip_limited`). Equality compares the token with
+/// `std.crypto.ct_eq` (constant-time), never derived `Eq`.
 pub struct AccessToken {
     /// The bearer access token. Redacted in descriptions and errors.
     pub token: str,
     /// Expiry as Unix epoch seconds (UTC).
     pub expires_on_epoch_s: i64,
+}
+
+/// Equality for tokens: expiry compares normally, while `token`
+/// compares with `std.crypto.ct_eq` so a mismatched token does not
+/// leak its matching prefix through timing.
+impl std.Eq for AccessToken {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.expires_on_epoch_s != b.expires_on_epoch_s {
+            return false
+        }
+        std.crypto.ct_eq(std.bytes.of_str(a.token), std.bytes.of_str(b.token))
+    }
 }
 
 /// Builds a token from its bearer string and expiry.
@@ -35,9 +54,20 @@ pub fn AccessToken.is_expired(tok: AccessToken, now_epoch_s: i64) -> bool {
 
 /// Whether the token should be refreshed at `now_epoch_s`, given an
 /// early-refresh window of `window_s` seconds before expiry: true
-/// when expired, or when expiry falls within the window.
+/// when expired, or when expiry falls within the window. A
+/// non-positive window means "refresh only once expired". The
+/// comparison is overflow-safe for extreme `now_epoch_s` /
+/// `window_s` values (no checked-arithmetic trap).
 pub fn AccessToken.needs_refresh(tok: AccessToken, now_epoch_s: i64, window_s: i64) -> bool {
-    now_epoch_s + window_s >= tok.expires_on_epoch_s
+    if window_s <= 0i64 {
+        now_epoch_s >= tok.expires_on_epoch_s
+    } else if now_epoch_s >= tok.expires_on_epoch_s {
+        true
+    } else if now_epoch_s > 9223372036854775807i64 - window_s {
+        true
+    } else {
+        now_epoch_s + window_s >= tok.expires_on_epoch_s
+    }
 }
 
 /// The current Unix epoch time in seconds (UTC).
@@ -54,50 +84,105 @@ pub const DEFAULT_SCOPE: str = "https://vault.azure.net/.default"
 
 /// Converts an OAuth2 scope to the resource identifier used by the
 /// IMDS / App Service / Arc token endpoints: a trailing `/.default`
-/// is stripped (and a trailing `/` trimmed), so
+/// is stripped (and trailing `/` characters trimmed), so
 /// `https://vault.azure.net/.default` becomes
 /// `https://vault.azure.net`. An empty scope yields the Key Vault
-/// resource. A bare resource passes through unchanged.
+/// resource; so does a scope that is only `/.default` (stripping it
+/// would otherwise leave an empty resource). A bare resource — or
+/// an explicit delegated scope such as
+/// `https://graph.microsoft.com/User.Read` — passes through
+/// unchanged apart from trailing-slash trimming.
 pub fn scope_to_resource(scope: str) -> str {
-    let trimmed = if scope.trim().is_empty() { DEFAULT_SCOPE } else { scope.trim().clone() }
+    let trimmed = if scope.trim().is_empty() { DEFAULT_SCOPE } else { scope.trim() }
     let no_slash = strip_trailing_slash_az(trimmed)
-    if no_slash.ends_with("/.default") {
+    let resource = if no_slash.ends_with("/.default") {
         no_slash[0u64..no_slash.len() - 9u64].clone()
     } else {
-        no_slash.clone()
+        no_slash
+    }
+    if resource.trim().is_empty() {
+        "https://vault.azure.net"
+    } else {
+        resource.clone()
     }
 }
 
 /// Normalizes a caller-supplied scope-or-resource into an OAuth2
-/// scope ending in `/.default`: a bare resource gains the suffix,
-/// an explicit scope passes through, and empty yields
+/// scope ending in `/.default`: a bare resource (an origin such as
+/// `https://vault.azure.net`, or a single bare word) gains the
+/// suffix; an explicit scope passes through unchanged — that means
+/// a `/.default`-suffixed scope, a delegated scope carrying a
+/// permission path (`https://graph.microsoft.com/User.Read`), and
+/// a multi-scope string (`openid profile`). Empty yields
 /// `DEFAULT_SCOPE`.
 pub fn ensure_scope(scope: str) -> str {
-    let trimmed = if scope.trim().is_empty() { DEFAULT_SCOPE.clone() } else { scope.trim().clone() }
+    let trimmed = if scope.trim().is_empty() { DEFAULT_SCOPE } else { scope.trim() }
     let no_slash = strip_trailing_slash_az(trimmed)
-    if no_slash.ends_with("/.default") {
+    if no_slash.is_empty() {
+        return DEFAULT_SCOPE.clone()
+    }
+    if no_slash.ends_with("/.default") || no_slash.contains(" ") {
+        return no_slash.clone()
+    }
+    // A path segment after the origin marks an explicit delegated
+    // scope (`https://graph.microsoft.com/User.Read`); only a bare
+    // origin gains `/.default`.
+    let after_scheme: str = match find_substr_az_types(no_slash, "://") {
+        .Some(at) => no_slash[at + 3u64..],
+        .None => no_slash,
+    }
+    if after_scheme.contains("/") {
         no_slash.clone()
     } else {
         "${no_slash}/.default"
     }
 }
 
-/// Strips one trailing `/` unless it is the whole string.
-priv fn strip_trailing_slash_az(s: str) -> str {
-    if s.len() > 1u64 && s.ends_with("/") {
-        s[0u64..s.len() - 1u64].clone()
-    } else {
-        s.clone()
+/// The first index of `needle` in `text`, if any.
+priv fn find_substr_az_types(text: str, needle: str) -> Option<u64> {
+    let hay = std.bytes.of_str(text)
+    let ned = std.bytes.of_str(needle)
+    if ned.is_empty() || ned.len() > hay.len() {
+        return .None
     }
+    let i = 0u64
+    while i + ned.len() <= hay.len() {
+        let matched = true
+        let j = 0u64
+        while j < ned.len() {
+            if hay[i + j] != ned[j] {
+                matched = false
+            }
+            j = j + 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
 }
 
-/// Parses an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.fff][Z]`
-/// or with a `+HH:MM` / `-HH:MM` / `+HHMM` offset, or a bare local
-/// timestamp treated as UTC) into Unix epoch seconds. Returns
-/// `.None` on any malformed input.
+/// Strips every trailing `/` (a lone `"/"` becomes `""`).
+priv fn strip_trailing_slash_az(s: str) -> str {
+    let out: str = s.clone()
+    while out.ends_with("/") {
+        out = out[0u64..out.len() - 1u64].clone()
+    }
+    out
+}
+
+/// Parses an ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS[.fff]` plus a
+/// mandatory zone designator: `Z`, `+HH:MM`, `-HH:MM`, `+HHMM`,
+/// `-HHMM`, `+HH`, or `-HH`) into Unix epoch seconds. ASCII spaces
+/// before the zone designator are skipped (the `az` CLI emits
+/// `2026-12-14 20:00:00.000000 +01:00`). Returns `.None` on any
+/// malformed input, including timezone-less timestamps (a bare
+/// local time is never silently assumed UTC), trailing garbage
+/// after an offset, and leap seconds (`:60`).
 pub fn parse_iso8601_epoch_s(text: str) -> Option<i64> {
-    let t = text.trim().clone()
-    if t.len() < 19u64 {
+    let t = text.trim()
+    if t.len() < 20u64 {
         return .None
     }
     if t.byte(4u64) != 45u8 || t.byte(7u64) != 45u8 || (t.byte(10u64) != 84u8 && t.byte(10u64) != 32u8) || t.byte(13u64) != 58u8 || t.byte(16u64) != 58u8 {
@@ -109,7 +194,7 @@ pub fn parse_iso8601_epoch_s(text: str) -> Option<i64> {
     let hour = parse_fixed_digits_az(t, 11u64, 2u64)?
     let minute = parse_fixed_digits_az(t, 14u64, 2u64)?
     let second = parse_fixed_digits_az(t, 17u64, 2u64)?
-    if month < 1i64 || month > 12i64 || hour > 23i64 || minute > 59i64 || second > 60i64 {
+    if month < 1i64 || month > 12i64 || hour > 23i64 || minute > 59i64 || second > 59i64 {
         return .None
     }
     if day < 1i64 || day > days_in_month_az(year, month) {
@@ -126,9 +211,15 @@ pub fn parse_iso8601_epoch_s(text: str) -> Option<i64> {
             return .None
         }
     }
+    // `az` prints a space before the zone designator
+    // (`... +01:00`); skip ASCII spaces, then require exactly one
+    // complete designator and nothing after it.
+    while at < t.len() && t.byte(at) == 32u8 {
+        at = at + 1u64
+    }
     let offset_s: i64 = 0i64
     if at >= t.len() {
-        offset_s = 0i64
+        return .None
     } else if t.byte(at) == 90u8 || t.byte(at) == 122u8 {
         if at + 1u64 != t.len() {
             return .None
@@ -136,24 +227,26 @@ pub fn parse_iso8601_epoch_s(text: str) -> Option<i64> {
         offset_s = 0i64
     } else if t.byte(at) == 43u8 || t.byte(at) == 45u8 {
         let sign: i64 = if t.byte(at) == 43u8 { 1i64 } else { -1i64 }
-        let rest: str = t[at + 1u64..].clone()
-        let parts = rest.split(":")
-        if parts.len() == 2u64 {
-            let hh = parse_fixed_digits_az(rest, 0u64, 2u64)?
-            let mm = parse_fixed_digits_az(rest, 3u64, 2u64)?
+        let rest_len = t.len() - (at + 1u64)
+        if rest_len == 5u64 {
+            if t.byte(at + 3u64) != 58u8 {
+                return .None
+            }
+            let hh = parse_fixed_digits_az(t, at + 1u64, 2u64)?
+            let mm = parse_fixed_digits_az(t, at + 4u64, 2u64)?
             if hh > 23i64 || mm > 59i64 {
                 return .None
             }
             offset_s = sign * (hh * 3600i64 + mm * 60i64)
-        } else if rest.len() == 4u64 {
-            let hh = parse_fixed_digits_az(rest, 0u64, 2u64)?
-            let mm = parse_fixed_digits_az(rest, 2u64, 2u64)?
+        } else if rest_len == 4u64 {
+            let hh = parse_fixed_digits_az(t, at + 1u64, 2u64)?
+            let mm = parse_fixed_digits_az(t, at + 3u64, 2u64)?
             if hh > 23i64 || mm > 59i64 {
                 return .None
             }
             offset_s = sign * (hh * 3600i64 + mm * 60i64)
-        } else if rest.len() == 2u64 {
-            let hh = parse_fixed_digits_az(rest, 0u64, 2u64)?
+        } else if rest_len == 2u64 {
+            let hh = parse_fixed_digits_az(t, at + 1u64, 2u64)?
             if hh > 23i64 {
                 return .None
             }

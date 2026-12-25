@@ -15,15 +15,19 @@ pub enum AzureCredentialSource {
     /// Client-certificate service principal
     /// (`ClientCertificateCredential`).
     ClientCertificate(ClientCertificateCredential),
-    /// Azure CLI (`AzureCliCredential`).
+    /// Azure CLI (`AzureCliCredential`). Never runs implicitly:
+    /// it is present only when a caller explicitly adds it (see
+    /// `DefaultAzureCredential.with_azure_cli`).
     AzureCli(AzureCliCredential),
 }
 
 /// The ordered default Azure credential chain with thread-safe
-/// per-scope token caching (`TokenCache`) and an early-refresh
-/// window (default 120s before expiry): the first source that
-/// yields a token for a scope wins, and the result is served from
-/// cache until it nears expiry.
+/// per-scope token caching (`TokenCache`), singleflight refresh
+/// (concurrent callers for one scope share one refresh and its
+/// outcome, guarded by a per-scope generation), and an
+/// early-refresh window (default 120s before expiry): the first
+/// source that yields a token for a scope wins, and the result
+/// is served from cache until it nears expiry.
 pub struct DefaultAzureCredential {
     priv sources: Vec<AzureCredentialSource>,
     priv cache: TokenCache,
@@ -41,18 +45,30 @@ pub fn DefaultAzureCredential.with_refresh_window(sources: Vec<AzureCredentialSo
     DefaultAzureCredential { sources: sources.clone(), cache: TokenCache.with_refresh_window(refresh_window_s) }
 }
 
-/// The standard chain: Environment → Workload Identity → Managed
-/// Identity → Azure CLI. Sources that are not configured simply
-/// miss and the chain moves on. (The environment credential already
-/// dispatches to workload identity when applicable; the explicit
-/// workload source follows the documented Azure SDK ordering.)
+/// The standard chain: Environment → Managed Identity. Sources
+/// that are not configured simply miss and the chain moves on.
+/// (The environment credential already dispatches to workload
+/// identity and to the client-secret / client-certificate
+/// principals when applicable, so no separate workload source is
+/// listed — running it twice would only duplicate the failing
+/// exchange.)
+///
+/// The Azure CLI is deliberately excluded: running a subprocess
+/// implicitly is a consent decision, not a default. Add it
+/// explicitly with `DefaultAzureCredential.with_azure_cli`.
 pub fn DefaultAzureCredential.standard() -> DefaultAzureCredential {
     DefaultAzureCredential.new([
         .Environment(EnvironmentCredential.from_process_env()),
-        .WorkloadIdentity(WorkloadIdentityCredential.from_process_env()),
         .ManagedIdentity(ManagedIdentityCredential.from_process_env()),
-        .AzureCli(AzureCliCredential.new()),
     ])
+}
+
+/// Returns the chain with an Azure CLI source appended, explicitly
+/// opting in to `az account get-access-token` execution (see
+/// `AzureCliCredential` for the program/argument hardening).
+pub fn DefaultAzureCredential.with_azure_cli(move chain: DefaultAzureCredential, cred: AzureCliCredential) -> DefaultAzureCredential {
+    chain.sources.push(.AzureCli(cred.clone()))
+    chain
 }
 
 /// The chain's ordered sources.
@@ -101,7 +117,7 @@ pub fn DefaultAzureCredential.describe(chain: DefaultAzureCredential) -> str {
 
 /// Resolves one source for `scope` at `now_epoch_s`.
 priv fn resolve_source(source: AzureCredentialSource, scope: str, now_epoch_s: i64) -> AccessToken needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process } fails { AzureAuthError } {
-    match source.clone() {
+    match source {
         .Environment(provider) => provider.token_at(scope, now_epoch_s)?,
         .WorkloadIdentity(provider) => provider.token_at(scope, now_epoch_s)?,
         .ManagedIdentity(provider) => provider.token_at(scope, now_epoch_s)?,
@@ -111,39 +127,166 @@ priv fn resolve_source(source: AzureCredentialSource, scope: str, now_epoch_s: i
     }
 }
 
+/// Walks `sources` in order at `now_epoch_s` for `scope` and
+/// returns the first unexpired success. `MissingCredentials`
+/// falls through to the next source; `InvalidConfig` /
+/// `UnsupportedTls` are terminal (returned immediately, never
+/// masked by later sources); other errors are remembered (first
+/// one wins) while later sources still get their chance, and
+/// returned if nothing succeeds. Already-expired fresh tokens
+/// are rejected. An empty chain fails with `MissingCredentials`.
+priv fn chain_walk_sources(sources: Vec<AzureCredentialSource>, scope: str, now_epoch_s: i64) -> AccessToken needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process } fails { AzureAuthError } {
+    let first_error: Option<AzureAuthError> = .None
+    let saw_source: bool = false
+    for source in sources.clone() {
+        saw_source = true
+        let outcome: Result<AccessToken, AzureAuthError> = try { .Ok(resolve_source(source, scope, now_epoch_s)?) } catch { e => .Err(e.clone()) }
+        match outcome {
+            .Ok(tok) => {
+                if tok.is_expired(now_epoch_s) {
+                    if first_error.is_none() {
+                        first_error = .Some(AzureAuthError.MissingCredentials { message: "credential source returned an expired token" })
+                    }
+                } else {
+                    return tok.clone()
+                }
+            }
+            .Err(err) => {
+                match err.clone() {
+                    .InvalidConfig { .. } | .UnsupportedTls { .. } => fail err,
+                    .MissingCredentials { .. } => (),
+                    _ => {
+                        if first_error.is_none() {
+                            first_error = .Some(err.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match first_error {
+        .Some(err) => fail err,
+        .None => {
+            if saw_source {
+                fail AzureAuthError.MissingCredentials { message: "no credential source yielded a token" }
+            } else {
+                fail AzureAuthError.MissingCredentials { message: "azure credential chain has no sources" }
+            }
+        }
+    }
+}
+
+/// Brief pause between singleflight polls (monotonic-clock spin,
+/// so no extra service is required in `needs`).
+priv fn chain_pause() {
+    let until = std.perf.now_ns() + 1000000u64
+    while std.perf.now_ns() < until {}
+}
+
+/// Waits for the refresh of generation `seen_gen` (observed while
+/// another caller held the slot for `scope`) to finish. Returns
+/// the fresh token on success, fails with the shared error on
+/// failure, or returns `.None` when the state needs a fresh claim
+/// attempt (e.g. the refreshed entry is already stale at
+/// `now_epoch_s`).
+priv fn chain_wait_for_refresh(chain: DefaultAzureCredential, scope: str, seen_gen: u64, now_epoch_s: i64) -> Option<AccessToken> fails { AzureAuthError } {
+    loop {
+        let snap: (bool, u64, Option<AccessToken>, Option<AzureAuthError>) = chain.cache.refresh_snapshot(scope)
+        if !snap.0 && snap.1 != seen_gen {
+            match snap.2.clone() {
+                .Some(tok) => {
+                    if !tok.needs_refresh(now_epoch_s, chain.cache.refresh_window_s()) {
+                        return .Some(tok.clone())
+                    }
+                }
+                .None => (),
+            }
+            match snap.3.clone() {
+                .Some(err) => fail err,
+                .None => return .None,
+            }
+        }
+        chain_pause()
+    }
+}
+
 /// Acquires a token for `scope` at `now_epoch_s`: serves the cache
-/// while fresh, otherwise walks the chain in order, caching the
-/// first success under the normalized scope. When every source
-/// fails, the last source's error is returned; an empty chain fails
+/// while fresh, otherwise walks the chain in order — singleflighted
+/// per scope, so concurrent callers share one refresh (and its
+/// failure) instead of stampeding the sources or overwriting a
+/// fresher token with a slower earlier fetch — caching the first
+/// success under the normalized scope. When every source fails,
+/// the earliest non-missing error is returned (terminal
+/// configuration/TLS errors immediately); an empty chain fails
 /// with `MissingCredentials`.
 pub fn DefaultAzureCredential.token_at(chain: DefaultAzureCredential, scope: str, now_epoch_s: i64) -> AccessToken needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process } fails { AzureAuthError } {
     let key = ensure_scope(scope)
-    match chain.cache.lookup(key.clone(), now_epoch_s) {
-        .Some(tok) => return tok.clone(),
-        .None => (),
+    loop {
+        let decision: (u64, u64, Option<AccessToken>) = chain.cache.try_claim_refresh(key, now_epoch_s, false)
+        if decision.0 == 2u64 {
+            match decision.2.clone() {
+                .Some(tok) => return tok.clone(),
+                .None => (),
+            }
+        }
+        if decision.0 == 1u64 {
+            let gen = decision.1
+            let outcome: Result<AccessToken, AzureAuthError> = try { .Ok(chain_walk_sources(chain.sources, key, now_epoch_s)?) } catch { e => .Err(e.clone()) }
+            match outcome {
+                .Ok(tok) => {
+                    chain.cache.finish_refresh_success(key, gen, tok)
+                    return tok.clone()
+                }
+                .Err(err) => {
+                    chain.cache.finish_refresh_failure(key, gen, err)
+                    match chain.cache.lookup(key, now_epoch_s) {
+                        .Some(cached) => return cached.clone(),
+                        .None => fail err,
+                    }
+                }
+            }
+        }
+        // Another caller is refreshing this scope: share its outcome.
+        match chain_wait_for_refresh(chain, key, decision.1, now_epoch_s)? {
+            .Some(tok) => return tok.clone(),
+            .None => (),
+        }
     }
-    chain.token_force_refresh_at(key, now_epoch_s)?
 }
 
 /// Acquires a token for `scope` at `now_epoch_s`, ignoring any
-/// cached value, and caches the result.
+/// cached value, and caches the result. Singleflighted like
+/// `token_at`; freshly fetched already-expired tokens are
+/// rejected (see `chain_walk_sources`).
 pub fn DefaultAzureCredential.token_force_refresh_at(chain: DefaultAzureCredential, scope: str, now_epoch_s: i64) -> AccessToken needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process } fails { AzureAuthError } {
     let key = ensure_scope(scope)
-    let last_error: Option<AzureAuthError> = .None
-    for source in chain.sources.clone() {
-        let outcome: Result<AccessToken, AzureAuthError> = try { .Ok(resolve_source(source, key, now_epoch_s)?) } catch { e => .Err(e.clone()) }
-        match outcome {
-            .Ok(tok) => {
-                chain.cache.store(key.clone(), tok.clone())
-                return tok.clone()
+    loop {
+        let decision: (u64, u64, Option<AccessToken>) = chain.cache.try_claim_refresh(key, now_epoch_s, true)
+        if decision.0 == 1u64 {
+            let gen = decision.1
+            let outcome: Result<AccessToken, AzureAuthError> = try { .Ok(chain_walk_sources(chain.sources, key, now_epoch_s)?) } catch { e => .Err(e.clone()) }
+            match outcome {
+                .Ok(tok) => {
+                    chain.cache.finish_refresh_success(key, gen, tok)
+                    return tok.clone()
+                }
+                .Err(err) => {
+                    chain.cache.finish_refresh_failure(key, gen, err)
+                    fail err
+                }
             }
-            .Err(err) => last_error = .Some(err.clone()),
+        }
+        match chain_wait_for_refresh(chain, key, decision.1, now_epoch_s)? {
+            .Some(_) => (),
+            .None => (),
         }
     }
-    match last_error {
-        .Some(err) => fail err,
-        .None => fail AzureAuthError.MissingCredentials { message: "azure credential chain has no sources" },
-    }
+}
+
+/// Acquires a token for `scope` at the current time (see
+/// `token_at`), bypassing any fresh cached value.
+pub fn DefaultAzureCredential.token_force_refresh(chain: DefaultAzureCredential, scope: str) -> AccessToken needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock } fails { AzureAuthError } {
+    chain.token_force_refresh_at(scope, now_epoch_s())?
 }
 
 /// Acquires a token for `scope` at the current time (see

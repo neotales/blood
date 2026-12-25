@@ -4,7 +4,57 @@ namespace neotales.azure.auth
 /// a token is refreshed this long before its expiry.
 pub const DEFAULT_REFRESH_WINDOW_S: i64 = 120i64
 
-/// A thread-safe per-scope access-token cache.
+/// Maximum number of per-scope entries kept in a `TokenCache`:
+/// storing a new scope past the cap evicts the oldest entry, so
+/// unbounded dynamic scopes cannot grow memory without bound.
+pub const MAX_TOKEN_CACHE_ENTRIES: u64 = 1024u64
+
+/// Mutable cache state behind the mutex: the cached tokens plus
+/// singleflight bookkeeping. `refreshing` holds the scope whose
+/// refresh is in flight and its generation; `generations` keeps
+/// the latest generation per scope so a slower earlier fetch can
+/// never overwrite a newer one; `last_errors` lets waiters share
+/// one bounded failure instead of stampeding the chain.
+priv struct TokenCacheState {
+    priv entries: Vec<(str, AccessToken)>,
+    priv refreshing: Vec<(str, u64)>,
+    priv generations: Vec<(str, u64)>,
+    priv last_errors: Vec<(str, AzureAuthError)>,
+    priv next_generation: u64,
+}
+
+/// The index of `scope` in a `(str, T)` pair list, or `.None`.
+priv fn pair_index_of_scope<T>(pairs: view Vec<(str, T)>, scope: str) -> Option<u64> {
+    let i = 0u64
+    while i < pairs.len() {
+        if pairs[i].0 == scope {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Upserts `(scope, token)` into `state`, evicting the oldest
+/// entry when a new scope would exceed `MAX_TOKEN_CACHE_ENTRIES`.
+priv fn token_cache_upsert(mut state: TokenCacheState, scope: str, token: AccessToken) {
+    let existing: Option<u64> = pair_index_of_scope(state.entries, scope.clone())
+    match existing {
+        .Some(at) => {
+            state.entries[at] = (scope.clone(), token.clone())
+        }
+        .None => {
+            if state.entries.len() >= MAX_TOKEN_CACHE_ENTRIES {
+                let evicted: Option<(str, AccessToken)> = try { .Some(state.entries.remove(0u64)?) } catch { std.NotFound { .. } => .None }
+                let _ = evicted
+            }
+            state.entries.push((scope.clone(), token.clone()))
+        }
+    }
+}
+
+/// A thread-safe per-scope access-token cache with singleflight
+/// refresh bookkeeping (see `TokenCacheState`).
 ///
 /// Entries are keyed by the (normalized) scope they were acquired
 /// for, so tokens for different resources never alias. A lookup
@@ -12,20 +62,20 @@ pub const DEFAULT_REFRESH_WINDOW_S: i64 = 120i64
 /// early-refresh window (default 120s before `expires_on_epoch_s`);
 /// the caller re-acquires when a lookup misses.
 pub struct TokenCache {
-    priv state: std.sync.Shared<std.sync.Mutex<Vec<(str, AccessToken)>>>,
+    priv state: std.sync.Shared<std.sync.Mutex<TokenCacheState>>,
     priv refresh_window_s: i64,
 }
 
 /// Creates an empty cache with the default 120s early-refresh window.
 pub fn TokenCache.new() -> TokenCache {
-    TokenCache { state: std.sync.Shared.new_mutex([]), refresh_window_s: DEFAULT_REFRESH_WINDOW_S }
+    TokenCache { state: std.sync.Shared.new_mutex(TokenCacheState { entries: [], refreshing: [], generations: [], last_errors: [], next_generation: 0u64 }), refresh_window_s: DEFAULT_REFRESH_WINDOW_S }
 }
 
 /// Creates an empty cache with early-refresh window `refresh_window_s`
 /// seconds (negative windows clamp to 0).
 pub fn TokenCache.with_refresh_window(refresh_window_s: i64) -> TokenCache {
     let window = if refresh_window_s < 0i64 { 0i64 } else { refresh_window_s }
-    TokenCache { state: std.sync.Shared.new_mutex([]), refresh_window_s: window }
+    TokenCache { state: std.sync.Shared.new_mutex(TokenCacheState { entries: [], refreshing: [], generations: [], last_errors: [], next_generation: 0u64 }), refresh_window_s: window }
 }
 
 /// The early-refresh window of this cache, in seconds.
@@ -44,18 +94,23 @@ pub fn TokenCache.close(move cache: TokenCache) {
 /// A secret-free description: entry count and refresh window (never
 /// a scope's token).
 pub fn TokenCache.describe(cache: TokenCache) -> str {
-    let count = std.sync.Shared.with_mutex(cache.state, { v => v.len() })
+    let count = std.sync.Shared.with_mutex(cache.state, { v => v.entries.len() })
     "TokenCache { entries: ${count}, refresh_window_s: ${cache.refresh_window_s} }"
 }
 
-/// The cached token for `scope`, fresh or not, if any.
+/// The cached token for `scope`, fresh or not, if any. Reads a
+/// single entry: the whole entry list is never cloned just to
+/// look one scope up.
 pub fn TokenCache.get(cache: TokenCache, scope: str) -> Option<AccessToken> {
     std.sync.Shared.with_mutex(cache.state, { v => {
         let found: Option<AccessToken> = .None
-        for entry in v.clone() {
-            if entry.0 == scope {
-                found = .Some(entry.1.clone())
+        let i = 0u64
+        while i < v.entries.len() {
+            if v.entries[i].0 == scope {
+                found = .Some(v.entries[i].1.clone())
+                break
             }
+            i = i + 1u64
         }
         found
     } })
@@ -82,37 +137,166 @@ pub fn TokenCache.is_fresh(cache: TokenCache, scope: str, now_epoch_s: i64) -> b
 }
 
 /// Stores `token` under `scope`, replacing any previous entry for
-/// that scope.
+/// that scope (bounded by `MAX_TOKEN_CACHE_ENTRIES`).
 pub fn TokenCache.store(cache: TokenCache, scope: str, token: AccessToken) {
     std.sync.Shared.with_mutex(cache.state, { mut v => {
-        let kept: Vec<(str, AccessToken)> = []
-        for entry in v.clone() {
-            if entry.0 != scope {
-                kept.push(entry.clone())
-            }
-        }
-        kept.push((scope.clone(), token.clone()))
-        v = kept
+        token_cache_upsert(mut v, scope.clone(), token.clone())
         ()
     } })
 }
 
-/// Drops the cached token for `scope`, if any; other scopes are
-/// unaffected.
+/// Drops the cached token (and shared error) for `scope`, if any;
+/// other scopes are unaffected.
 pub fn TokenCache.invalidate(cache: TokenCache, scope: str) {
     std.sync.Shared.with_mutex(cache.state, { mut v => {
-        let kept: Vec<(str, AccessToken)> = []
-        for entry in v.clone() {
-            if entry.0 != scope {
-                kept.push(entry.clone())
+        match pair_index_of_scope(v.entries, scope.clone()) {
+            .Some(at) => {
+                let removed: Option<(str, AccessToken)> = try { .Some(v.entries.remove(at)?) } catch { std.NotFound { .. } => .None }
+                let _ = removed
             }
+            .None => (),
         }
-        v = kept
+        match pair_index_of_scope(v.last_errors, scope.clone()) {
+            .Some(at) => {
+                let removed_err: Option<(str, AzureAuthError)> = try { .Some(v.last_errors.remove(at)?) } catch { std.NotFound { .. } => .None }
+                let _ = removed_err
+            }
+            .None => (),
+        }
         ()
     } })
 }
 
-/// Drops every cached token.
+/// Drops every cached token and shared error (in-flight refresh
+/// claims are left to their owners, whose generations still guard
+/// publication).
 pub fn TokenCache.clear(cache: TokenCache) {
-    std.sync.Shared.with_mutex(cache.state, { mut v => { v = []; () } })
+    std.sync.Shared.with_mutex(cache.state, { mut v => { v.entries = []; v.last_errors = []; () } })
+}
+
+/// Tries to claim the singleflight refresh slot for `scope`.
+/// Returns `(kind, generation, fresh_token)`: kind 2 = fresh
+/// cache hit (token present), 1 = claimed (generation is the
+/// claim's), 0 = another caller is refreshing (generation is the
+/// generation last observed for `scope`). When `ignore_fresh` is
+/// set, a fresh cache entry does not short-circuit the claim.
+pub fn TokenCache.try_claim_refresh(cache: TokenCache, scope: str, now_epoch_s: i64, ignore_fresh: bool) -> (u64, u64, Option<AccessToken>) {
+    let window = cache.refresh_window_s
+    std.sync.Shared.with_mutex(cache.state, { mut v => {
+        if !ignore_fresh {
+            match pair_index_of_scope(v.entries, scope.clone()) {
+                .Some(at) => {
+                    let current = v.entries[at].1.clone()
+                    let gen: u64 = match pair_index_of_scope(v.generations, scope.clone()) {
+                        .Some(gat) => v.generations[gat].1,
+                        .None => v.next_generation,
+                    }
+                    if !current.needs_refresh(now_epoch_s, window) {
+                        return (2u64, gen, .Some(current))
+                    }
+                }
+                .None => (),
+            }
+        }
+        match pair_index_of_scope(v.refreshing, scope.clone()) {
+            .Some(_) => {
+                let observed: u64 = match pair_index_of_scope(v.generations, scope.clone()) {
+                    .Some(gat) => v.generations[gat].1,
+                    .None => v.next_generation,
+                }
+                (0u64, observed, .None)
+            }
+            .None => {
+                v.next_generation = v.next_generation + 1u64
+                let gen = v.next_generation
+                match pair_index_of_scope(v.generations, scope.clone()) {
+                    .Some(gat) => {
+                        v.generations[gat] = (scope.clone(), gen)
+                    }
+                    .None => v.generations.push((scope.clone(), gen)),
+                }
+                v.refreshing.push((scope.clone(), gen))
+                (1u64, gen, .None)
+            }
+        }
+    } })
+}
+
+/// Publishes a successful refresh (only if `generation` is still
+/// the current generation for `scope` — a stale slower fetch
+/// never overwrites a newer one) and frees the refresh slot.
+pub fn TokenCache.finish_refresh_success(cache: TokenCache, scope: str, generation: u64, token: AccessToken) {
+    std.sync.Shared.with_mutex(cache.state, { mut v => {
+        let current: u64 = match pair_index_of_scope(v.generations, scope.clone()) {
+            .Some(gat) => v.generations[gat].1,
+            .None => 0u64,
+        }
+        if current == generation {
+            token_cache_upsert(mut v, scope.clone(), token.clone())
+            match pair_index_of_scope(v.last_errors, scope.clone()) {
+                .Some(at) => {
+                    let _removed: Option<(str, AzureAuthError)> = try { .Some(v.last_errors.remove(at)?) } catch { std.NotFound { .. } => .None }
+                }
+                .None => (),
+            }
+        }
+        match pair_index_of_scope(v.refreshing, scope.clone()) {
+            .Some(at) => {
+                if v.refreshing[at].1 == generation {
+                    let _taken: Option<(str, u64)> = try { .Some(v.refreshing.remove(at)?) } catch { std.NotFound { .. } => .None }
+                }
+            }
+            .None => (),
+        }
+        ()
+    } })
+}
+
+/// Publishes a failed refresh (shared with waiters) and frees the
+/// refresh slot.
+pub fn TokenCache.finish_refresh_failure(cache: TokenCache, scope: str, generation: u64, err: AzureAuthError) {
+    std.sync.Shared.with_mutex(cache.state, { mut v => {
+        let current: u64 = match pair_index_of_scope(v.generations, scope.clone()) {
+            .Some(gat) => v.generations[gat].1,
+            .None => 0u64,
+        }
+        if current == generation {
+            match pair_index_of_scope(v.last_errors, scope.clone()) {
+                .Some(at) => {
+                    v.last_errors[at] = (scope.clone(), err.clone())
+                }
+                .None => v.last_errors.push((scope.clone(), err.clone())),
+            }
+        }
+        match pair_index_of_scope(v.refreshing, scope.clone()) {
+            .Some(at) => {
+                if v.refreshing[at].1 == generation {
+                    let _taken: Option<(str, u64)> = try { .Some(v.refreshing.remove(at)?) } catch { std.NotFound { .. } => .None }
+                }
+            }
+            .None => (),
+        }
+        ()
+    } })
+}
+
+/// A snapshot of the refresh state for `scope`:
+/// `(refreshing, generation, cached_token, last_error)`.
+pub fn TokenCache.refresh_snapshot(cache: TokenCache, scope: str) -> (bool, u64, Option<AccessToken>, Option<AzureAuthError>) {
+    std.sync.Shared.with_mutex(cache.state, { v => {
+        let refreshing: bool = pair_index_of_scope(v.refreshing, scope.clone()).is_some()
+        let generation: u64 = match pair_index_of_scope(v.generations, scope.clone()) {
+            .Some(gat) => v.generations[gat].1,
+            .None => v.next_generation,
+        }
+        let token: Option<AccessToken> = match pair_index_of_scope(v.entries, scope.clone()) {
+            .Some(at) => .Some(v.entries[at].1.clone()),
+            .None => .None,
+        }
+        let err: Option<AzureAuthError> = match pair_index_of_scope(v.last_errors, scope.clone()) {
+            .Some(at) => .Some(v.last_errors[at].1.clone()),
+            .None => .None,
+        }
+        (refreshing, generation, token, err)
+    } })
 }
