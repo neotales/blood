@@ -13,14 +13,15 @@ and zero network capabilities: trace context arrives as plain W3C
 strings, and storage goes through the `neotales.db.Db` service you
 provide. Blood and its crypto are pre-alpha and unaudited (see the
 workspace `AGENTS.md`); do not use the hash chain as a production
-tamper-evidence root until Wave 3's crypto audit.
+tamper-evidence root until an independent crypto audit of the
+stdlib SHA-256 implementation.
 
 ## Install
 
 This package lives at `lib/audit` in the `neotales/blood` workspace:
 
 ```sh
-blood pkg add github:neotales/blood@v0.1.0 --path lib/audit
+blood pkg add github:neotales/blood --path lib/audit   # no version tag is published yet; pin a commit instead
 ```
 
 All symbols live in the `neotales.audit` namespace; examples below
@@ -110,8 +111,9 @@ and closures cannot be stored in structs:
 1. **`AuditSink` service** — provide one layer lexically:
    `AuditSink.Memory`, `AuditSink.Log(policy)`, or
    `AuditSink.Db(table)` (needs a `neotales.db.Db` layer beside it).
-   Call `AuditSink.write(record)?`, `AuditSink.query(q)?`,
-   `AuditSink.records()?`, `AuditSink.log_lines()`.
+   Call `AuditSink.write(record)?`, `AuditSink.write_batch(records)?`,
+   `AuditSink.query(q)?`, `AuditSink.get_by_id(id)?`,
+   `AuditSink.records()?`, `AuditSink.log_lines()`, `AuditSink.name()`.
 2. **Concrete sink values** — `MemorySink`, `LogSink`, `DbAuditSink`,
    `FailingSink` (scripted failures for tests), composed by the
    pipeline as tagged `Sink` values (`Sink.memory()`, `Sink.log(p)`,
@@ -148,7 +150,7 @@ let pipe = neotales.audit.AuditPipeline.new(
         .with_privacy(neotales.audit.PrivacyPolicy.with_modes(.Masked, .Subnet))
         .with_enrichment(neotales.audit.Enrichment.new().with_node("auth-01").with_service_name("vaelspire")),
 )?
-let report = pipe.emit(record)?
+let report = pipe.emit(move record)   // emit() never fails: no `fails` row, error rides in the report
 ```
 
 ### Buffered sinks (bounded retry queue)
@@ -168,7 +170,13 @@ known-unapplied `Transient` failures; waits follow
 are *recorded* (`buffered_waits_ms()`) rather than slept, so drains
 never block on wall-clock time. A record that ultimately fails is
 isolated in `buffered_failures()` (poison pill) and never blocks its
-neighbours; `Uncertain` outcomes are never retried.
+neighbours; `Uncertain` outcomes are never retried. Retained
+failure/wait diagnostics are bounded rings (`MAX_BUFFERED_FAILURES`
+= 128, `MAX_BUFFERED_WAITS_MS` = 256, most-recent kept) with exact
+lifetime counters (`failure_count()`); drain them with
+`drain_buffered_failures()` or drop them with
+`clear_buffered_diagnostics()` (also on `AuditPipeline`) so a
+sustained outage cannot OOM the process.
 
 ## Hash chain
 
@@ -226,12 +234,26 @@ names stay within 63 bytes everywhere.
 | ClickHouse, D1 | **no — `Unsupported`, DDL only** | none |
 
 Stored rows are decoded strictly: bad IDs/outcomes, out-of-range
-trace flags, malformed or non-object JSON fail `Validation` instead
-of returning partial records. DB failures narrow by delivery safety
-(constraint -> `Permanent`, connection -> `Uncertain` — a drop after
-`INSERT`/`COMMIT` is sent leaves persistence indeterminate, so it is
-never blind-retried and a hash chain halts on it — unsupported
-dialect -> `Unsupported`; see `AuditError.from_db`).
+trace flags, malformed or non-object JSON fail `Validation`, and
+the decoded record is then fully `validate()`d, so tampered or
+directly-inserted rows (blank/oversized fields, invalid W3C IDs,
+NULs, CR/LF in `trace_state`, oversized payloads) are rejected
+instead of returning partial records. `write_batch` is
+**non-atomic** on the DB sink (validate-all, then insert in order
+with one shared INSERT; rows before a failure stay committed —
+`MemorySink`/`LogSink` batches are atomic). DB write failures
+narrow by delivery safety (constraint -> `Permanent`, post-send
+connection drop -> `Uncertain` so a hash chain halts and the write
+is never blind-retried, `SQLITE_BUSY` lock contention ->
+`Transient`, unsupported dialect -> `Unsupported`; all messages
+are `DbError.describe_redacted()` only, never raw server text).
+Read failures (`get_by_id`/`query_sink`/`all_records`) narrow via
+`AuditError.from_db_read`, where connection failures are
+`Transient`. Exact-match SQL filters use binary collation
+(PostgreSQL `C`, MySQL `utf8mb4_bin`, MSSQL `Latin1_General_BIN2`)
+to match `MemorySink` semantics. Note `query_sink`'s cursor fetch,
+`COUNT(*)`, and page `SELECT` are not snapshot-isolated, so
+concurrent inserts can drift `total`.
 
 ## Queries
 
@@ -252,7 +274,7 @@ unapplied), `Transient` (known unapplied, retryable), `Uncertain`
 (outcome unknown — reconcile, don't blind-retry), `Halted`
 (chain awaiting reconciliation), `Closed`, `Validation`,
 `Unsupported`, `Db`. Helpers: `kind()`, `describe()`, `is_retryable()`,
-`is_outcome_unknown()`, `from_db(err)`.
+`is_outcome_unknown()`, `from_db(err)` / `from_db_read(err)`.
 
 ## Testing (zero sockets)
 

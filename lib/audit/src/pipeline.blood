@@ -227,7 +227,9 @@ pub fn merge_otel_context(target: AuditOtelContext, ambient: AuditOtelContext) -
             }
         }
     }
-    if out.service_name.is_none() {
+    // `service_name` fills only from a *valid* ambient context; an
+    // invalid ambient must never stamp an invalid value onto the target.
+    if out.service_name.is_none() && ambient_ok {
         out.service_name = ambient.service_name.clone()
     }
     out
@@ -355,6 +357,16 @@ pub struct BufferedFailure {
     pub dropped_on_enqueue: bool,
 }
 
+/// Maximum retained `BufferedFailure` entries per buffered sink.
+/// Older failures are evicted (most-recent ring); the exact lifetime
+/// count stays in `BufferedSink.failure_count()`, so a sustained
+/// outage or flood cannot grow diagnostics without bound (OOM).
+pub const MAX_BUFFERED_FAILURES: u64 = 128u64
+
+/// Maximum retained retry-wait entries per buffered sink (most-recent
+/// ring; lifetime totals remain observable via delivery counters).
+pub const MAX_BUFFERED_WAITS_MS: u64 = 256u64
+
 /// A queued record plus its encoded byte cost.
 priv struct QueuedRecord {
     priv record: AuditRecord,
@@ -378,12 +390,13 @@ pub struct BufferedSink {
     priv waits: Vec<u64>,
     priv delivered: u64,
     priv dropped: u64,
+    priv total_failures: u64,
 }
 
 /// Creates a buffered sink over `sink`, validating `config`.
 pub fn BufferedSink.new(move sink: Sink, move config: QueueConfig) -> BufferedSink fails { AuditError } {
     config.validate()?
-    BufferedSink { sink, config, queue: [], queued_bytes: 0u64, failures: [], waits: [], delivered: 0u64, dropped: 0u64 }
+    BufferedSink { sink, config, queue: [], queued_bytes: 0u64, failures: [], waits: [], delivered: 0u64, dropped: 0u64, total_failures: 0u64 }
 }
 
 /// The buffered sink's logical name.
@@ -421,14 +434,67 @@ pub fn BufferedSink.dropped_count(sink: BufferedSink) -> u64 {
     sink.dropped
 }
 
-/// Every failure recorded, in order.
+/// Retained failures, oldest-to-newest, capped at
+/// `MAX_BUFFERED_FAILURES` (most recent kept; see `failure_count()`
+/// for the exact lifetime total).
 pub fn BufferedSink.failures(sink: BufferedSink) -> Vec<BufferedFailure> {
     sink.failures.clone()
 }
 
-/// Every retry wait computed so far, in order (milliseconds).
+/// Exact lifetime failure count (enqueue drops + delivery failures),
+/// regardless of the retained ring cap.
+pub fn BufferedSink.failure_count(sink: BufferedSink) -> u64 {
+    sink.total_failures
+}
+
+/// Drops all retained failures and waits (lifetime counters are
+/// kept). Call periodically under sustained failure so diagnostic
+/// retention stays bounded even before the ring cap.
+pub fn BufferedSink.clear_diagnostics(mut sink: BufferedSink) {
+    sink.failures.clear()
+    sink.waits.clear()
+}
+
+/// Removes and returns all retained failures (bounded ring, so at
+/// most `MAX_BUFFERED_FAILURES` entries), clearing the retention.
+pub fn BufferedSink.drain_failures(mut sink: BufferedSink) -> Vec<BufferedFailure> {
+    std.mem.take(mut sink.failures)
+}
+
+/// Retained retry waits, in order (milliseconds), capped at
+/// `MAX_BUFFERED_WAITS_MS` (most recent kept).
 pub fn BufferedSink.waits_ms(sink: BufferedSink) -> Vec<u64> {
     sink.waits.clone()
+}
+
+/// Records one failure in the bounded most-recent ring and bumps the
+/// exact lifetime counter.
+priv fn BufferedSink.record_failure(mut sink: BufferedSink, move failure: BufferedFailure) {
+    sink.total_failures = sink.total_failures.saturating_add(1u64)
+    sink.failures.push(move failure)
+    while sink.failures.len() > MAX_BUFFERED_FAILURES {
+        let kept: Vec<BufferedFailure> = []
+        let i = 1u64
+        while i < sink.failures.len() {
+            kept.push(sink.failures[i].clone())
+            i += 1u64
+        }
+        sink.failures = kept
+    }
+}
+
+/// Records one computed retry wait in the bounded most-recent ring.
+priv fn BufferedSink.record_wait(mut sink: BufferedSink, wait: u64) {
+    sink.waits.push(wait)
+    while sink.waits.len() > MAX_BUFFERED_WAITS_MS {
+        let kept: Vec<u64> = []
+        let i = 1u64
+        while i < sink.waits.len() {
+            kept.push(sink.waits[i])
+            i += 1u64
+        }
+        sink.waits = kept
+    }
 }
 
 /// The held sink's records when it is a memory sink, else empty.
@@ -455,24 +521,28 @@ pub fn BufferedSink.enqueue(mut sink: BufferedSink, move record: AuditRecord, by
     let id = record.id_text()
     if bytes > sink.config.max_record_bytes {
         let err = AuditError.permanent(name, "record encoded size exceeds the buffered sink max_record_bytes")
-        sink.failures.push(BufferedFailure { sink_name: name.clone(), record_id: id, error: err.clone(), attempts: 1u64, dropped_on_enqueue: true })
-        sink.dropped = sink.dropped + 1u64
+        sink.record_failure(move BufferedFailure { sink_name: name.clone(), record_id: id, error: err.clone(), attempts: 1u64, dropped_on_enqueue: true })
+        sink.dropped = sink.dropped.saturating_add(1u64)
         return SinkOutcome.rejected(name, move err)
     }
     if sink.queue.len() >= sink.config.capacity {
         let err = AuditError.permanent(name, "buffered queue capacity reached")
-        sink.failures.push(BufferedFailure { sink_name: name.clone(), record_id: id, error: err.clone(), attempts: 1u64, dropped_on_enqueue: true })
-        sink.dropped = sink.dropped + 1u64
+        sink.record_failure(move BufferedFailure { sink_name: name.clone(), record_id: id, error: err.clone(), attempts: 1u64, dropped_on_enqueue: true })
+        sink.dropped = sink.dropped.saturating_add(1u64)
         return SinkOutcome.rejected(name, move err)
     }
-    if sink.queued_bytes + bytes > sink.config.max_queue_bytes {
+    // Overflow-safe budget check (never `queued + bytes`, which traps
+    // under `@overflow(trap)` when `max_queue_bytes` nears `u64::MAX`):
+    // the invariant `queued_bytes <= max_queue_bytes` makes the
+    // subtraction safe, and the saturating guard covers any drift.
+    if sink.queued_bytes > sink.config.max_queue_bytes || bytes > sink.config.max_queue_bytes - sink.queued_bytes {
         let err = AuditError.permanent(name, "buffered queue byte budget exceeded")
-        sink.failures.push(BufferedFailure { sink_name: name.clone(), record_id: id, error: err.clone(), attempts: 1u64, dropped_on_enqueue: true })
-        sink.dropped = sink.dropped + 1u64
+        sink.record_failure(move BufferedFailure { sink_name: name.clone(), record_id: id, error: err.clone(), attempts: 1u64, dropped_on_enqueue: true })
+        sink.dropped = sink.dropped.saturating_add(1u64)
         return SinkOutcome.rejected(name, move err)
     }
     sink.queue.push(QueuedRecord { record, bytes })
-    sink.queued_bytes = sink.queued_bytes + bytes
+    sink.queued_bytes = sink.queued_bytes.saturating_add(bytes)
     if sink.queue.len() >= sink.config.batch_size {
         sink.drain_batch(sink.config.batch_size)
     }
@@ -507,8 +577,11 @@ priv fn BufferedSink.drain_batch(mut sink: BufferedSink, n: u64) -> () needs { n
 }
 
 /// Drains every queued entry now, isolating poison pills per record.
+/// Moves the whole queue out with `std.mem.take` instead of cloning
+/// the remaining queue entry-by-entry.
 pub fn BufferedSink.flush_all(mut sink: BufferedSink) -> () needs { neotales.db.Db } {
-    let batch = sink.take_batch(sink.queue.len())
+    let batch = std.mem.take(mut sink.queue)
+    sink.queued_bytes = 0u64
     for entry in batch {
         sink.deliver(entry)
     }
@@ -528,16 +601,16 @@ priv fn BufferedSink.deliver(mut sink: BufferedSink, entry: QueuedRecord) -> () 
         let outcome: Result<(), AuditError> = try { sink.sink.write(entry.record)?; .Ok(()) } catch { e => .Err(e.clone()) }
         match outcome {
             .Ok(()) => {
-                sink.delivered = sink.delivered + 1u64
+                sink.delivered = sink.delivered.saturating_add(1u64)
                 break
             },
             .Err(e) => {
                 if e.is_retryable() && attempt < sink.config.max_attempts {
                     let wait = seq.next_delay(mut rng)
-                    sink.waits.push(wait)
+                    sink.record_wait(wait)
                 } else {
-                    sink.failures.push(BufferedFailure { sink_name: sink.sink.sink_name(), record_id: entry.record.id_text(), error: e.clone(), attempts: attempt, dropped_on_enqueue: false })
-                    sink.dropped = sink.dropped + 1u64
+                    sink.record_failure(move BufferedFailure { sink_name: sink.sink.sink_name(), record_id: entry.record.id_text(), error: e.clone(), attempts: attempt, dropped_on_enqueue: false })
+                    sink.dropped = sink.dropped.saturating_add(1u64)
                     break
                 }
             },
@@ -584,6 +657,10 @@ pub fn AuditPipeline.new(move chained: Option<HashChainSink>, move sync_sinks: V
     }
     validate_optional_text("node", config.enrichment.node, MAX_AUDIT_NODE_BYTES)?
     validate_optional_text("service_name", config.enrichment.service_name, MAX_SERVICE_NAME_BYTES)?
+    // Validate the ambient trace context at construction too, so an
+    // invalid `enrichment.otel` fails fast here instead of silently
+    // poisoning (or being dropped by) every emit.
+    config.enrichment.otel.validate()?
     AuditPipeline { chained, sync_sinks, buffered, config, closed: false }
 }
 
@@ -642,6 +719,32 @@ pub fn AuditPipeline.buffered_waits_ms(pipe: AuditPipeline) -> Vec<u64> {
         }
     }
     out
+}
+
+/// Removes and returns all retained buffered failures across sinks
+/// (each sink's ring is capped at `MAX_BUFFERED_FAILURES`), clearing
+/// retained diagnostics. Lifetime counters are preserved.
+pub fn AuditPipeline.drain_buffered_failures(mut pipe: AuditPipeline) -> Vec<BufferedFailure> {
+    let out: Vec<BufferedFailure> = []
+    let i = 0u64
+    while i < pipe.buffered.len() {
+        for failure in pipe.buffered[i].drain_failures() {
+            out.push(failure.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Clears all retained buffered failures and retry waits across
+/// sinks (lifetime counters preserved), bounding diagnostic memory
+/// under sustained outages.
+pub fn AuditPipeline.clear_buffered_diagnostics(mut pipe: AuditPipeline) {
+    let i = 0u64
+    while i < pipe.buffered.len() {
+        pipe.buffered[i].clear_diagnostics()
+        i += 1u64
+    }
 }
 
 /// Records held by sync sink `index` when it is a memory sink.
@@ -744,7 +847,10 @@ pub fn AuditPipeline.emit(mut pipe: AuditPipeline, move record: AuditRecord) -> 
         }
         i += 1u64
     }
-    let bytes = current.encoded_bytes()
+    // Only pay the canonical-encode cost of `encoded_bytes()` when a
+    // buffered sink will actually consume it; memory/log/DB-only
+    // emits skip it entirely (it re-encodes both JSON payloads).
+    let bytes = if pipe.buffered.is_empty() { 0u64 } else { current.encoded_bytes() }
     let j = 0u64
     while j < pipe.buffered.len() {
         let outcome = pipe.buffered[j].enqueue(move current.clone(), bytes)
@@ -774,9 +880,9 @@ priv fn flush_totals(pipe: AuditPipeline) -> FlushReport {
     let dropped: u64 = 0u64
     let failures: u64 = 0u64
     for sink in pipe.buffered.clone() {
-        delivered = delivered + sink.delivered_count()
-        dropped = dropped + sink.dropped_count()
-        failures = failures + sink.failures().len()
+        delivered = delivered.saturating_add(sink.delivered_count())
+        dropped = dropped.saturating_add(sink.dropped_count())
+        failures = failures.saturating_add(sink.failure_count())
     }
     FlushReport { delivered_total: delivered, dropped_total: dropped, failure_count: failures, error: .None }
 }

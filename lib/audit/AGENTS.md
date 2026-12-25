@@ -13,7 +13,9 @@ strings; storage goes through the provided `neotales.db.Db`.
   `Closed`/`Halted`/`Validation`/`Unsupported`/`Db`, each fielded
   variant carries a sanitized `message`), `kind()`, `describe()`,
   `is_retryable()` (Transient only), `is_outcome_unknown()`
-  (Uncertain/Halted), `from_db(DbError)`.
+  (Uncertain/Halted), `from_db(DbError)` (writes; `SQLITE_BUSY`
+  -> Transient), `from_db_read(DbError)` (reads; connection ->
+  Transient). Both redact via `describe_redacted()`.
 - `record.blood` — `AuditOutcome` (`Ok`/`Denied`/`Error`, `as_str`,
   `parse`), `AuditOtelContext` (+ `from_traceparent`/`to_traceparent`),
   `AuditRecord`, `validate()`, exact bounds as `MAX_*` consts
@@ -45,8 +47,9 @@ strings; storage goes through the provided `neotales.db.Db`.
   the report), `try_emit`, `flush`, `shutdown`,
   `chain_state`, `reconcile_chain`, accessors
   (`sync_memory_records(i)`, `sync_log_lines(i)`,
-  `buffered_memory_records(i)`, `buffered_failures()`,
-  `buffered_waits_ms()`, `buffered_failing_attempts(i)`),
+  `buffered_memory_records(i)`, `buffered_failures()`, `buffered_waits_ms()`,
+  `buffered_failing_attempts(i)`, `drain_buffered_failures()`,
+  `clear_buffered_diagnostics()`),
   `PipelineConfig`, `Enrichment`, `QueueConfig`, `BufferedSink`.
 - `query.blood` — `AuditQuery` (`tenant_id`, `user_id`, `name`,
   `outcome`, `since_unix`, `until_unix`, `limit`=50 clamped
@@ -75,7 +78,7 @@ provide {
     let pipe = neotales.audit.AuditPipeline.new(.Some(chained), [], [],
         neotales.audit.PipelineConfig.new()
             .with_privacy(neotales.audit.PrivacyPolicy.with_modes(.Masked, .Subnet)))?
-    let report = pipe.emit(record)?
+    let report = pipe.emit(move record)   // no `fails` row on emit: error rides in the report
     assert report.is_ok()
 }
 ```
@@ -87,7 +90,7 @@ test "pipeline masks after enrichment" {
     provide { neotales.db.Db.Memory(neotales.db.MemoryState.affected(.Sqlite, 1u64)) } {
         let pipe = neotales.audit.AuditPipeline.new(.None, [neotales.audit.Sink.memory()], [],
             neotales.audit.PipelineConfig.new().with_privacy(neotales.audit.PrivacyPolicy.with_modes(.Masked, .Subnet)))?
-        let report = pipe.emit(record)?
+        let report = pipe.emit(move record)   // no `fails` row on emit: error rides in the report
         assert pipe.sync_memory_records(0u64)[0].user_name == .Some("al***@acme.com")
     }
 }
@@ -121,10 +124,20 @@ sqlite roundtrip triggers and pagination").
    `shutdown`, batch-full). Retry waits are computed with
    `neotales.retry` decorrelated jitter and recorded, not slept;
    only `Transient` retries. Poison pills land in
-   `buffered_failures()` and never block later records.
+   `buffered_failures()` and never block later records. Retained
+   diagnostics are bounded rings (`MAX_BUFFERED_FAILURES` /
+   `MAX_BUFFERED_WAITS_MS`, most-recent kept, exact lifetime
+   `failure_count()`); drain/clear via `BufferedSink.drain_failures()`
+   / `clear_diagnostics()` or the `AuditPipeline` equivalents.
+   `DbAuditSink.write_batch` is non-atomic (validate-all, one shared
+   INSERT, rows before a failure stay committed).
 6. **Errors never echo record content, SQL, hosts, or values.**
-   Messages are fixed strings + logical sink names; DB errors pass
-   through `AuditError.from_db` (already sanitized by `neotales.db`).
+   Messages are fixed strings + logical sink names; DB errors pass through `AuditError.from_db` (writes) /
+   `AuditError.from_db_read` (reads); both use
+   `DbError.describe_redacted()` because some providers forward raw
+   server text. Writes: post-send connection drop -> `Uncertain`,
+   `SQLITE_BUSY` contention -> `Transient`. Reads: connection ->
+   `Transient` (never halts a chain).
 7. **One canonical serializer everywhere** (`canonical_encode`):
    chain hashes, DB JSON columns, log lines, and encoded-size
    accounting must stay byte-identical. Changing it changes every
