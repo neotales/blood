@@ -10,29 +10,52 @@ namespace neotales.audit.web
 // email-shaped principal lands in `user_name` (pipeline-masked)
 // rather than in the never-masked `user_id` column.
 
-// Bridge state behind one shareable handle.
+// Bridge state behind one shareable handle. Only the pipeline lives
+// under the mutex: the config is immutable after `new`, so it is kept
+// on the handle itself (see `WebAuditBridge`). That keeps the hot
+// path — a dropped `Access` event when access recording is opted
+// out — from locking the mutex and cloning the whole config
+// (including `skip_paths`) only to discard the event.
 priv struct BridgeState {
     pipe: neotales.audit.AuditPipeline,
-    cfg: AuditWebConfig,
 }
 
 /// A shareable handle to one `AuditPipeline` plus the `AuditWebConfig`
 /// that governs event mapping. Clone with `share` (cheap handle copy)
 /// to hand one copy to `WebAuditHook` (and/or `WebAuditEventSink`)
 /// and keep another for `record_http_audit` / inspection.
+///
+/// **Synchronous-reactor caveat.** Every emit through this bridge —
+/// including the `WebAuditHook`/`WebAuditEventSink` layers, which the
+/// `AsExchange` spine calls inline on the reactor thread
+/// (`check_head`/`handle`) — runs `AuditPipeline.emit` synchronously
+/// under this handle's single mutex. With a `DbAuditSink` in the
+/// pipeline that means synchronous SQL `INSERT` I/O on the reactor
+/// thread, serializing concurrent requests behind database latency.
+/// For live reactors prefer a `BufferedSink` in the pipeline and
+/// drain it off-reactor with `flush()`/`shutdown()` (below); sync DB
+/// sinks are for tests, loopback dispatch, and worker lanes.
+///
+/// **Lifecycle passthroughs.** `flush`, `shutdown`, `chain_state`,
+/// `reconcile_chain`, `buffered_failures`, and `buffered_waits_ms`
+/// forward to the trapped `AuditPipeline` under the same mutex, so
+/// buffered and hash-chained pipelines bridged here are never
+/// stranded without a drain/inspection/reconcile path.
 pub struct WebAuditBridge {
     priv state: std.sync.Shared<std.sync.Mutex<BridgeState>>,
+    priv cfg: AuditWebConfig,
 }
 
 /// Creates a bridge over `pipe` governed by `cfg`.
 pub fn WebAuditBridge.new(move pipe: neotales.audit.AuditPipeline, cfg: AuditWebConfig) -> WebAuditBridge {
-    let state: std.sync.Shared<std.sync.Mutex<BridgeState>> = std.sync.Shared.new_mutex(BridgeState { pipe, cfg: cfg.clone() })
-    WebAuditBridge { state }
+    let state: std.sync.Shared<std.sync.Mutex<BridgeState>> = std.sync.Shared.new_mutex(BridgeState { pipe })
+    WebAuditBridge { state, cfg: cfg.clone() }
 }
 
-/// A second handle to the same underlying pipeline state.
+/// A second handle to the same underlying pipeline state (the config
+/// value is copied onto the new handle; it never changes afterwards).
 pub fn WebAuditBridge.share(bridge: WebAuditBridge) -> WebAuditBridge {
-    WebAuditBridge { state: std.sync.Shared.share(bridge.state) }
+    WebAuditBridge { state: std.sync.Shared.share(bridge.state), cfg: bridge.cfg.clone() }
 }
 
 /// Releases this handle's share of the underlying state. Every handle
@@ -42,9 +65,11 @@ pub fn WebAuditBridge.release(move bridge: WebAuditBridge) {
     std.sync.Shared.release_mutex(move bridge.state)
 }
 
-/// The config currently governing this bridge.
+/// The config currently governing this bridge. Served from the
+/// handle (immutable since `new`), never from under the pipeline
+/// mutex.
 pub fn WebAuditBridge.config(bridge: WebAuditBridge) -> AuditWebConfig {
-    std.sync.Shared.with_mutex(bridge.state, { st => st.cfg.clone() })
+    bridge.cfg.clone()
 }
 
 /// Records held by sync sink `index` of the bridged pipeline, when it
@@ -65,6 +90,46 @@ pub fn WebAuditBridge.record_count(bridge: WebAuditBridge, index: u64) -> u64 {
 /// in the report, exactly like `AuditPipeline.emit`).
 pub fn WebAuditBridge.emit_record(bridge: WebAuditBridge, record: neotales.audit.AuditRecord) -> neotales.audit.DispatchReport needs { neotales.db.Db } {
     std.sync.Shared.with_mutex(bridge.state, { mut st => st.pipe.emit(move record.clone()) })
+}
+
+/// Drains every buffered queue in the bridged pipeline now (the
+/// off-reactor drain point for `BufferedSink`s — see the struct
+/// docs). Returns lifetime totals; delivery failures are recorded
+/// per sink (`buffered_failures`), never raised here.
+pub fn WebAuditBridge.flush(bridge: WebAuditBridge) -> neotales.audit.FlushReport needs { neotales.db.Db } {
+    std.sync.Shared.with_mutex(bridge.state, { mut st => st.pipe.flush() })
+}
+
+/// Closes admission on the bridged pipeline and drains every
+/// buffered queue. Idempotent, like `AuditPipeline.shutdown`.
+pub fn WebAuditBridge.shutdown(bridge: WebAuditBridge) -> neotales.audit.FlushReport needs { neotales.db.Db } {
+    std.sync.Shared.with_mutex(bridge.state, { mut st => st.pipe.shutdown() })
+}
+
+/// The chained sink's state, or absent when the bridged pipeline has
+/// no `HashChainSink`.
+pub fn WebAuditBridge.chain_state(bridge: WebAuditBridge) -> Option<neotales.audit.ChainState> {
+    std.sync.Shared.with_mutex(bridge.state, { st => st.pipe.chain_state() })
+}
+
+/// Reconciles the bridged pipeline's hash chain to an externally
+/// verified head/count (for example after an `Uncertain` DB failure
+/// halted it). Fails `Unsupported` when no chained sink is
+/// configured, exactly like `AuditPipeline.reconcile_chain`.
+pub fn WebAuditBridge.reconcile_chain(bridge: WebAuditBridge, head_hash: str, confirmed_count: u64) -> () fails { neotales.audit.AuditError } {
+    std.sync.Shared.with_mutex(bridge.state, { mut st => st.pipe.reconcile_chain(head_hash, confirmed_count)? })
+}
+
+/// All buffered failures across the bridged pipeline's buffered
+/// sinks, in sink order (poison pills and enqueue-time drops).
+pub fn WebAuditBridge.buffered_failures(bridge: WebAuditBridge) -> Vec<neotales.audit.BufferedFailure> {
+    std.sync.Shared.with_mutex(bridge.state, { st => st.pipe.buffered_failures() })
+}
+
+/// All recorded buffered retry waits across the bridged pipeline's
+/// buffered sinks, in sink order (milliseconds; computed, not slept).
+pub fn WebAuditBridge.buffered_waits_ms(bridge: WebAuditBridge) -> Vec<u64> {
+    std.sync.Shared.with_mutex(bridge.state, { st => st.pipe.buffered_waits_ms() })
 }
 
 /// The audit outcome for a completed HTTP exchange by status:
@@ -96,6 +161,10 @@ pub fn audit_outcome_for_error_status(status: u16) -> neotales.audit.AuditOutcom
 /// Attaches an actor identifier to `record`: an email-shaped actor
 /// goes to `user_name` (the pipeline privacy pass masks it), any
 /// other actor goes to `user_id` verbatim. Absent/blank stays absent.
+/// The value is bounded to the target field's audit bound (320 B for
+/// `user_name`, 128 B for `user_id`, NUL-stripped) first, so an
+/// oversized principal can never make `AuditRecord.validate()`
+/// reject — and silently suppress — the whole record.
 priv fn apply_principal(move record: neotales.audit.AuditRecord, principal: Option<str>) -> neotales.audit.AuditRecord {
     match principal {
         .Some(p) => {
@@ -103,10 +172,16 @@ priv fn apply_principal(move record: neotales.audit.AuditRecord, principal: Opti
             if t.len() == 0u64 {
                 record
             } else if t.contains("@") {
-                record.user_name = Option.Some(t)
+                let bounded: str = bounded_text(t, neotales.audit.MAX_AUDIT_USER_NAME_BYTES, false)
+                if bounded.len() > 0u64 {
+                    record.user_name = Option.Some(bounded)
+                }
                 record
             } else {
-                record.user_id = Option.Some(t)
+                let bounded: str = bounded_text(t, neotales.audit.MAX_AUDIT_USER_ID_BYTES, false)
+                if bounded.len() > 0u64 {
+                    record.user_id = Option.Some(bounded)
+                }
                 record
             }
         },
@@ -126,7 +201,11 @@ priv fn apply_principal(move record: neotales.audit.AuditRecord, principal: Opti
 /// API key, which must never land verbatim in the append-only log.
 priv fn sanitize_rate_key(key: str, cfg: AuditWebConfig) -> str {
     let trimmed: str = key.trim().clone()
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.len() > 512u64 {
+        // Over-long bucket keys are opaque credentials, not IPs or
+        // emails worth formatting — and bounding here keeps a huge
+        // key (e.g. an email-shaped domain tail) from blowing the
+        // 16 KiB dimensions budget.
         return neotales.audit.REDACTED_MARKER.clone()
     }
     if neotales.audit.truncate_ip(trimmed) != neotales.audit.REDACTED_MARKER {
@@ -169,24 +248,38 @@ priv fn otel_from_access_trace(trace: Option<str>) -> neotales.audit.AuditOtelCo
 
 /// Stamps node/service defaults from `cfg` onto `record` (fields the
 /// record already carries win; the pipeline enrichment still applies).
+/// Config values are bounded to their audit field bounds first, so a
+/// struct-literal config carrying an over-long node/service name
+/// cannot make `validate()` reject the forwarded record.
 priv fn apply_cfg_defaults(move record: neotales.audit.AuditRecord, cfg: AuditWebConfig) -> neotales.audit.AuditRecord {
     if record.node.is_none() && cfg.node.len() > 0u64 {
-        record.node = Option.Some(cfg.node.clone())
+        let node: str = bounded_text(cfg.node, neotales.audit.MAX_AUDIT_NODE_BYTES, false)
+        if node.len() > 0u64 {
+            record.node = Option.Some(node)
+        }
     }
     if record.otel.service_name.is_none() && cfg.service_name.len() > 0u64 {
-        record.otel.service_name = Option.Some(cfg.service_name.clone())
+        let svc: str = bounded_text(cfg.service_name, neotales.audit.MAX_SERVICE_NAME_BYTES, false)
+        if svc.len() > 0u64 {
+            record.otel.service_name = Option.Some(svc)
+        }
     }
     record
 }
 
-/// A fresh record for `name` (UUIDv7 + wall timestamp). Falls back to
-/// the nil UUID at the wall time only when both clock and entropy are
+/// A fresh record for `name` (UUIDv7 + wall timestamp). The name is
+/// bounded to `MAX_AUDIT_NAME_BYTES` (NUL-stripped; empty after
+/// bounding becomes `"audit.unknown"`) so a caller-supplied name can
+/// never suppress its own record at validation. Falls back to the
+/// nil UUID at the wall time only when both clock and entropy are
 /// broken — a DB sink will then reject duplicates fail-closed rather
 /// than the hook silently dropping the event.
 priv fn fresh_record(name: str) -> neotales.audit.AuditRecord needs { std.sys.Clock, std.sys.Random } {
-    match (try neotales.audit.AuditRecord.new(name)) {
+    let bounded: str = bounded_text(name, neotales.audit.MAX_AUDIT_NAME_BYTES, false)
+    let safe_name: str = if bounded.len() > 0u64 { bounded } else { "audit.unknown" }
+    match (try neotales.audit.AuditRecord.new(safe_name)) {
         .Ok(r) => r,
-        .Err(_) => neotales.audit.AuditRecord.new_at(name, neotales.uuid.Uuid.nil(), std.time.wall_ns()),
+        .Err(_) => neotales.audit.AuditRecord.new_at(safe_name, neotales.uuid.Uuid.nil(), std.time.wall_ns()),
     }
 }
 
@@ -209,27 +302,39 @@ priv fn fresh_record(name: str) -> neotales.audit.AuditRecord needs { std.sys.Cl
 ///   `request_id`/`method`/`path`/`status`/`duration_ms` in metadata
 ///   (method/path/status mirrored into dimensions).
 pub fn record_from_web_event(event: neotales.web.WebEvent, cfg: AuditWebConfig) -> Option<neotales.audit.AuditRecord> needs { std.sys.Clock, std.sys.Random } {
-    match event.clone() {
+    // Match on the borrowed event (never `event.clone()`): the full
+    // `WebEvent` — including every `AccessRecord` string — used to be
+    // cloned before the dropped-access checks below even ran. Each
+    // field is cloned only into the owned JSON value it lands in.
+    // Request-controlled text (`path`, `method`, `request_id`) is
+    // bounded (see `bounded_text`/`MAX_AUDIT_WEB_PATH_BYTES`) and the
+    // client IP is IP-validated (see `sanitized_client_ip`), so no
+    // single oversized/garbage field can make
+    // `AuditRecord.validate()` reject — and the hook layers silently
+    // suppress — the whole record. Numeric fields use
+    // `std.json.Value.from_u64`, never `to_i64()` (which `@intrinsic
+    // ("cast")`-wraps values above `i64::MAX` negative).
+    match event {
         neotales.web.WebEvent.RateLimited { key, retry_after_secs } => {
             let rec: neotales.audit.AuditRecord = fresh_record("http.rate_limited")
             let rec2: neotales.audit.AuditRecord = rec.with_outcome(.Denied)
             let rec3: neotales.audit.AuditRecord = rec2
                 .with_dimension("key", std.json.Value.Str { value: sanitize_rate_key(key, cfg) })
-                .with_dimension("retry_after_secs", std.json.Value.from_i64(retry_after_secs.to_i64()))
+                .with_dimension("retry_after_secs", std.json.Value.from_u64(retry_after_secs))
             Option.Some(apply_cfg_defaults(rec3, cfg))
         },
         neotales.web.WebEvent.CsrfRejected { method, path } => {
             let rec: neotales.audit.AuditRecord = fresh_record("http.csrf_rejected")
             let rec2: neotales.audit.AuditRecord = rec.with_outcome(.Denied)
             let rec3: neotales.audit.AuditRecord = rec2
-                .with_dimension("method", std.json.Value.Str { value: method.clone() })
-                .with_dimension("path", std.json.Value.Str { value: path.clone() })
+                .with_dimension("method", std.json.Value.Str { value: bounded_text(method, 128u64, false) })
+                .with_dimension("path", std.json.Value.Str { value: bounded_text(path, MAX_AUDIT_WEB_PATH_BYTES, false) })
             Option.Some(apply_cfg_defaults(rec3, cfg))
         },
         neotales.web.WebEvent.Error { status, message: _msg } => {
             let rec: neotales.audit.AuditRecord = fresh_record("http.error")
             let rec2: neotales.audit.AuditRecord = rec.with_outcome(audit_outcome_for_error_status(status))
-            let rec3: neotales.audit.AuditRecord = rec2.with_dimension("status", std.json.Value.from_i64(status.to_u64().to_i64()))
+            let rec3: neotales.audit.AuditRecord = rec2.with_dimension("status", std.json.Value.from_u64(status.to_u64()))
             Option.Some(apply_cfg_defaults(rec3, cfg))
         },
         neotales.web.WebEvent.Access(rec) => {
@@ -239,25 +344,26 @@ pub fn record_from_web_event(event: neotales.web.WebEvent, cfg: AuditWebConfig) 
             if cfg.is_skipped_path(rec.path) {
                 return Option.None
             }
+            let method: str = bounded_text(rec.method, 128u64, false)
+            let path: str = bounded_text(rec.path, MAX_AUDIT_WEB_PATH_BYTES, false)
             let base: neotales.audit.AuditRecord = fresh_record("http.request")
             let with_outcome: neotales.audit.AuditRecord = base.with_outcome(audit_outcome_for_status(rec.status))
             let with_meta: neotales.audit.AuditRecord = with_outcome
-                .with_metadata("request_id", std.json.Value.Str { value: rec.request_id.clone() })
-                .with_metadata("method", std.json.Value.Str { value: rec.method.clone() })
-                .with_metadata("path", std.json.Value.Str { value: rec.path.clone() })
-                .with_metadata("status", std.json.Value.from_i64(rec.status.to_u64().to_i64()))
-                .with_metadata("duration_ms", std.json.Value.from_i64(rec.duration_ms.to_i64()))
-                .with_dimension("method", std.json.Value.Str { value: rec.method.clone() })
-                .with_dimension("path", std.json.Value.Str { value: rec.path.clone() })
-                .with_dimension("status", std.json.Value.from_i64(rec.status.to_u64().to_i64()))
-            let with_ip: neotales.audit.AuditRecord = if rec.client_ip.len() > 0u64 && rec.client_ip != "unknown" {
-                with_meta.with_ip(rec.client_ip)
-            } else {
-                with_meta
+                .with_metadata("request_id", std.json.Value.Str { value: bounded_text(rec.request_id, 256u64, false) })
+                .with_metadata("method", std.json.Value.Str { value: method.clone() })
+                .with_metadata("path", std.json.Value.Str { value: path.clone() })
+                .with_metadata("status", std.json.Value.from_u64(rec.status.to_u64()))
+                .with_metadata("duration_ms", std.json.Value.from_u64(rec.duration_ms))
+                .with_dimension("method", std.json.Value.Str { value: method })
+                .with_dimension("path", std.json.Value.Str { value: path })
+                .with_dimension("status", std.json.Value.from_u64(rec.status.to_u64()))
+            let with_ip: neotales.audit.AuditRecord = match sanitized_client_ip(rec.client_ip) {
+                .Some(ip) => with_meta.with_ip(ip),
+                .None => with_meta,
             }
             let with_principal: neotales.audit.AuditRecord = apply_principal(with_ip, rec.principal_id)
-            let mut_hit: neotales.audit.AuditRecord = with_principal.with_otel(otel_from_access_trace(rec.trace_id))
-            Option.Some(apply_cfg_defaults(mut_hit, cfg))
+            let with_trace: neotales.audit.AuditRecord = with_principal.with_otel(otel_from_access_trace(rec.trace_id))
+            Option.Some(apply_cfg_defaults(with_trace, cfg))
         },
     }
 }
@@ -267,8 +373,20 @@ pub fn record_from_web_event(event: neotales.web.WebEvent, cfg: AuditWebConfig) 
 /// path) return an empty accepted-looking report with no outcomes —
 /// callers that distinguish drops use `record_from_web_event`.
 pub fn forward_web_event(bridge: WebAuditBridge, event: neotales.web.WebEvent) -> neotales.audit.DispatchReport needs { neotales.db.Db, std.sys.Clock, std.sys.Random } {
-    let cfg: AuditWebConfig = bridge.config()
-    match record_from_web_event(event, cfg) {
+    // Hot-path guard: a dropped `Access` event (access recording
+    // opted out — the common case, on every request) is recognized
+    // from the handle's immutable config field alone: no pipeline
+    // mutex lock, no `AuditWebConfig` clone (skip_paths included),
+    // and no event clone, just to discard the event.
+    match event {
+        neotales.web.WebEvent.Access(_) => {
+            if !bridge.cfg.emit_access_events {
+                return neotales.audit.DispatchReport { record_id: "", outcomes: [], error: Option.None }
+            }
+        },
+        _ => (),
+    }
+    match record_from_web_event(event, bridge.cfg) {
         .Some(record) => bridge.emit_record(record),
         .None => neotales.audit.DispatchReport { record_id: "", outcomes: [], error: Option.None },
     }
@@ -298,6 +416,19 @@ priv fn release_bridge(move bridge: WebAuditBridge) {
 /// events currently go only to `EventSink` — provide
 /// `WebAuditEventSink` alongside to capture those (see
 /// `middleware.blood`).
+///
+/// **Blocking caveat:** `on_event` runs `AuditPipeline.emit`
+/// synchronously, under the bridge mutex, on whatever thread the
+/// spine called it from — for `AsExchange` that is the reactor
+/// thread (`check_head`/`handle`). A synchronous `DbAuditSink`
+/// therefore performs SQL `INSERT` I/O on the reactor and serializes
+/// concurrent requests behind it. Request-controlled fields are
+/// bounded/sanitized before mapping (see `record_from_web_event`),
+/// so validation cannot silently suppress a record, but sink
+/// *persistence* failures still ride in the discarded
+/// `DispatchReport` — use a `BufferedSink` with an off-reactor
+/// `WebAuditBridge.flush()`/`shutdown()` drain for live reactors
+/// (see the `WebAuditBridge` struct docs).
 pub layer WebAuditHook(move bridge: WebAuditBridge): neotales.web.AuditEventHook needs { neotales.db.Db, std.sys.Clock, std.sys.Random } {
     defer release_bridge(move bridge)
     fn on_event(event: neotales.web.WebEvent) {

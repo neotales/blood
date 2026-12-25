@@ -52,18 +52,25 @@ pub fn audit_route_mask(worker: bool) -> neotales.web.MiddlewareMask {
 /// route id at `router.len()` (the registration count, mirroring
 /// sequential `RouteIds` allocation), and returns the router plus the
 /// allocated ids. Use `mount_audit_routes_at` when the app reserves
-/// explicit id ranges across several mounts.
+/// explicit id ranges across several mounts — this form assumes
+/// earlier routes used sequential ids, so an explicit-id route
+/// registered before it could collide (neither mount checks for
+/// duplicate ids). The `router.len()` conversion saturates at
+/// `u32.MAX` instead of truncating.
 pub fn mount_audit_routes(mut router: neotales.web.WebRouter, prefix: str, worker: bool) -> (neotales.web.WebRouter, AuditRouteIds) {
-    let base_id: u32 = router.len().to_u32()
+    let base_id: u32 = if router.len() > 4294967295u64 { std.u32.MAX } else { router.len().to_u32() }
     let ids: AuditRouteIds = mount_audit_routes_at(mut router, prefix, worker, base_id)
     (router.clone(), ids)
 }
 
 /// Mounts `GET prefix` at explicit `base_id` (the `neotales.auth.web`
-/// mount style), returning the allocated ids.
+/// mount style), returning the allocated ids. Id arithmetic saturates
+/// (`saturating_add`, matching `WebRouter.resource`): `base_id ==
+/// u32.MAX` yields `list_id == next_id == u32.MAX` instead of trapping
+/// under Blood's default `@overflow(trap)`.
 pub fn mount_audit_routes_at(mut router: neotales.web.WebRouter, prefix: str, worker: bool, base_id: u32) -> AuditRouteIds {
-    router.add_with_flags(http.Method.Get, prefix, base_id + RT_AUDIT_LIST, audit_route_mask(worker))
-    AuditRouteIds { base_id, list_id: base_id + RT_AUDIT_LIST, next_id: base_id + AUDIT_ROUTE_COUNT }
+    router.add_with_flags(http.Method.Get, prefix, base_id.saturating_add(RT_AUDIT_LIST), audit_route_mask(worker))
+    AuditRouteIds { base_id, list_id: base_id.saturating_add(RT_AUDIT_LIST), next_id: base_id.saturating_add(AUDIT_ROUTE_COUNT) }
 }
 
 /// A JSON string literal for `s` (via `neotales.web`'s one writer).
@@ -95,8 +102,12 @@ priv fn json_reply(status: u16, body: str) -> http.Response {
 }
 
 /// A problem response for `e` under the production (redact) policy.
+/// `Cache-Control: no-store` matches the `200` path (`json_reply`):
+/// audit-query failures (400/403/500) must never be served from a
+/// shared cache either.
 priv fn err_response(e: neotales.web.WebError) -> http.Response {
-    e.clone().to_response(http.ProblemPolicy.production())
+    let resp: http.Response = e.clone().to_response(http.ProblemPolicy.production())
+    resp.with_added_header("Cache-Control", "no-store")
 }
 
 /// Maps an audit query/store failure to a secret-free web error:
@@ -124,7 +135,7 @@ pub fn audit_error_to_web(e: neotales.audit.AuditError) -> neotales.web.WebError
 /// largest seconds value whose `* 10^9` scaling still fits `i64`,
 /// and far below the `u64` multiplication overflow point).
 priv fn time_bound_ns(ctx: neotales.web.Ctx, key: str) -> Option<i64> fails { neotales.web.WebError } {
-    match ctx.query_u64(key)? {
+    match query_u64_blank_absent(ctx, key)? {
         .Some(v) => {
             if v > 1000000000000u64 {
                 if v > 9223372036854775807u64 {
@@ -136,6 +147,24 @@ priv fn time_bound_ns(ctx: neotales.web.Ctx, key: str) -> Option<i64> fails { ne
                     fail neotales.web.WebError.BadRequest { message: "invalid timestamp" }
                 }
                 Option.Some((v * 1000000000u64).to_i64())
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+/// A `query_u64` value for `key` where blank counts absent (matching
+/// `query_text`): `?since=` / `?limit=` with an empty value are
+/// treated exactly like a missing parameter instead of failing
+/// `400`. A present non-blank value keeps `Ctx.query_u64`'s
+/// malformed-is-`400` contract.
+priv fn query_u64_blank_absent(ctx: neotales.web.Ctx, key: str) -> Option<u64> fails { neotales.web.WebError } {
+    match ctx.query(key) {
+        .Some(v) => {
+            if v.trim().len() > 0u64 {
+                ctx.query_u64(key)?
+            } else {
+                Option.None
             }
         },
         .None => Option.None,
@@ -160,9 +189,13 @@ priv fn query_text(ctx: neotales.web.Ctx, key: str) -> Option<str> {
 /// Parses an `AuditQuery` from the request query string.
 ///
 /// Keys: `tenant_id`, `user_id`, `name`, `outcome` (`ok`/`denied`/
-/// `error`), `since`/`until` (Unix seconds, or nanoseconds above
-/// `10^12`; aliases `since_unix`/`until_unix` accepted), `limit`
-/// (clamped per `AuditWebConfig.clamped_limit`), and `cursor`.
+/// `error`, any case), `since`/`until` (Unix seconds, or nanoseconds
+/// above `10^12`; aliases `since_unix`/`until_unix` accepted — when
+/// both spellings are present the primary wins but the alias is
+/// still validated, so `?since=100&since_unix=bogus` is a `400`),
+/// `limit` (clamped per `AuditWebConfig.clamped_limit`), and
+/// `cursor`. Blank values (`?since=`, `?limit=`, …) count as absent
+/// for every key.
 ///
 /// Tenant isolation: when `forced_tenant` is present (non-blank),
 /// a `tenant_id` query value naming any other tenant fails `403`
@@ -202,20 +235,28 @@ pub fn parse_audit_query(ctx: neotales.web.Ctx, cfg: AuditWebConfig, forced_tena
         },
         .None => requested_tenant,
     }
+    // `AuditOutcome.parse` is lowercase-only; fold case here so
+    // `?outcome=OK` works instead of failing 400.
     let outcome: Option<neotales.audit.AuditOutcome> = match query_text(ctx, "outcome") {
-        .Some(text) => match neotales.audit.AuditOutcome.parse(text) {
+        .Some(text) => match neotales.audit.AuditOutcome.parse(text.lower()) {
             .Some(o) => Option.Some(o),
             .None => fail neotales.web.WebError.BadRequest { message: "invalid outcome" },
         },
         .None => Option.None,
     }
-    let since_raw: Option<i64> = match time_bound_ns(ctx, "since")? {
+    // Both spellings are parsed (and therefore validated) even when
+    // the primary is present; the primary wins when both are given.
+    let since_primary: Option<i64> = time_bound_ns(ctx, "since")?
+    let since_alias: Option<i64> = time_bound_ns(ctx, "since_unix")?
+    let since_raw: Option<i64> = match since_primary {
         .Some(v) => Option.Some(v),
-        .None => time_bound_ns(ctx, "since_unix")?,
+        .None => since_alias,
     }
-    let until_raw: Option<i64> = match time_bound_ns(ctx, "until")? {
+    let until_primary: Option<i64> = time_bound_ns(ctx, "until")?
+    let until_alias: Option<i64> = time_bound_ns(ctx, "until_unix")?
+    let until_raw: Option<i64> = match until_primary {
         .Some(v) => Option.Some(v),
-        .None => time_bound_ns(ctx, "until_unix")?,
+        .None => until_alias,
     }
     match since_raw {
         .Some(s) => match until_raw {
@@ -228,7 +269,7 @@ pub fn parse_audit_query(ctx: neotales.web.Ctx, cfg: AuditWebConfig, forced_tena
         },
         .None => (),
     }
-    let limit: u64 = cfg.clamped_limit(ctx.query_u64("limit")?)
+    let limit: u64 = cfg.clamped_limit(query_u64_blank_absent(ctx, "limit")?)
     neotales.audit.AuditQuery {
         tenant_id: tenant,
         user_id: query_text(ctx, "user_id"),
@@ -255,16 +296,20 @@ pub fn audit_record_json(record: neotales.audit.AuditRecord) -> str {
 /// One `AuditPage` as the list-endpoint body:
 /// `{"items":[...],"total":N,"limit":N,"next_cursor":str|null}`.
 pub fn audit_page_json(page: neotales.audit.AuditPage) -> str {
-    let mut_hit: str = "{\"items\":["
+    // Iterate by index: cloning `page.items` here copied up to 1000
+    // full records (with JSON trees) for a read-only render.
+    let out: str = "{\"items\":["
     let first: bool = true
-    for record in page.items.clone() {
+    let i: u64 = 0u64
+    while i < page.items.len() {
         if !first {
-            mut_hit.push(",")
+            out.push(",")
         }
         first = false
-        mut_hit.push(audit_record_json(record))
+        out.push(audit_record_json(page.items[i].clone()))
+        i = i + 1u64
     }
-    "${mut_hit}],\"total\":${page.total},\"limit\":${page.limit},\"next_cursor\":${qopt(page.next_cursor)}}"
+    "${out}],\"total\":${page.total},\"limit\":${page.limit},\"next_cursor\":${qopt(page.next_cursor)}}"
 }
 
 /// The `200` JSON response for one audit page.
