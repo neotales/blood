@@ -330,14 +330,13 @@ static void secret_deallocate(void *ptr, void *info) {
     free(raw);
 }
 
-static void *secret_reallocate(void *ptr, const void *hint, CFIndex newsize,
-                               CFOptionFlags flags, void *info) {
+static void *secret_reallocate(void *ptr, CFIndex newsize,
+                               CFOptionFlags hint, void *info) {
     uint8_t *raw;
     uint8_t *new_raw;
     size_t old_size = 0;
     size_t copy_len;
     (void)hint;
-    (void)flags;
     (void)info;
     if (newsize < 0 || (size_t)newsize > SIZE_MAX - SECRET_HDR_SIZE) {
         return NULL;
@@ -369,7 +368,7 @@ static CFAllocatorRef make_secret_allocator(CFAllocatorRef *out_ref,
     ctx->allocate = secret_allocate;
     ctx->reallocate = secret_reallocate;
     ctx->deallocate = secret_deallocate;
-    ctx->preferredSizeIndex = NULL;
+    ctx->preferredSize = NULL;
     *out_ref = CFAllocatorCreate(kCFAllocatorDefault, ctx);
     return *out_ref;
 }

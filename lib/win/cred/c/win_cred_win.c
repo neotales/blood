@@ -49,10 +49,9 @@
 #define ST_LOCKED 6
 #define ST_BUFFER_TOO_SMALL 7
 
-/* The SDK's `CRED_MAX_CREDENTIAL_BLOB_SIZE` is 512 (one block); the
- * Win32 cap on a credential blob is 5 blocks: 5 * 512 == 2560. */
+/* The SDK's `CRED_MAX_CREDENTIAL_BLOB_SIZE` is already (5 * 512) == 2560. */
 #ifdef CRED_MAX_CREDENTIAL_BLOB_SIZE
-#define BLOOD_CRED_MAX_BLOB (5 * CRED_MAX_CREDENTIAL_BLOB_SIZE)
+#define BLOOD_CRED_MAX_BLOB ((unsigned)CRED_MAX_CREDENTIAL_BLOB_SIZE)
 #else
 #define BLOOD_CRED_MAX_BLOB 2560u
 #endif
