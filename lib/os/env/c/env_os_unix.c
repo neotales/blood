@@ -11,7 +11,9 @@
  *
  * Status codes (shared with c/env_os_win.c):
  *   0 ST_OK, 1 ST_NOT_FOUND, 2 ST_INVALID, 3 ST_BUFFER_TOO_SMALL,
- *   4 ST_OOM, 5 ST_OS_ERROR.
+ *   4 ST_OOM, 5 ST_OS_ERROR, 6 ST_INVALID_UTF8 (defined here for the
+ *   shared numbering; only the Windows shim returns it, for an
+ *   unpaired UTF-16 surrogate in the OS value).
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -28,7 +30,8 @@ enum {
     ST_INVALID = 2,
     ST_BUFFER_TOO_SMALL = 3,
     ST_OOM = 4,
-    ST_OS_ERROR = 5
+    ST_OS_ERROR = 5,
+    ST_INVALID_UTF8 = 6
 };
 
 static pthread_mutex_t g_env_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -89,10 +92,16 @@ static char *copy_bytes_terminated(const uint8_t *bytes, size_t len) {
     return copy;
 }
 
-/* Zero and free a buffer produced by copy_bytes_terminated(). */
+/* Zero and free a buffer produced by copy_bytes_terminated().
+ * The wipe goes through a volatile pointer so the optimizer
+ * cannot dead-store-eliminate it as a write to freed memory. */
 static void wipe_free(char *p, size_t len) {
     if (p != NULL) {
-        memset(p, 0, len + 1u);
+        volatile unsigned char *vp = (volatile unsigned char *)p;
+        size_t i;
+        for (i = 0; i < len + 1u; i++) {
+            vp[i] = 0;
+        }
         free(p);
     }
 }

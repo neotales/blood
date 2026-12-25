@@ -334,10 +334,11 @@ so external C libraries, later `getenv` calls, or child processes
 observe it — `unsafe_set_var(key, value)`, `unsafe_unset_var(key)`, and
 `unsafe_get_var(key)` call the real OS APIs (`setenv`/`unsetenv`/`getenv`
 on Unix, `SetEnvironmentVariableW`/`GetEnvironmentVariableW` on Windows)
-through tiny mutex-serialized C shims (`c/env_os_unix.c`,
+through tiny lock-serialized C shims (`c/env_os_unix.c`,
 `c/env_os_win.c`). All `unsafe_*` calls are serialized by an internal
-process-wide mutex (`pthread_mutex_t` on Unix, `SRWLOCK` on Windows,
-where the OS environment block is also locked internally), and
+process-wide lock: an exclusive `pthread_mutex_t` on Unix (every
+operation), and an `SRWLOCK` on Windows (exclusive for writes, shared
+for reads; the OS environment block is also locked internally), and
 `unsafe_get_var` copies the value out while holding the lock. They are
 prefixed `unsafe_` because on POSIX `setenv`/`unsetenv` mutate the
 global `char **environ`, which cannot be synchronized against concurrent
@@ -349,7 +350,7 @@ above) or an explicit child `Command.env(...)`.
 ```blood
 pub fn configure_os() -> Option<str> needs { neotales.os.env.Sys } fails { neotales.os.env.EnvError } {
     neotales.os.env.unsafe_set_var("APP_MODE", "dev")?
-    neotales.os.env.unsafe_get_var("APP_MODE")
+    neotales.os.env.unsafe_get_var("APP_MODE")?
 }
 ```
 
@@ -431,8 +432,10 @@ elsewhere); OS failures surface as the redacted `OsError`.
   `unsafe_unset_var(key)` (idempotent for a missing key), and
   `unsafe_get_var(key)` (`.None` when missing, `.Some("")` when empty;
   `NonUnicode` on a non-UTF-8 value), all `needs { Sys }` and
-  `fails { EnvError }`, serialized by a process-wide shim mutex
-  (`pthread_mutex_t`/`SRWLOCK`). Startup-only; see §7a for why `unsafe_`.
+  `fails { EnvError }`, serialized by a process-wide shim lock
+  (exclusive `pthread_mutex_t` on Unix; `SRWLOCK` on Windows,
+  exclusive for writes and shared for reads). Startup-only; see §7a
+  for why `unsafe_`.
 - **Errors** (`error.blood`): `EnvError.kind()` returns the structured
   `EnvErrorKind` (`InvalidKey`, `Syntax`, `Required`, `SetFailed`,
   `CommandFailed`, `NulValue`, `InvalidPathEntry`, `NushellKeyCollision`,
@@ -469,7 +472,8 @@ elsewhere); OS failures surface as the redacted `OsError`.
 - `unsafe_set_var`/`unsafe_unset_var` mutate the real process
   environment for the whole process (including external C code and
   children); they are serialized among themselves by the shims'
-  process-wide mutex but cannot be synchronized against external
+  process-wide lock (exclusive `pthread_mutex_t` on Unix, `SRWLOCK`
+  on Windows) but cannot be synchronized against external
   `getenv`/`setenv` callers, so use them only at single-threaded
   startup. `MutableEnv`/`Environment` writes never touch the OS
   environment.

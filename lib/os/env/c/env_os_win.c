@@ -9,7 +9,8 @@
  *
  * Status codes (shared with c/env_os_unix.c):
  *   0 ST_OK, 1 ST_NOT_FOUND, 2 ST_INVALID, 3 ST_BUFFER_TOO_SMALL,
- *   4 ST_OOM, 5 ST_OS_ERROR.
+ *   4 ST_OOM, 5 ST_OS_ERROR, 6 ST_INVALID_UTF8 (Windows only in
+ *   practice: an unpaired UTF-16 surrogate in the OS value).
  */
 #define WIN32_LEAN_AND_MEAN 1
 
@@ -27,7 +28,8 @@ enum {
     ST_INVALID = 2,
     ST_BUFFER_TOO_SMALL = 3,
     ST_OOM = 4,
-    ST_OS_ERROR = 5
+    ST_OS_ERROR = 5,
+    ST_INVALID_UTF8 = 6
 };
 
 static SRWLOCK g_env_lock = SRWLOCK_INIT;
@@ -69,10 +71,11 @@ static int32_t validate_value(const uint8_t *val, size_t val_len) {
 }
 
 /* Zero and free a heap buffer of `count` elements of `elem_size`
- * bytes (a key/value copy). */
+ * bytes (a key/value copy). SecureZeroMemory is not subject to
+ * dead-store elimination by the optimizer. */
 static void wipe_free_bytes(void *p, size_t count, size_t elem_size) {
     if (p != NULL) {
-        memset(p, 0, count * elem_size);
+        SecureZeroMemory(p, count * elem_size);
         free(p);
     }
 }
@@ -105,7 +108,7 @@ static int32_t utf8_to_wide(const uint8_t *bytes, size_t len,
     }
     needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
                                  (LPCCH)bytes, (int)len, NULL, 0);
-    if (needed <= 0) {
+    if (needed <= 0 || needed >= INT_MAX) {
         return ST_INVALID;
     }
     if ((size_t)needed + 1u > SIZE_MAX / sizeof(wchar_t)) {
@@ -117,7 +120,7 @@ static int32_t utf8_to_wide(const uint8_t *bytes, size_t len,
     }
     got = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
                               (LPCCH)bytes, (int)len, wide, needed + 1);
-    if (got <= 0 || got > needed + 1) {
+    if (got != needed) {
         wipe_free_bytes(wide, (size_t)needed + 1u, sizeof(wchar_t));
         return ST_INVALID;
     }
@@ -166,7 +169,7 @@ int32_t blood_env_os_set(const uint8_t *key, size_t key_len,
     wipe_free_bytes(wkey, key_chars + 1u, sizeof(wchar_t));
     if (ok) {
         result = ST_OK;
-    } else if (err == ERROR_NOT_ENOUGH_MEMORY) {
+    } else if (err == ERROR_NOT_ENOUGH_MEMORY || err == ERROR_OUTOFMEMORY) {
         result = ST_OOM;
     } else {
         result = ST_OS_ERROR;
@@ -199,7 +202,7 @@ int32_t blood_env_os_unset(const uint8_t *key, size_t key_len) {
         /* Deleting a variable that does not exist is a success,
          * matching POSIX unsetenv's idempotency. */
         result = ST_OK;
-    } else if (err == ERROR_NOT_ENOUGH_MEMORY) {
+    } else if (err == ERROR_NOT_ENOUGH_MEMORY || err == ERROR_OUTOFMEMORY) {
         result = ST_OOM;
     } else {
         result = ST_OS_ERROR;
@@ -247,11 +250,14 @@ int32_t blood_env_os_get(const uint8_t *key, size_t key_len,
         if (err == ERROR_ENVVAR_NOT_FOUND) {
             return ST_NOT_FOUND;
         }
-        /* Present but empty: the probe returns 0 for an empty-string
-         * variable, distinguished from a missing one only by the
-         * last-error code above. */
-        *out_len = 0;
-        return ST_OK;
+        if (err == ERROR_SUCCESS) {
+            /* Present but empty: the probe returns 0 for an
+             * empty-string variable, distinguished from a missing
+             * one only by the last-error code above. */
+            *out_len = 0;
+            return ST_OK;
+        }
+        return ST_OS_ERROR;
     }
     if ((size_t)n > SIZE_MAX / sizeof(wchar_t)) {
         ReleaseSRWLockShared(&g_env_lock);
@@ -289,7 +295,11 @@ int32_t blood_env_os_get(const uint8_t *key, size_t key_len,
         ReleaseSRWLockShared(&g_env_lock);
         wipe_free_bytes(wbuf, (size_t)n, sizeof(wchar_t));
         wipe_free_bytes(wkey, key_chars + 1u, sizeof(wchar_t));
-        *out_len = (size_t)n * 4u;
+        if ((size_t)got > SIZE_MAX / 3u) {
+            return ST_OS_ERROR;
+        }
+        /* At most 3 UTF-8 bytes per UTF-16 code unit. */
+        *out_len = (size_t)got * 3u;
         return ST_BUFFER_TOO_SMALL;
     }
     if (got > (DWORD)INT_MAX) {
@@ -304,7 +314,9 @@ int32_t blood_env_os_get(const uint8_t *key, size_t key_len,
         ReleaseSRWLockShared(&g_env_lock);
         wipe_free_bytes(wbuf, (size_t)n, sizeof(wchar_t));
         wipe_free_bytes(wkey, key_chars + 1u, sizeof(wchar_t));
-        return ST_INVALID;
+        /* WC_ERR_INVALID_CHARS rejects unpaired UTF-16 surrogates,
+         * which are not valid UTF-8 values. */
+        return ST_INVALID_UTF8;
     }
     utf8_len = (size_t)needed;
     *out_len = utf8_len;
