@@ -85,23 +85,31 @@ pub fn HttpRequest.header(req: HttpRequest, name: str) -> str {
 }
 
 /// Whether `name` names a header whose value must never be logged.
+/// Matches exact credential headers plus any name containing a
+/// secret-bearing substring (`token`, `secret`, `auth`, `cookie`,
+/// `key`, `session`, `sig`, `password`, `credential`), so custom
+/// headers such as `X-Api-Secret` or `X-Master-Key` are redacted.
 priv fn http_is_sensitive_header(name: str) -> bool {
     let lower = lower_ascii(name)
-    lower == "authorization" || lower == "x-vault-token" || lower == "x-identity-header" ||
+    lower == "authorization" || lower == "www-authenticate" || lower == "proxy-authenticate" ||
+        lower == "x-vault-token" || lower == "x-identity-header" ||
         lower == "x-amz-security-token" || lower == "x-aws-ec2-metadata-token" ||
         lower == "cookie" || lower == "set-cookie" || lower == "proxy-authorization" ||
         lower == "x-api-key" || lower == "api-key" || lower == "x-goog-api-key" ||
         lower == "x-amz-signature" || lower == "ocp-apim-subscription-key" ||
-        lower.contains("token")
+        lower.contains("token") || lower.contains("secret") || lower.contains("auth") ||
+        lower.contains("cookie") || lower.contains("key") || lower.contains("session") ||
+        lower.contains("password") || lower.contains("credential") ||
+        lower.contains("sig") || lower.contains("bearer")
 }
 
-/// Whether `text` contains a CR or LF byte (HTTP header/request-line
-/// injection guard: such bytes must never reach the wire verbatim).
-priv fn http_contains_crlf(text: str) -> bool {
+/// Whether `text` contains a C0 control byte, DEL, or a space
+/// (request-line components: method and path may contain neither).
+priv fn http_text_has_ctl_or_space(text: str) -> bool {
     let bytes = std.bytes.of_str(text)
     let i = 0u64
     while i < bytes.len() {
-        if bytes[i] == 13u8 || bytes[i] == 10u8 {
+        if bytes[i] <= 32u8 || bytes[i] == 127u8 {
             return true
         }
         i = i + 1u64
@@ -109,15 +117,41 @@ priv fn http_contains_crlf(text: str) -> bool {
     false
 }
 
-/// Fails with `InvalidInput` when `req` would inject CR/LF through
-/// its method, path, or any header name/value. Checked before the
-/// delegated wire client dials; the offending text is never echoed.
+/// Whether `text` contains a C0 control byte other than HTAB, or
+/// DEL (header field values: CR/LF injection and NUL smuggling).
+priv fn http_text_has_ctl(text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    let i = 0u64
+    while i < bytes.len() {
+        if (bytes[i] < 32u8 && bytes[i] != 9u8) || bytes[i] == 127u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Fails with `InvalidInput` when `req` is not a well-formed HTTP
+/// request line + headers: the method and every header name must
+/// be RFC 9110 tokens, the path must contain no spaces or
+/// controls, header values must contain no controls (CR/LF/NUL
+/// injection), and framing headers (`Transfer-Encoding`,
+/// `Connection`) that enable request smuggling are refused.
+/// Checked before the delegated wire client dials; the offending
+/// text is never echoed.
 priv fn http_validate_outbound(req: HttpRequest) -> () fails { VaultError } {
-    if http_contains_crlf(req.method) || http_contains_crlf(req.path) {
+    if req.method.is_empty() || !neotales.aws.auth.is_header_name(req.method) {
+        fail .InvalidInput
+    }
+    if req.path.is_empty() || http_text_has_ctl_or_space(req.path) {
         fail .InvalidInput
     }
     for header in req.headers.clone() {
-        if http_contains_crlf(header.0) || http_contains_crlf(header.1) {
+        let lower_name = lower_ascii(header.0)
+        if lower_name == "transfer-encoding" || lower_name == "connection" {
+            fail .InvalidInput
+        }
+        if !neotales.aws.auth.is_header_name(header.0) || http_text_has_ctl(header.1) {
             fail .InvalidInput
         }
     }
@@ -257,19 +291,61 @@ priv fn parse_http_endpoint(endpoint: str) -> neotales.aws.auth.AwsEndpoint fail
     try { neotales.aws.auth.AwsEndpoint.parse(endpoint)? } catch { e => fail from_aws_auth_error(e) }
 }
 
+/// Whether `host` is a numeric loopback IP literal: `127.x.y.z`
+/// (the whole `127.0.0.0/8` block) or `::1`. Hostnames such as
+/// `localhost` are deliberately not trusted: they resolve through
+/// DNS and could point anywhere.
+pub fn http_host_is_numeric_loopback(host: str) -> bool {
+    if host == "::1" {
+        return true
+    }
+    let parts = host.split(".")
+    if parts.len() != 4u64 {
+        return false
+    }
+    let first: u64 = try { std.num.parse_u64(parts[0].clone())? } catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    if first != 127u64 {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < 4u64 {
+        let octet: u64 = try { std.num.parse_u64(parts[i].clone())? } catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+        if octet > 255u64 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
 /// Fails closed with `TlsNotSupported` when `endpoint` is HTTPS:
 /// Blood has no TLS transport, so only plaintext `http://` endpoints
-/// (local emulators and loopback mocks) are usable. Never dials.
+/// on numeric loopback hosts (local emulators and loopback mocks)
+/// are usable. A non-loopback plaintext endpoint fails with
+/// `PermissionDenied` unless the caller explicitly opted in via
+/// `require_plain_http_endpoint_allowed(.., true)` (a trusted,
+/// code-level decision, never a URI parameter). Never dials.
 pub fn require_plain_http_endpoint(endpoint: str) -> () fails { VaultError } {
+    require_plain_http_endpoint_allowed(endpoint, false)?
+}
+
+/// Like `require_plain_http_endpoint`, but permits a non-loopback
+/// plaintext endpoint when `allow_insecure_http` is true. HTTPS
+/// always fails closed with `TlsNotSupported`.
+pub fn require_plain_http_endpoint_allowed(endpoint: str, allow_insecure_http: bool) -> () fails { VaultError } {
     let ep = parse_http_endpoint(endpoint)?
     if ep.is_https() {
         fail .TlsNotSupported
     }
+    if !allow_insecure_http && !http_host_is_numeric_loopback(ep.host) {
+        fail .PermissionDenied
+    }
 }
 
-/// Whether `endpoint` uses the `https://` scheme (no dialling).
+/// Whether `endpoint` uses the `https://` scheme (case-insensitive;
+/// no dialling, no parsing beyond the prefix).
 pub fn http_endpoint_is_https(endpoint: str) -> bool {
-    endpoint.starts_with("https://")
+    endpoint.len() >= 8u64 && lower_ascii(endpoint[0u64..8u64].clone()) == "https://"
 }
 
 /// The path-and-query portion of an absolute `url`
@@ -286,8 +362,12 @@ pub fn path_and_query_of_url(url: str) -> str {
     }
     let i: u64 = 0u64
     while i < rest.len() {
-        if rest.byte(i) == 47u8 {
+        let b: u8 = rest.byte(i)
+        if b == 47u8 {
             return rest[i..].clone()
+        }
+        if b == 63u8 {
+            return "/${rest[i..]}"
         }
         i = i + 1u64
     }
@@ -307,19 +387,33 @@ priv fn join_endpoint_path(base_path: str, path: str) -> str {
 
 /// Runs one request against `endpoint` over plain TCP. HTTPS
 /// endpoints fail closed with `TlsNotSupported` before any dial —
-/// credentials are never downgraded to plaintext. Chunked
-/// responses are decoded by the underlying client.
+/// credentials are never downgraded to plaintext — and plaintext
+/// endpoints are limited to numeric loopback hosts unless the
+/// caller opted in via `http_exchange_allow`. Chunked responses
+/// are decoded by the underlying client.
 pub fn http_exchange(endpoint: str, req: HttpRequest) -> HttpResponse needs { std.sys.Net } fails { VaultError } {
-    http_validate_outbound(req.clone())?
+    http_exchange_allow(endpoint, req, false)?
+}
+
+/// Like `http_exchange`, but permits a non-loopback plaintext
+/// endpoint when `allow_insecure_http` is true (explicit trusted
+/// opt-in). HTTPS always fails closed before dialling.
+pub fn http_exchange_allow(endpoint: str, req: HttpRequest, allow_insecure_http: bool) -> HttpResponse needs { std.sys.Net } fails { VaultError } {
+    http_validate_outbound(req)?
+    require_plain_http_endpoint_allowed(endpoint, allow_insecure_http)?
     let ep = parse_http_endpoint(endpoint)?
-    if ep.is_https() {
-        fail .TlsNotSupported
+    let wire_headers: Vec<(str, str)> = []
+    for header in req.headers.clone() {
+        let lower_name = lower_ascii(header.0)
+        if lower_name != "host" && lower_name != "content-length" {
+            wire_headers.push(header.clone())
+        }
     }
     let aws_req = neotales.aws.auth.AwsHttpRequest {
         method: req.method.clone(),
         path: join_endpoint_path(ep.base_path, req.path),
         host: ep.host_header(),
-        headers: req.headers.clone(),
+        headers: wire_headers.clone(),
         body: req.body.clone(),
     }
     let resp = try { neotales.aws.auth.http_exchange(ep, aws_req)? } catch { e => fail from_aws_auth_error(e) }
@@ -358,7 +452,9 @@ pub fn percent_encode_segment(text: str) -> str {
 }
 
 /// Percent-encodes `key` segment-wise, preserving `/` separators
-/// (for vault keys used as URL paths).
+/// (for vault keys used as URL paths). Defense in depth on top of
+/// `validate_key`: a `.` or `..` segment is encoded as `%2E`
+/// repeats so it can never act as a dot segment in a URL path.
 pub fn percent_encode_key_path(key: str) -> str {
     let out: str = ""
     let parts = key.split("/")
@@ -367,10 +463,153 @@ pub fn percent_encode_key_path(key: str) -> str {
         if i > 0u64 {
             out.push("/")
         }
-        out.push(percent_encode_segment(parts[i].clone()))
+        let part: str = parts[i].clone()
+        if part == "." || part == ".." {
+            let d: u64 = 0u64
+            while d < part.len() {
+                out.push("%2E")
+                d = d + 1u64
+            }
+        } else {
+            out.push(percent_encode_segment(part))
+        }
         i = i + 1u64
     }
     out
+}
+
+/// Maximum provider list pages followed by the cloud backends;
+/// exceeding it (or repeating a page token) fails with `Provider`
+/// instead of silently returning a partial listing.
+pub const MAX_VAULT_LIST_PAGES: u64 = 100u64
+
+/// Maximum list entries collected by the cloud backends before
+/// failing with `Provider` rather than truncating silently.
+pub const MAX_VAULT_LIST_ENTRIES: u64 = 10000u64
+
+/// Whether `token` already appears in `seen` (pagination cycle).
+priv fn pagination_token_seen(seen: Vec<str>, token: str) -> bool {
+    let i: u64 = 0u64
+    while i < seen.len() {
+        if seen[i] == token {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Fails with `Provider` when a list has collected more than
+/// `MAX_VAULT_LIST_ENTRIES` entries.
+priv fn pagination_check_entry_cap(count: u64) -> () fails { VaultError } {
+    if count > MAX_VAULT_LIST_ENTRIES {
+        fail .Provider
+    }
+}
+
+/// Reads a regular file without following a final-component
+/// symlink (`O_NOFOLLOW | O_NONBLOCK`), refusing anything over
+/// `max_bytes`. Maps `NotFound` to `VaultError.NotFound`,
+/// `Invalid` (symlink/non-regular/oversized on virtual layers)
+/// to `Storage`, and everything else to `Io`.
+priv fn vault_read_bounded_nofollow(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { VaultError } {
+    let raw_buf = try { std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                fail .NotFound
+            } else if kind is std.sys.IoKind.Invalid {
+                fail .Storage
+            } else {
+                fail .Io
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move raw_buf)
+}
+
+/// Atomically replaces `path` with `bytes` through a private
+/// sibling temp file created `0600` (POSIX; ignored on virtual
+/// layers), synced before the rename. Unlike
+/// `std.sys.Fs.write_atomic` the new file is never
+/// group/world-readable under a default umask, and `Fs` layers
+/// (including `MemFs` in tests) keep working. Any failure before
+/// the rename removes the temp and leaves `path` intact.
+priv fn vault_write_private_atomic(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { VaultError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let attempt: u64 = 0u64
+    while attempt < 64u64 {
+        let temp: str = "${path}.vault-tmp-${pid}-${nonce}-${attempt}"
+        let opened: Result<std.os.Fd, std.sys.IoKind> = try {
+            .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), std.sys.OpenHow.CreateNew, 384u32)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind),
+        }
+        let fd = match opened {
+            .Ok(fd) => fd,
+            .Err(kind) => {
+                if kind is std.sys.IoKind.Exists {
+                    attempt = attempt + 1u64
+                    continue
+                }
+                fail .Io
+            },
+        }
+        let written: Result<(), std.sys.IoKind> = try {
+            std.sys.Fs.write_all(fd, bytes.view_of())?
+            .Ok(())
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind),
+        }
+        match written {
+            .Err(_) => {
+                std.sys.Fs.close_quiet(move fd)
+                let _removed: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(temp)?; .Ok(()) } catch { e => .Err(e) }
+                fail .Io
+            }
+            .Ok(()) => (),
+        }
+        let synced: Result<(), std.sys.IoKind> = try {
+            std.sys.Fs.sync(fd, .Stable)?
+            .Ok(())
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind),
+        }
+        match synced {
+            .Err(_) => {
+                std.sys.Fs.close_quiet(move fd)
+                let _removed: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(temp)?; .Ok(()) } catch { e => .Err(e) }
+                fail .Io
+            }
+            .Ok(()) => (),
+        }
+        let closed: Result<(), std.sys.IoKind> = try {
+            std.sys.Fs.close(move fd)?
+            .Ok(())
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind),
+        }
+        match closed {
+            .Err(_) => {
+                let _removed: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(temp)?; .Ok(()) } catch { e => .Err(e) }
+                fail .Io
+            }
+            .Ok(()) => (),
+        }
+        let renamed: Result<(), std.sys.IoKind> = try {
+            std.sys.Fs.rename(temp, path)?
+            .Ok(())
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind),
+        }
+        match renamed {
+            .Err(_) => {
+                let _removed: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(temp)?; .Ok(()) } catch { e => .Err(e) }
+                fail .Io
+            }
+            .Ok(()) => return (),
+        }
+    }
+    fail .Io
 }
 
 /// The query string for `pairs`: keys and values
@@ -465,6 +704,18 @@ priv fn json_str_field(v: std.json.Value, key: str) -> Option<str> {
         .Some(child) => match child.as_str() {
             .Some(s) => .Some(s.clone()),
             .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Field `key` of `v` as an unsigned integer, if present and an
+/// unsigned-integer number.
+priv fn json_u64_field(v: std.json.Value, key: str) -> Option<u64> {
+    match json_field(v, key) {
+        .Some(child) => match child {
+            std.json.Value.Number { value } => try { .Some(std.num.parse_u64(value.text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None },
+            _ => .None,
         },
         .None => .None,
     }

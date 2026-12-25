@@ -39,6 +39,8 @@ pub struct GcpSecretManagerVault {
     priv project_field: str = "",
     /// Token source (never described).
     priv source_field: GcpTokenSource,
+    /// Explicit trusted opt-in to non-loopback plaintext HTTP.
+    priv allow_insecure_http_field: bool = false,
 }
 
 /// Creates a vault with a static bearer token (tests/emulators).
@@ -65,6 +67,13 @@ pub fn GcpSecretManagerVault.new_with_chain(endpoint: str, project: str, move ch
 /// Creates a vault over the standard default GCP credential chain.
 pub fn GcpSecretManagerVault.new_default_chain(endpoint: str, project: str) -> GcpSecretManagerVault {
     GcpSecretManagerVault.new_with_chain(endpoint, project, neotales.gcp.auth.DefaultGcpCredentialChain.standard())
+}
+
+/// Returns the vault explicitly trusting non-loopback plaintext
+/// `http://` endpoints (trusted code-level opt-in only).
+pub fn GcpSecretManagerVault.with_allow_insecure_http(move v: GcpSecretManagerVault, enabled: bool) -> GcpSecretManagerVault {
+    v.allow_insecure_http_field = enabled
+    v
 }
 
 /// The provider endpoint.
@@ -95,7 +104,7 @@ pub fn GcpSecretManagerVault.close(move v: GcpSecretManagerVault) {
 /// Runs one authenticated Secret Manager REST call (raw response;
 /// callers map its status).
 priv fn gcp_invoke_raw(v: GcpSecretManagerVault, method: str, path: str, body: str) -> HttpResponse needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { VaultError } {
-    require_plain_http_endpoint(v.endpoint_field)?
+    require_plain_http_endpoint_allowed(v.endpoint_field, v.allow_insecure_http_field)?
     if v.project_field.is_empty() {
         fail .InvalidInput
     }
@@ -108,7 +117,7 @@ priv fn gcp_invoke_raw(v: GcpSecretManagerVault, method: str, path: str, body: s
     } else {
         req.clone().with_header("Content-Type", "application/json").with_text_body(body)
     }
-    http_exchange(v.endpoint_field, req2)?
+    http_exchange_allow(v.endpoint_field, req2, v.allow_insecure_http_field)?
 }
 
 /// Runs one call and fails with the status-mapped error on non-2xx.
@@ -123,8 +132,26 @@ priv fn gcp_secrets_path(v: GcpSecretManagerVault) -> str {
     "/v1/projects/${percent_encode_segment(v.project_field)}/secrets"
 }
 
+/// Creates the secret shell for `key`; answers whether this
+/// caller created it (`false` when a concurrent creator won the
+/// race and the server answered 409/`AlreadyExists`).
+priv fn gcp_create_shell(v: GcpSecretManagerVault, key: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { VaultError } {
+    let create_path = append_query(gcp_secrets_path(v), query_encode([("secretId", key.clone())]))
+    let created: bool = try {
+        gcp_invoke(v, "POST", create_path, "{\"replication\":{\"automatic\":{}}}")?
+        true
+    } catch {
+        VaultError.Conflict | VaultError.AlreadyExists => false,
+        e => fail e,
+    }
+    created
+}
+
 /// `POST .../secrets/{id}:addVersion` with a base64 payload; on a
 /// missing secret shell, creates the shell first and retries once.
+/// (For `set`, adding a version after losing the create race is
+/// correct: last write wins. `ensure` uses `gcp_create_shell`
+/// directly so it never clobbers a concurrent winner.)
 priv fn gcp_add_version(v: GcpSecretManagerVault, key: str, encoded: str) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { VaultError } {
     let collection = gcp_secrets_path(v)
     let add_path = "${collection}/${percent_encode_segment(key)}:addVersion"
@@ -139,15 +166,7 @@ priv fn gcp_add_version(v: GcpSecretManagerVault, key: str, encoded: str) -> () 
     if first == "ok" {
         return ()
     }
-    let create_path = append_query(collection, query_encode([("secretId", key.clone())]))
-    let created: str = try {
-        gcp_invoke(v, "POST", create_path, "{\"replication\":{\"automatic\":{}}}")?
-        "created"
-    } catch {
-        VaultError.Conflict | VaultError.AlreadyExists => "raced",
-        e => fail e,
-    }
-    let _ = created
+    let _created_here: bool = gcp_create_shell(v, key)?
     gcp_invoke(v, "POST", add_path, add_body)?
     ()
 }
@@ -162,7 +181,7 @@ pub fn GcpSecretManagerVault.get(v: GcpSecretManagerVault, key: str) -> SecretRe
     let root = json_body(resp)?
     match json_field(root, "payload") {
         .Some(payload) => match json_str_field(payload, "data") {
-            .Some(encoded) => SecretRecord.plain(key, SecretValue.new(b64_decode(encoded)?)),
+            .Some(encoded) => SecretRecord.plain(key, SecretValue.from_vec(b64_decode(encoded)?)),
             .None => fail .Provider,
         },
         .None => fail .Provider,
@@ -176,21 +195,30 @@ pub fn GcpSecretManagerVault.set(v: GcpSecretManagerVault, key: str, value: Secr
     gcp_add_version(v, key, b64_encode(value.as_bytes()))?
 }
 
-/// Returns the current secret, adding a first version when absent.
+/// Returns the current secret, adding a first version when
+/// absent. Creation is shell-first: this caller adds a version
+/// only when it created the shell itself. When a concurrent
+/// creator wins the shell race (409), the winner's secret is
+/// read back instead of being clobbered with a second version.
 pub fn GcpSecretManagerVault.ensure(v: GcpSecretManagerVault, key: str, value: SecretValue) -> SecretRecord needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { VaultError } {
     validate_key(key)?
-    let existing: str = try {
-        GcpSecretManagerVault.get(v, key)?
-        "found"
-    } catch {
-        VaultError.NotFound => "missing",
+    let existing: Option<SecretRecord> = try { .Some(GcpSecretManagerVault.get(v, key)?) } catch {
+        VaultError.NotFound => .None,
         e => fail e,
     }
-    if existing == "found" {
-        return GcpSecretManagerVault.get(v, key)?
+    match existing {
+        .Some(rec) => rec,
+        .None => {
+            if !gcp_create_shell(v, key)? {
+                return GcpSecretManagerVault.get(v, key)?
+            }
+            let collection = gcp_secrets_path(v)
+            let add_path = "${collection}/${percent_encode_segment(key)}:addVersion"
+            let add_body = "{\"payload\":{\"data\":\"${b64_encode(value.as_bytes())}\"}}"
+            gcp_invoke(v, "POST", add_path, add_body)?
+            SecretRecord.plain(key, value)
+        },
     }
-    GcpSecretManagerVault.set(v, key, value)?
-    SecretRecord.plain(key, value)
 }
 
 /// Deletes secret `key`: `DELETE .../secrets/{id}`.
@@ -206,8 +234,9 @@ pub fn GcpSecretManagerVault.delete(v: GcpSecretManagerVault, key: str) -> () ne
 pub fn GcpSecretManagerVault.list(v: GcpSecretManagerVault, prefix: str) -> Vec<ListEntry> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { VaultError } {
     let out: Vec<ListEntry> = []
     let page_token: str = ""
+    let seen: Vec<str> = []
     let pages: u64 = 0u64
-    while pages < 1000u64 {
+    while pages < MAX_VAULT_LIST_PAGES {
         pages = pages + 1u64
         let query: str = if page_token.is_empty() {
             ""
@@ -233,20 +262,26 @@ pub fn GcpSecretManagerVault.list(v: GcpSecretManagerVault, prefix: str) -> Vec<
             }
             .None => (),
         }
+        pagination_check_entry_cap(out.len())?
         let next: str = json_str_field(root, "nextPageToken") ?? ""
-        if next.is_empty() || next == page_token {
+        if next.is_empty() {
             return out
         }
+        if pagination_token_seen(seen, next) {
+            fail .Provider
+        }
+        seen.push(next.clone())
         page_token = next.clone()
     }
-    out
+    fail .Provider
 }
 
 /// Whether secret `key` exists (a latest-version access probe).
 pub fn GcpSecretManagerVault.exists(v: GcpSecretManagerVault, key: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { VaultError } {
     validate_key(key)?
     let found: bool = try {
-        GcpSecretManagerVault.get(v, key)?
+        let rec = GcpSecretManagerVault.get(v, key)?
+        SecretValue.wipe(mut rec.value)
         true
     } catch {
         VaultError.NotFound => false,

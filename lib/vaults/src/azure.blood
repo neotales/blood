@@ -38,6 +38,8 @@ pub struct AzureKeyVault {
     priv endpoint_field: str = "",
     /// Token source (never described).
     priv source_field: AzureTokenSource,
+    /// Explicit trusted opt-in to non-loopback plaintext HTTP.
+    priv allow_insecure_http_field: bool = false,
 }
 
 /// Creates a vault with a static bearer token (tests/emulators).
@@ -67,6 +69,13 @@ pub fn AzureKeyVault.new_default_chain(endpoint: str, name: str) -> AzureKeyVaul
     AzureKeyVault.new_with_chain(endpoint, name, neotales.azure.auth.DefaultAzureCredential.standard())
 }
 
+/// Returns the vault explicitly trusting non-loopback plaintext
+/// `http://` endpoints (trusted code-level opt-in only).
+pub fn AzureKeyVault.with_allow_insecure_http(move v: AzureKeyVault, enabled: bool) -> AzureKeyVault {
+    v.allow_insecure_http_field = enabled
+    v
+}
+
 /// The provider endpoint.
 pub fn AzureKeyVault.endpoint(v: AzureKeyVault) -> str {
     v.endpoint_field.clone()
@@ -91,7 +100,7 @@ pub fn AzureKeyVault.close(move v: AzureKeyVault) {
 /// Runs one authenticated Key Vault REST call and returns the
 /// response, failing with the status-mapped error on non-2xx.
 priv fn azure_invoke(v: AzureKeyVault, method: str, path: str, body: str) -> HttpResponse needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock } fails { VaultError } {
-    require_plain_http_endpoint(v.endpoint_field)?
+    require_plain_http_endpoint_allowed(v.endpoint_field, v.allow_insecure_http_field)?
     let token = azure_resolve_token(v.source_field)?
     let req = HttpRequest.new(method, path)
         .with_header("Authorization", "Bearer ${token}")
@@ -101,7 +110,7 @@ priv fn azure_invoke(v: AzureKeyVault, method: str, path: str, body: str) -> Htt
     } else {
         req.clone().with_header("Content-Type", "application/json").with_text_body(body)
     }
-    let resp = http_exchange(v.endpoint_field, req2)?
+    let resp = http_exchange_allow(v.endpoint_field, req2, v.allow_insecure_http_field)?
     ensure_http_ok(resp)?
     resp
 }
@@ -129,21 +138,23 @@ pub fn AzureKeyVault.set(v: AzureKeyVault, key: str, value: SecretValue) -> () n
     ()
 }
 
-/// Returns the current secret, creating it when absent.
+/// Returns the current secret, creating it when absent. Key
+/// Vault has no atomic create-if-absent, so this is a single
+/// read-then-write (best-effort against concurrent writers) and
+/// `Capability.EnsureSecret` is not advertised for this backend.
 pub fn AzureKeyVault.ensure(v: AzureKeyVault, key: str, value: SecretValue) -> SecretRecord needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock } fails { VaultError } {
     validate_key(key)?
-    let existing: str = try {
-        AzureKeyVault.get(v, key)?
-        "found"
-    } catch {
-        VaultError.NotFound => "missing",
+    let existing: Option<SecretRecord> = try { .Some(AzureKeyVault.get(v, key)?) } catch {
+        VaultError.NotFound => .None,
         e => fail e,
     }
-    if existing == "found" {
-        return AzureKeyVault.get(v, key)?
+    match existing {
+        .Some(rec) => rec,
+        .None => {
+            AzureKeyVault.set(v, key, value)?
+            SecretRecord.plain(key, value)
+        },
     }
-    AzureKeyVault.set(v, key, value)?
-    SecretRecord.plain(key, value)
 }
 
 /// Removes secret `key`: `DELETE /secrets/{name}?api-version=7.4`.
@@ -154,12 +165,47 @@ pub fn AzureKeyVault.delete(v: AzureKeyVault, key: str) -> () needs { std.sys.Ne
     ()
 }
 
+/// Resolves a pagination `nextLink` to a request path against
+/// `endpoint`: an absolute link must match the endpoint's scheme,
+/// host, and port (a cross-origin link fails with `Provider`
+/// instead of leaking the bearer token to another origin), and an
+/// endpoint base path already present in the link is stripped
+/// once so prefixed endpoints never double the prefix.
+priv fn azure_next_link_path(endpoint: str, next: str) -> str fails { VaultError } {
+    let ep = parse_http_endpoint(endpoint)?
+    let raw_path: str = if next.starts_with("http://") || next.starts_with("https://") {
+        let nep = parse_http_endpoint(next)?
+        if nep.scheme != ep.scheme || nep.host != ep.host || nep.port != ep.port {
+            fail .Provider
+        }
+        path_and_query_of_url(next)
+    } else if next.starts_with("/") {
+        next.clone()
+    } else {
+        "/${next}"
+    }
+    if ep.base_path.is_empty() || !raw_path.starts_with(ep.base_path) {
+        return raw_path
+    }
+    let rest: str = raw_path[ep.base_path.len()..].clone()
+    if rest.is_empty() {
+        "/"
+    } else if rest.starts_with("?") {
+        "/${rest}"
+    } else if rest.starts_with("/") {
+        rest
+    } else {
+        raw_path
+    }
+}
+
 /// Lists secrets across `nextLink` pages, filtered by `prefix`.
 pub fn AzureKeyVault.list(v: AzureKeyVault, prefix: str) -> Vec<ListEntry> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock } fails { VaultError } {
     let out: Vec<ListEntry> = []
     let path: str = "/secrets?api-version=7.4"
+    let seen: Vec<str> = []
     let pages: u64 = 0u64
-    while pages < 1000u64 {
+    while pages < MAX_VAULT_LIST_PAGES {
         pages = pages + 1u64
         let resp = azure_invoke(v, "GET", path, "")?
         let root = json_body(resp)?
@@ -190,28 +236,26 @@ pub fn AzureKeyVault.list(v: AzureKeyVault, prefix: str) -> Vec<ListEntry> needs
             }
             .None => (),
         }
+        pagination_check_entry_cap(out.len())?
         let next: str = json_str_field(root, "nextLink") ?? ""
         if next.is_empty() {
             return out
         }
-        let next_path: str = if next.starts_with("http://") || next.starts_with("https://") {
-            path_and_query_of_url(next)
-        } else {
-            next.clone()
+        if pagination_token_seen(seen, next) {
+            fail .Provider
         }
-        if next_path == path {
-            return out
-        }
-        path = next_path
+        seen.push(next.clone())
+        path = azure_next_link_path(v.endpoint_field, next)?
     }
-    out
+    fail .Provider
 }
 
 /// Whether secret `key` exists (a `GET` probe).
 pub fn AzureKeyVault.exists(v: AzureKeyVault, key: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock } fails { VaultError } {
     validate_key(key)?
     let found: bool = try {
-        AzureKeyVault.get(v, key)?
+        let rec = AzureKeyVault.get(v, key)?
+        SecretValue.wipe(mut rec.value)
         true
     } catch {
         VaultError.NotFound => false,
@@ -220,10 +264,12 @@ pub fn AzureKeyVault.exists(v: AzureKeyVault, key: str) -> bool needs { std.sys.
     found
 }
 
-/// The capabilities this driver declares.
+/// The capabilities this driver declares. `EnsureSecret` is
+/// deliberately absent: Key Vault offers no atomic
+/// create-if-absent (see `ensure`).
 pub fn AzureKeyVault.capabilities(v: AzureKeyVault) -> VaultCapabilities {
     VaultCapabilities.new([
-        .GetSecret, .SetSecret, .EnsureSecret, .ListSecrets, .RemoveSecret,
+        .GetSecret, .SetSecret, .ListSecrets, .RemoveSecret,
     ])
 }
 

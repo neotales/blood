@@ -84,7 +84,12 @@ pub fn LocalJsonVault.describe(v: LocalJsonVault) -> str {
 }
 
 /// Derives the 32-byte vault key from the passphrase and `salt`.
+/// Zero KDF parameters (accepted by `new_with_kdf` at construction)
+/// fail here with `InvalidInput` instead of surfacing as `Crypto`.
 priv fn local_json_key(v: LocalJsonVault, salt: [u8]) -> Vec<u8> fails { VaultError } {
+    if v.mem_kib == 0u32 || v.iterations == 0u32 {
+        fail .InvalidInput
+    }
     let pw = std.bytes.of_str(v.passphrase_field)
     try { std.crypto.argon2id(pw, salt, v.mem_kib, v.iterations, 1u32, 32u64)? } catch { e => fail .Crypto }
 }
@@ -110,24 +115,21 @@ pub const LOCAL_JSON_SALT_BYTES: u64 = 16u64
 /// `MAX_LOCAL_JSON_BYTES` and envelopes whose salt is not
 /// `LOCAL_JSON_SALT_BYTES` bytes yield `Storage` before decrypting.
 priv fn local_json_load(v: LocalJsonVault, allow_missing: bool) -> LocalJsonDoc needs { std.sys.Fs } fails { VaultError } {
-    let exists = try { std.sys.Fs.exists(v.path_field)? } catch { e => fail .Io }
-    if !exists {
-        if allow_missing {
-            return LocalJsonDoc { ver: 1u64, secrets: [] }
-        }
-        fail .NotFound
+    let raw_opt: Option<Vec<u8>> = try { .Some(vault_read_bounded_nofollow(v.path_field, MAX_LOCAL_JSON_BYTES)?) } catch {
+        VaultError.NotFound => .None,
+        e => fail e,
     }
-    let raw_buf = try { std.sys.Fs.read_regular_bounded(v.path_field, MAX_LOCAL_JSON_BYTES)? } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is std.sys.IoKind.Invalid {
-                fail .Storage
-            } else {
-                fail .Io
+    let raw: Vec<u8> = match raw_opt {
+        .Some(bytes) => bytes,
+        .None => {
+            if allow_missing {
+                return LocalJsonDoc { ver: 1u64, secrets: [] }
             }
-        }
+            fail .NotFound
+        },
     }
-    let raw = std.bytes.Bytes.into_vec(move raw_buf)
     let text = try { std.text.from_utf8_slice(raw)? } catch { e => fail .Storage }
+    std.mem.volatile_zero_slice(mut raw)
     let envelope: LocalJsonEnvelope = try { std.json.decode<LocalJsonEnvelope>(text)? } catch { e => fail .Storage }
     if envelope.v != 1u64 {
         fail .Unsupported
@@ -141,32 +143,55 @@ priv fn local_json_load(v: LocalJsonVault, allow_missing: bool) -> LocalJsonDoc 
     if salt.len() != LOCAL_JSON_SALT_BYTES {
         fail .Storage
     }
-    let key = local_json_key(v, salt)?
+    let key = local_json_key(v, salt.clone())?
+    std.mem.volatile_zero_slice(mut salt)
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let _ = try { std.crypto.aes_gcm_open(key, nonce, local_json_aad(), sealed, mut out)? } catch { e => fail .Unauthorized }
+    let opened: Result<(), VaultError> = try {
+        std.crypto.aes_gcm_open(key, nonce.clone(), local_json_aad(), sealed.clone(), mut out)?
+        .Ok(())
+    } catch { _ => .Err(VaultError.Unauthorized) }
+    std.mem.volatile_zero_slice(mut key)
+    std.mem.volatile_zero_slice(mut nonce)
+    std.mem.volatile_zero_slice(mut sealed)
+    match opened {
+        .Ok(()) => (),
+        .Err(e) => fail e,
+    }
     let plain = std.bytes.Bytes.into_vec(move out)
     let plain_text = try { std.text.from_utf8_slice(plain)? } catch { e => fail .Storage }
-    try { std.json.decode<LocalJsonDoc>(plain_text)? } catch { e => fail .Storage }
+    let doc: LocalJsonDoc = try { std.json.decode<LocalJsonDoc>(plain_text)? } catch { e => fail .Storage }
+    std.mem.volatile_zero_slice(mut plain)
+    doc
 }
 
 /// Seals `doc` under a fresh salt and nonce and atomically replaces
-/// the vault file.
+/// the vault file with a private (`0600`, synced) file. An envelope
+/// that would exceed `MAX_LOCAL_JSON_BYTES` is refused with
+/// `InvalidInput` before writing, so a save never produces a file
+/// that `load` would reject.
 priv fn local_json_save(v: LocalJsonVault, doc: LocalJsonDoc) -> () needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
     let salt = random_bytes(16u64)?
     let nonce = random_bytes(12u64)?
     let key = local_json_key(v, salt.clone())?
     let plain_text = std.json.encode(doc)
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    try { std.crypto.aes_gcm_seal(key, nonce.clone(), local_json_aad(), std.bytes.of_str(plain_text), mut out)? } catch { e => fail .Crypto }
+    try { std.crypto.aes_gcm_seal(key.clone(), nonce.clone(), local_json_aad(), std.bytes.of_str(plain_text), mut out)? } catch { _ => fail .Crypto }
+    std.mem.volatile_zero_slice(mut key)
     let sealed = std.bytes.Bytes.into_vec(move out)
     let envelope = LocalJsonEnvelope {
         v: 1u64,
-        salt: std.enc.base64_str(salt, std.enc.Base64.Standard),
-        nonce: std.enc.base64_str(nonce, std.enc.Base64.Standard),
-        ct: std.enc.base64_str(sealed, std.enc.Base64.Standard),
+        salt: std.enc.base64_str(salt.clone(), std.enc.Base64.Standard),
+        nonce: std.enc.base64_str(nonce.clone(), std.enc.Base64.Standard),
+        ct: std.enc.base64_str(sealed.clone(), std.enc.Base64.Standard),
     }
+    std.mem.volatile_zero_slice(mut salt)
+    std.mem.volatile_zero_slice(mut nonce)
+    std.mem.volatile_zero_slice(mut sealed)
     let text = std.json.encode(envelope)
-    try { std.sys.Fs.write_atomic(v.path_field, std.bytes.of_str(text))? } catch { e => fail .Io }
+    if text.len() > MAX_LOCAL_JSON_BYTES {
+        fail .InvalidInput
+    }
+    vault_write_private_atomic(v.path_field, std.bytes.of_str(text))?
 }
 
 /// Finds the record for `key`, or `None`.
@@ -184,7 +209,27 @@ priv fn local_json_find(doc: LocalJsonDoc, key: str) -> Option<LocalJsonRecord> 
 /// Decodes a stored base64 value.
 priv fn local_json_value(rec: LocalJsonRecord) -> SecretValue fails { VaultError } {
     let bytes = try { std.enc.base64_decode_vec(std.bytes.of_str(rec.v), std.enc.Base64.Standard)? } catch { e => fail .Storage }
-    SecretValue.new(bytes)
+    SecretValue.from_vec(bytes)
+}
+
+/// Inserts or replaces the record for `key` in `doc`.
+priv fn local_json_upsert(move doc: LocalJsonDoc, key: str, encoded: str) -> LocalJsonDoc {
+    let rec = LocalJsonRecord {
+        k: key.clone(),
+        v: encoded.clone(),
+        expires_at: "",
+        enabled: true,
+    }
+    let i: u64 = 0u64
+    while i < doc.secrets.len() {
+        if doc.secrets[i].k == key {
+            doc.secrets[i] = rec.clone()
+            return doc
+        }
+        i = i + 1u64
+    }
+    doc.secrets.push(rec)
+    doc
 }
 
 /// Metadata for a stored record.
@@ -211,29 +256,12 @@ pub fn LocalJsonVault.get(v: LocalJsonVault, key: str) -> SecretRecord needs { s
 pub fn LocalJsonVault.set(v: LocalJsonVault, key: str, value: SecretValue) -> () needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
     validate_key(key)?
     let doc = local_json_load(v, true)?
-    let rec = LocalJsonRecord {
-        k: key.clone(),
-        v: std.enc.base64_str(value.as_bytes(), std.enc.Base64.Standard),
-        expires_at: "",
-        enabled: true,
-    }
-    let i: u64 = 0u64
-    let replaced: bool = false
-    while i < doc.secrets.len() {
-        if doc.secrets[i].k == key {
-            doc.secrets[i] = rec.clone()
-            replaced = true
-            break
-        }
-        i = i + 1u64
-    }
-    if !replaced {
-        doc.secrets.push(rec)
-    }
-    local_json_save(v, doc)?
+    local_json_save(v, local_json_upsert(doc, key, std.enc.base64_str(value.as_bytes(), std.enc.Base64.Standard)))?
 }
 
 /// Returns the current secret, creating it from `value` when absent.
+/// The document is loaded (one KDF) and, when creating, saved from
+/// that same in-memory copy — no second load/decrypt round.
 pub fn LocalJsonVault.ensure(v: LocalJsonVault, key: str, value: SecretValue) -> SecretRecord needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
     validate_key(key)?
     let doc = local_json_load(v, true)?
@@ -245,7 +273,7 @@ pub fn LocalJsonVault.ensure(v: LocalJsonVault, key: str, value: SecretValue) ->
             SecretRecord.new(key, local_json_value(rec)?, local_json_metadata(rec))
         }
         .None => {
-            LocalJsonVault.set(v, key, value)?
+            local_json_save(v, local_json_upsert(doc, key, std.enc.base64_str(value.as_bytes(), std.enc.Base64.Standard)))?
             SecretRecord.plain(key, value)
         },
     }

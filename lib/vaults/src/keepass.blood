@@ -61,15 +61,49 @@ pub fn KeePassVault.describe(v: KeePassVault) -> str {
     "KeePassVault ${v.path_field} writes=${v.allow_writes_field} ${v.credentials_field.describe()}"
 }
 
+/// Maximum KDBX database size accepted on load and produced on
+/// save (64 MiB).
+pub const MAX_KEEPASS_VAULT_BYTES: u64 = 67108864u64
+
 /// Opens the database, mapping failures onto the unified taxonomy.
+/// The file is read with the no-follow bounded reader (never an
+/// unbounded follow-symlinks read), and the plaintext-bearing
+/// buffer copy is wiped after parsing.
 priv fn keepass_open(v: KeePassVault) -> neotales.keepass.KeePassDb needs { std.sys.Fs } fails { VaultError } {
-    try { neotales.keepass.KeePassDb.open_file(v.path_field, v.credentials_field)? } catch { e => fail from_keepass_error(e) }
+    let bytes = vault_read_bounded_nofollow(v.path_field, MAX_KEEPASS_VAULT_BYTES)?
+    let db: neotales.keepass.KeePassDb = try { neotales.keepass.KeePassDb.open_bytes(bytes.clone(), v.credentials_field)? } catch { e => fail from_keepass_error(e) }
+    std.mem.volatile_zero_slice(mut bytes)
+    db
 }
 
-/// Saves `db` atomically (temp file + rename via `Fs.write_atomic`).
+/// Opens the existing database for writing, or returns a fresh
+/// empty database **only when the file truly does not exist**.
+/// Permission errors, directories, symlinks, oversized files, and
+/// corrupt/auth failures all propagate — they must never be
+/// mistaken for "missing" and overwritten with an empty database.
+priv fn keepass_open_for_write(v: KeePassVault) -> neotales.keepass.KeePassDb needs { std.sys.Fs } fails { VaultError } {
+    let raw_opt: Option<Vec<u8>> = try { .Some(vault_read_bounded_nofollow(v.path_field, MAX_KEEPASS_VAULT_BYTES)?) } catch {
+        VaultError.NotFound => .None,
+        e => fail e,
+    }
+    match raw_opt {
+        .None => neotales.keepass.KeePassDb.new(),
+        .Some(bytes) => {
+            let db: neotales.keepass.KeePassDb = try { neotales.keepass.KeePassDb.open_bytes(bytes.clone(), v.credentials_field)? } catch { e => fail from_keepass_error(e) }
+            std.mem.volatile_zero_slice(mut bytes)
+            db
+        },
+    }
+}
+
+/// Saves `db` atomically to a private (`0600`, synced) file.
+/// Serialized bytes over `MAX_KEEPASS_VAULT_BYTES` are refused.
 priv fn keepass_save(v: KeePassVault, db: neotales.keepass.KeePassDb) -> () needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
     let bytes = try { neotales.keepass.KeePassDb.save_bytes_with_options(db, v.credentials_field, v.write_options_field)? } catch { e => fail from_keepass_error(e) }
-    try { std.sys.Fs.write_atomic(v.path_field, bytes)? } catch { e => fail .Io }
+    if bytes.len() > MAX_KEEPASS_VAULT_BYTES {
+        fail .InvalidInput
+    }
+    vault_write_private_atomic(v.path_field, bytes)?
 }
 
 /// Fails with `PermissionDenied` when writes are not enabled.
@@ -99,10 +133,7 @@ pub fn KeePassVault.set(v: KeePassVault, key: str, value: SecretValue) -> () nee
         .Some(t) => t,
         .None => fail .InvalidInput,
     }
-    let db: neotales.keepass.KeePassDb = try { neotales.keepass.KeePassDb.open_file(v.path_field, v.credentials_field)? } catch {
-        neotales.keepass.KeepassError.Io => neotales.keepass.KeePassDb.new(),
-        _ => fail .Storage,
-    }
+    let db: neotales.keepass.KeePassDb = keepass_open_for_write(v)?
     let entry: neotales.keepass.Entry = match neotales.keepass.find_entry_by_path(db, key) {
         .Some(existing) => {
             let owned = existing.clone()
@@ -120,13 +151,24 @@ pub fn KeePassVault.set(v: KeePassVault, key: str, value: SecretValue) -> () nee
 }
 
 /// Returns the current secret, creating it from `value` when absent
-/// (creation requires write permission).
+/// (creation requires write permission). The database is opened
+/// once: an existing entry is read from that parse, and a new
+/// entry is saved from it — no exists/get/set triple-open.
 pub fn KeePassVault.ensure(v: KeePassVault, key: str, value: SecretValue) -> SecretRecord needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
     validate_key(key)?
-    match KeePassVault.exists(v, key)? {
-        true => KeePassVault.get(v, key)?,
-        false => {
-            KeePassVault.set(v, key, value)?
+    let db = keepass_open_for_write(v)?
+    match neotales.keepass.find_entry_by_path(db, key) {
+        .Some(entry) => SecretRecord.plain(key, SecretValue.from_text(neotales.keepass.Entry.password(entry))),
+        .None => {
+            keepass_require_writes(v)?
+            let text: str = match value.to_text() {
+                .Some(t) => t,
+                .None => fail .InvalidInput,
+            }
+            let fresh = neotales.keepass.Entry.new()
+            neotales.keepass.Entry.set_password(mut fresh, text)
+            try { neotales.keepass.set_entry(mut db, key, fresh)? } catch { e => fail from_keepass_error(e) }
+            keepass_save(v, db)?
             SecretRecord.plain(key, value)
         },
     }
@@ -162,17 +204,19 @@ pub fn KeePassVault.list(v: KeePassVault, prefix: str) -> Vec<ListEntry> needs {
 }
 
 /// Whether an entry exists at `key` (a missing file reads false).
+/// Any other failure — permission denied, corrupt database, wrong
+/// credentials — propagates instead of reading as `false`.
 pub fn KeePassVault.exists(v: KeePassVault, key: str) -> bool needs { std.sys.Fs } fails { VaultError } {
     validate_key(key)?
     let found: bool = try {
-        let db = neotales.keepass.KeePassDb.open_file(v.path_field, v.credentials_field)?
+        let db = keepass_open(v)?
         match neotales.keepass.find_entry_by_path(db, key) {
             .Some(_) => true,
             .None => false,
         }
     } catch {
-        neotales.keepass.KeepassError.Io => false,
-        e => fail from_keepass_error(e),
+        VaultError.NotFound => false,
+        e => fail e,
     }
     found
 }

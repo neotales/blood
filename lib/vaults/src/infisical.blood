@@ -17,6 +17,8 @@ pub struct InfisicalVault {
     priv environment_field: str = "prod",
     /// Folder path inside the environment (default `/`).
     priv secret_path_field: str = "/",
+    /// Explicit trusted opt-in to non-loopback plaintext HTTP.
+    priv allow_insecure_http_field: bool = false,
 }
 
 /// Creates a vault for `workspace` at the root secret path in the
@@ -37,6 +39,13 @@ pub fn InfisicalVault.new(endpoint: str, token: str, workspace: str) -> Infisica
 /// value keeps `prod`).
 pub fn InfisicalVault.with_environment(move v: InfisicalVault, environment: str) -> InfisicalVault {
     v.environment_field = if environment.is_empty() { "prod" } else { environment.clone() }
+    v
+}
+
+/// Returns the vault explicitly trusting non-loopback plaintext
+/// `http://` endpoints (trusted code-level opt-in only).
+pub fn InfisicalVault.with_allow_insecure_http(move v: InfisicalVault, enabled: bool) -> InfisicalVault {
+    v.allow_insecure_http_field = enabled
     v
 }
 
@@ -83,7 +92,7 @@ priv fn infisical_scope_query(v: InfisicalVault) -> str {
 
 /// Runs one authenticated raw-secrets call (raw response).
 priv fn infisical_invoke_raw(v: InfisicalVault, method: str, path: str, body: str) -> HttpResponse needs { std.sys.Net } fails { VaultError } {
-    require_plain_http_endpoint(v.endpoint_field)?
+    require_plain_http_endpoint_allowed(v.endpoint_field, v.allow_insecure_http_field)?
     if v.token_field.is_empty() || v.workspace_field.is_empty() {
         fail .InvalidInput
     }
@@ -95,7 +104,7 @@ priv fn infisical_invoke_raw(v: InfisicalVault, method: str, path: str, body: st
     } else {
         req.clone().with_header("Content-Type", "application/json").with_text_body(body)
     }
-    http_exchange(v.endpoint_field, req2)?
+    http_exchange_allow(v.endpoint_field, req2, v.allow_insecure_http_field)?
 }
 
 /// Runs one call, failing with the status-mapped error on non-2xx.
@@ -111,35 +120,88 @@ priv fn infisical_write_body(v: InfisicalVault, text: str) -> str {
     "{\"workspaceId\":\"${json_escape(v.workspace_field)}\",\"environment\":\"${json_escape(v.environment_field)}\",\"secretPath\":\"${json_escape(v.secret_path_field)}\",\"secretValue\":\"${json_escape(text)}\",\"type\":\"shared\"}"
 }
 
+/// Fails with `Provider` when a write/delete response shows the
+/// change is parked in an approval workflow (`approval`,
+/// `changeRequest`, or `approvalRequired: true` at the top level
+/// or inside `secret`) instead of having been applied — a 2xx
+/// response alone does not mean the secret changed. Also requires
+/// the response to confirm the secret (`secret.secretKey` or a
+/// flat `secretValue`).
+priv fn infisical_check_write_response(resp: HttpResponse, key: str) -> () fails { VaultError } {
+    let root = json_body(resp)?
+    let approval_required: bool = json_bool_field(root, "approvalRequired") ?? false
+    if approval_required || json_field(root, "approval").is_some() || json_field(root, "changeRequest").is_some() {
+        fail .Conflict
+    }
+    match json_field(root, "secret") {
+        .Some(secret) => {
+            let nested_approval: bool = json_bool_field(secret, "approvalRequired") ?? false
+            if nested_approval || json_field(secret, "approval").is_some() {
+                fail .Conflict
+            }
+            match json_str_field(secret, "secretKey") {
+                .Some(name) => {
+                    if name != key {
+                        fail .Provider
+                    }
+                    ()
+                }
+                .None => fail .Provider,
+            }
+        }
+        .None => match json_str_field(root, "secretValue") {
+            .Some(_) => (),
+            .None => fail .Provider,
+        },
+    }
+}
+
 /// Reads secret `key`: `GET /api/v3/secrets/raw/{name}` with the
 /// scope query parameters. Accepts both the enveloped
-/// (`secret.secretValue`) and flat (`secretValue`) shapes.
+/// (`secret.secretValue`) and flat (`secretValue`) shapes. A
+/// `secretValueHidden: true` response (the caller may not see the
+/// value) fails with `Provider` instead of returning "".
 pub fn InfisicalVault.get(v: InfisicalVault, key: str) -> SecretRecord needs { std.sys.Net } fails { VaultError } {
     validate_key(key)?
     let path = append_query("/api/v3/secrets/raw/${percent_encode_segment(key)}", infisical_scope_query(v))
     let resp = infisical_invoke(v, "GET", path, "")?
     let root = json_body(resp)?
     match json_field(root, "secret") {
-        .Some(secret) => match json_str_field(secret, "secretValue") {
-            .Some(text) => SecretRecord.plain(key, SecretValue.from_text(text)),
-            .None => fail .Provider,
-        },
-        .None => match json_str_field(root, "secretValue") {
-            .Some(text) => SecretRecord.plain(key, SecretValue.from_text(text)),
-            .None => fail .Provider,
+        .Some(secret) => {
+            let hidden: bool = json_bool_field(secret, "secretValueHidden") ?? false
+            if hidden {
+                fail .Provider
+            }
+            match json_str_field(secret, "secretValue") {
+                .Some(text) => SecretRecord.plain(key, SecretValue.from_text(text)),
+                .None => fail .Provider,
+            }
+        }
+        .None => {
+            let hidden_flat: bool = json_bool_field(root, "secretValueHidden") ?? false
+            if hidden_flat {
+                fail .Provider
+            }
+            match json_str_field(root, "secretValue") {
+                .Some(text) => SecretRecord.plain(key, SecretValue.from_text(text)),
+                .None => fail .Provider,
+            }
         },
     }
 }
 
 /// Stores `value` under `key`: `PATCH` (update) first, `POST`
-/// (create) when the secret does not exist yet.
+/// (create) when the secret does not exist yet. Every successful
+/// response is checked for approval-workflow markers and secret
+/// confirmation (`infisical_check_write_response`).
 pub fn InfisicalVault.set(v: InfisicalVault, key: str, value: SecretValue) -> () needs { std.sys.Net } fails { VaultError } {
     validate_key(key)?
     let text = secret_text(value)?
     let path = "/api/v3/secrets/raw/${percent_encode_segment(key)}"
     let body = infisical_write_body(v, text)
     let updated: str = try {
-        infisical_invoke(v, "PATCH", path, body)?
+        let resp = infisical_invoke(v, "PATCH", path, body)?
+        infisical_check_write_response(resp, key)?
         "updated"
     } catch {
         VaultError.NotFound => "missing",
@@ -149,41 +211,60 @@ pub fn InfisicalVault.set(v: InfisicalVault, key: str, value: SecretValue) -> ()
         return ()
     }
     let created: str = try {
-        infisical_invoke(v, "POST", path, body)?
+        let resp = infisical_invoke(v, "POST", path, body)?
+        infisical_check_write_response(resp, key)?
         "created"
     } catch {
         VaultError.Conflict | VaultError.AlreadyExists => "raced",
         e => fail e,
     }
     if created == "raced" {
-        infisical_invoke(v, "PATCH", path, body)?
+        let resp = infisical_invoke(v, "PATCH", path, body)?
+        infisical_check_write_response(resp, key)?
     }
     ()
 }
 
 /// Returns the current secret, creating it when absent.
+/// Create-only: when absent the secret is created with `POST`
+/// (never `PATCH`, which would overwrite a concurrent winner);
+/// a create race reads the winner back.
 pub fn InfisicalVault.ensure(v: InfisicalVault, key: str, value: SecretValue) -> SecretRecord needs { std.sys.Net } fails { VaultError } {
     validate_key(key)?
-    let existing: str = try {
-        InfisicalVault.get(v, key)?
-        "found"
-    } catch {
-        VaultError.NotFound => "missing",
+    let existing: Option<SecretRecord> = try { .Some(InfisicalVault.get(v, key)?) } catch {
+        VaultError.NotFound => .None,
         e => fail e,
     }
-    if existing == "found" {
-        return InfisicalVault.get(v, key)?
+    match existing {
+        .Some(rec) => rec,
+        .None => {
+            let text = secret_text(value)?
+            let path = "/api/v3/secrets/raw/${percent_encode_segment(key)}"
+            let body = infisical_write_body(v, text)
+            let created: str = try {
+                let resp = infisical_invoke(v, "POST", path, body)?
+                infisical_check_write_response(resp, key)?
+                "created"
+            } catch {
+                VaultError.Conflict | VaultError.AlreadyExists => "raced",
+                e => fail e,
+            }
+            if created == "raced" {
+                return InfisicalVault.get(v, key)?
+            }
+            SecretRecord.plain(key, value)
+        },
     }
-    InfisicalVault.set(v, key, value)?
-    SecretRecord.plain(key, value)
 }
 
 /// Removes secret `key`: `DELETE /api/v3/secrets/raw/{name}` with
-/// the scope query parameters.
+/// the scope query parameters. An approval-parked delete
+/// (`Conflict`) is reported, not silently treated as done.
 pub fn InfisicalVault.delete(v: InfisicalVault, key: str) -> () needs { std.sys.Net } fails { VaultError } {
     validate_key(key)?
     let path = append_query("/api/v3/secrets/raw/${percent_encode_segment(key)}", infisical_scope_query(v))
-    infisical_invoke(v, "DELETE", path, "")?
+    let resp = infisical_invoke(v, "DELETE", path, "")?
+    infisical_check_write_response(resp, key)?
     ()
 }
 
@@ -197,6 +278,13 @@ pub fn InfisicalVault.list(v: InfisicalVault, prefix: str) -> Vec<ListEntry> nee
     match json_field(root, "secrets") {
         .Some(items) => {
             for item in json_items(items) {
+                // Personal-override secrets (`type: "personal"`)
+                // are not shared vault secrets; skip them when the
+                // server reports a type.
+                let item_type: str = json_str_field(item, "type") ?? "shared"
+                if item_type != "shared" {
+                    continue
+                }
                 match json_str_field(item, "secretKey") {
                     .Some(name) => {
                         if key_has_prefix(name, prefix) {
@@ -216,7 +304,8 @@ pub fn InfisicalVault.list(v: InfisicalVault, prefix: str) -> Vec<ListEntry> nee
 pub fn InfisicalVault.exists(v: InfisicalVault, key: str) -> bool needs { std.sys.Net } fails { VaultError } {
     validate_key(key)?
     let found: bool = try {
-        InfisicalVault.get(v, key)?
+        let rec = InfisicalVault.get(v, key)?
+        SecretValue.wipe(mut rec.value)
         true
     } catch {
         VaultError.NotFound => false,

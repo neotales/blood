@@ -21,11 +21,17 @@ over whichever backend it holds.
 > transport yet, so every remote provider **fails closed** on
 > `https://` endpoints with `VaultError.TlsNotSupported` (the check
 > runs before any credential is signed or any byte is dialled, so
-> credentials are never downgraded to plaintext). Plain-`http://`
-> endpoints are therefore intended for loopback emulators and local
-> development (Floci, a loopback `vault dev` server, a local
-> Infisical clone, …). Do not point a real token at a non-loopback
-> plain-HTTP endpoint. See [TLS / Security](#tls--security) below.
+> credentials are never downgraded to plaintext). Plain `http://`
+> is additionally restricted **programmatically** to numeric
+> loopback hosts (`127.0.0.0/8`, `::1` — hostnames such as
+> `localhost` are not trusted): a non-loopback plaintext endpoint
+> fails with `PermissionDenied` before any dial. The only way
+> around it is the explicit, code-level opt-in
+> `with_allow_insecure_http(true)` on the vault (or the registry),
+> never a URI parameter. Plain-`http://` endpoints are therefore
+> intended for loopback emulators and local development (Floci, a
+> loopback `vault dev` server, a local Infisical clone, …). See
+> [TLS / Security](#tls--security) below.
 
 ## Install
 
@@ -55,8 +61,18 @@ Provide any backend's layer at the root, then call the plain
 helpers. `list` takes a key prefix (empty lists everything) and
 returns keys + metadata only, never values. `ensure` returns the
 current secret, creating it from the supplied value only when
-absent — support is advertised explicitly via
-`Capability.EnsureSecret`, never synthesized.
+absent. `Capability.EnsureSecret` is advertised **only** where
+the backend has an atomic create-if-absent (local file vaults,
+AWS Secrets Manager `CreateSecret`, SSM `Overwrite: false`, GCP
+shell-then-version, HashiCorp KV v2 `cas: 0`, Infisical
+create-`POST`); everywhere else (Azure, HashiCorp KV v1,
+Vaultwarden, OS keyring) `ensure` is a best-effort
+read-then-write convenience that is deliberately **not**
+advertised, because a concurrent writer can win the race in
+between. Keys must be non-empty, at most 1024 bytes, free of
+controls/backslashes, and have no empty, `.`, or `..`
+`/`-separated segment (so no leading/trailing `/` — SSM
+parameter names therefore omit their customary leading slash).
 
 ```blood
 test "example" {
@@ -86,18 +102,18 @@ never leak a secret, token, or internal path when logged.
 
 | Scheme(s) | Backend type | Auth | Capabilities | Notes |
 | --- | --- | --- | --- | --- |
-| `local-json://` | `LocalJsonVault` | passphrase (Argon2id + AES-256-GCM envelope) | get/set/ensure/list/remove | Whole document sealed; atomic temp-file+rename saves. No network. |
+| `local-json://` | `LocalJsonVault` | passphrase (Argon2id + AES-256-GCM envelope) | get/set/ensure/list/remove | Whole document sealed; private (`0600`, synced) atomic saves, bounded no-follow reads. No network. |
 | `age-json://` | `AgeJsonVault` | age passphrase (scrypt), X25519, or SSH recipients/identities | get/set/ensure/list/remove | Whole document age-encrypted (ASCII armor); names stay inside the ciphertext. |
 | `age-sqlite://` | `AgeSqliteVault` | age passphrase/X25519/… | get/set/ensure/list/remove | Each value individually age-encrypted in a `vault_secrets` SQLite table; key/expiry/enabled columns in plaintext. |
 | `keepass://` | `KeePassVault` | KeePass credentials (password/keyfile) | get/list; **read-only by default** — set/ensure/remove added only with writes explicitly enabled | Vault key = entry path (`group/title`); value = entry `Password` field (UTF-8 text). |
-| `keyring://`, `os://` | `OsKeyringVault` | the provided `neotales.os.keyring.Keyring` layer | get/set/ensure/list/remove | One fixed service name per vault; vault key = keyring account. |
+| `keyring://`, `os://` | `OsKeyringVault` | the provided `neotales.os.keyring.Keyring` layer | get/set/list/remove (ensure unadvertised: no atomic create-if-absent) | One fixed service name per vault; vault key = keyring account (plaintext in keyring metadata, unlike `rs/vaults` which hashes it). |
 | `aws://`, `aws-sm://` | `AwsSecretsManagerVault` | SigV4 via `neotales.aws.auth` (static creds or default chain) | get/set/ensure/list/remove | JSON API (`secretsmanager.*`); values sent as `SecretBinary`. |
 | `aws-ssm://` | `AwsSsmVault` | SigV4 via `neotales.aws.auth` (static creds or default chain) | get/set/ensure/list/remove | Values stored as `SecureString` parameters (`AmazonSSM.*`). Note: the canonical `VaultScheme.name()` for both AWS schemes is `aws-sm`; the registry distinguishes SSM from the raw `aws-ssm` spelling. |
-| `azure://`, `azure-kv://` | `AzureKeyVault` | bearer token via `neotales.azure.auth` (static or default chain) | get/set/ensure/list/remove | Key Vault REST `…/secrets/{name}?api-version=7.4`. |
+| `azure://`, `azure-kv://` | `AzureKeyVault` | bearer token via `neotales.azure.auth` (static or default chain) | get/set/list/remove (ensure unadvertised) | Key Vault REST `…/secrets/{name}?api-version=7.4`; pagination `nextLink`s are origin-checked. |
 | `gcp://`, `gcp-sm://` | `GcpSecretManagerVault` | bearer token via `neotales.gcp.auth` (static or default chain) | get/set/ensure/list/remove | Secret Manager REST; payloads base64 (`:addVersion`, `latest:access`). |
-| `vault://` | `HashiCorpVault` | `X-Vault-Token` (+ optional namespace) | get/set/ensure/list/remove | KV v2 (`new_v2`, default) or KV v1 (`new_v1`); values under the `value` field. |
+| `vault://` | `HashiCorpVault` | `X-Vault-Token` (+ optional namespace) | get/set/list/remove; ensure only on KV v2 | KV v2 (`new_v2`, default; ensure via `cas: 0`) or KV v1 (`new_v1`, no CAS); values under the `value` field. Listing is depth-bounded. |
 | `infisical://` | `InfisicalVault` | bearer token | get/set/ensure/list/remove | Raw-secrets API scoped by workspace + environment + secret path. |
-| `vaultwarden://`, `bitwarden://` | `VaultwardenVault` | bearer token + locally stretched master keys | get/list; **read-only by default** — writes only with `with_writes_enabled(true)` | Values encrypted locally as Bitwarden type-2 cipherstrings (AES-256-CBC + HMAC-SHA256) in login-item password fields. |
+| `vaultwarden://`, `bitwarden://` | `VaultwardenVault` | bearer token + locally stretched master keys | get/list; **read-only by default** — writes only with `with_writes_enabled(true)` (ensure unadvertised) | Login ciphers (`type: 1`) whose passwords are type-2 cipherstrings (AES-256-CBC + HMAC-SHA256), encrypted locally. Cipher *names* travel in plaintext (server-side name matching); values never do. Trashed and non-login ciphers are filtered out. |
 
 ## TLS / Security
 
@@ -106,11 +122,21 @@ never leak a secret, token, or internal path when logged.
   `https://` service endpoints, and every operation on such an
   endpoint fails with `VaultError.TlsNotSupported` before dialling,
   until Blood's `tls.io` transport is available.
-- **Plain HTTP is for loopback only** — Floci/Floci-AZ/Floci-GCP
-  emulators, `vault dev`, local Infisical/Vaultwarden instances,
-  and the in-tree loopback mock servers. A bearer token sent over
-  plain HTTP to a non-loopback host would be exposed on the wire;
-  don't do it.
+- **Plain HTTP is restricted to numeric loopback by code, not by
+  convention** — Floci/Floci-AZ/Floci-GCP emulators, `vault dev`,
+  local Infisical/Vaultwarden instances, and the in-tree loopback
+  mock servers all qualify (`127.0.0.0/8` or `::1` literals;
+  `localhost` and other DNS names do not). A non-loopback
+  plaintext endpoint fails with `PermissionDenied` before any
+  dial or signing. Trusting such an endpoint is possible only
+  via the explicit `with_allow_insecure_http(true)` builder on
+  the vault (or `VaultRegistry.with_allow_insecure_http`) in
+  trusted code; URI parameters can never grant it. Outbound
+  requests are also validated (RFC 9110 token method/header
+  names, no controls or spaces in the request line, no
+  `Transfer-Encoding`/`Connection` framing headers) and
+  credential-bearing header values are redacted by substring
+  (`secret`, `auth`, `key`, `token`, `cookie`, `session`, …).
 - **Nothing secret is ever described.** `describe()` on every
   vault, `SecretValue`, `VaultUri`, `HttpRequest`, and
   `VaultRegistry` redacts or omits passphrases, tokens, and secret
@@ -310,7 +336,11 @@ assert scoped.get("API_KEY")?.value.to_text() == .Some("infisical-secret")
 
 Read-only by default; values are encrypted locally with the
 stretched keys (PBKDF2 over the lowercased email, then HKDF)
-before anything reaches the server. Enable writes explicitly:
+before anything reaches the server, stored as passwords of
+login ciphers (`type: 1`) with a fixed non-secret username.
+Cipher names are sent in plaintext for server-side matching
+(names, never values, are exposed to the server operator).
+Enable writes explicitly:
 
 ```blood
 let keys = vaultwarden_derive_keys("user@example.com", "master-password", 600000u32)?
@@ -327,12 +357,19 @@ let vault2 = VaultwardenVault.new_master(
 
 ### VaultRegistry — open any backend by URI
 
-`VaultRegistry` holds the shared options (passphrase, tokens,
-static AWS credentials, Vaultwarden keys/writes, age work factor);
-per-URI query parameters (`endpoint`, `region`, `project`,
+`VaultRegistry` holds the shared, trusted options (passphrase,
+tokens, static AWS credentials, Vaultwarden keys/writes, KeePass
+writes, age work factor, and the non-loopback-HTTP opt-in) —
+configured only through the `with_*` builders in code. URI query
+parameters are **untrusted**: secret-bearing or trust-changing
+ones (`passphrase`, `token`, `password`, `api_key`, `work_factor`,
+`writes`) are rejected with `InvalidUri`, and only non-secret
+routing parameters are honored (`endpoint`, `region`, `project`,
 `mount`, `namespace`, `environment`, `workspaceId`, `secretPath`,
-`passphrase`, `token`, `writes`, `work_factor`, `kv`) override
-them. Opening never touches the network. The returned
+`kv`). A presented `endpoint` must be HTTPS or numeric-loopback
+plaintext (unless the registry opted in via
+`with_allow_insecure_http(true)`), and `kv` must be `v1` or `v2`.
+Opening never touches the network. The returned
 `OpenedVault` is linear — `defer OpenedVault.close(move opened)` —
 and dispatches `get/set/ensure/delete/list/exists/capabilities`
 uniformly (or via `OpenedVaultLayer` + the `vault_*` helpers).
@@ -366,9 +403,13 @@ URI grammar: `<scheme>://<host><path>?<query>` — see
 `parse_vault_uri` / `VaultScheme` in `src/uri.blood`. For file
 backends the path is the file path
 (`local-json:///tmp/vaults/app.json`); for service backends the
-host names the vault/account/project and the path addresses the
-secret inside it. Fragments are rejected; percent-escapes are
-decoded; `VaultUri.describe` redacts secret-bearing parameters.
+host names the vault/account/project (or the keyring service,
+mount, or workspace), and the path is addressing information
+only — `open` does not select a secret from it, because every
+operation takes its key explicitly. Fragments are rejected;
+percent-escapes are decoded (DEL/C1 controls are refused);
+`VaultUri.describe` redacts secret-bearing parameters and any
+`userinfo@` in the host.
 
 ### Secret / password generation
 
@@ -398,7 +439,7 @@ with `VaultError.InvalidInput`.
 ```sh
 blood test lib/vaults --show-output   # unit + mock + live tests
 blood check                           # whole-workspace check
-blood lint lib/vaults                 # 0 findings required
+blood lint lib/vaults                 # 0 findings required (currently 0)
 ```
 
 Test layers in this package:
@@ -408,12 +449,24 @@ Test layers in this package:
   servers exercising every remote provider's exact wire shape
   (SigV4 enforcement, Azure pagination, GCP shells/`pageToken`,
   HashiCorp CAS, Vaultwarden cipherstrings), the fail-closed
-  HTTPS behaviour, URI parsing, and the registry.
+  HTTPS behaviour, URI parsing, and the registry. A dedicated
+  hostile scenario covers ensure races (winner read-back, never
+  clobbered), Infisical hidden values and approval responses,
+  Azure pagination cycles, and HashiCorp folder cycles; unit
+  tests cover key traversal, the loopback guard, outbound HTTP
+  validation, sensitive-header redaction, registry parameter
+  rejection, AWS code-based error classification, Azure
+  `nextLink` origin checks, KeePass no-overwrite guarantees, and
+  local size caps.
 - **`src/vaults_live_tests.blood`** — ground-truth integration
   tests against the real Floci emulators via
-  `neotales.test_containers_lite`, gated on
-  `is_available()` (clean skip where Docker is absent) with
-  `defer c.stop()` on every container:
+  `neotales.test_containers_lite`, gated on `is_available()`
+  with `defer c.stop()` on every container. Note the gate is an
+  `if`/`else assert !is_available()`: where Docker is absent the
+  test body does not run and the test reports a plain pass
+  (there is no test-framework "skip" verdict), so a green run on
+  a Docker-less host does **not** mean the live path was
+  exercised — check the host actually has Docker:
 
   | Test | Image (must be cached locally) | Container port |
   | --- | --- | --- |

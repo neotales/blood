@@ -76,27 +76,46 @@ pub fn AgeJsonVault.describe(v: AgeJsonVault) -> str {
     "AgeJsonVault ${v.path_field} recipients=${v.recipients_field.len()} identities=${v.identities_field.len()}"
 }
 
+/// Maximum age-JSON vault file size accepted on load and produced
+/// on save (16 MiB).
+pub const MAX_AGE_JSON_BYTES: u64 = 16777216u64
+
 /// Loads and decrypts the document. Missing file: empty when
 /// `allow_missing`, else `NotFound`. Wrong identity: `Unauthorized`.
+/// The file is read with the no-follow bounded reader, so a symlink
+/// or FIFO at the vault path is refused instead of followed/hung.
 priv fn age_json_load(v: AgeJsonVault, allow_missing: bool) -> AgeJsonDoc needs { std.sys.Fs } fails { VaultError } {
-    let exists = try { std.sys.Fs.exists(v.path_field)? } catch { e => fail .Io }
-    if !exists {
-        if allow_missing {
-            return AgeJsonDoc { ver: 1u64, secrets: [] }
-        }
-        fail .NotFound
+    let raw_opt: Option<Vec<u8>> = try { .Some(vault_read_bounded_nofollow(v.path_field, MAX_AGE_JSON_BYTES)?) } catch {
+        VaultError.NotFound => .None,
+        e => fail e,
     }
-    let raw = try { std.sys.Fs.read(v.path_field)? } catch { e => fail .Io }
-    let plain = try { neotales.age.decrypt(v.identities_field, raw)? } catch { e => fail from_age_error(e) }
+    let raw: Vec<u8> = match raw_opt {
+        .Some(bytes) => bytes,
+        .None => {
+            if allow_missing {
+                return AgeJsonDoc { ver: 1u64, secrets: [] }
+            }
+            fail .NotFound
+        },
+    }
+    let plain = try { neotales.age.decrypt(v.identities_field, raw.clone())? } catch { e => fail from_age_error(e) }
+    std.mem.volatile_zero_slice(mut raw)
     let text = try { std.text.from_utf8_slice(plain)? } catch { e => fail .Storage }
-    try { std.json.decode<AgeJsonDoc>(text)? } catch { e => fail .Storage }
+    let doc: AgeJsonDoc = try { std.json.decode<AgeJsonDoc>(text)? } catch { e => fail .Storage }
+    std.mem.volatile_zero_slice(mut plain)
+    doc
 }
 
-/// Encrypts `doc` to the recipients and atomically replaces the file.
+/// Encrypts `doc` to the recipients and atomically replaces the file
+/// with a private (`0600`, synced) file. An armored payload over
+/// `MAX_AGE_JSON_BYTES` is refused with `InvalidInput`.
 priv fn age_json_save(v: AgeJsonVault, doc: AgeJsonDoc) -> () needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
     let plain_text = std.json.encode(doc)
     let armored = try { neotales.age.encrypt_armored(v.recipients_field, std.bytes.of_str(plain_text))? } catch { e => fail from_age_error(e) }
-    try { std.sys.Fs.write_atomic(v.path_field, std.bytes.of_str(armored))? } catch { e => fail .Io }
+    if armored.len() > MAX_AGE_JSON_BYTES {
+        fail .InvalidInput
+    }
+    vault_write_private_atomic(v.path_field, std.bytes.of_str(armored))?
 }
 
 /// Finds the record for `key`, or `None`.
@@ -114,7 +133,27 @@ priv fn age_json_find(doc: AgeJsonDoc, key: str) -> Option<AgeJsonRecord> {
 /// Decodes a stored base64 value.
 priv fn age_json_value(rec: AgeJsonRecord) -> SecretValue fails { VaultError } {
     let bytes = try { std.enc.base64_decode_vec(std.bytes.of_str(rec.v), std.enc.Base64.Standard)? } catch { e => fail .Storage }
-    SecretValue.new(bytes)
+    SecretValue.from_vec(bytes)
+}
+
+/// Inserts or replaces the record for `key` in `doc`.
+priv fn age_json_upsert(move doc: AgeJsonDoc, key: str, encoded: str) -> AgeJsonDoc {
+    let rec = AgeJsonRecord {
+        k: key.clone(),
+        v: encoded.clone(),
+        expires_at: "",
+        enabled: true,
+    }
+    let i: u64 = 0u64
+    while i < doc.secrets.len() {
+        if doc.secrets[i].k == key {
+            doc.secrets[i] = rec.clone()
+            return doc
+        }
+        i = i + 1u64
+    }
+    doc.secrets.push(rec)
+    doc
 }
 
 /// Metadata for a stored record.
@@ -141,29 +180,11 @@ pub fn AgeJsonVault.get(v: AgeJsonVault, key: str) -> SecretRecord needs { std.s
 pub fn AgeJsonVault.set(v: AgeJsonVault, key: str, value: SecretValue) -> () needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
     validate_key(key)?
     let doc = age_json_load(v, true)?
-    let rec = AgeJsonRecord {
-        k: key.clone(),
-        v: std.enc.base64_str(value.as_bytes(), std.enc.Base64.Standard),
-        expires_at: "",
-        enabled: true,
-    }
-    let i: u64 = 0u64
-    let replaced: bool = false
-    while i < doc.secrets.len() {
-        if doc.secrets[i].k == key {
-            doc.secrets[i] = rec.clone()
-            replaced = true
-            break
-        }
-        i = i + 1u64
-    }
-    if !replaced {
-        doc.secrets.push(rec)
-    }
-    age_json_save(v, doc)?
+    age_json_save(v, age_json_upsert(doc, key, std.enc.base64_str(value.as_bytes(), std.enc.Base64.Standard)))?
 }
 
-/// Returns the current secret, creating it from `value` when absent.
+/// Returns the current secret, creating it from `value` when absent
+/// (one decrypt of the document, not two).
 pub fn AgeJsonVault.ensure(v: AgeJsonVault, key: str, value: SecretValue) -> SecretRecord needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
     validate_key(key)?
     let doc = age_json_load(v, true)?
@@ -175,7 +196,7 @@ pub fn AgeJsonVault.ensure(v: AgeJsonVault, key: str, value: SecretValue) -> Sec
             SecretRecord.new(key, age_json_value(rec)?, age_json_metadata(rec))
         }
         .None => {
-            AgeJsonVault.set(v, key, value)?
+            age_json_save(v, age_json_upsert(doc, key, std.enc.base64_str(value.as_bytes(), std.enc.Base64.Standard)))?
             SecretRecord.plain(key, value)
         },
     }

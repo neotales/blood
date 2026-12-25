@@ -31,12 +31,18 @@ pub enum OpenedVault {
 
 /// Registry of shared vault-URI options: passphrases, bearer
 /// tokens, credential sources, and Vaultwarden keys. `open`
-/// builds a per-URI backend from a URI plus these options;
-/// per-URI query parameters (`endpoint`, `region`, `project`,
-/// `mount`, `namespace`, `environment`, `workspaceId`,
-/// `secretPath`, `passphrase`, `token`, `writes`, `work_factor`,
-/// `kv`) override the registry defaults. Opening never touches
-/// the network.
+/// builds a per-URI backend from a URI plus these trusted,
+/// code-configured options. URI query parameters are untrusted
+/// input: secret-bearing parameters (`passphrase`, `token`,
+/// `password`, `work_factor`, `writes`) are rejected outright,
+/// and only non-secret routing parameters are honored (`region`,
+/// `project`, `mount`, `namespace`, `environment`, `workspaceId`,
+/// `secretPath`, `kv`, and a constrained `endpoint` — HTTPS, or
+/// plaintext only to a numeric loopback host unless the registry
+/// explicitly opted in with `with_allow_insecure_http`). Opening
+/// never touches the network. The URI path of a service backend
+/// is addressing information only; `open` does not select a
+/// secret from it (operations take keys explicitly).
 pub struct VaultRegistry {
     /// Shared passphrase for local-json/age/keepass URIs.
     priv passphrase_field: str = "",
@@ -58,10 +64,15 @@ pub struct VaultRegistry {
     priv vaultwarden_keys_field: Option<VaultwardenKeys> = .None,
     /// Vaultwarden write permission for opened vaults.
     priv vaultwarden_writes_field: bool = false,
+    /// KeePass write permission for opened vaults.
+    priv keepass_writes_field: bool = false,
+    /// Explicit trusted opt-in to non-loopback plaintext HTTP
+    /// endpoints for opened remote vaults.
+    priv allow_insecure_http_field: bool = false,
 }
 
-/// Creates an empty registry (URI parameters may still supply
-/// passphrases/tokens per vault).
+/// Creates an empty registry. Passphrases and tokens come from
+/// the `with_*` builders only — never from URI parameters.
 pub fn VaultRegistry.new() -> VaultRegistry {
     VaultRegistry {
         passphrase_field: "",
@@ -74,6 +85,8 @@ pub fn VaultRegistry.new() -> VaultRegistry {
         vaultwarden_token_field: "",
         vaultwarden_keys_field: .None,
         vaultwarden_writes_field: false,
+        keepass_writes_field: false,
+        allow_insecure_http_field: false,
     }
 }
 
@@ -146,6 +159,23 @@ pub fn VaultRegistry.with_vaultwarden_writes(move r: VaultRegistry, enabled: boo
     r
 }
 
+/// Returns the registry opening KeePass vaults with write
+/// permission set to `enabled` (the only way to enable KeePass
+/// writes through the registry; URI parameters cannot).
+pub fn VaultRegistry.with_keepass_writes(move r: VaultRegistry, enabled: bool) -> VaultRegistry {
+    r.keepass_writes_field = enabled
+    r
+}
+
+/// Returns the registry explicitly trusting non-loopback
+/// plaintext `http://` endpoints for opened remote vaults
+/// (trusted code-level opt-in only, never a URI parameter;
+/// HTTPS still fails closed at use).
+pub fn VaultRegistry.with_allow_insecure_http(move r: VaultRegistry, enabled: bool) -> VaultRegistry {
+    r.allow_insecure_http_field = enabled
+    r
+}
+
 /// Redacted description: which credential kinds are configured,
 /// never their values.
 pub fn VaultRegistry.describe(r: VaultRegistry) -> str {
@@ -179,18 +209,37 @@ priv fn uri_file_path(uri: VaultUri) -> str {
     }
 }
 
-/// Parses an optional unsigned-decimal URI parameter.
-priv fn uri_u64_param(uri: VaultUri, name: str) -> Option<u64> {
-    match uri.param(name) {
-        .Some(text) => {
-            let trimmed: str = text.clone()
-            if trimmed.is_empty() {
-                .None
-            } else {
-                try { .Some(std.num.parse_u64(trimmed)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
-            }
+/// Fails with `InvalidUri` when the (untrusted) URI carries a
+/// secret-bearing or trust-changing query parameter. Secrets,
+/// KDF downgrades, and write enablement must come from trusted
+/// registry configuration (`with_*` builders), never from a URI
+/// that may have been logged, pasted, or supplied by an attacker.
+priv fn registry_reject_untrusted_params(uri: VaultUri) -> () fails { VaultError } {
+    for name in ["passphrase", "token", "password", "api_key", "apikey", "work_factor", "writes"] {
+        if uri.has_param(name) {
+            fail .InvalidUri
         }
-        .None => .None,
+    }
+}
+
+/// The `endpoint` query parameter of `uri`, or "" when absent.
+/// A presented endpoint must parse and be either HTTPS or
+/// plaintext to a numeric loopback host (unless the registry
+/// explicitly opted in), so a URI cannot redirect a registry
+/// bearer token to an arbitrary plaintext host (SSRF/exfiltration).
+priv fn registry_endpoint_param(uri: VaultUri, allow_insecure_http: bool) -> str fails { VaultError } {
+    match uri.param("endpoint") {
+        .None => "",
+        .Some(endpoint) => {
+            if endpoint.is_empty() {
+                return ""
+            }
+            let ep = try { parse_http_endpoint(endpoint)? } catch { _ => fail .InvalidUri }
+            if !ep.is_https() && !allow_insecure_http && !http_host_is_numeric_loopback(ep.host) {
+                fail .InvalidUri
+            }
+            endpoint.clone()
+        },
     }
 }
 
@@ -199,7 +248,9 @@ priv fn uri_u64_param(uri: VaultUri, name: str) -> Option<u64> {
 /// `InvalidInput` when required passphrases/keys are missing.
 pub fn VaultRegistry.open(r: VaultRegistry, uri_text: str) -> OpenedVault fails { VaultError } {
     let uri = parse_vault_uri(uri_text)?
-    let passphrase: str = uri_param_or(uri, "passphrase", r.passphrase_field)
+    registry_reject_untrusted_params(uri)?
+    let passphrase: str = r.passphrase_field.clone()
+    let allow_insecure: bool = r.allow_insecure_http_field
     match uri.scheme {
         .LocalJson => {
             if passphrase.is_empty() {
@@ -211,24 +262,18 @@ pub fn VaultRegistry.open(r: VaultRegistry, uri_text: str) -> OpenedVault fails 
             if passphrase.is_empty() {
                 fail .InvalidInput
             }
-            match uri_u64_param(uri, "work_factor") {
+            match r.age_work_factor_field {
                 .Some(factor) => .AgeJson(AgeJsonVault.from_passphrase_work_factor(uri_file_path(uri), passphrase, factor)?),
-                .None => match r.age_work_factor_field {
-                    .Some(factor) => .AgeJson(AgeJsonVault.from_passphrase_work_factor(uri_file_path(uri), passphrase, factor)?),
-                    .None => .AgeJson(AgeJsonVault.from_passphrase(uri_file_path(uri), passphrase)?),
-                },
+                .None => .AgeJson(AgeJsonVault.from_passphrase(uri_file_path(uri), passphrase)?),
             }
         },
         .AgeSqlite => {
             if passphrase.is_empty() {
                 fail .InvalidInput
             }
-            match uri_u64_param(uri, "work_factor") {
+            match r.age_work_factor_field {
                 .Some(factor) => .AgeSqlite(AgeSqliteVault.from_passphrase_work_factor(uri_file_path(uri), passphrase, factor)?),
-                .None => match r.age_work_factor_field {
-                    .Some(factor) => .AgeSqlite(AgeSqliteVault.from_passphrase_work_factor(uri_file_path(uri), passphrase, factor)?),
-                    .None => .AgeSqlite(AgeSqliteVault.from_passphrase(uri_file_path(uri), passphrase)?),
-                },
+                .None => .AgeSqlite(AgeSqliteVault.from_passphrase(uri_file_path(uri), passphrase)?),
             }
         },
         .KeePass => {
@@ -236,7 +281,7 @@ pub fn VaultRegistry.open(r: VaultRegistry, uri_text: str) -> OpenedVault fails 
                 fail .InvalidInput
             }
             let creds: neotales.keepass.Credentials = try { neotales.keepass.Credentials.from_password(passphrase)? } catch { e => fail from_keepass_error(e) }
-            let writes: bool = uri_param_or(uri, "writes", "") == "true"
+            let writes: bool = r.keepass_writes_field
             if writes {
                 .KeePass(KeePassVault.new_with_options(uri_file_path(uri), creds, true, neotales.keepass.WriteOptions.default()))
             } else {
@@ -251,74 +296,79 @@ pub fn VaultRegistry.open(r: VaultRegistry, uri_text: str) -> OpenedVault fails 
             .Keyring(OsKeyringVault.new(service))
         },
         .AwsSm => {
-            let endpoint: str = uri_param_or(uri, "endpoint", "")
+            let endpoint: str = registry_endpoint_param(uri, allow_insecure)?
             let aws_region: str = uri_param_or(uri, "region", "")
             let is_ssm: bool = raw_scheme_name(uri_text) == "aws-ssm"
             match r.aws_creds_field.clone() {
                 .Some(creds) => {
                     if is_ssm {
-                        .AwsSsm(AwsSsmVault.new(endpoint, aws_region, creds))
+                        .AwsSsm(AwsSsmVault.with_allow_insecure_http(AwsSsmVault.new(endpoint, aws_region, creds), allow_insecure))
                     } else {
-                        .AwsSecretsManager(AwsSecretsManagerVault.new(endpoint, aws_region, creds))
+                        .AwsSecretsManager(AwsSecretsManagerVault.with_allow_insecure_http(AwsSecretsManagerVault.new(endpoint, aws_region, creds), allow_insecure))
                     }
                 },
                 .None => {
                     if is_ssm {
-                        .AwsSsm(AwsSsmVault.new_default_chain(endpoint, aws_region))
+                        .AwsSsm(AwsSsmVault.with_allow_insecure_http(AwsSsmVault.new_default_chain(endpoint, aws_region), allow_insecure))
                     } else {
-                        .AwsSecretsManager(AwsSecretsManagerVault.new_default_chain(endpoint, aws_region))
+                        .AwsSecretsManager(AwsSecretsManagerVault.with_allow_insecure_http(AwsSecretsManagerVault.new_default_chain(endpoint, aws_region), allow_insecure))
                     }
                 },
             }
         },
         .AzureKv => {
-            let endpoint: str = uri_param_or(uri, "endpoint", "")
+            let endpoint: str = registry_endpoint_param(uri, allow_insecure)?
             let name: str = uri.host.clone()
-            let token: str = uri_param_or(uri, "token", r.azure_token_field)
+            let token: str = r.azure_token_field.clone()
             if token.is_empty() {
-                .Azure(AzureKeyVault.new_default_chain(endpoint, name))
+                .Azure(AzureKeyVault.with_allow_insecure_http(AzureKeyVault.new_default_chain(endpoint, name), allow_insecure))
             } else {
-                .Azure(AzureKeyVault.new(endpoint, name, token))
+                .Azure(AzureKeyVault.with_allow_insecure_http(AzureKeyVault.new(endpoint, name, token), allow_insecure))
             }
         },
         .GcpSm => {
-            let endpoint: str = uri_param_or(uri, "endpoint", "")
+            let endpoint: str = registry_endpoint_param(uri, allow_insecure)?
             let project: str = uri_param_or(uri, "project", uri.host)
-            let token: str = uri_param_or(uri, "token", r.gcp_token_field)
+            let token: str = r.gcp_token_field.clone()
             if token.is_empty() {
-                .Gcp(GcpSecretManagerVault.new_default_chain(endpoint, project))
+                .Gcp(GcpSecretManagerVault.with_allow_insecure_http(GcpSecretManagerVault.new_default_chain(endpoint, project), allow_insecure))
             } else {
-                .Gcp(GcpSecretManagerVault.new(endpoint, project, token))
+                .Gcp(GcpSecretManagerVault.with_allow_insecure_http(GcpSecretManagerVault.new(endpoint, project, token), allow_insecure))
             }
         },
         .Vault => {
-            let endpoint: str = uri_param_or(uri, "endpoint", "")
+            let endpoint: str = registry_endpoint_param(uri, allow_insecure)?
             let mount: str = uri_param_or(uri, "mount", uri.host)
-            let token: str = uri_param_or(uri, "token", r.vault_token_field)
+            let token: str = r.vault_token_field.clone()
             let ns: str = uri_param_or(uri, "namespace", "")
-            let base: HashiCorpVault = if uri_param_or(uri, "kv", "v2") == "v1" {
+            let kv: str = uri_param_or(uri, "kv", "v2")
+            if kv != "v1" && kv != "v2" {
+                fail .InvalidUri
+            }
+            let base: HashiCorpVault = if kv == "v1" {
                 HashiCorpVault.new_v1(endpoint, token, mount)
             } else {
                 HashiCorpVault.new_v2(endpoint, token, mount)
             }
-            .HashiCorp(HashiCorpVault.with_namespace(base, ns))
+            .HashiCorp(HashiCorpVault.with_allow_insecure_http(HashiCorpVault.with_namespace(base, ns), allow_insecure))
         },
         .Infisical => {
-            let endpoint: str = uri_param_or(uri, "endpoint", "")
+            let endpoint: str = registry_endpoint_param(uri, allow_insecure)?
             let workspace: str = uri_param_or(uri, "workspaceId", uri.host)
             let environment: str = uri_param_or(uri, "environment", "prod")
             let secret_path: str = uri_param_or(uri, "secretPath", "/")
-            let token: str = uri_param_or(uri, "token", r.infisical_token_field)
-            .Infisical(InfisicalVault.with_secret_path(InfisicalVault.with_environment(InfisicalVault.new(endpoint, token, workspace), environment), secret_path))
+            let token: str = r.infisical_token_field.clone()
+            .Infisical(InfisicalVault.with_allow_insecure_http(InfisicalVault.with_secret_path(InfisicalVault.with_environment(InfisicalVault.new(endpoint, token, workspace), environment), secret_path), allow_insecure))
         },
         .VaultWarden => {
             let keys: VaultwardenKeys = match r.vaultwarden_keys_field.clone() {
                 .Some(k) => k.clone(),
                 .None => fail .InvalidInput,
             }
-            let endpoint: str = uri_param_or(uri.clone(), "endpoint", if uri.host.is_empty() { "" } else { "https://${uri.host.clone()}" })
-            let token: str = uri_param_or(uri, "token", r.vaultwarden_token_field)
-            let vault: VaultwardenVault = VaultwardenVault.with_writes_enabled(VaultwardenVault.new(endpoint, token, keys), r.vaultwarden_writes_field)
+            let endpoint_param: str = registry_endpoint_param(uri, allow_insecure)?
+            let endpoint: str = if !endpoint_param.is_empty() { endpoint_param } else if uri.host.is_empty() { "" } else { "https://${uri.host.clone()}" }
+            let token: str = r.vaultwarden_token_field.clone()
+            let vault: VaultwardenVault = VaultwardenVault.with_allow_insecure_http(VaultwardenVault.with_writes_enabled(VaultwardenVault.new(endpoint, token, keys), r.vaultwarden_writes_field), allow_insecure)
             .Vaultwarden(vault)
         },
     }

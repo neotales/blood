@@ -27,6 +27,8 @@ pub struct HashiCorpVault {
     priv version_field: KvVersion = .V2,
     /// Optional enterprise namespace; empty sends no header.
     priv namespace_field: str = "",
+    /// Explicit trusted opt-in to non-loopback plaintext HTTP.
+    priv allow_insecure_http_field: bool = false,
 }
 
 /// Creates a KV v2 vault on `mount` with auth `token`. An empty
@@ -50,6 +52,13 @@ pub fn HashiCorpVault.new_v1(endpoint: str, token: str, mount: str) -> HashiCorp
         version_field: .V1,
         namespace_field: "",
     }
+}
+
+/// Returns the vault explicitly trusting non-loopback plaintext
+/// `http://` endpoints (trusted code-level opt-in only).
+pub fn HashiCorpVault.with_allow_insecure_http(move v: HashiCorpVault, enabled: bool) -> HashiCorpVault {
+    v.allow_insecure_http_field = enabled
+    v
 }
 
 /// Returns the vault sending `X-Vault-Namespace: <namespace>`.
@@ -81,7 +90,7 @@ pub fn HashiCorpVault.describe(v: HashiCorpVault) -> str {
 
 /// Runs one authenticated Vault API call (raw response).
 priv fn hashicorp_invoke_raw(v: HashiCorpVault, method: str, path: str, body: str) -> HttpResponse needs { std.sys.Net } fails { VaultError } {
-    require_plain_http_endpoint(v.endpoint_field)?
+    require_plain_http_endpoint_allowed(v.endpoint_field, v.allow_insecure_http_field)?
     if v.token_field.is_empty() || v.mount_field.is_empty() {
         fail .InvalidInput
     }
@@ -98,7 +107,7 @@ priv fn hashicorp_invoke_raw(v: HashiCorpVault, method: str, path: str, body: st
     } else {
         req2.clone().with_header("Content-Type", "application/json").with_text_body(body)
     }
-    http_exchange(v.endpoint_field, req3)?
+    http_exchange_allow(v.endpoint_field, req3, v.allow_insecure_http_field)?
 }
 
 /// Runs one call, failing with the status-mapped error on non-2xx.
@@ -142,6 +151,10 @@ pub fn HashiCorpVault.get(v: HashiCorpVault, key: str) -> SecretRecord needs { s
                         if destroyed {
                             fail .NotFound
                         }
+                        let deletion_time: str = json_str_field(meta, "deletion_time") ?? ""
+                        if !deletion_time.is_empty() {
+                            fail .NotFound
+                        }
                     }
                     .None => (),
                 }
@@ -179,7 +192,9 @@ pub fn HashiCorpVault.set(v: HashiCorpVault, key: str, value: SecretValue) -> ()
 
 /// Returns the current secret, creating it when absent. On KV v2
 /// creation uses `options.cas = 0` (create-only); a CAS conflict
-/// (a concurrent creator won) returns the winning secret.
+/// (a concurrent creator won) returns the winning secret. KV v1
+/// has no CAS, so its create is a plain write and `EnsureSecret`
+/// is not advertised for v1 mounts.
 pub fn HashiCorpVault.ensure(v: HashiCorpVault, key: str, value: SecretValue) -> SecretRecord needs { std.sys.Net } fails { VaultError } {
     validate_key(key)?
     let found: Option<SecretRecord> = try { .Some(HashiCorpVault.get(v, key)?) } catch {
@@ -254,9 +269,20 @@ priv fn hashicorp_list_dir(v: HashiCorpVault, dir: str) -> Vec<str> needs { std.
     out
 }
 
-/// Recursively collects the full keys under `dir`.
-priv fn hashicorp_collect(v: HashiCorpVault, dir: str, budget: u64) -> Vec<str> needs { std.sys.Net } fails { VaultError } {
+/// Maximum folder recursion depth for `list` (a cyclic or
+/// pathological folder tree fails with `Provider` instead of
+/// recursing until the stack blows).
+pub const MAX_HASHICORP_LIST_DEPTH: u64 = 32u64
+
+/// Recursively collects the full keys under `dir`. `budget` bounds
+/// the total names (leaves and folders) visited; folder entries
+/// consume budget too, so a server returning endless nested
+/// folders terminates with `Provider` rather than spinning.
+priv fn hashicorp_collect(v: HashiCorpVault, dir: str, budget: u64, depth: u64) -> Vec<str> needs { std.sys.Net } fails { VaultError } {
     let out: Vec<str> = []
+    if depth > MAX_HASHICORP_LIST_DEPTH {
+        fail .Provider
+    }
     if budget == 0u64 {
         return out
     }
@@ -266,18 +292,25 @@ priv fn hashicorp_collect(v: HashiCorpVault, dir: str, budget: u64) -> Vec<str> 
     }
     let remaining: u64 = budget
     for name in names.clone() {
+        if remaining == 0u64 {
+            break
+        }
         if name.ends_with("/") {
+            if name.is_empty() || name == "/" || name == "./" || name == "../" {
+                fail .Provider
+            }
+            remaining = remaining - 1u64
             let child_dir: str = "${dir}${name}"
-            for child in hashicorp_collect(v, child_dir, remaining)? {
+            for child in hashicorp_collect(v, child_dir, remaining, depth + 1u64)? {
+                if remaining == 0u64 {
+                    break
+                }
                 out.push(child.clone())
                 remaining = remaining - 1u64
             }
         } else {
             out.push("${dir}${name}")
             remaining = remaining - 1u64
-        }
-        if remaining == 0u64 {
-            break
         }
     }
     out
@@ -286,7 +319,8 @@ priv fn hashicorp_collect(v: HashiCorpVault, dir: str, budget: u64) -> Vec<str> 
 /// Lists keys under `prefix` (a directory path such as `api/`, or
 /// empty for the whole mount), recursing into sub-folders.
 pub fn HashiCorpVault.list(v: HashiCorpVault, prefix: str) -> Vec<ListEntry> needs { std.sys.Net } fails { VaultError } {
-    let keys = hashicorp_collect(v, prefix, 10000u64)?
+    validate_prefix(prefix)?
+    let keys = hashicorp_collect(v, prefix, 10000u64, 0u64)?
     let out: Vec<ListEntry> = []
     for key in keys.clone() {
         if key_has_prefix(key, prefix) {
@@ -300,7 +334,8 @@ pub fn HashiCorpVault.list(v: HashiCorpVault, prefix: str) -> Vec<ListEntry> nee
 pub fn HashiCorpVault.exists(v: HashiCorpVault, key: str) -> bool needs { std.sys.Net } fails { VaultError } {
     validate_key(key)?
     let found: bool = try {
-        HashiCorpVault.get(v, key)?
+        let rec = HashiCorpVault.get(v, key)?
+        SecretValue.wipe(mut rec.value)
         true
     } catch {
         VaultError.NotFound => false,
@@ -309,11 +344,19 @@ pub fn HashiCorpVault.exists(v: HashiCorpVault, key: str) -> bool needs { std.sy
     found
 }
 
-/// The capabilities this driver declares.
+/// The capabilities this driver declares. `EnsureSecret` is
+/// declared only for KV v2 (atomic via `options.cas = 0`); KV v1
+/// has no compare-and-set, so it is not advertised there.
 pub fn HashiCorpVault.capabilities(v: HashiCorpVault) -> VaultCapabilities {
-    VaultCapabilities.new([
-        .GetSecret, .SetSecret, .EnsureSecret, .ListSecrets, .RemoveSecret,
-    ])
+    if v.version_field == .V2 {
+        VaultCapabilities.new([
+            .GetSecret, .SetSecret, .EnsureSecret, .ListSecrets, .RemoveSecret,
+        ])
+    } else {
+        VaultCapabilities.new([
+            .GetSecret, .SetSecret, .ListSecrets, .RemoveSecret,
+        ])
+    }
 }
 
 /// The `Vault` service layer over a `HashiCorpVault`.
