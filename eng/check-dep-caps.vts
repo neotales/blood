@@ -1,0 +1,662 @@
+#!/usr/bin/env -S vjs --allow-all
+// Permanent CI gate against external-package capability-authority
+// mismatches in `lib/**/package.blood` manifests:
+//
+//   pkg: incompatible authority for '...': upstream external edge ...
+//   (missing caps: [...])
+//
+// Blood fetches runtime `deps:` (never `test_deps:`) when a package is
+// consumed externally, so every runtime edge must agree on the
+// authority it grants the target. This script enforces, across the
+// whole workspace graph and using runtime `deps:` only:
+//
+//   1. Incoming-edge caps consistency: for every workspace package B,
+//      every incoming runtime edge A -> B declares the exact same
+//      sorted set of `caps`.
+//   2. Transitive caps closure: for every workspace package B, every
+//      incoming runtime edge A -> B covers the union of `caps` on
+//      B's own runtime deps (workspace and `.Blood` alike). Checked
+//      at every node, this propagates transitively: an upstream edge
+//      can never narrow a downstream dep's caps.
+//   3. Transitive allow_ffi closure: if B declares `ffi:` (an
+//      `Ffi { ... }` block, or non-empty `symbols:`/`c_sources:`) or
+//      has a runtime Dep with `allow_ffi: true`, every incoming
+//      runtime edge A -> B declares `allow_ffi: true`.
+//
+// Usage:
+//   vjs --allow-all ./eng/check-dep-caps.vts [--root <dir>]
+//   vjs --allow-all ./eng/check-dep-caps.vts --self-test
+
+import fs from "node:fs";
+import path from "node:path";
+import process from "node:process";
+
+export interface DepEdge {
+  name: string;
+  caps: string[];
+  allowFfi: boolean;
+}
+
+export interface DepCapsPackage {
+  name: string;
+  dir: string;
+  // Manifest path used in diagnostics (repo-relative when discovered).
+  manifest: string;
+  deps: DepEdge[];
+  testDeps: DepEdge[];
+  hasFfi: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Small parsing helpers (string-aware, comment-aware, bracket-balanced),
+// mirroring eng/affected-packages.vts.
+// ---------------------------------------------------------------------------
+
+function stripComments(text: string): string {
+  let out = "";
+  let inString = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i] ?? "";
+    if (inString) {
+      out += ch;
+      if (ch === "\\" && i + 1 < text.length) {
+        out += text[i + 1] ?? "";
+        i++;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+      if (i < text.length) out += "\n";
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+interface Balanced {
+  inner: string;
+  end: number; // index of the matching close char
+}
+
+function extractBalanced(text: string, openIdx: number, open: string, close: string): Balanced {
+  let depth = 0;
+  let inString = false;
+  for (let i = openIdx; i < text.length; i++) {
+    const ch = text[i] ?? "";
+    if (inString) {
+      if (ch === "\\") i++;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === open) depth++;
+    else if (ch === close) {
+      depth--;
+      if (depth === 0) return { inner: text.slice(openIdx + 1, i), end: i };
+    }
+  }
+  throw new Error(`unbalanced '${open}' at offset ${openIdx}`);
+}
+
+function stringField(text: string, field: string, from = 0): string | undefined {
+  const m = new RegExp(`\\b${field}\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`).exec(text.slice(from));
+  return m ? m[1] : undefined;
+}
+
+// Contents of `field: [ ... ]` (balanced). The field name must not be
+// preceded by a word char, so `deps:` never matches inside `test_deps:`.
+function listField(text: string, field: string, from = 0): string {
+  const re = new RegExp(`(?:^|[^A-Za-z0-9_])${field}\\s*:`);
+  const m = re.exec(text.slice(from));
+  if (!m) return "";
+  const openIdx = text.indexOf("[", from + m.index);
+  if (openIdx < 0) return "";
+  return extractBalanced(text, openIdx, "[", "]").inner;
+}
+
+function sortedCaps(caps: Iterable<string>): string[] {
+  return [...new Set(caps)].sort((a, b) => a.localeCompare(b));
+}
+
+function capsOf(block: string): string[] {
+  const re = /(?:^|[^A-Za-z0-9_])caps\s*:/;
+  const m = re.exec(block);
+  if (!m) return [];
+  const openIdx = block.indexOf("[", m.index);
+  if (openIdx < 0) return [];
+  const inner = extractBalanced(block, openIdx, "[", "]").inner;
+  const out: string[] = [];
+  const token = /\.([A-Za-z_][A-Za-z0-9_]*)|"((?:[^"\\]|\\.)*)"/g;
+  let t: RegExpExecArray | null;
+  while ((t = token.exec(inner)) !== null) {
+    const cap = t[1] ?? t[2] ?? "";
+    if (cap) out.push(cap);
+  }
+  return sortedCaps(out);
+}
+
+function parseDepBlocks(listInner: string): DepEdge[] {
+  const deps: DepEdge[] = [];
+  const re = /\bDep\s*\{/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(listInner)) !== null) {
+    const openIdx = listInner.indexOf("{", m.index);
+    const block = extractBalanced(listInner, openIdx, "{", "}").inner;
+    const name = stringField(block, "name");
+    if (!name) continue;
+    deps.push({
+      name,
+      caps: capsOf(block),
+      allowFfi: /(?:^|[^A-Za-z0-9_])allow_ffi\s*:\s*true\b/.test(block),
+    });
+  }
+  return deps;
+}
+
+// True when the package declares FFI at Package level: an `Ffi { ... }`
+// block (any content, including the empty `Ffi {}` marker form used by
+// neotales.exec_script), or a non-empty `symbols:`/`c_sources:` list on
+// the `ffi:` field. `allow_ffi` on Dep edges never matches: the field
+// name must start at a non-word boundary, so `_ffi` is excluded.
+function declaresFfi(clean: string, from: number): boolean {
+  const m = /(?:^|[^A-Za-z0-9_])ffi\s*:/.exec(clean.slice(from));
+  if (!m) return false;
+  const tail = clean.slice(from + m.index + m[0].length);
+  if (/^\s*Ffi\s*\{/.test(tail)) return true;
+  for (const field of ["symbols", "c_sources"]) {
+    const inner = listField(tail, field);
+    if (inner.trim().length > 0) return true;
+  }
+  return false;
+}
+
+export function parsePackageBlood(
+  text: string,
+  dir: string,
+  manifest = `${dir}/package.blood`,
+): DepCapsPackage {
+  const clean = stripComments(text);
+  const pkgMatch = /\bPackage\s*\{/.exec(clean);
+  const start = pkgMatch ? pkgMatch.index : 0;
+  const name = stringField(clean, "name", start);
+  if (!name) throw new Error(`no package name found in ${manifest}`);
+
+  return {
+    name,
+    dir,
+    manifest,
+    // Runtime deps only drive the gate; test_deps are parsed so the
+    // self-test can prove they are recorded separately and ignored.
+    deps: parseDepBlocks(listField(clean, "deps", start)),
+    testDeps: parseDepBlocks(listField(clean, "test_deps", start)),
+    hasFfi: declaresFfi(clean, start),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// The gate (pure; exercised directly by --self-test)
+// ---------------------------------------------------------------------------
+
+function formatCaps(caps: string[]): string {
+  return caps.length ? `[${caps.map((c) => `.${c}`).join(", ")}]` : "[]";
+}
+
+interface IncomingEdge {
+  from: DepCapsPackage;
+  edge: DepEdge;
+}
+
+export function checkPackages(packages: DepCapsPackage[]): string[] {
+  const violations: string[] = [];
+  const byName = new Map(packages.map((p) => [p.name, p]));
+
+  // Incoming runtime edges per workspace target. test_deps never
+  // enter this map: Blood never fetches them for external consumers.
+  const incoming = new Map<string, IncomingEdge[]>();
+  for (const pkg of packages) {
+    for (const edge of pkg.deps) {
+      if (!byName.has(edge.name)) continue;
+      const list = incoming.get(edge.name) ?? [];
+      list.push({ from: pkg, edge });
+      incoming.set(edge.name, list);
+    }
+  }
+  for (const list of incoming.values()) {
+    list.sort((a, b) => a.from.manifest.localeCompare(b.from.manifest));
+  }
+
+  const targets = [...incoming.keys()].sort();
+
+  // 1. Incoming-edge caps consistency.
+  for (const target of targets) {
+    const edges = incoming.get(target) ?? [];
+    if (edges.length < 2) continue;
+    const union = sortedCaps(edges.flatMap((e) => e.edge.caps));
+    for (const { from, edge } of edges) {
+      const missing = union.filter((c) => !edge.caps.includes(c));
+      if (!missing.length) continue;
+      const other =
+        edges.find(
+          (e) => e.from !== from && missing.some((c) => e.edge.caps.includes(c)),
+        ) ?? edges.find((e) => e.from !== from);
+      const ref = other
+        ? `${other.from.manifest} (${other.from.name} -> ${target} declares caps ${formatCaps(other.edge.caps)})`
+        : "(no other incoming edge)";
+      violations.push(
+        `${from.manifest}: inconsistent incoming caps for '${target}': ` +
+          `edge ${from.name} -> ${target} declares caps ${formatCaps(edge.caps)} ` +
+          `but ${ref} (missing caps: ${formatCaps(missing)}); ` +
+          `all incoming runtime edges to '${target}' must declare the exact same sorted caps set`,
+      );
+    }
+  }
+
+  // 2. Transitive caps closure (one hop at every node; see header).
+  for (const target of targets) {
+    const targetPkg = byName.get(target);
+    if (!targetPkg) continue;
+    const required = sortedCaps(targetPkg.deps.flatMap((d) => d.caps));
+    if (!required.length) continue;
+    for (const { from, edge } of incoming.get(target) ?? []) {
+      const missing = required.filter((c) => !edge.caps.includes(c));
+      if (!missing.length) continue;
+      violations.push(
+        `${from.manifest}: missing transitive caps closure for '${target}': ` +
+          `edge ${from.name} -> ${target} declares caps ${formatCaps(edge.caps)} ` +
+          `but '${target}' (${targetPkg.manifest}) depends on caps ${formatCaps(required)} ` +
+          `(missing caps: ${formatCaps(missing)}); ` +
+          `add the missing caps to the ${from.name} -> ${target} Dep so the upstream edge cannot narrow '${target}'s own deps`,
+      );
+    }
+  }
+
+  // 3. Transitive allow_ffi closure.
+  for (const target of targets) {
+    const targetPkg = byName.get(target);
+    if (!targetPkg) continue;
+    const ffiDep = targetPkg.deps.find((d) => d.allowFfi);
+    if (!targetPkg.hasFfi && !ffiDep) continue;
+    const reasons: string[] = [];
+    if (targetPkg.hasFfi) reasons.push("declares ffi: Ffi { ... }");
+    if (ffiDep) {
+      reasons.push(
+        `has a runtime Dep with allow_ffi: true on '${ffiDep.name}'`,
+      );
+    }
+    for (const { from, edge } of incoming.get(target) ?? []) {
+      if (edge.allowFfi) continue;
+      violations.push(
+        `${from.manifest}: missing allow_ffi propagation for '${target}': ` +
+          `edge ${from.name} -> ${target} must declare allow_ffi: true ` +
+          `because '${target}' (${targetPkg.manifest}) ${reasons.join(" and ")}`,
+      );
+    }
+  }
+
+  return violations;
+}
+
+export function countWorkspaceRuntimeEdges(packages: DepCapsPackage[]): number {
+  const names = new Set(packages.map((p) => p.name));
+  return packages.reduce(
+    (n, p) => n + p.deps.filter((d) => names.has(d.name)).length,
+    0,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Discovery
+// ---------------------------------------------------------------------------
+
+function discoverPackages(root: string): DepCapsPackage[] {
+  const libDir = path.join(root, "lib");
+  const files: string[] = [];
+  const walk = (dir: string): void => {
+    const entries = fs
+      .readdirSync(dir, { withFileTypes: true })
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile() && entry.name === "package.blood") files.push(full);
+    }
+  };
+  walk(libDir);
+
+  const packages = files.map((file) => {
+    const relDir = path.relative(root, path.dirname(file)).split(path.sep).join("/");
+    const manifest = `${relDir}/package.blood`;
+    return parsePackageBlood(fs.readFileSync(file, "utf8"), relDir, manifest);
+  });
+  packages.sort((a, b) => a.dir.localeCompare(b.dir));
+  return packages;
+}
+
+// ---------------------------------------------------------------------------
+// Self-test (pure, synthetic manifests; mirrors affected-packages style)
+// ---------------------------------------------------------------------------
+
+function pkg(manifestText: string, dir: string): DepCapsPackage {
+  return parsePackageBlood(manifestText, dir, `${dir}/package.blood`);
+}
+
+function runSelfTest(): void {
+  let failures = 0;
+  let checks = 0;
+  const check = (label: string, ok: boolean, detail = ""): void => {
+    checks++;
+    if (ok) console.log(`PASS ${label}`);
+    else {
+      failures++;
+      console.log(`FAIL ${label}${detail ? ` -- ${detail}` : ""}`);
+    }
+  };
+  const joined = (packages: DepCapsPackage[]): string =>
+    checkPackages(packages).join("\n");
+
+  // 1. Consistent graph passes: identical (order-insensitive) incoming
+  // caps covering B's deps union, allow_ffi propagated to an FFI target,
+  // and a consistent sibling edge.
+  const consistent = [
+    pkg(
+      `Package {
+         name: "neotales.b"
+         ffi: Ffi { symbols: ["blood_b_*"] }
+         deps: [
+           Dep { name: "ext", source: .Blood, caps: [.Clock, .Random] }
+           Dep { name: "neotales.c", caps: [.Clock] }
+         ]
+       }`,
+      "lib/b",
+    ),
+    pkg(`Package { name: "neotales.c" }`, "lib/c"),
+    pkg(
+      `Package {
+         name: "neotales.a1"
+         deps: [ Dep { name: "neotales.b", caps: [.Random, .Clock], allow_ffi: true } ]
+       }`,
+      "lib/a1",
+    ),
+    pkg(
+      `Package {
+         name: "neotales.a2"
+         deps: [
+           Dep { name: "neotales.b", caps: [.Clock, .Random], allow_ffi: true }
+           Dep { name: "neotales.c", caps: [.Clock] }
+         ]
+       }`,
+      "lib/a2",
+    ),
+  ];
+  const v1 = checkPackages(consistent);
+  check(
+    "1. consistent graph passes (same sorted incoming caps, closure covered, allow_ffi propagated)",
+    v1.length === 0,
+    v1.join(" | "),
+  );
+
+  // 2. Mismatched incoming caps fails, naming both manifests and the
+  // missing cap. B has no deps/FFI, so only invariant 1 can fire.
+  const mismatched = [
+    pkg(`Package { name: "neotales.b" }`, "lib/b"),
+    pkg(
+      `Package { name: "neotales.a1" deps: [ Dep { name: "neotales.b", caps: [.Random] } ] }`,
+      "lib/a1",
+    ),
+    pkg(
+      `Package { name: "neotales.a2" deps: [ Dep { name: "neotales.b" } ] }`,
+      "lib/a2",
+    ),
+  ];
+  const v2 = joined(mismatched);
+  check(
+    "2. mismatched incoming caps fails naming both manifests and missing caps",
+    v2.includes("lib/a1/package.blood") &&
+      v2.includes("lib/a2/package.blood") &&
+      v2.includes("inconsistent incoming caps") &&
+      v2.includes(".Random") &&
+      v2.includes("missing caps: [.Random]"),
+    v2,
+  );
+
+  // 3. Missing transitive caps closure fails: incoming edges agree
+  // with each other (both []) but neither covers B's own deps union
+  // (external .Blood caps plus a workspace dep's caps).
+  const closure = [
+    pkg(
+      `Package {
+         name: "neotales.b"
+         deps: [
+           Dep { name: "ext", source: .Blood, caps: [.Random, .Clock] }
+           Dep { name: "neotales.c", caps: [.Random] }
+         ]
+       }`,
+      "lib/b",
+    ),
+    pkg(`Package { name: "neotales.c" }`, "lib/c"),
+    pkg(
+      `Package { name: "neotales.a1" deps: [ Dep { name: "neotales.b" } ] }`,
+      "lib/a1",
+    ),
+    pkg(
+      `Package { name: "neotales.a2" deps: [ Dep { name: "neotales.b", caps: [] } ] }`,
+      "lib/a2",
+    ),
+  ];
+  const v3 = joined(closure);
+  check(
+    "3. missing transitive caps closure fails (external + workspace dep caps)",
+    v3.includes("missing transitive caps closure") &&
+      v3.includes("lib/a1/package.blood") &&
+      v3.includes("lib/a2/package.blood") &&
+      v3.includes("missing caps: [.Clock, .Random]"),
+    v3,
+  );
+
+  // 4. Missing allow_ffi propagation fails, both for a target that
+  // declares its own ffi and for one that only carries an
+  // allow_ffi:true runtime dep. The empty `Ffi {}` marker form also
+  // counts as declaring ffi.
+  const ffiTarget = [
+    pkg(
+      `Package {
+         name: "neotales.b"
+         ffi: Ffi { symbols: ["blood_b_*"] }
+       }`,
+      "lib/b",
+    ),
+    pkg(
+      `Package { name: "neotales.a1" deps: [ Dep { name: "neotales.b" } ] }`,
+      "lib/a1",
+    ),
+  ];
+  const v4a = joined(ffiTarget);
+  check(
+    "4a. missing allow_ffi fails for target declaring ffi: Ffi { symbols: [...] }",
+    v4a.includes("missing allow_ffi propagation") &&
+      v4a.includes("lib/a1/package.blood") &&
+      v4a.includes("allow_ffi: true") &&
+      v4a.includes("lib/b/package.blood"),
+    v4a,
+  );
+
+  const ffiDepTarget = [
+    pkg(`Package { name: "neotales.c" }`, "lib/c"),
+    pkg(
+      `Package {
+         name: "neotales.b"
+         deps: [ Dep { name: "neotales.c", allow_ffi: true } ]
+       }`,
+      "lib/b",
+    ),
+    pkg(
+      `Package { name: "neotales.a1" deps: [ Dep { name: "neotales.b" } ] }`,
+      "lib/a1",
+    ),
+  ];
+  const v4b = joined(ffiDepTarget);
+  check(
+    "4b. missing allow_ffi fails for target with an allow_ffi:true runtime Dep",
+    v4b.includes("missing allow_ffi propagation") &&
+      v4b.includes("has a runtime Dep with allow_ffi: true on 'neotales.c'"),
+    v4b,
+  );
+
+  const emptyFfiTarget = [
+    pkg(
+      `Package {
+         name: "neotales.b"
+         ffi: Ffi {}
+       }`,
+      "lib/b",
+    ),
+    pkg(
+      `Package { name: "neotales.a1" deps: [ Dep { name: "neotales.b" } ] }`,
+      "lib/a1",
+    ),
+  ];
+  const v4c = joined(emptyFfiTarget);
+  check(
+    "4c. missing allow_ffi fails for target declaring ffi: Ffi {}",
+    v4c.includes("missing allow_ffi propagation") &&
+      v4c.includes("declares ffi: Ffi { ... }"),
+    v4c,
+  );
+
+  // 5. test_deps are ignored: a mismatched, caps-less, allow_ffi-less
+  // test edge (and a test-only consumer) must not fail the gate, while
+  // the parser still records testDeps separately from runtime deps.
+  const withTestDeps = [
+    pkg(
+      `Package {
+         name: "neotales.b"
+         ffi: Ffi { symbols: ["blood_b_*"] }
+         deps: [ Dep { name: "ext", source: .Blood, caps: [.Random] } ]
+       }`,
+      "lib/b",
+    ),
+    pkg(
+      `Package {
+         name: "neotales.a1"
+         deps: [ Dep { name: "neotales.b", caps: [.Random], allow_ffi: true } ]
+         test_deps: [ Dep { name: "neotales.b" } ]
+       }`,
+      "lib/a1",
+    ),
+    pkg(
+      `Package {
+         name: "neotales.a2"
+         test_deps: [ Dep { name: "neotales.b" } ]
+       }`,
+      "lib/a2",
+    ),
+  ];
+  const v5 = checkPackages(withTestDeps);
+  check(
+    "5. test_deps are ignored (not runtime external edges)",
+    v5.length === 0 &&
+      withTestDeps[1]?.testDeps.length === 1 &&
+      withTestDeps[1]?.deps.length === 1 &&
+      withTestDeps[2]?.deps.length === 0 &&
+      withTestDeps[2]?.testDeps.length === 1,
+    v5.join(" | "),
+  );
+
+  if (failures > 0) fail(`self-test failed (${failures}/${checks} check(s))`);
+  console.log(`self-test OK (${checks} checks)`);
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+function usage(): void {
+  console.log(`usage: check-dep-caps.vts [options]
+
+Verify external-package capability consistency across every
+lib/**/package.blood manifest, using runtime deps: only
+(test_deps: is ignored). Enforces incoming-caps consistency,
+transitive caps closure, and transitive allow_ffi closure
+for every workspace package.
+
+options:
+  --self-test       Run built-in deterministic unit tests
+  --root <dir>      Repo root to scan (default: parent of this script,
+                    falling back to the current directory)
+  -h, --help        Show this help`);
+}
+
+function fail(message: string, code = 1): never {
+  console.error(`check-dep-caps: ${message}`);
+  process.exit(code);
+}
+
+function repoRoot(argRoot?: string): string {
+  if (argRoot) return path.resolve(argRoot);
+  const scriptDir = (import.meta as { dirname?: string }).dirname;
+  const fromScript = scriptDir ? path.resolve(scriptDir, "..") : "";
+  if (fromScript && fs.existsSync(path.join(fromScript, "lib"))) return fromScript;
+  return path.resolve(".");
+}
+
+function main(): void {
+  const argv = process.argv.slice(2);
+  let selfTest = false;
+  let rootArg: string | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i] ?? "";
+    switch (arg) {
+      case "-h":
+      case "--help":
+        usage();
+        process.exit(0);
+        break;
+      case "--self-test":
+        selfTest = true;
+        break;
+      case "--root": {
+        const value = argv[++i];
+        if (!value) fail("--root requires a value");
+        rootArg = value;
+        break;
+      }
+      default:
+        if (arg.startsWith("--root=")) {
+          rootArg = arg.slice("--root=".length);
+          if (!rootArg) fail("--root requires a value");
+          break;
+        }
+        fail(`unknown argument: ${arg} (run with --help)`);
+    }
+  }
+
+  if (selfTest) {
+    runSelfTest();
+    return;
+  }
+
+  const root = repoRoot(rootArg);
+  const packages = discoverPackages(root);
+  if (!packages.length) fail(`no package.blood manifests found under ${path.join(root, "lib")}`);
+  const violations = checkPackages(packages);
+  if (violations.length) {
+    for (const violation of violations) console.error(`ERROR: ${violation}`);
+    fail(`external package capability check failed (${violations.length} violation(s) across ${packages.length} packages)`);
+  }
+  console.log(
+    `dep caps OK (${packages.length} packages, ${countWorkspaceRuntimeEdges(packages)} runtime workspace edges)`,
+  );
+}
+
+if ((import.meta as { main?: boolean }).main) {
+  main();
+}
