@@ -5,7 +5,10 @@
  * no external `libkeyutils` dependency and no dynamic loading.
  * On every other platform (macOS, Windows) `__linux__` is undefined,
  * so the `#else` branch below is compiled instead and every entry
- * point returns `-ENOSYS` (`-38`); `blood_keyring_available` returns 0.
+ * point returns `-ENOSYS` for the target (`-78` on macOS, `-40` on
+ * Windows — matching the `std.os.ENOSYS` the Blood side maps
+ * through, *not* Linux's asm-generic `-38`); `blood_keyring_available`
+ * returns 0.
  * The signatures are identical on both branches, so the Blood side
  * (`src/native.blood`) links unchanged on every OS.
  *
@@ -365,7 +368,16 @@ int64_t blood_keyring_keyctl_search(int32_t keyring_id, const uint8_t *type,
 
 #else /* !__linux__: macOS / Windows stub — report ENOSYS everywhere. */
 
-#define BLOOD_KEYRING_ENOSYS (-38)
+#include <errno.h>
+
+#ifndef ENOSYS
+#define ENOSYS 38
+#endif
+
+/* Target-correct `-ENOSYS`: hardcoding Linux's `-38` here made the
+ * Blood mapper (`std.os.ENOSYS`: 78 on macOS, 40 on Windows) read
+ * the stub's failure as `Syscall(38)` instead of `Unsupported`. */
+#define BLOOD_KEYRING_ENOSYS (-(int32_t)ENOSYS)
 
 int32_t blood_keyring_available(void) { return 0; }
 
