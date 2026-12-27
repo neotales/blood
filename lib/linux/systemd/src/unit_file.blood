@@ -809,40 +809,87 @@ priv struct Directive {
 /// line (with the final `\` removed and a space inserted), while
 /// an even trailing run (`\\`) is a literal escaped backslash and
 /// does not continue. Comment lines (`#`/`;`) are skipped even in
-/// the middle of a continuation, per `systemd.syntax(7)`.
+/// the middle of a continuation, per `systemd.syntax(7)`. The
+/// pending logical line is one mutable buffer appended with each
+/// continued physical line: a long continuation grows it
+/// amortized instead of re-interpolating (`"${pending}..."`) and
+/// copying the whole prefix per line (O(N²)).
 priv fn merged_lines(text: str) -> Vec<str> {
     let out: Vec<str> = []
-    let pending = ""
+    // One mutable byte buffer holds the pending logical line: a
+    // continuation trims the buffer in place (`truncate` plus one
+    // pushed space, and `consume` for leading whitespace, which
+    // only the first physical line of a logical line can carry)
+    // instead of re-interpolating `"${base} "` and copying the
+    // whole prefix per continued line (O(N²)).
+    let pending = std.bytes.Bytes.new()
     let continuing = false
     for raw in text.lines() {
         let trimmed_raw = raw.trim()
         if trimmed_raw.starts_with("#") || trimmed_raw.starts_with(";") {
             continue
         }
-        let line = if continuing { "${pending}${trimmed_raw}" } else { raw.clone() }
-        let trimmed_end = trim_cr(line)
+        if continuing {
+            pending.push_str(trimmed_raw)
+        } else {
+            pending.clear()
+            pending.push_str(raw)
+        }
+        // The logical line is `pending` minus one trailing CR.
+        let eff_end = if pending.len() > 0u64 && pending.byte(pending.len() - 1u64) == 13u8 {
+            pending.len() - 1u64
+        } else {
+            pending.len()
+        }
         // Count trailing backslashes: only an odd run continues.
-        let bs: [u8] = trimmed_end.clone()
         let trailing = 0u64
-        let i = bs.len()
-        while i > 0u64 && bs[i - 1u64] == 92u8 {
+        let i = eff_end
+        while i > 0u64 && pending.byte(i - 1u64) == 92u8 {
             trailing += 1u64
             i -= 1u64
         }
         if trailing % 2u64 == 1u64 {
-            let base = trimmed_end[0..trimmed_end.len() - 1u64].trim()
-            pending = "${base} "
+            // Trim the base (`pending[0..eff_end-1]`) in place:
+            // `str.trim` removes ASCII whitespace (space and
+            // bytes 9..=13) at either end, so scan those bytes
+            // directly and truncate; the separator space is one
+            // appended byte, no prefix copy.
+            let limit = eff_end - 1u64
+            let start = 0u64
+            while start < limit && is_ascii_ws(pending.byte(start)) {
+                start += 1u64
+            }
+            let end = limit
+            while end > start && is_ascii_ws(pending.byte(end - 1u64)) {
+                end -= 1u64
+            }
+            if start > 0u64 {
+                pending.consume(start)
+            }
+            pending.truncate(end - start)
+            pending.push_byte(32u8)
             continuing = true
         } else {
-            out.push(trimmed_end)
-            pending = ""
+            out.push(std.text.from_utf8_lossy(pending.view_range(0u64, eff_end)))
+            pending.clear()
             continuing = false
         }
     }
     if continuing {
-        out.push(trim_cr(pending))
+        let eff_end = if pending.len() > 0u64 && pending.byte(pending.len() - 1u64) == 13u8 {
+            pending.len() - 1u64
+        } else {
+            pending.len()
+        }
+        out.push(std.text.from_utf8_lossy(pending.view_range(0u64, eff_end)))
     }
     out
+}
+
+/// Whether `b` is ASCII whitespace as `str.trim` removes it: a
+/// space, or one of the bytes 9..=13 (tab, LF, VT, FF, CR).
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || (b >= 9u8 && b <= 13u8)
 }
 
 /// Splits unit-file text into directives. Blank lines and `#`/`;`
@@ -886,18 +933,29 @@ priv fn parse_directives(text: str) -> Vec<Directive> fails { SystemdError } {
     out
 }
 
-/// Applies one list directive (`After=` and friends): an empty
-/// value resets the list (systemd semantics), otherwise its
-/// whitespace-separated tokens accumulate.
-priv fn apply_list_directive(slot: Vec<str>, value: str) -> Vec<str> {
+/// Applies one list directive (`After=` and friends) to `slot` in
+/// place: an empty value resets the list (systemd semantics),
+/// otherwise its whitespace-separated tokens accumulate. Mutating
+/// the slot avoids cloning the accumulated list per directive
+/// (O(N²) over repeated directives).
+priv fn apply_list_directive(mut slot: Vec<str>, value: str) {
     if value.is_empty() {
-        return []
+        slot.clear()
+        return
     }
-    let out = slot.clone()
     for tok in split_whitespace(value) {
-        out.push(tok.clone())
+        slot.push(tok.clone())
     }
-    out
+}
+
+/// Enforces `MAX_UNIT_CONTENT_BYTES` (defined in `store.blood`)
+/// at the entry of every pure parser, so oversized input is
+/// rejected before any line splitting or directive work happens —
+/// the same bound the install path already enforces.
+priv fn check_unit_content_size(text: str) -> () fails { SystemdError } {
+    if text.len() > MAX_UNIT_CONTENT_BYTES {
+        fail .InvalidUnitFile
+    }
 }
 
 /// Parses a `.service` unit file. Repeated list directives
@@ -915,6 +973,7 @@ priv fn apply_list_directive(slot: Vec<str>, value: str) -> Vec<str> {
 /// The result is validated exactly like `render` input, so a file
 /// without `ExecStart` fails with `InvalidUnitFile`.
 pub fn ServiceUnitConfig.parse(text: str) -> ServiceUnitConfig fails { SystemdError } {
+    check_unit_content_size(text)?
     let cfg = ServiceUnitConfig.new("")
     let saw_service = false
     for d in parse_directives(text)? {
@@ -927,11 +986,11 @@ pub fn ServiceUnitConfig.parse(text: str) -> ServiceUnitConfig fails { SystemdEr
         if d.section == "Unit" && d.key == "Description" {
             cfg.description = d.value.clone()
         } else if d.section == "Unit" && d.key == "After" {
-            cfg.after = apply_list_directive(cfg.after, d.value)
+            apply_list_directive(mut cfg.after, d.value)
         } else if d.section == "Unit" && d.key == "Wants" {
-            cfg.wants = apply_list_directive(cfg.wants, d.value)
+            apply_list_directive(mut cfg.wants, d.value)
         } else if d.section == "Unit" && d.key == "Requires" {
-            cfg.r#requires = apply_list_directive(cfg.r#requires, d.value)
+            apply_list_directive(mut cfg.r#requires, d.value)
         } else if d.section == "Unit" {
             cfg.extra_unit.push("${d.key}=${d.value}")
         } else if d.section == "Service" && d.key == "Type" {
@@ -965,7 +1024,7 @@ pub fn ServiceUnitConfig.parse(text: str) -> ServiceUnitConfig fails { SystemdEr
         } else if d.section == "Service" {
             cfg.extra_service.push("${d.key}=${d.value}")
         } else if d.section == "Install" && d.key == "WantedBy" {
-            cfg.wanted_by = apply_list_directive(cfg.wanted_by, d.value)
+            apply_list_directive(mut cfg.wanted_by, d.value)
         } else if d.section == "Install" {
             cfg.extra_install.push("${d.key}=${d.value}")
         }
@@ -982,6 +1041,7 @@ pub fn ServiceUnitConfig.parse(text: str) -> ServiceUnitConfig fails { SystemdEr
 /// `true`/`yes`/`on`/`1` (case-insensitive); anything else reads
 /// as false. A `[Service]` section is an error here.
 pub fn TimerUnitConfig.parse(text: str) -> TimerUnitConfig fails { SystemdError } {
+    check_unit_content_size(text)?
     let cfg = TimerUnitConfig.new()
     let saw_timer = false
     for d in parse_directives(text)? {
@@ -1023,7 +1083,7 @@ pub fn TimerUnitConfig.parse(text: str) -> TimerUnitConfig fails { SystemdError 
         } else if d.section == "Timer" {
             cfg.extra_timer.push("${d.key}=${d.value}")
         } else if d.section == "Install" && d.key == "WantedBy" {
-            cfg.wanted_by = apply_list_directive(cfg.wanted_by, d.value)
+            apply_list_directive(mut cfg.wanted_by, d.value)
         } else if d.section == "Install" {
             cfg.extra_install.push("${d.key}=${d.value}")
         }
@@ -1048,6 +1108,7 @@ pub fn UnitFile.render(file: UnitFile) -> str fails { SystemdError } {
 /// section makes a timer, otherwise a `[Service]` section makes a
 /// service. Neither present fails with `InvalidUnitFile`.
 pub fn UnitFile.parse(text: str) -> UnitFile fails { SystemdError } {
+    check_unit_content_size(text)?
     let is_timer = false
     let is_service = false
     for raw_line in text.lines() {

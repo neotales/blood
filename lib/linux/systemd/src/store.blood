@@ -247,10 +247,20 @@ priv fn map_io_kind(kind: std.sys.IoKind, reason: str) -> SystemdError {
 /// body of `install_unit`, `install_service`, and
 /// `install_timer` on `Live`). Refuses to write through an
 /// existing symlink at the target path (a masked-unit link to
-/// `/dev/null` or a planted link must never be followed). If the
-/// post-write `daemon-reload` fails, the just-written file is
-/// removed again (best effort) and the reload error is returned,
-/// so a failed install leaves no half-installed unit behind.
+/// `/dev/null` or a planted link must never be followed), checked
+/// immediately before the write to narrow the TOCTOU window. The
+/// prior file content is snapshotted before overwriting and the
+/// write itself is durable (`std.sys.Fs.write`, which delegates
+/// to `std.os.save_atomic`: a synced sibling temp atomically
+/// renamed over the target). Unlike `Fs.write_durable` (a fresh
+/// `0644`-less-umask temp), `save_atomic` preserves an existing
+/// regular file's `0o777` permission bits, so both the overwrite
+/// and a rollback keep the installed unit's mode; a fresh install
+/// is created `0600` masked by the umask. If the post-write
+/// `daemon-reload` fails, the prior content is restored (or, for a
+/// fresh install, the just-written file is removed) on a
+/// best-effort basis and the reload error is returned — a failed
+/// overwrite never destroys the previously installed unit.
 priv fn live_install_unit(scope: SystemdScope, canonical: str, content: str) -> () needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { SystemdError } {
     check_supported()?
     validate_unit_content(content)?
@@ -269,8 +279,35 @@ priv fn live_install_unit(scope: SystemdScope, canonical: str, content: str) -> 
     if path_is_symlink(path) {
         fail .AccessDenied
     }
+    // Snapshot any existing unit content so a failed reload can
+    // restore it instead of deleting the installed unit. A missing
+    // file snapshots as `.None` (fresh install); other read
+    // failures abort the install before anything is written.
+    let prior_result: Result<Option<Vec<u8>>, SystemdError> = try {
+        .Ok(.Some(std.sys.Fs.read(path)?))
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                .Ok(.None)
+            } else {
+                .Err(map_io_kind(kind, "could not read the existing unit file"))
+            }
+        },
+    }
+    let prior: Option<Vec<u8>> = match prior_result {
+        .Ok(p) => p,
+        .Err(e) => fail e,
+    }
+    // Re-check immediately before writing: narrows the window in
+    // which a symlink planted after the snapshot could be followed.
+    if path_is_symlink(path) {
+        fail .AccessDenied
+    }
     let written: Result<(), SystemdError> = try {
-        std.sys.write_text(path, content)?
+        // `Fs.write` (via `save_atomic`) preserves the existing
+        // file's permission bits on overwrite; `Fs.write_durable`
+        // would reset them to `0644` less the umask.
+        std.sys.Fs.write(path, std.bytes.of_str(content))?
         .Ok(())
     } catch {
         std.sys.IoError { kind, .. } => .Err(map_io_kind(kind, "could not write the unit file")),
@@ -289,12 +326,30 @@ priv fn live_install_unit(scope: SystemdScope, canonical: str, content: str) -> 
     match reloaded {
         .Ok(()) => {},
         .Err(e) => {
-            // Roll back the just-written unit file (best effort).
-            let _ignored: Result<(), std.sys.IoError> = try {
-                std.sys.Fs.remove(path)?
-                .Ok(())
-            } catch {
-                err => .Err(err)
+            // Roll back (best effort): restore the snapshotted prior
+            // unit on an overwrite — never delete the existing unit
+            // file — or remove the just-written file on a fresh
+            // install.
+            match prior {
+                .Some(bytes) => {
+                    let _ignored: Result<(), std.sys.IoError> = try {
+                        // Same mode-preserving write as the install
+                        // above, so the rollback restores the prior
+                        // content without resetting permissions.
+                        std.sys.Fs.write(path, bytes)?
+                        .Ok(())
+                    } catch {
+                        err => .Err(err)
+                    }
+                },
+                .None => {
+                    let _ignored: Result<(), std.sys.IoError> = try {
+                        std.sys.Fs.remove(path)?
+                        .Ok(())
+                    } catch {
+                        err => .Err(err)
+                    }
+                },
             }
             fail e
         },

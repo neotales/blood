@@ -53,8 +53,8 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 
+#include <errno.h>
 #include <pthread.h>
-#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -471,9 +471,17 @@ static void free_object_list(blood_glist_t *list) {
 /* ------------------------------------------------------------------ */
 #define OPERATION_TIMEOUT_MS 5000
 
+/* The timer sleeps on a condition variable signaled by
+ * deadline_finish, so a normal ~1 ms D-Bus call wakes the thread
+ * immediately instead of stalling up to one 10 ms poll interval on
+ * pthread_join. The mutex also guards `finished`: the timed wait
+ * uses CLOCK_REALTIME (the default), matching pthread_cond_timedwait
+ * with a plain pthread_cond_init. */
 typedef struct {
     void *cancellable;
-    _Atomic int finished;
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    int finished; /* guarded by mutex */
 } timeout_ctx_t;
 
 typedef struct {
@@ -484,18 +492,31 @@ typedef struct {
 
 static void *timeout_thread(void *arg) {
     timeout_ctx_t *ctx = (timeout_ctx_t *)arg;
-    int waited_ms = 0;
-    while (waited_ms < OPERATION_TIMEOUT_MS) {
-        struct timespec pause_ts;
-        if (atomic_load(&ctx->finished)) {
-            return NULL;
-        }
-        pause_ts.tv_sec = 0;
-        pause_ts.tv_nsec = 10000000L; /* 10 ms */
-        nanosleep(&pause_ts, NULL);
-        waited_ms += 10;
+    struct timespec deadline;
+    int finished;
+    if (clock_gettime(CLOCK_REALTIME, &deadline) != 0) {
+        return NULL;
     }
-    if (!atomic_load(&ctx->finished) && p_cancellable_cancel != NULL) {
+    deadline.tv_sec += OPERATION_TIMEOUT_MS / 1000;
+    deadline.tv_nsec += (OPERATION_TIMEOUT_MS % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec += 1;
+        deadline.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&ctx->mutex);
+    while (!ctx->finished) {
+        int rc = pthread_cond_timedwait(&ctx->cond, &ctx->mutex, &deadline);
+        /* ETIMEDOUT (deadline reached) and any other error both end
+         * the wait; only a clean signal (0) loops to re-check
+         * `finished`, so a failed wait cannot spin past the deadline. */
+        if (rc != 0) {
+            break;
+        }
+    }
+    finished = ctx->finished;
+    pthread_mutex_unlock(&ctx->mutex);
+    if (!finished && p_cancellable_cancel != NULL &&
+        ctx->cancellable != NULL) {
         p_cancellable_cancel(ctx->cancellable);
     }
     return NULL;
@@ -517,8 +538,27 @@ static void deadline_start(deadline_t *d) {
         d->ctx = NULL;
         return;
     }
-    atomic_init(&d->ctx->finished, 0);
+    if (pthread_mutex_init(&d->ctx->mutex, NULL) != 0) {
+        if (p_g_object_unref != NULL) {
+            p_g_object_unref(d->ctx->cancellable);
+        }
+        free(d->ctx);
+        d->ctx = NULL;
+        return;
+    }
+    if (pthread_cond_init(&d->ctx->cond, NULL) != 0) {
+        pthread_mutex_destroy(&d->ctx->mutex);
+        if (p_g_object_unref != NULL) {
+            p_g_object_unref(d->ctx->cancellable);
+        }
+        free(d->ctx);
+        d->ctx = NULL;
+        return;
+    }
+    d->ctx->finished = 0;
     if (pthread_create(&d->thread, NULL, timeout_thread, d->ctx) != 0) {
+        pthread_cond_destroy(&d->ctx->cond);
+        pthread_mutex_destroy(&d->ctx->mutex);
         if (p_g_object_unref != NULL) {
             p_g_object_unref(d->ctx->cancellable);
         }
@@ -537,10 +577,17 @@ static void deadline_finish(deadline_t *d) {
     if (d->ctx == NULL) {
         return;
     }
-    atomic_store(&d->ctx->finished, 1);
+    /* Signal the timer thread so pthread_join returns at once
+     * instead of waiting out the old 10 ms poll interval. */
+    pthread_mutex_lock(&d->ctx->mutex);
+    d->ctx->finished = 1;
+    pthread_cond_broadcast(&d->ctx->cond);
+    pthread_mutex_unlock(&d->ctx->mutex);
     if (d->active) {
         pthread_join(d->thread, NULL);
     }
+    pthread_cond_destroy(&d->ctx->cond);
+    pthread_mutex_destroy(&d->ctx->mutex);
     if (p_g_object_unref != NULL) {
         p_g_object_unref(d->ctx->cancellable);
     }
@@ -594,6 +641,12 @@ static char *rd_cstr(reader_t *r) {
         return NULL;
     }
     if (memchr(ptr, '\0', len) != NULL) {
+        r->bad = 1;
+        return NULL;
+    }
+    /* len is a u32 field length, but guard the len + 1 allocation
+     * against size_t wraparound before malloc. */
+    if (len == SIZE_MAX || len > SIZE_MAX - 1) {
         r->bad = 1;
         return NULL;
     }

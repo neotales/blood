@@ -111,18 +111,23 @@ static int blood_linux_users_pos_to_status(size_t pos) {
     return pos > (size_t)INT32_MAX ? BLOOD_LINUX_USERS_TOO_SMALL : (int)pos;
 }
 
+/* Appends one field, preceded by a NUL separator unless it is the
+ * first field. The separator decision uses the explicit field
+ * count (not *pos > 0): when the first field is empty, *pos stays
+ * 0 and a position-based test would merge the first two fields. */
 static int blood_linux_users_append_field(unsigned char *out, size_t out_len,
-                                          size_t *pos, const char *field) {
+                                          size_t *pos, size_t *count,
+                                          const char *field) {
     size_t len;
     size_t sep;
-    if (out == NULL || pos == NULL || field == NULL) {
+    if (out == NULL || pos == NULL || count == NULL || field == NULL) {
         return 0;
     }
     if (*pos > out_len) {
         return 0;
     }
     len = strlen(field);
-    sep = *pos > 0 ? 1 : 0;
+    sep = *count > 0 ? 1 : 0;
     if (sep > out_len - *pos || len > out_len - *pos - sep) {
         return 0;
     }
@@ -132,6 +137,7 @@ static int blood_linux_users_append_field(unsigned char *out, size_t out_len,
     }
     memcpy(out + *pos, field, len);
     *pos += len;
+    *count += 1;
     return 1;
 }
 
@@ -140,29 +146,30 @@ static int blood_linux_users_write_passwd(unsigned char *out, size_t out_len,
     char uid_buf[32];
     char gid_buf[32];
     size_t pos = 0;
+    size_t count = 0;
     snprintf(uid_buf, sizeof(uid_buf), "%llu",
              (unsigned long long)pw->pw_uid);
     snprintf(gid_buf, sizeof(gid_buf), "%llu",
              (unsigned long long)pw->pw_gid);
-    if (!blood_linux_users_append_field(out, out_len, &pos,
+    if (!blood_linux_users_append_field(out, out_len, &pos, &count,
                                         pw->pw_name != NULL ? pw->pw_name : "")) {
         return BLOOD_LINUX_USERS_TOO_SMALL;
     }
-    if (!blood_linux_users_append_field(out, out_len, &pos, uid_buf)) {
+    if (!blood_linux_users_append_field(out, out_len, &pos, &count, uid_buf)) {
         return BLOOD_LINUX_USERS_TOO_SMALL;
     }
-    if (!blood_linux_users_append_field(out, out_len, &pos, gid_buf)) {
+    if (!blood_linux_users_append_field(out, out_len, &pos, &count, gid_buf)) {
         return BLOOD_LINUX_USERS_TOO_SMALL;
     }
-    if (!blood_linux_users_append_field(out, out_len, &pos,
+    if (!blood_linux_users_append_field(out, out_len, &pos, &count,
                                         pw->pw_gecos != NULL ? pw->pw_gecos : "")) {
         return BLOOD_LINUX_USERS_TOO_SMALL;
     }
-    if (!blood_linux_users_append_field(out, out_len, &pos,
+    if (!blood_linux_users_append_field(out, out_len, &pos, &count,
                                         pw->pw_dir != NULL ? pw->pw_dir : "")) {
         return BLOOD_LINUX_USERS_TOO_SMALL;
     }
-    if (!blood_linux_users_append_field(out, out_len, &pos,
+    if (!blood_linux_users_append_field(out, out_len, &pos, &count,
                                         pw->pw_shell != NULL ? pw->pw_shell : "")) {
         return BLOOD_LINUX_USERS_TOO_SMALL;
     }
@@ -173,19 +180,20 @@ static int blood_linux_users_write_group(unsigned char *out, size_t out_len,
                                          const struct group *gr) {
     char gid_buf[32];
     size_t pos = 0;
+    size_t count = 0;
     size_t i;
     snprintf(gid_buf, sizeof(gid_buf), "%llu",
              (unsigned long long)gr->gr_gid);
-    if (!blood_linux_users_append_field(out, out_len, &pos,
+    if (!blood_linux_users_append_field(out, out_len, &pos, &count,
                                         gr->gr_name != NULL ? gr->gr_name : "")) {
         return BLOOD_LINUX_USERS_TOO_SMALL;
     }
-    if (!blood_linux_users_append_field(out, out_len, &pos, gid_buf)) {
+    if (!blood_linux_users_append_field(out, out_len, &pos, &count, gid_buf)) {
         return BLOOD_LINUX_USERS_TOO_SMALL;
     }
     if (gr->gr_mem != NULL) {
         for (i = 0; gr->gr_mem[i] != NULL; i++) {
-            if (!blood_linux_users_append_field(out, out_len, &pos,
+            if (!blood_linux_users_append_field(out, out_len, &pos, &count,
                                                 gr->gr_mem[i])) {
                 return BLOOD_LINUX_USERS_TOO_SMALL;
             }
@@ -453,6 +461,7 @@ int32_t blood_linux_users_user_groups(const unsigned char *name,
     int capacity = 16;
     int ngroups = 0;
     size_t pos = 0;
+    size_t count = 0;
     int i;
     int rc;
 
@@ -549,7 +558,7 @@ int32_t blood_linux_users_user_groups(const unsigned char *name,
         char gid_buf[32];
         snprintf(gid_buf, sizeof(gid_buf), "%llu",
                  (unsigned long long)groups[i]);
-        if (!blood_linux_users_append_field(out, out_len, &pos, gid_buf)) {
+        if (!blood_linux_users_append_field(out, out_len, &pos, &count, gid_buf)) {
             free(groups);
             return BLOOD_LINUX_USERS_TOO_SMALL;
         }
