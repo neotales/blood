@@ -19,7 +19,7 @@ blood pkg add github:neotales/blood@v0.0.3 --path lib/crypto/aesgcm --name neota
 `decrypt()` validates the header and limits before any PBKDF2 work runs.
 
 ```blood
-provide { std.sys.Random.Fixed } {
+provide { std.sys.Random.Live } {
     let password: Vec<u8> = std.bytes.of_str("correct horse battery staple")
     let envelope: Vec<u8> = neotales.crypto.aesgcm.encrypt(
         password, std.bytes.of_str("hello from blood"), neotales.crypto.aesgcm.EncryptOptions.dotnet_compat())?
@@ -28,6 +28,11 @@ provide { std.sys.Random.Fixed } {
     assert std.crypto.ct_eq(recovered, std.bytes.of_str("hello from blood"))
 }
 ```
+
+Provide `std.sys.Random.Live` in production so every call draws a fresh salt and nonce from the
+operating system. `std.sys.Random.Fixed` is for deterministic tests only and must never be used
+in production: it repeats the same bytes on every call, so every envelope would reuse the same
+salt and nonce.
 
 **Write the hardened profile by default.** 🛡️ `EncryptOptions.new()` uses 600,000 PBKDF2
 iterations. `EncryptOptions.dotnet_compat()` writes the 60,000-iteration profile that
@@ -38,8 +43,14 @@ AES-128 and PBKDF2-HMAC-SHA384 or SHA-512 are available through the `with_*` bui
 format for text channels without changing the wire bytes.
 
 ```blood
-let encoded: str = neotales.crypto.aesgcm.encode_base64(envelope)
-let decoded: Vec<u8> = neotales.crypto.aesgcm.decode_base64(encoded)?
+provide { std.sys.Random.Live } {
+    let password: Vec<u8> = std.bytes.of_str("correct horse battery staple")
+    let encoded: str = neotales.crypto.aesgcm.encrypt_base64(
+        password, std.bytes.of_str("hello from blood"), neotales.crypto.aesgcm.EncryptOptions.dotnet_compat())?
+    let recovered: Vec<u8> = neotales.crypto.aesgcm.decrypt_base64(
+        password, encoded, neotales.crypto.aesgcm.OpenLimits.dotnet_strict())?
+    assert std.crypto.ct_eq(recovered, std.bytes.of_str("hello from blood"))
+}
 ```
 
 In-memory payloads only, bounded at 64 MiB by default. This package is pre-alpha and unaudited
