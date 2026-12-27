@@ -24,7 +24,7 @@ provide { std.sys.Random.Fixed } {
 }
 ```
 
-Blood crypto and TLS packages are unaudited. Do not use this package in production. Signature checks alone do not perform RFC 5280 path validation.
+Blood crypto and TLS packages are unaudited. Do not use this package in production. Signature checks alone do not perform RFC 5280 path validation; use `Certificate.verify_chain` with `VerifyOptions`/`CertPool` for path building, validity, CA/EKU checks, and DNS/IP/email SAN matching.
 
 ## Licence
 
