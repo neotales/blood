@@ -1,6 +1,6 @@
 # neotales.win.scheduler
 
-Windows Task Scheduler access in pure Blood over Task Scheduler 2.0 XML and `schtasks.exe`, with an in-memory scheduler for tests on every platform.
+Creates, queries, runs, and lists Windows scheduled tasks in pure Blood over Task Scheduler 2.0 XML and `schtasks.exe`, with an in-memory scheduler for tests.
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/blood)
 
@@ -12,11 +12,11 @@ Windows Task Scheduler access in pure Blood over Task Scheduler 2.0 XML and `sch
 blood pkg add github:neotales/blood@v0.0.3 --path lib/win/scheduler --name neotales.win.scheduler
 ```
 
-The `Live` layer needs `std.sys.Host` wired alongside because it provides `Process`, `Env`, and `Fs`. Off Windows, `Live` reports `is_supported() == false` and other operations fail with `SchedulerError.UnsupportedPlatform` before any command runs.
+The package depends on `neotales.exec`. It uses no COM ABI and no C FFI, so it builds identically on every OS; off Windows the `Live` layer reports `SchedulerError.UnsupportedPlatform`.
 
 ## What you can do
 
-**Wire a scheduler.** 🗓️ `TaskScheduler.Live` drives native `schtasks.exe`. `TaskScheduler.Memory` validates and stores tasks in memory, so the same tests run on Linux, macOS, and Windows.
+**Wire a scheduler for the host or for tests.** `TaskScheduler.Live` drives native `schtasks.exe`. `TaskScheduler.Memory` validates and stores tasks in memory, so the same tests run on Linux, macOS, and Windows. 🗓️
 
 ```blood
 provide { std.sys.Host, neotales.win.scheduler.TaskScheduler.Live } {
@@ -24,15 +24,15 @@ provide { std.sys.Host, neotales.win.scheduler.TaskScheduler.Live } {
 }
 ```
 
-**Create a daily task.** ⏰ `force: true` overwrites an existing task with the same name.
+**Create a daily task.** `force: true` overwrites an existing task with the same name (`schtasks /Create /F`); with `false` a duplicate fails with `AlreadyExists`. ⏰
 
 ```blood
 pub fn schedule_nightly() -> () needs { neotales.win.scheduler.TaskScheduler } fails { neotales.win.scheduler.SchedulerError } {
     let spec = neotales.win.scheduler.TaskSpec {
-        name: "MyCompany\\NightlyJob",
+        name: "MyCompany\NightlyJob",
         description: "Nightly sync",
         trigger: .Daily { start_time: "2026-01-01T02:00:00", days_interval: 1u32 },
-        action: neotales.win.scheduler.TaskAction { command: "C:\\myapp\\job.exe", args: "--sync all", working_dir: "C:\\myapp" },
+        action: neotales.win.scheduler.TaskAction { command: "C:\myapp\job.exe", args: "--sync all", working_dir: "C:\myapp" },
         run_level: .LeastPrivilege,
         enabled: true,
     }
@@ -40,35 +40,17 @@ pub fn schedule_nightly() -> () needs { neotales.win.scheduler.TaskScheduler } f
 }
 ```
 
-**Render the task XML yourself.** 📄 `to_xml()` returns Task Scheduler 2.0 XML, and `to_xml_utf16le_bom()` returns the bytes `schtasks.exe` imports.
+**Query, run, and toggle tasks.** `query` returns a `TaskInfo`; `set_enabled` enables or disables in place. Task names match ASCII case-insensitively, ignoring one leading backslash. 🔎
 
 ```blood
-let spec = neotales.win.scheduler.TaskSpec.new(
-    "MyCompany\\NightlyJob",
-    .Daily { start_time: "2026-01-01T02:00:00", days_interval: 1u32 },
-    "C:\\myapp\\job.exe",
-)
-let xml = spec.to_xml()?
-assert xml.contains("<DaysInterval>1</DaysInterval>")
-let on_disk = spec.to_xml_utf16le_bom()?
-```
-
-**Query, run, and list tasks.** 🔎 Task names match case-insensitively when you query them.
-
-```blood
-pub fn kick() -> neotales.win.scheduler.TaskInfo needs { neotales.win.scheduler.TaskScheduler } fails { neotales.win.scheduler.SchedulerError } {
-    neotales.win.scheduler.TaskScheduler.run("MyCompany\\NightlyJob")?
-    neotales.win.scheduler.TaskScheduler.query("\\mycompany\\nightlyjob")?
-}
-
-pub fn company_tasks() -> Vec<str> needs { neotales.win.scheduler.TaskScheduler } fails { neotales.win.scheduler.SchedulerError } {
-    let out: Vec<str> = []
-    for info in neotales.win.scheduler.TaskScheduler.list("MyCompany")? {
-        out.push(info.name.clone())
-    }
-    out
+pub fn control(name: str) -> neotales.win.scheduler.TaskInfo needs { neotales.win.scheduler.TaskScheduler } fails { neotales.win.scheduler.SchedulerError } {
+    neotales.win.scheduler.TaskScheduler.run(name)?
+    neotales.win.scheduler.TaskScheduler.set_enabled(name, false)?
+    neotales.win.scheduler.TaskScheduler.query(name)?
 }
 ```
+
+For wiring, recipes, and the platform reference, see the [recipes](docs/recipes.md) and the [reference](docs/reference.md).
 
 ## Licence
 
