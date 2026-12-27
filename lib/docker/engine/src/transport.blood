@@ -77,43 +77,124 @@ pub layer DockerTransport.Fixture(move responses: Vec<DockerResponse>): DockerTr
 /// response fails `Transport` instead of growing without bound.
 pub const MAX_RESPONSE_BYTES: u64 = 16777216u64
 
-/// Connect timeout for the TCP layer.
-priv const TCP_CONNECT_TIMEOUT_MS: i64 = 10000i64
+/// Default overall TCP deadline in milliseconds (connect + send +
+/// read): a stalled daemon fails `Transport` instead of hanging a
+/// caller forever. `0` in `DockerTransport.TcpTimeout` selects this.
+pub const DEFAULT_TCP_TIMEOUT_MS: u64 = 30000u64
 
-/// Dials `address` (`"127.0.0.1:2375"`) with a connect timeout,
-/// writes the request, reads until the peer closes (bounded by
-/// `MAX_RESPONSE_BYTES`), and parses one HTTP/1.1 response.
-priv fn tcp_round_trip(address: str, request: DockerRequest) -> DockerResponse needs { std.sys.Net } fails { DockerError } {
+/// Whether an `IoError` just means "try again" (would block or
+/// interrupted) rather than a dead socket.
+priv fn tcp_is_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+/// Fails with `Transport` once `deadline_ns` (a `std.perf.now_ns()`
+/// reading) has passed.
+priv fn tcp_check_deadline(deadline_ns: u64) -> () fails { DockerError } {
+    if std.perf.now_ns() >= deadline_ns {
+        fail DockerError.Transport { message: "docker tcp request timed out" }
+    }
+    ()
+}
+
+/// Dials `address` (`"127.0.0.1:2375"`), writes the request, reads
+/// until the peer closes (bounded by `MAX_RESPONSE_BYTES`), and
+/// parses one HTTP/1.1 response, under one overall deadline of
+/// `timeout_ms` milliseconds (`0` selects `DEFAULT_TCP_TIMEOUT_MS`,
+/// never unbounded). The socket goes non-blocking after connect and
+/// the send/read loops retry would-block and interrupted results
+/// until the deadline, so a peer that accepts and then stalls — or
+/// drips one byte at a time — times out instead of hanging forever.
+/// (Poll-based waiting would force `std.sys.Poll` into every
+/// caller's `needs`; the deadline uses the service-free monotonic
+/// clock, as in the ClickHouse client.)
+priv fn tcp_round_trip_with_timeout(address: str, request: DockerRequest, timeout_ms: u64) -> DockerResponse needs { std.sys.Net } fails { DockerError } {
     let addr = try { std.sys.SocketAddr.parse(address)? } catch { std.Malformed { .. } => fail DockerError.Transport { message: "invalid docker tcp address" } }
-    let timeout = std.sys.poll_timespec(.Some(std.time.millis(TCP_CONNECT_TIMEOUT_MS).ns.to_u64()))
-    let fd = try { std.sys.Net.connect(addr, timeout)? } catch { std.sys.IoError { .. } => fail DockerError.Transport { message: "could not connect to docker daemon" } }
+    let effective_ms = if timeout_ms == 0u64 { DEFAULT_TCP_TIMEOUT_MS } else { timeout_ms }
+    let clamped_ms = if effective_ms > 2147483647u64 { 2147483647u64 } else { effective_ms }
+    let budget_ns = clamped_ms * 1000000u64
+    let deadline_ns = std.perf.now_ns() + budget_ns
+    let connect_timeout = std.sys.poll_timespec(.Some(budget_ns))
+    let fd = try { std.sys.Net.connect(addr, connect_timeout)? } catch { std.sys.IoError { .. } => fail DockerError.Transport { message: "could not connect to docker daemon" } }
     defer std.sys.Net.close_quiet(move fd)
-    let wire = request.to_bytes()?
-    try { std.sys.Net.send(fd, wire)? } catch { std.sys.IoError { .. } => fail DockerError.Transport { message: "could not send docker request" } }
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch { std.sys.IoError { .. } => fail DockerError.Transport { message: "could not configure docker tcp socket" } }
+    let wire = std.bytes.Bytes.from_vec(request.to_bytes()?)
+    let sent_at = 0u64
+    while sent_at < wire.len() {
+        tcp_check_deadline(deadline_ns)?
+        let step: Option<u64> = try { .Some(std.sys.Net.send_from(fd, wire, sent_at)?) } catch {
+            err => {
+                if tcp_is_retryable(err) {
+                    .None
+                } else {
+                    fail DockerError.Transport { message: "could not send docker request" }
+                }
+            }
+        }
+        match step {
+            .Some(n) => sent_at = sent_at + n,
+            .None => (),
+        }
+    }
     let buf = std.bytes.Bytes.new()
-    loop (total: u64 = 0u64) {
+    let total = 0u64
+    let done = false
+    while !done {
         if total > MAX_RESPONSE_BYTES {
             fail DockerError.Transport { message: "docker tcp response is too large" }
         }
+        tcp_check_deadline(deadline_ns)?
         // Read at most one byte past the cap so overflow is detected
         // (and fails above) without unbounded growth.
         let room = MAX_RESPONSE_BYTES + 1u64 - total
         let want = if room > 65536u64 { 65536u64 } else { room }
-        let got = try { std.sys.Net.recv_upto(fd, mut buf, want)? } catch { std.sys.IoError { .. } => fail DockerError.Transport { message: "could not read docker response" } }
-        if got == 0u64 {
-            break total
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut buf, want)?) } catch {
+            err => {
+                if tcp_is_retryable(err) {
+                    .None
+                } else {
+                    fail DockerError.Transport { message: "could not read docker response" }
+                }
+            }
         }
-        continue(total + got)
+        match got {
+            .Some(0u64) => done = true,
+            .Some(n) => total = total + n,
+            .None => (),
+        }
     }
     parse_response(buf.view_of())?
 }
 
-/// The plain-TCP layer: one short-lived connection per request (10 s
-/// connect timeout, responses bounded by `MAX_RESPONSE_BYTES`), which
-/// matches the `Connection: close` framing the request encoder emits.
+/// `tcp_round_trip_with_timeout` at the default deadline.
+priv fn tcp_round_trip(address: str, request: DockerRequest) -> DockerResponse needs { std.sys.Net } fails { DockerError } {
+    tcp_round_trip_with_timeout(address, request, DEFAULT_TCP_TIMEOUT_MS)?
+}
+
+/// The plain-TCP layer: one short-lived connection per request under
+/// the default overall deadline, responses bounded by
+/// `MAX_RESPONSE_BYTES`, matching the `Connection: close` framing
+/// the request encoder emits.
 pub layer DockerTransport.Tcp(move address: str): DockerTransport needs { std.sys.Net } {
     fn round_trip(request: DockerRequest) -> DockerResponse fails { DockerError } {
         tcp_round_trip(address, request)?
+    }
+    fn recorded() -> Vec<DockerRequest> {
+        []
+    }
+}
+
+/// The plain-TCP layer with an explicit overall deadline in
+/// milliseconds (connect + send + read). `0` selects
+/// `DEFAULT_TCP_TIMEOUT_MS` rather than waiting forever; use a
+/// longer budget for slow endpoints such as build and pull.
+pub layer DockerTransport.TcpTimeout(move address: str, move timeout_ms: u64): DockerTransport needs { std.sys.Net } {
+    fn round_trip(request: DockerRequest) -> DockerResponse fails { DockerError } {
+        tcp_round_trip_with_timeout(address, request, timeout_ms)?
     }
     fn recorded() -> Vec<DockerRequest> {
         []
@@ -138,6 +219,19 @@ pub layer DockerTransport.Tcp(move address: str): DockerTransport needs { std.sy
 pub layer DockerTransport.Unix(move socket_path: str): DockerTransport needs { UdsSys } {
     fn round_trip(request: DockerRequest) -> DockerResponse fails { DockerError } {
         uds_round_trip(socket_path, request)?
+    }
+    fn recorded() -> Vec<DockerRequest> {
+        []
+    }
+}
+
+/// The Unix-socket layer with an explicit per-operation timeout in
+/// seconds (`0` selects `DEFAULT_UDS_TIMEOUT_SEC`). Use a longer
+/// budget for long-running endpoints such as `POST /build`, image
+/// pull/push, and container wait, which must not hard-fail at 30 s.
+pub layer DockerTransport.UnixWithTimeout(move socket_path: str, move timeout_sec: u64): DockerTransport needs { UdsSys } {
+    fn round_trip(request: DockerRequest) -> DockerResponse fails { DockerError } {
+        uds_round_trip_with_timeout(socket_path, request, timeout_sec)?
     }
     fn recorded() -> Vec<DockerRequest> {
         []

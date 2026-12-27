@@ -17,6 +17,11 @@
  *     (>= 0) on success, or a negative status: -1 unsupported,
  *     -2 invalid argument (empty/NUL/over-long socket path, bad
  *     buffer), -3 connect failed, -4 send failed.
+ *   - `blood_docker_uds_open_send_timeout(path, path_len, req,
+ *     req_len, timeout_sec)` is `open_send` with a caller-chosen
+ *     per-operation timeout in seconds (`<= 0` selects the 30 s
+ *     default), for long-running endpoints (`build`, `pull`, `wait`)
+ *     that must not hard-fail at 30 s.
  *   - `blood_docker_uds_recv(fd, out, out_cap)` performs one recv:
  *     > 0 bytes read (0 is EOF), -2 invalid argument, -5 receive
  *     failed.
@@ -81,9 +86,9 @@ static int has_nul(const uint8_t *bytes, size_t len) {
     return 0;
 }
 
-static int set_timeouts(int fd) {
+static int set_timeouts(int fd, int timeout_sec) {
     struct timeval tv;
-    tv.tv_sec = BLOOD_DOCKER_UDS_TIMEOUT_SEC;
+    tv.tv_sec = timeout_sec > 0 ? timeout_sec : BLOOD_DOCKER_UDS_TIMEOUT_SEC;
     tv.tv_usec = 0;
     if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
         return -1;
@@ -102,8 +107,9 @@ static int set_timeouts(int fd) {
     return 0;
 }
 
-int32_t blood_docker_uds_open_send(const uint8_t *path, size_t path_len,
-                                   const uint8_t *req, size_t req_len) {
+static int32_t open_send_impl(const uint8_t *path, size_t path_len,
+                              const uint8_t *req, size_t req_len,
+                              int timeout_sec) {
     struct sockaddr_un addr;
     int fd;
     size_t sent = 0;
@@ -136,14 +142,22 @@ int32_t blood_docker_uds_open_send(const uint8_t *path, size_t path_len,
     if (fd < 0) {
         return BLOOD_DOCKER_UDS_CONNECT_FAILED;
     }
-    if (set_timeouts(fd) != 0) {
+    if (set_timeouts(fd, timeout_sec) != 0) {
         close(fd);
         return BLOOD_DOCKER_UDS_CONNECT_FAILED;
     }
 
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        close(fd);
-        return BLOOD_DOCKER_UDS_CONNECT_FAILED;
+    /* Retry connect on EINTR, matching the send/recv loops below: a
+     * signal interrupting a restarted syscall must not fail the round
+     * trip spuriously. */
+    for (;;) {
+        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+            break;
+        }
+        if (errno != EINTR) {
+            close(fd);
+            return BLOOD_DOCKER_UDS_CONNECT_FAILED;
+        }
     }
 
     /* Send the whole request exactly once. A peer that closes early
@@ -170,6 +184,19 @@ int32_t blood_docker_uds_open_send(const uint8_t *path, size_t path_len,
         sent += (size_t)n;
     }
     return (int32_t)fd;
+}
+
+int32_t blood_docker_uds_open_send(const uint8_t *path, size_t path_len,
+                                   const uint8_t *req, size_t req_len) {
+    return open_send_impl(path, path_len, req, req_len, 0);
+}
+
+int32_t blood_docker_uds_open_send_timeout(const uint8_t *path,
+                                           size_t path_len,
+                                           const uint8_t *req,
+                                           size_t req_len,
+                                           int32_t timeout_sec) {
+    return open_send_impl(path, path_len, req, req_len, (int)timeout_sec);
 }
 
 int32_t blood_docker_uds_recv(int32_t fd, uint8_t *out, size_t out_cap) {

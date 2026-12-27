@@ -27,6 +27,19 @@ int32_t blood_docker_uds_open_send(const uint8_t *path, size_t path_len,
     return BLOOD_DOCKER_UDS_UNSUPPORTED;
 }
 
+int32_t blood_docker_uds_open_send_timeout(const uint8_t *path,
+                                           size_t path_len,
+                                           const uint8_t *req,
+                                           size_t req_len,
+                                           int32_t timeout_sec) {
+    (void)path;
+    (void)path_len;
+    (void)req;
+    (void)req_len;
+    (void)timeout_sec;
+    return BLOOD_DOCKER_UDS_UNSUPPORTED;
+}
+
 int32_t blood_docker_uds_recv(int32_t fd, uint8_t *out, size_t out_cap) {
     (void)fd;
     (void)out;

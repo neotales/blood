@@ -218,7 +218,8 @@ pub fn RegistryCredential.has_secret(credential: RegistryCredential) -> bool {
 }
 
 /// Constructs an explicitly requested HTTP authorization value. Callers must
-/// not log the result.
+/// not log the result. The intermediate `username:password` byte
+/// buffer is zeroized before it is dropped.
 pub fn RegistryCredential.authorization_value(credential: RegistryCredential) -> str {
     match credential.scheme_value {
         .Basic => {
@@ -226,11 +227,28 @@ pub fn RegistryCredential.authorization_value(credential: RegistryCredential) ->
                 .Some(name) => name,
                 .None => "",
             }
-            let joined = "${username}:${credential.secret_value}"
-            "Basic ${std.enc.base64_str(std.bytes.of_str(joined), std.enc.Base64.Standard)}"
+            let joined_bytes = std.bytes.of_str("${username}:${credential.secret_value}")
+            let encoded = std.enc.base64_str(joined_bytes, std.enc.Base64.Standard)
+            std.mem.volatile_zero(mut joined_bytes)
+            "Basic ${encoded}"
         }
         .Bearer => "Bearer ${credential.secret_value}",
     }
+}
+
+/// Returns this credential with its secret (and username) cleared:
+/// the returned value holds no secret (`has_secret` is false) and
+/// validates as invalid for authorization until replaced. The
+/// secret's byte buffer is zeroized before being dropped; note a
+/// `str` secret that arrived by value cannot be wiped in its
+/// original allocation once copied, so callers should wipe as the
+/// last use and avoid retaining clones.
+pub fn RegistryCredential.wipe(move credential: RegistryCredential) -> RegistryCredential {
+    let secret_bytes = std.bytes.of_str(credential.secret_value)
+    std.mem.volatile_zero(mut secret_bytes)
+    credential.secret_value = ""
+    credential.username_value = .None
+    credential
 }
 
 /// Returns a safe diagnostic representation (`Basic [REDACTED]`).
@@ -715,6 +733,156 @@ pub fn parse_auth_challenge(value: str) -> AuthChallenge fails { CredentialError
     parse_auth_challenge_with_policy(value, .RequireHttps)?
 }
 
+/// A bearer-token exchange request derived from a `WWW-Authenticate`
+/// Bearer challenge: the token endpoint (`realm`), the `service`
+/// being accessed, and the `scope` being requested. Carries no secret.
+@derive(Eq)
+pub struct BearerTokenRequest {
+    /// Token endpoint URL from the challenge realm (already validated).
+    pub realm: str = "",
+    /// Service name for the token request, when the challenge named one.
+    pub service: Option<str> = .None,
+    /// Scope requested from the token service, when present.
+    pub scope: Option<str> = .None,
+}
+
+/// Creates a token request from its parts. The realm is recorded
+/// verbatim; build the request from a parsed challenge
+/// (`from_challenge`) when the realm still needs validation.
+pub fn BearerTokenRequest.new(realm: str, service: Option<str>, scope: Option<str>) -> BearerTokenRequest {
+    BearerTokenRequest { realm: realm.clone(), service: service.clone(), scope: scope.clone() }
+}
+
+/// Builds a token request from a parsed Bearer challenge.
+///
+/// Fails with `InvalidChallenge` for a Basic challenge, which has no
+/// token exchange.
+pub fn BearerTokenRequest.from_challenge(challenge: AuthChallenge) -> BearerTokenRequest fails { CredentialError } {
+    match challenge.clone() {
+        .Bearer { realm, service, scope } => BearerTokenRequest { realm, service, scope },
+        .Basic { .. } => fail CredentialError.InvalidChallenge,
+    }
+}
+
+/// Returns the token-endpoint query string for this request
+/// (`service=...&scope=...`, percent-encoded; empty when neither is
+/// present), ready to append to `realm` after a `?`.
+pub fn BearerTokenRequest.query_string(request: BearerTokenRequest) -> str {
+    let out = ""
+    let first = true
+    match request.service.clone() {
+        .Some(service) => {
+            if !first {
+                std.text.push(mut out, "&")
+            }
+            first = false
+            std.enc.push_percent(mut out, "service", std.enc.PercentSet.Component)
+            std.text.push(mut out, "=")
+            std.enc.push_percent(mut out, service, std.enc.PercentSet.Component)
+        }
+        .None => (),
+    }
+    match request.scope.clone() {
+        .Some(scope) => {
+            if !first {
+                std.text.push(mut out, "&")
+            }
+            first = false
+            std.enc.push_percent(mut out, "scope", std.enc.PercentSet.Component)
+            std.text.push(mut out, "=")
+            std.enc.push_percent(mut out, scope, std.enc.PercentSet.Component)
+        }
+        .None => (),
+    }
+    out
+}
+
+/// A bearer token issued by a registry token service. The token is
+/// secret material: `describe` reports only its length.
+@derive(Eq)
+pub struct BearerTokenResponse {
+    /// The access token (`token` or `access_token` in the response).
+    pub token: str = "",
+    /// Seconds until expiry (`expires_in`), or `0` when the service
+    /// did not send one.
+    pub expires_in: u64 = 0,
+}
+
+/// Creates a response wrapping an already-issued `token`.
+///
+/// Fails with `InvalidCredential` under the same rules as
+/// `RegistryCredential.bearer` (empty, oversized, whitespace/control).
+pub fn BearerTokenResponse.new(token: str, expires_in: u64) -> BearerTokenResponse fails { CredentialError } {
+    RegistryCredential.bearer(token)?
+    BearerTokenResponse { token: token.clone(), expires_in }
+}
+
+/// Parses a token-service response body: a JSON object carrying
+/// `token` (preferred) or `access_token`, plus an optional numeric
+/// or string `expires_in`. The intermediate parsed token text is
+/// validated through `RegistryCredential.bearer`, so empty or
+/// header-unsafe tokens fail closed.
+///
+/// Fails with `InvalidCredential` for non-JSON input, a missing or
+/// empty token, or a malformed `expires_in`.
+pub fn parse_bearer_token_response(text: str) -> BearerTokenResponse fails { CredentialError } {
+    let value: std.json.Value = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail CredentialError.InvalidCredential }
+    let token = bearer_token_field(value, "token")
+    let token = if token.is_empty() { bearer_token_field(value, "access_token") } else { token }
+    if token.is_empty() {
+        fail CredentialError.InvalidCredential
+    }
+    RegistryCredential.bearer(token)?
+    let expires_in = bearer_expires_in(value)?
+    BearerTokenResponse { token, expires_in }
+}
+
+/// The string member `key` of a JSON value, or `""` when absent or
+/// not a string.
+priv fn bearer_token_field(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(child) => match child.as_str() {
+            .Some(text) => text.clone(),
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+/// The `expires_in` member as seconds: a JSON number, a decimal
+/// string, or absent (`0`). Fails `InvalidCredential` otherwise.
+priv fn bearer_expires_in(v: std.json.Value) -> u64 fails { CredentialError } {
+    match v.get_view("expires_in") {
+        .Some(child) => match child.as_u64() {
+            .Some(n) => n,
+            .None => match child.as_str() {
+                .Some(text) => {
+                    let parsed: Option<u64> = try { .Some(std.num.parse_u64(text.trim())?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+                    match parsed {
+                        .Some(n) => n,
+                        .None => fail CredentialError.InvalidCredential,
+                    }
+                }
+                .None => fail CredentialError.InvalidCredential,
+            },
+        },
+        .None => 0u64,
+    }
+}
+
+/// Returns this token as a bearer `RegistryCredential` for registry
+/// requests. Fails with `InvalidCredential` if the token is unsafe
+/// (see `BearerTokenResponse.new`).
+pub fn BearerTokenResponse.credential(response: BearerTokenResponse) -> RegistryCredential fails { CredentialError } {
+    RegistryCredential.bearer(response.token)?
+}
+
+/// Returns a metadata-only diagnostic: token length and expiry,
+/// never the token itself.
+pub fn BearerTokenResponse.describe(response: BearerTokenResponse) -> str {
+    "BearerTokenResponse { token_bytes: ${response.token.len()}, expires_in: ${response.expires_in} }"
+}
+
 /// The kind of registry operation a credential scope authorizes.
 @derive(Copy, Eq)
 pub enum AuthAction {
@@ -986,7 +1154,7 @@ priv fn consume_unquoted_bytes(text_bytes: [u8], start: u64) -> u64 {
 /// the first place.
 pub fn redact_sensitive_text(value: str) -> str {
     let text_bytes = std.bytes.of_str(value)
-    let out: Vec<u8> = []
+    let out: Vec<u8> = Vec.with_capacity<u8>(value.len())
     // Hoisted out of the per-byte scan loop: the key table, the scheme
     // words, and the redaction marker bytes are bound once, not rebuilt
     // (and heap-allocated) at every cursor position.
