@@ -12,26 +12,44 @@ Selects and dispatches to system and language package managers through one `Mana
 blood pkg add github:neotales/blood@v0.0.3 --path lib/ospm/facade --name neotales.ospm
 ```
 
+This package depends on `neotales.ospm.core` and re-exports the backends in `neotales.ospm.linux`, `neotales.ospm.unix`, `neotales.ospm.windows`, and `neotales.ospm.lang_tools`, plus `neotales.exec` for command construction.
+
 ## What you can do
 
-**Build a command for a selected manager.** Manager backends construct argv vectors; the facade does not invoke a shell. 📦
+**Detect what the host offers.** 📦 `detect_all` probes the current host family for system managers, then appends every available language tool. `detect_system_managers_on(os)` and `detect_primary_system_manager_on(os)` take an explicit `HostOs` so tests can simulate another platform.
 
 ```blood
-pub fn curl_cmd() -> neotales.exec.Command fails { neotales.ospm.core.OspmError } {
-    let pkg = neotales.ospm.core.PackageRef.from_strs("curl", .Some("8.5.0"))?
-    neotales.ospm.Manager.Apt.install_command(pkg, neotales.ospm.core.InstallOptions.new())?
+pub fn primary() -> Option<neotales.ospm.Manager> needs { std.sys.Env, std.sys.Fs } {
+    neotales.ospm.detect_primary_system_manager()
 }
 ```
 
-**Convert manager kinds.** `Archive` has no facade manager.
+**Install through one call.** The facade builds the backend argv (never a shell) in `install_command`, and runs it in `install`.
 
 ```blood
-assert neotales.ospm.Manager.all().len() == 32u64
-assert neotales.ospm.Manager.Apt.name() == "apt"
-assert neotales.ospm.Manager.Apt.program() == "apt-get"
+pub fn install_curl() -> () needs { std.sys.Process } fails { neotales.ospm.core.OspmError } {
+    let pkg = neotales.ospm.core.PackageRef.from_strs("curl", .Some("8.5.0"))?
+    neotales.ospm.Manager.Apt.install(pkg, neotales.ospm.core.InstallOptions.new())?
+}
 ```
 
-Archive download recipes belong to `neotales.ospm.archives`, not this facade.
+**List and search results in shared types.** `list` returns `Vec<InstalledPackage>` and `search` returns `Vec<SearchEntry>` from `neotales.ospm.core`, whichever backend produced them. 🐧
+
+```blood
+pub fn find_curl() -> Vec<neotales.ospm.core.SearchEntry> needs { std.sys.Process } fails { neotales.ospm.core.OspmError } {
+    neotales.ospm.Manager.Apt.search("curl")?
+}
+```
+
+**Check capabilities before calling.** `supports_search` and `supports_update` are true for exactly the 15 system managers. Language-tool arms fail with `OspmError.NotAvailable`. `update_behavior` distinguishes a catalogue refresh (`RefreshSources`) from a bulk upgrade (`FullUpgrade`: `Pacman`, `Chocolatey`, `Scoop` only) and `Unsupported`. ✨
+
+```blood
+assert neotales.ospm.Manager.Pacman.update_behavior() == .FullUpgrade
+assert !neotales.ospm.Manager.Cargo.supports_update()
+assert neotales.ospm.Manager.Apt.supports_search()
+```
+
+See the [recipes](docs/recipes.md) for detection, install, remove, and capability patterns, and the [reference](docs/reference.md) for all 32 managers and the supported vs not yet supported table.
 
 ## Licence
 
