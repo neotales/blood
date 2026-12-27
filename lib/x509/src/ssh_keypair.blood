@@ -31,16 +31,26 @@ priv fn SshReader.read_exact(mut r: SshReader, n: u64) -> Vec<u8> fails { X509Er
     out
 }
 
-/// Read a big-endian u32.
+/// Read a big-endian u32 directly from the backing bytes (no per-read
+/// allocation).
 priv fn SshReader.read_u32(mut r: SshReader) -> u32 fails { X509Error } {
-    let b = r.read_exact(4u64)?
-    ((b[0].to_u32() << 24u32) | (b[1].to_u32() << 16u32) | (b[2].to_u32() << 8u32) | b[3].to_u32())
+    if r.remaining() < 4u64 {
+        fail X509Error.InvalidKey
+    }
+    let v = ((r.data[r.pos].to_u32() << 24u32) | (r.data[r.pos + 1u64].to_u32() << 16u32) | (r.data[r.pos + 2u64].to_u32() << 8u32) | r.data[r.pos + 3u64].to_u32())
+    r.pos = r.pos + 4u64
+    v
 }
 
-/// Read a big-endian u64.
+/// Read a big-endian u64 directly from the backing bytes (no per-read
+/// allocation).
 priv fn SshReader.read_u64(mut r: SshReader) -> u64 fails { X509Error } {
-    let b = r.read_exact(8u64)?
-    ((b[0].to_u64() << 56u64) | (b[1].to_u64() << 48u64) | (b[2].to_u64() << 40u64) | (b[3].to_u64() << 32u64) | (b[4].to_u64() << 24u64) | (b[5].to_u64() << 16u64) | (b[6].to_u64() << 8u64) | b[7].to_u64())
+    if r.remaining() < 8u64 {
+        fail X509Error.InvalidKey
+    }
+    let v = ((r.data[r.pos].to_u64() << 56u64) | (r.data[r.pos + 1u64].to_u64() << 48u64) | (r.data[r.pos + 2u64].to_u64() << 40u64) | (r.data[r.pos + 3u64].to_u64() << 32u64) | (r.data[r.pos + 4u64].to_u64() << 24u64) | (r.data[r.pos + 5u64].to_u64() << 16u64) | (r.data[r.pos + 6u64].to_u64() << 8u64) | r.data[r.pos + 7u64].to_u64())
+    r.pos = r.pos + 8u64
+    v
 }
 
 /// Read one SSH string (u32 length prefix plus bytes).
@@ -160,6 +170,13 @@ priv fn ssh_line_tokens(line: str) -> Vec<str> {
 /// Decode standard base64 text, mapping malformed input and oversized
 /// payloads to `err`.
 priv fn ssh_b64_decode_as(token: str, err: X509Error) -> Vec<u8> fails { X509Error } {
+    // Pre-check before decoding: base64 expands 3 bytes to 4 chars, so
+    // a token decoding to at most MAX_DOCUMENT_BYTES is at most
+    // ceil(MAX_DOCUMENT_BYTES / 3) * 4 characters. Reject larger
+    // tokens without allocating the decoded buffer.
+    if token.len() > 1398104u64 {
+        fail err
+    }
     let bytes = try { std.enc.base64_decode_vec(std.bytes.of_str(token), std.enc.Base64.Standard)? } catch { std.Malformed { .. } => fail err }
     if bytes.len() > MAX_DOCUMENT_BYTES {
         fail err
@@ -237,6 +254,12 @@ priv fn openssh_private_section(k: PrivateKey, pk: PublicKey, comment: str, chec
         KeyAlgorithm.EcdsaP521 => append_bytes(mut out, ssh_ecdsa_private_fields(k, pk))?,
         KeyAlgorithm.Rsa => {
             let parts = rsa_parse_pkcs1(k.secret)?
+            defer std.mem.volatile_zero_slice(mut parts.2)
+            defer std.mem.volatile_zero_slice(mut parts.3)
+            defer std.mem.volatile_zero_slice(mut parts.4)
+            defer std.mem.volatile_zero_slice(mut parts.5)
+            defer std.mem.volatile_zero_slice(mut parts.6)
+            defer std.mem.volatile_zero_slice(mut parts.7)
             append_bytes(mut out, ssh_mpint(parts.0))
             append_bytes(mut out, ssh_mpint(parts.1))
             append_bytes(mut out, ssh_mpint(parts.2))
@@ -282,6 +305,7 @@ priv fn ssh_mldsa_private_fields(k: PrivateKey, pk: PublicKey) -> Vec<u8> fails 
         }
         .None => append_bytes(mut secret, sk.to_bytes()),
     }
+    defer std.mem.volatile_zero_slice(mut secret)
     let out: Vec<u8> = []
     append_bytes(mut out, ssh_string(pk.bits))
     append_bytes(mut out, ssh_string(secret))
@@ -295,51 +319,106 @@ priv fn ssh_mldsa_private_fields(k: PrivateKey, pk: PublicKey) -> Vec<u8> fails 
 /// (16 rounds, 16-byte salt, 48 derived bytes = key || IV), as in
 /// `ssh-keygen`. The comment is stored in the private section.
 pub fn PrivateKey.to_openssh_pem(k: PrivateKey, comment: str, passphrase: Option<str>) -> str needs { std.sys.Random } fails { X509Error } {
+    to_openssh_pem_inner(k, comment, passphrase, false)?
+}
+
+/// Export as an `openssh-key-v1` PEM private key encrypted with
+/// `aes256-gcm@openssh.com` (the modern `ssh-keygen` default):
+/// `bcrypt_pbkdf` derives 44 bytes (32-byte key || 12-byte nonce),
+/// the private section is sealed with empty AAD, and the 16-byte
+/// GCM tag is stored as a trailing SSH string after the
+/// encrypted-section string. An empty or oversized passphrase is
+/// rejected.
+pub fn PrivateKey.to_openssh_pem_aes256_gcm(k: PrivateKey, comment: str, passphrase: str) -> str needs { std.sys.Random } fails { X509Error } {
+    to_openssh_pem_inner(k, comment, .Some(passphrase.clone()), true)?
+}
+
+/// Shared `openssh-key-v1` exporter. The plaintext private section
+/// and any ciphertext are always separate bindings: the plaintext
+/// binding is wiped by `defer` on every path and is never overwritten
+/// by a ciphertext assignment (which previously dropped the
+/// plaintext buffer unwiped).
+priv fn to_openssh_pem_inner(k: PrivateKey, comment: str, passphrase: Option<str>, use_gcm: bool) -> str needs { std.sys.Random } fails { X509Error } {
     let pk = k.public_key()
     let pub_blob = plain_public_blob(pk)?
     let check_bytes = random_bytes(4u64)?
     let check = u32_be_of(check_bytes)
-    let section = openssh_private_section(k, pk, comment, check)?
-    defer std.mem.volatile_zero_slice(mut section)
-    let blob: Vec<u8> = []
+    let plain_section = openssh_private_section(k, pk, comment, check)?
+    defer std.mem.volatile_zero_slice(mut plain_section)
+    let blob: Vec<u8> = Vec.with_capacity(pub_blob.len() + plain_section.len() + 64u64)
+    defer std.mem.volatile_zero_slice(mut blob)
     append_bytes(mut blob, std.bytes.of_str("openssh-key-v1"))
     blob.push(0u8)
     match passphrase {
         .None => {
-            ssh_pad_to_block(mut section, 8u64)
+            if use_gcm {
+                fail X509Error.InvalidKey
+            }
+            ssh_pad_to_block(mut plain_section, 8u64)
             append_bytes(mut blob, ssh_string("none"))
             append_bytes(mut blob, ssh_string("none"))
             append_bytes(mut blob, ssh_string([]))
+            ssh_write_u32(mut blob, 1u32)
+            append_bytes(mut blob, ssh_string(pub_blob))
+            append_bytes(mut blob, ssh_string(plain_section))
         }
         .Some(password) => {
-            if password.is_empty() {
+            if password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
                 fail X509Error.InvalidKey
             }
-            ssh_pad_to_block(mut section, 16u64)
+            let pw_bytes = std.bytes.of_str(password)
+            defer std.mem.volatile_zero_slice(mut pw_bytes)
+            ssh_pad_to_block(mut plain_section, 16u64)
             let salt = random_bytes(16u64)?
-            let derived_r = try neotales.crypto.bcrypt_pbkdf(std.bytes.of_str(password), salt, 16u32, 48u64)
+            let derived_len: u64 = if use_gcm { 44u64 } else { 48u64 }
+            let derived_r = try neotales.crypto.bcrypt_pbkdf(pw_bytes, salt, 16u32, derived_len)
             let derived = match move derived_r {
                 .Err(_) => fail X509Error.InvalidKey,
                 .Ok(v) => v,
             }
             defer std.mem.volatile_zero_slice(mut derived)
-            let ct_r = try neotales.crypto.aes256_ctr_apply(derived[0..32u64], derived[32..48u64], section)
-            let ciphertext = match move ct_r {
-                .Err(_) => fail X509Error.InvalidKey,
-                .Ok(v) => v,
-            }
-            let kdf_options: Vec<u8> = []
+            let kdf_options: Vec<u8> = Vec.with_capacity(salt.len() + 8u64)
             append_bytes(mut kdf_options, ssh_string(salt))
             ssh_write_u32(mut kdf_options, 16u32)
-            append_bytes(mut blob, ssh_string("aes256-ctr"))
-            append_bytes(mut blob, ssh_string("bcrypt"))
-            append_bytes(mut blob, ssh_string(kdf_options))
-            section = ciphertext
+            if use_gcm {
+                // 44 derived bytes = key (32) || nonce (12); empty AAD.
+                let sealed_buf = std.bytes.Bytes.with_capacity(plain_section.len() + 16u64)
+                let seal_r = try std.crypto.aes_gcm_seal(derived[0..32u64], derived[32..44u64], [], plain_section, mut sealed_buf)
+                let sealed_ok = match move seal_r {
+                    .Err(_) => fail X509Error.InvalidKey,
+                    .Ok(_) => true,
+                }
+                if !sealed_ok {
+                    fail X509Error.InvalidKey
+                }
+                let sealed = sealed_buf.into_vec()
+                defer std.mem.volatile_zero_slice(mut sealed)
+                let ct = sealed[0..sealed.len() - 16u64]
+                let tag = sealed[sealed.len() - 16u64..sealed.len()]
+                append_bytes(mut blob, ssh_string("aes256-gcm@openssh.com"))
+                append_bytes(mut blob, ssh_string("bcrypt"))
+                append_bytes(mut blob, ssh_string(kdf_options))
+                ssh_write_u32(mut blob, 1u32)
+                append_bytes(mut blob, ssh_string(pub_blob))
+                append_bytes(mut blob, ssh_string(ct))
+                // Tag follows the encrypted-section string.
+                append_bytes(mut blob, ssh_string(tag))
+            } else {
+                let ct_r = try neotales.crypto.aes256_ctr_apply(derived[0..32u64], derived[32..48u64], plain_section)
+                let ciphertext = match move ct_r {
+                    .Err(_) => fail X509Error.InvalidKey,
+                    .Ok(v) => v,
+                }
+                defer std.mem.volatile_zero_slice(mut ciphertext)
+                append_bytes(mut blob, ssh_string("aes256-ctr"))
+                append_bytes(mut blob, ssh_string("bcrypt"))
+                append_bytes(mut blob, ssh_string(kdf_options))
+                ssh_write_u32(mut blob, 1u32)
+                append_bytes(mut blob, ssh_string(pub_blob))
+                append_bytes(mut blob, ssh_string(ciphertext))
+            }
         }
     }
-    ssh_write_u32(mut blob, 1u32)
-    append_bytes(mut blob, ssh_string(pub_blob))
-    append_bytes(mut blob, ssh_string(section))
     neotales.asn1.pem_encode("OPENSSH PRIVATE KEY", blob)
 }
 
@@ -398,6 +477,7 @@ priv fn openssh_parse_private_section(section: [u8], block_size: u64) -> Private
 priv fn openssh_parse_ed25519_section(mut r: SshReader) -> PrivateKey fails { X509Error } {
     let declared = r.read_string()?
     let secret = r.read_string()?
+    defer std.mem.volatile_zero_slice(mut secret)
     if declared.len() != 32u64 || secret.len() != 64u64 {
         fail X509Error.InvalidKey
     }
@@ -405,6 +485,7 @@ priv fn openssh_parse_ed25519_section(mut r: SshReader) -> PrivateKey fails { X5
         fail X509Error.InvalidKey
     }
     let seed = arr32_of(secret)
+    defer std.mem.volatile_zero_slice(mut seed)
     let derived_pub = vec_of(std.crypto.ed25519_public(seed))
     if derived_pub != declared {
         fail X509Error.InvalidKey
@@ -419,23 +500,33 @@ priv fn openssh_parse_rsa_section(mut r: SshReader) -> PrivateKey fails { X509Er
     let n = r.read_mpint()?
     let e = r.read_mpint()?
     let d = r.read_mpint()?
+    defer std.mem.volatile_zero_slice(mut d)
     let iqmp = r.read_mpint()?
+    defer std.mem.volatile_zero_slice(mut iqmp)
     let p = r.read_mpint()?
+    defer std.mem.volatile_zero_slice(mut p)
     let q = r.read_mpint()?
+    defer std.mem.volatile_zero_slice(mut q)
     // Reject components that cannot belong to a <=16384-bit key before
     // any BigUint remainder is computed from untrusted mpints.
     if n.len() > 2048u64 || e.len() > 8u64 || d.len() > 2048u64 || iqmp.len() > 2048u64 || p.len() > 2048u64 || q.len() > 2048u64 {
         fail X509Error.InvalidKey
     }
     let d_big = neotales.crypto.BigUint.from_bytes_be(d)
+    defer neotales.crypto.BigUint.wipe(mut d_big)
     let pm1 = neotales.crypto.BigUint.from_bytes_be(p).sub(neotales.crypto.BigUint.one())
+    defer neotales.crypto.BigUint.wipe(mut pm1)
     let qm1 = neotales.crypto.BigUint.from_bytes_be(q).sub(neotales.crypto.BigUint.one())
+    defer neotales.crypto.BigUint.wipe(mut qm1)
     if pm1.is_zero() || qm1.is_zero() {
         fail X509Error.InvalidKey
     }
     let dp = d_big.rem(pm1).to_bytes_be()
+    defer std.mem.volatile_zero_slice(mut dp)
     let dq = d_big.rem(qm1).to_bytes_be()
+    defer std.mem.volatile_zero_slice(mut dq)
     let der = rsa_encode_pkcs1(n, e, d, p, q, dp, dq, iqmp)
+    defer std.mem.volatile_zero_slice(mut der)
     PrivateKey.from_pkcs1_der(der)?
 }
 
@@ -448,6 +539,7 @@ priv fn openssh_parse_ecdsa_section(alg: KeyAlgorithm, mut r: SshReader) -> Priv
     }
     let declared = r.read_string()?
     let scalar = r.read_mpint()?
+    defer std.mem.volatile_zero_slice(mut scalar)
     let scalar_len = match alg {
         KeyAlgorithm.EcdsaP256 => 32u64,
         KeyAlgorithm.EcdsaP384 => 48u64,
@@ -475,12 +567,14 @@ priv fn openssh_parse_ecdsa_section(alg: KeyAlgorithm, mut r: SshReader) -> Priv
 priv fn openssh_parse_mldsa_section(alg: KeyAlgorithm, mut r: SshReader) -> PrivateKey fails { X509Error } {
     let declared = r.read_string()?
     let secret = r.read_string()?
+    defer std.mem.volatile_zero_slice(mut secret)
     let pk_len = mldsa_pk_len(alg)
     if declared.len() != pk_len {
         fail X509Error.InvalidKey
     }
     let _checked = mldsa_bits(alg, declared)?
     let seed_bytes: Vec<u8> = []
+    defer std.mem.volatile_zero_slice(mut seed_bytes)
     let is_seed = false
     if secret.len() == 32u64 {
         append_bytes(mut seed_bytes, secret)
@@ -510,6 +604,7 @@ priv fn openssh_parse_mldsa_section(alg: KeyAlgorithm, mut r: SshReader) -> Priv
             .Err(_) => fail X509Error.InvalidKey,
             .Ok(v) => v,
         }
+        defer neotales.crypto.MlDsaSigningKey.wipe(mut sk)
         if sk.verifying_key().to_bytes() != declared {
             fail X509Error.InvalidKey
         }
@@ -520,9 +615,11 @@ priv fn openssh_parse_mldsa_section(alg: KeyAlgorithm, mut r: SshReader) -> Priv
 /// Import an `openssh-key-v1` PEM private key (label `OPENSSH PRIVATE
 /// KEY`), supporting Ed25519, ECDSA P-256/P-384/P-521, RSA, and
 /// ML-DSA-44/65/87 keys. Unencrypted keys use the `none` cipher;
-/// encrypted keys use `aes256-ctr` with `bcrypt` key derivation and
-/// require the matching passphrase in `passphrase` (a wrong or missing
-/// passphrase fails with `X509Error.InvalidKey`).
+/// encrypted keys use `aes256-ctr` or `aes256-gcm@openssh.com` with
+/// `bcrypt` key derivation (48 derived bytes for CTR, 44 for GCM,
+/// whose 16-byte tag follows the encrypted-section string) and
+/// require the matching passphrase in `passphrase` (a wrong or
+/// missing passphrase fails with `X509Error.InvalidKey`).
 pub fn PrivateKey.from_openssh_pem(pem: str, passphrase: Option<str>) -> PrivateKey fails { X509Error } {
     let block = asn1_ok(try neotales.asn1.pem_decode(pem))?
     defer std.mem.volatile_zero_slice(mut block.bytes)
@@ -533,6 +630,7 @@ pub fn PrivateKey.from_openssh_pem(pem: str, passphrase: Option<str>) -> Private
         fail X509Error.InvalidKey
     }
     let blob = block.bytes.clone()
+    defer std.mem.volatile_zero_slice(mut blob)
     let r = SshReader.new(blob)
     let magic = std.bytes.of_str("openssh-key-v1")
     let header = r.read_exact(15u64)?
@@ -543,7 +641,9 @@ pub fn PrivateKey.from_openssh_pem(pem: str, passphrase: Option<str>) -> Private
     let kdf = ssh_bytes_to_str(r.read_string()?)?
     let kdf_options = r.read_string()?
     let encrypted = false
+    let is_gcm = false
     let salt: Vec<u8> = []
+    defer std.mem.volatile_zero_slice(mut salt)
     let rounds: u32 = 0u32
     if cipher == "none" && kdf == "none" {
         if !kdf_options.is_empty() {
@@ -557,6 +657,15 @@ pub fn PrivateKey.from_openssh_pem(pem: str, passphrase: Option<str>) -> Private
             fail X509Error.InvalidKey
         }
         encrypted = true
+    } else if cipher == "aes256-gcm@openssh.com" && kdf == "bcrypt" {
+        let opt_r = SshReader.new(kdf_options)
+        salt = opt_r.read_string()?
+        rounds = opt_r.read_u32()?
+        if !opt_r.is_empty() || salt.len() < 8u64 || salt.len() > 64u64 || rounds == 0u32 || rounds > 1024u32 {
+            fail X509Error.InvalidKey
+        }
+        encrypted = true
+        is_gcm = true
     } else {
         fail X509Error.UnsupportedAlgorithm
     }
@@ -566,6 +675,15 @@ pub fn PrivateKey.from_openssh_pem(pem: str, passphrase: Option<str>) -> Private
     }
     let pub_blob = r.read_string()?
     let private_block = r.read_string()?
+    let auth_tag: Vec<u8> = []
+    if is_gcm {
+        // GCM authentication tag: a trailing string after the
+        // encrypted-section string.
+        auth_tag = r.read_string()?
+        if auth_tag.len() != 16u64 {
+            fail X509Error.InvalidKey
+        }
+    }
     if !r.is_empty() {
         fail X509Error.InvalidKey
     }
@@ -579,16 +697,34 @@ pub fn PrivateKey.from_openssh_pem(pem: str, passphrase: Option<str>) -> Private
         if password.is_empty() {
             fail X509Error.InvalidKey
         }
-        let derived_r = try neotales.crypto.bcrypt_pbkdf(std.bytes.of_str(password), salt, rounds, 48u64)
+        let pw_bytes = std.bytes.of_str(password)
+        defer std.mem.volatile_zero_slice(mut pw_bytes)
+        let derived_len: u64 = if is_gcm { 44u64 } else { 48u64 }
+        let derived_r = try neotales.crypto.bcrypt_pbkdf(pw_bytes, salt, rounds, derived_len)
         let derived = match move derived_r {
             .Err(_) => fail X509Error.InvalidKey,
             .Ok(v) => v,
         }
         defer std.mem.volatile_zero_slice(mut derived)
-        let pt_r = try neotales.crypto.aes256_ctr_apply(derived[0..32u64], derived[32..48u64], private_block)
-        match move pt_r {
-            .Err(_) => fail X509Error.InvalidKey,
-            .Ok(v) => v,
+        if is_gcm {
+            // 44 derived bytes = key (32) || nonce (12); empty AAD;
+            // sealed input is ciphertext || tag.
+            let sealed_buf = std.bytes.Bytes.with_capacity(private_block.len() + 16u64)
+            sealed_buf.push_bytes(private_block)
+            sealed_buf.push_bytes(auth_tag)
+            defer std.mem.volatile_zero_slice(mut auth_tag)
+            let out_buf = std.bytes.Bytes.with_capacity(private_block.len())
+            let open_r = try std.crypto.aes_gcm_open(derived[0..32u64], derived[32..44u64], [], sealed_buf.view_of(), mut out_buf)
+            match move open_r {
+                .Err(_) => fail X509Error.InvalidKey,
+                .Ok(_) => out_buf.into_vec(),
+            }
+        } else {
+            let pt_r = try neotales.crypto.aes256_ctr_apply(derived[0..32u64], derived[32..48u64], private_block)
+            match move pt_r {
+                .Err(_) => fail X509Error.InvalidKey,
+                .Ok(v) => v,
+            }
         }
     } else {
         private_block

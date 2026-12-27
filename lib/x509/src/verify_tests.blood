@@ -1,0 +1,421 @@
+namespace neotales.x509
+
+// Tests for RFC 5280 path validation (`verify.blood`), CRL helpers,
+// OpenSSH certificate verification, `aes256-gcm@openssh.com`
+// OpenSSH private keys, and the hardening changes (PEM caps, RSA
+// signing floor, empty-passphrase rejection, CRL entry-extension
+// tag).
+
+/// Unix seconds for 2026-01-01T00:00:00Z.
+priv fn unix_2026() -> u64 {
+    1767225600u64
+}
+
+/// Unix seconds for 2030-01-01T00:00:00Z.
+priv fn unix_2030() -> u64 {
+    1893456000u64
+}
+
+/// A mid-validity instant (2027-01-15) for path validation.
+priv fn unix_now() -> u64 {
+    1800000000u64
+}
+
+/// Whether `verify_chain` on `leaf` with `opts` fails.
+priv fn chain_rejected(leaf: Certificate, opts: VerifyOptions) -> bool {
+    let r = try leaf.verify_chain(opts)
+    r.is_err()
+}
+
+/// Whether `haystack` contains the byte sequence `needle`.
+priv fn bytes_contains_pw(haystack: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i + needle.len() <= haystack.len() {
+        let matched = true
+        let j: u64 = 0
+        while j < needle.len() {
+            if haystack[i + j] != needle[j] {
+                matched = false
+            }
+            j = j + 1
+        }
+        if matched {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Whether `SshCertificate.verify` rejects this combination.
+priv fn ssh_verify_rejected_pw(c: SshCertificate, ca: PublicKey, ty: Option<SshCertType>, principal: str, now: u64) -> bool {
+    let r = try c.verify(ca, ty, principal, now)
+    r.is_err()
+}
+
+/// Build a three-tier hierarchy (root -> intermediate(path_len 0)
+/// -> leaf with DNS/IP/email SANs). Returns (leaf, intermediate,
+/// root).
+priv fn three_tier_pw() -> (Certificate, Certificate, Certificate) needs { std.sys.Random } fails { X509Error } {
+    let validity = test_validity()?
+    let root_key = PrivateKey.generate_ed25519()?
+    let root = CertificateBuilder.root_ca(DistinguishedName.new().common_name("Verify Root"), validity).self_sign(root_key)?
+    let root_issuer = Issuer.new(root.clone(), move root_key)?
+    let inter_key = PrivateKey.generate_p256()?
+    let inter = root_issuer.issue(CertificateBuilder.intermediate_ca(DistinguishedName.new().common_name("Verify Intermediate"), validity, .Some(0u64)), inter_key.public_key())?
+    let inter_issuer = Issuer.new(inter.clone(), move inter_key)?
+    let leaf_key = PrivateKey.generate_p384()?
+    let leaf = inter_issuer.issue(
+        CertificateBuilder.tls_server(
+            DistinguishedName.new().common_name("service.example"),
+            [SubjectAltName.Dns("service.example"), SubjectAltName.Ip4([127u8, 0u8, 0u8, 1u8]), SubjectAltName.Email("ops@example.com")],
+            validity,
+        ),
+        leaf_key.public_key(),
+    )?
+    (leaf, inter, root)
+}
+
+/// Options for the three-tier hierarchy at `unix_now()`.
+priv fn base_opts_pw(inter: Certificate, root: Certificate) -> VerifyOptions {
+    VerifyOptions.new(CertPool.from_certs([root.clone()])).intermediates(CertPool.from_certs([inter.clone()])).now_unix_secs(unix_now())
+}
+
+/// Craft a signed certificate directly (bypassing `Issuer` checks)
+/// for path-validation tests that must violate issuance rules.
+priv fn craft_chain_cert_pw(subject_cn: str, issuer_cn: str, subject_pk: PublicKey, signer: PrivateKey, serial: u8, bc: BasicConstraints, ku: KeyUsage) -> Certificate fails { X509Error } {
+    let validity = test_validity()?
+    let alg = signature_alg_der(signer.alg)?
+    let subject_der = DistinguishedName.new().common_name(subject_cn).encode_der()?
+    let issuer_der = DistinguishedName.new().common_name(issuer_cn).encode_der()?
+    let exts: Vec<u8> = []
+    append_bytes(mut exts, ext_der(OID_BASIC_CONSTRAINTS, bc.is_ca, bc_value_der(bc))?)
+    if !ku.is_empty() {
+        let bits = ku_bit_string(ku)
+        append_bytes(mut exts, ext_der(OID_KEY_USAGE, true, bit_string_der(bits.0, bits.1)?)?)
+    }
+    append_bytes(mut exts, ext_der(OID_SUBJECT_KEY_IDENTIFIER, false, octet_der(subject_pk.key_id_sha256()))?)
+    let body: Vec<u8> = []
+    append_bytes(mut body, tlv_der(0xA0, int_u64_der(2u64)))
+    append_bytes(mut body, int_bytes_der([serial]))
+    append_bytes(mut body, alg.clone())
+    append_bytes(mut body, issuer_der)
+    append_bytes(mut body, seq_der(validity_body_der(validity)?))
+    append_bytes(mut body, subject_der)
+    append_bytes(mut body, subject_pk.spki.clone())
+    append_bytes(mut body, tlv_der(0xA3, seq_der(exts)))
+    let tbs = seq_der(body)
+    let sig = signer.sign(tbs)?
+    Certificate.from_der(signed_der(tbs, alg, sig)?)?
+}
+
+/// CA KeyUsage with keyCertSign.
+priv fn ca_ku_pw() -> KeyUsage {
+    KeyUsage { digital_signature: false, content_commitment: false, key_encipherment: false, data_encipherment: false, key_agreement: false, key_cert_sign: true, crl_sign: true, encipher_only: false, decipher_only: false }
+}
+
+/// Leaf KeyUsage with digitalSignature only.
+priv fn leaf_ku_pw() -> KeyUsage {
+    KeyUsage { digital_signature: true, content_commitment: false, key_encipherment: false, data_encipherment: false, key_agreement: false, key_cert_sign: false, crl_sign: false, encipher_only: false, decipher_only: false }
+}
+
+test "verify_chain valid path dns ip email and eku" {
+    provide { std.sys.Random.Fixed } {
+        let (leaf, inter, root) = three_tier_pw()?
+        let chain = leaf.verify_chain(base_opts_pw(inter, root).dns_name("service.example").required_eku(ExtendedKeyUsage.ServerAuth))?
+        assert chain.certs().len() == 3u64
+        assert chain.certs()[0].serial() == leaf.serial()
+        assert chain.certs()[1].serial() == inter.serial()
+        assert chain.certs()[2].serial() == root.serial()
+        // IP and email SAN matching (case-insensitive for email).
+        leaf.verify_chain(base_opts_pw(inter, root).ip_addr([127u8, 0u8, 0u8, 1u8]))?
+        leaf.verify_chain(base_opts_pw(inter, root).email("OPS@example.com"))?
+        // DNS matching is case-insensitive.
+        leaf.verify_chain(base_opts_pw(inter, root).dns_name("SERVICE.EXAMPLE"))?
+        // The leaf itself as trust anchor verifies as a singleton.
+        let self_chain = leaf.verify_chain(VerifyOptions.new(CertPool.from_certs([leaf.clone()])).now_unix_secs(unix_now()))?
+        assert self_chain.certs().len() == 1u64
+    }
+}
+
+test "verify_chain rejects expired not yet valid and wrong names" {
+    provide { std.sys.Random.Fixed } {
+        let (leaf, inter, root) = three_tier_pw()?
+        // Expired (after 2030-01-01) and not yet valid (before 2026).
+        assert chain_rejected(leaf, VerifyOptions.new(CertPool.from_certs([root.clone()])).intermediates(CertPool.from_certs([inter.clone()])).now_unix_secs(unix_2030() + 1u64))
+        assert chain_rejected(leaf, VerifyOptions.new(CertPool.from_certs([root.clone()])).intermediates(CertPool.from_certs([inter.clone()])).now_unix_secs(unix_2026() - 1u64))
+        // Boundary instants are valid (inclusive interval).
+        leaf.verify_chain(VerifyOptions.new(CertPool.from_certs([root.clone()])).intermediates(CertPool.from_certs([inter.clone()])).now_unix_secs(unix_2026()))?
+        leaf.verify_chain(VerifyOptions.new(CertPool.from_certs([root.clone()])).intermediates(CertPool.from_certs([inter.clone()])).now_unix_secs(unix_2030()))?
+        // Wrong DNS / IP / email / EKU.
+        assert chain_rejected(leaf, base_opts_pw(inter, root).dns_name("other.example"))
+        assert chain_rejected(leaf, base_opts_pw(inter, root).dns_name("sub.service.example"))
+        assert chain_rejected(leaf, base_opts_pw(inter, root).ip_addr([127u8, 0u8, 0u8, 2u8]))
+        assert chain_rejected(leaf, base_opts_pw(inter, root).ip_addr([1u8, 2, 3]))
+        assert chain_rejected(leaf, base_opts_pw(inter, root).email("root@example.com"))
+        assert chain_rejected(leaf, base_opts_pw(inter, root).required_eku(ExtendedKeyUsage.ClientAuth))
+        // Untrusted: root not in the pool, and empty root pool.
+        let other_key = PrivateKey.generate_ed25519()?
+        let stranger = CertificateBuilder.root_ca(DistinguishedName.new().common_name("Stranger Root"), test_validity()?).self_sign(other_key)?
+        assert chain_rejected(leaf, VerifyOptions.new(CertPool.from_certs([stranger])).intermediates(CertPool.from_certs([inter.clone()])).now_unix_secs(unix_now()))
+        assert chain_rejected(leaf, VerifyOptions.new(CertPool.new()).now_unix_secs(unix_now()))
+        // Missing intermediate breaks the path.
+        assert chain_rejected(leaf, VerifyOptions.new(CertPool.from_certs([root.clone()])).now_unix_secs(unix_now()))
+    }
+}
+
+test "verify_chain dns wildcard matches single label only" {
+    provide { std.sys.Random.Fixed } {
+        let validity = test_validity()?
+        let root_key = PrivateKey.generate_ed25519()?
+        let root = CertificateBuilder.root_ca(DistinguishedName.new().common_name("Wildcard Root"), validity).self_sign(root_key)?
+        let root_issuer = Issuer.new(root.clone(), move root_key)?
+        let leaf_key = PrivateKey.generate_p256()?
+        let wild_leaf = root_issuer.issue(CertificateBuilder.tls_server(DistinguishedName.new().common_name("wildcard.example"), [SubjectAltName.Dns("*.example.com")], validity), leaf_key.public_key())?
+        let opts_wild = VerifyOptions.new(CertPool.from_certs([root.clone()])).now_unix_secs(unix_now())
+        wild_leaf.verify_chain(opts_wild.dns_name("foo.example.com"))?
+        let opts_wild2 = VerifyOptions.new(CertPool.from_certs([root.clone()])).now_unix_secs(unix_now())
+        assert chain_rejected(wild_leaf, opts_wild2.dns_name("example.com"))
+        let opts_wild3 = VerifyOptions.new(CertPool.from_certs([root.clone()])).now_unix_secs(unix_now())
+        assert chain_rejected(wild_leaf, opts_wild3.dns_name("a.b.example.com"))
+        let opts_wild4 = VerifyOptions.new(CertPool.from_certs([root.clone()])).now_unix_secs(unix_now())
+        assert chain_rejected(wild_leaf, opts_wild4.dns_name("foo.other.com"))
+        let opts_wild5 = VerifyOptions.new(CertPool.from_certs([root.clone()])).now_unix_secs(unix_now())
+        assert chain_rejected(wild_leaf, opts_wild5.dns_name("badfoo.example.com.evil.com"))
+    }
+}
+
+test "verify_chain path_len violation and non-ca issuer" {
+    provide { std.sys.Random.Fixed } {
+        let root_key = PrivateKey.generate_ed25519()?
+        let inter_key = PrivateKey.generate_p256()?
+        let leaf_key = PrivateKey.generate_p384()?
+        // Root with path_len 0, intermediate below it: one CA cert
+        // sits below the root, exceeding its budget.
+        let root0 = craft_chain_cert_pw("Path Root", "Path Root", root_key.public_key(), root_key, 0x11u8, BasicConstraints.ca(.Some(0u64)), ca_ku_pw())?
+        let inter = craft_chain_cert_pw("Path Intermediate", "Path Root", inter_key.public_key(), root_key, 0x12u8, BasicConstraints.ca(.Some(0u64)), ca_ku_pw())?
+        let leaf = craft_chain_cert_pw("path.example", "Path Intermediate", leaf_key.public_key(), inter_key, 0x13u8, BasicConstraints.leaf(), leaf_ku_pw())?
+        let viol_opts = VerifyOptions.new(CertPool.from_certs([root0.clone()])).intermediates(CertPool.from_certs([inter.clone()])).now_unix_secs(unix_now())
+        assert chain_rejected(leaf, viol_opts)
+        // A path_len 1 root over the same intermediate validates.
+        let root1 = craft_chain_cert_pw("Path Root", "Path Root", root_key.public_key(), root_key, 0x14u8, BasicConstraints.ca(.Some(1u64)), ca_ku_pw())?
+        // The intermediate names the same issuer DN and root key, so
+        // the signature verifies under the re-issued root too.
+        let ok_opts = VerifyOptions.new(CertPool.from_certs([root1.clone()])).intermediates(CertPool.from_certs([inter.clone()])).now_unix_secs(unix_now())
+        leaf.verify_chain(ok_opts)?
+        // Non-CA issuer: a leaf-signed certificate under the leaf.
+        let evil = craft_chain_cert_pw("evil.example", "path.example", leaf_key.public_key(), leaf_key, 0x15u8, BasicConstraints.leaf(), leaf_ku_pw())?
+        let evil_opts = VerifyOptions.new(CertPool.from_certs([root1.clone()])).intermediates(CertPool.from_certs([inter.clone(), leaf.clone()])).now_unix_secs(unix_now())
+        assert chain_rejected(evil, evil_opts)
+        // Non-CA issuer without keyCertSign (KU digitalSignature only)
+        // is also rejected when it claims CA bit... covered by the
+        // is_ca check above; here the issuer cert is a CA by BC but
+        // lacks keyCertSign in KU.
+        let fake_ca = craft_chain_cert_pw("Fake CA", "Path Root", leaf_key.public_key(), root_key, 0x16u8, BasicConstraints.ca(.None), leaf_ku_pw())?
+        let fake_leaf = craft_chain_cert_pw("fake.example", "Fake CA", leaf_key.public_key(), leaf_key, 0x17u8, BasicConstraints.leaf(), leaf_ku_pw())?
+        let fake_opts = VerifyOptions.new(CertPool.from_certs([root1.clone()])).intermediates(CertPool.from_certs([fake_ca])).now_unix_secs(unix_now())
+        assert chain_rejected(fake_leaf, fake_opts)
+    }
+}
+
+test "verify_chain rejects unknown critical extension" {
+    provide { std.sys.Random.Fixed } {
+        let (leaf, inter, root) = three_tier_pw()?
+        let validity = test_validity()?
+        let leaf_key = PrivateKey.generate_p256()?
+        // The intermediate from three_tier_pw cannot issue here (its
+        // key was consumed); use the root via a fresh hierarchy.
+        let root_key = PrivateKey.generate_ed25519()?
+        let root2 = CertificateBuilder.root_ca(DistinguishedName.new().common_name("Crit Root"), validity).self_sign(root_key)?
+        let root_issuer = Issuer.new(root2.clone(), move root_key)?
+        let profile = CertificateBuilder.tls_server(DistinguishedName.new().common_name("crit.example"), [SubjectAltName.Dns("crit.example")], validity).extra_extension([1u64, 2, 3, 4], true, octet_der([1u8]))
+        let crit_leaf = root_issuer.issue(profile, leaf_key.public_key())?
+        crit_leaf.verify_signature_with(root_issuer.public_key())?
+        let crit_opts = VerifyOptions.new(CertPool.from_certs([root2.clone()])).now_unix_secs(unix_now())
+        assert chain_rejected(crit_leaf, crit_opts)
+        // The same custom extension non-critically is accepted.
+        let profile_nc = CertificateBuilder.tls_server(DistinguishedName.new().common_name("crit.example"), [SubjectAltName.Dns("crit.example")], validity).extra_extension([1u64, 2, 3, 4], false, octet_der([1u8]))
+        let nc_leaf = root_issuer.issue(profile_nc, leaf_key.public_key())?
+        let nc_opts = VerifyOptions.new(CertPool.from_certs([root2.clone()])).now_unix_secs(unix_now()).dns_name("crit.example")
+        nc_leaf.verify_chain(nc_opts)?
+        let _keep = (leaf, inter, root)
+    }
+}
+
+test "crl entry extensions sequence tag and helpers" {
+    provide { std.sys.Random.Fixed } {
+        let dn = DistinguishedName.new().common_name("CRL Helper Root").encode_der()?
+        let ext = ext_der(OID_CRL_NUMBER, false, int_u64_der(7u64))?
+        // Entry with untagged SEQUENCE crlEntryExtensions (0x30).
+        let entry_body: Vec<u8> = []
+        append_bytes(mut entry_body, int_bytes_der([0x2Au8]))
+        append_bytes(mut entry_body, x509_time_der(t_start())?)
+        append_bytes(mut entry_body, seq_der(ext.clone()))
+        let entry = seq_der(entry_body)
+        let crl = CertificateRevocationList.from_der(craft_crl_der(.Some(1u64), .Some(entry), .Some(t_end()), dn, [])?)?
+        assert crl.is_revoked([0x2Au8])
+        assert crl.is_revoked([0u8, 0x2Au8])
+        assert !crl.is_revoked([0x2Bu8])
+        assert !crl.is_revoked([])
+        assert crl.is_valid_at(unix_now())
+        assert crl.is_valid_at(unix_2026())
+        assert !crl.is_valid_at(unix_2026() - 1u64)
+        assert !crl.is_valid_at(unix_2030())
+        // The [0] EXPLICIT form (0xA0) inside an entry is rejected.
+        let bad_body: Vec<u8> = []
+        append_bytes(mut bad_body, int_bytes_der([0x2Au8]))
+        append_bytes(mut bad_body, x509_time_der(t_start())?)
+        append_bytes(mut bad_body, tlv_der(0xA0, seq_der(ext)))
+        let bad_entry = seq_der(bad_body)
+        assert (try CertificateRevocationList.from_der(craft_crl_der(.Some(1u64), .Some(bad_entry), .Some(t_end()), dn, [])?)).is_err()
+    }
+}
+
+test "ssh certificate verify end to end" {
+    provide { std.sys.Random.Fixed } {
+        let ca_key = PrivateKey.generate_ed25519()?
+        let subject_key = PrivateKey.generate_p256()?
+        let cert = SshCertBuilder.new(subject_key.public_key()).serial(3u64).key_id("login-3").valid_principals(["alice", "ops"]).valid_after(1700000000u64).valid_before(1800000000u64).sign(ca_key)?
+        cert.verify(ca_key.public_key(), .Some(SshCertType.User), "alice", 1750000000u64)?
+        cert.verify(ca_key.public_key(), .None, "", 1700000000u64)?
+        assert ssh_verify_rejected_pw(cert, ca_key.public_key(), .Some(SshCertType.Host), "alice", 1750000000u64)
+        assert ssh_verify_rejected_pw(cert, ca_key.public_key(), .Some(SshCertType.User), "bob", 1750000000u64)
+        assert ssh_verify_rejected_pw(cert, ca_key.public_key(), .Some(SshCertType.User), "alice", 1699999999u64)
+        assert ssh_verify_rejected_pw(cert, ca_key.public_key(), .Some(SshCertType.User), "alice", 1800000000u64)
+        let wrong_ca = PrivateKey.generate_p256()?
+        assert ssh_verify_rejected_pw(cert, wrong_ca.public_key(), .Some(SshCertType.User), "alice", 1750000000u64)
+        // Unknown critical option: signature still verifies, but
+        // `verify` rejects it.
+        let crit = SshCertBuilder.new(subject_key.public_key()).valid_principals(["alice"]).valid_after(1700000000u64).valid_before(1800000000u64).add_critical_option(SshCertificateOption.new("bogus-option", [])).sign(ca_key)?
+        crit.verify_signature_with(ca_key.public_key())?
+        assert ssh_verify_rejected_pw(crit, ca_key.public_key(), .Some(SshCertType.User), "alice", 1750000000u64)
+        // A recognized critical option (force-command) is accepted.
+        let forced = SshCertBuilder.new(subject_key.public_key()).valid_principals(["alice"]).valid_after(1700000000u64).valid_before(1800000000u64).add_critical_option(SshCertificateOption.new("force-command", std.bytes.of_str("uptime"))).sign(ca_key)?
+        forced.verify(ca_key.public_key(), .Some(SshCertType.User), "alice", 1750000000u64)?
+    }
+}
+
+test "openssh aes256 gcm round trip" {
+    provide { std.sys.Random.Fixed } {
+        let ed = PrivateKey.generate_ed25519()?
+        let pem = ed.to_openssh_pem_aes256_gcm("gcm ed", "correct horse")?
+        let block = asn1_ok(try neotales.asn1.pem_decode(pem))?
+        assert bytes_contains_pw(block.bytes, std.bytes.of_str("aes256-gcm@openssh.com"))
+        assert bytes_contains_pw(block.bytes, std.bytes.of_str("bcrypt"))
+        let back = PrivateKey.from_openssh_pem(pem, .Some("correct horse"))?
+        assert back.public_key().same_key(ed.public_key())
+        assert back.public_key().verify(b"hello", back.sign(b"hello")?)
+        assert (try PrivateKey.from_openssh_pem(pem, .Some("wrong horse"))).is_err()
+        assert (try PrivateKey.from_openssh_pem(pem, .None)).is_err()
+        assert (try ed.to_openssh_pem_aes256_gcm("x", "")).is_err()
+        // P-256 under GCM too.
+        let p256 = PrivateKey.generate_p256()?
+        let p256_back = PrivateKey.from_openssh_pem(p256.to_openssh_pem_aes256_gcm("gcm p256", "pw-256")?, .Some("pw-256"))?
+        assert p256_back.public_key().same_key(p256.public_key())
+        assert p256_back.public_key().verify(b"hello", p256_back.sign(b"hello")?)
+        // Tampering with the PEM breaks authentication.
+        let good_pem = ed.to_openssh_pem_aes256_gcm("gcm tamper", "pw-tamper")?
+        let block2 = asn1_ok(try neotales.asn1.pem_decode(good_pem))?
+        let der = block2.bytes.clone()
+        let last = der.len() - 1u64
+        der[last] = der[last] ^ 0xFFu8
+        let tampered = neotales.asn1.pem_encode("OPENSSH PRIVATE KEY", der)
+        assert (try PrivateKey.from_openssh_pem(tampered, .Some("pw-tamper"))).is_err()
+    }
+}
+
+test "hardening caps empty passphrases and rsa floor" {
+    provide { std.sys.Random.Fixed } {
+        let validity = test_validity()?
+        let key = PrivateKey.generate_ed25519()?
+        // Empty passphrase rejected for encrypted PKCS#8 export.
+        assert (try key.to_encrypted_pkcs8_der_with_iterations("", 2048u32)).is_err()
+        assert (try key.to_encrypted_pkcs8_der("")).is_err()
+        // Oversized OpenSSH passphrase rejected.
+        let big_pw = ""
+        let i: u64 = 0
+        while i < 4097u64 {
+            big_pw.push("a")
+            i = i + 1
+        }
+        assert (try key.to_openssh_pem("x", .Some(big_pw.clone()))).is_err()
+        assert (try key.to_openssh_pem_aes256_gcm("x", big_pw)).is_err()
+        // Chain PEM count cap: 65 concatenated certs are rejected.
+        let cert = CertificateBuilder.root_ca(DistinguishedName.new().common_name("Cap Root"), validity).self_sign(key)?
+        let one = cert.to_pem()
+        let bundle = ""
+        let j: u64 = 0
+        while j < 65u64 {
+            bundle.push(cert.to_pem())
+            j = j + 1
+        }
+        assert (try CertificateChain.from_pem(bundle)).is_err()
+        let small = CertificateChain.from_pem(one)?
+        assert small.certs().len() == 1u64
+        // RSA signing floor: a structurally valid tiny RSA key
+        // (p=61, q=53) can never sign (or is refused at import).
+        let small_der = rsa_encode_pkcs1([0x0Cu8, 0xA1], [17u8], [0x0Au8, 0xC1], [61u8], [53u8], [53u8], [49u8], [38u8])
+        let small_r = try PrivateKey.from_pkcs1_der(small_der)
+        match small_r {
+            .Err(_) => {}
+            .Ok(small_key) => {
+                assert (try small_key.sign(b"hello")).is_err()
+            }
+        }
+    }
+}
+
+test "new eku variants csr accessors and from_request" {
+    provide { std.sys.Random.Fixed } {
+        let validity = test_validity()?
+        let key = PrivateKey.generate_ed25519()?
+        // New EKU purposes round-trip through issuance.
+        let cert = CertificateBuilder.new(DistinguishedName.new().common_name("eku.example"), validity).with_extended_key_usage([ExtendedKeyUsage.TimeStamping, ExtendedKeyUsage.OcspSigning, ExtendedKeyUsage.Any]).self_sign(key)?
+        assert cert.extended_key_usage() == [ExtendedKeyUsage.TimeStamping, ExtendedKeyUsage.OcspSigning, ExtendedKeyUsage.Any]
+        // CSR accessors expose the requested profile.
+        let csr_key = PrivateKey.generate_p256()?
+        let ku = leaf_ku_pw()
+        let csr = RequestBuilder.new(DistinguishedName.new().common_name("req.example")).add_san(SubjectAltName.Dns("req.example")).with_key_usage(ku).with_extended_key_usage([ExtendedKeyUsage.ClientAuth, ExtendedKeyUsage.OcspSigning]).sign(csr_key)?
+        assert csr.sans().len() == 1u64
+        assert csr.key_usage() == .Some(ku)
+        assert csr.extended_key_usage() == [ExtendedKeyUsage.ClientAuth, ExtendedKeyUsage.OcspSigning]
+        let san_value = csr.extension_value(OID_SUBJECT_ALT_NAME)
+        assert san_value.is_some()
+        assert csr.extension_critical(OID_KEY_USAGE) == .Some(true)
+        assert csr.extension_value([9u32, 9, 9]) == .None
+        // from_request carries subject/SAN/KU/EKU into the profile.
+        let root_key = PrivateKey.generate_ed25519()?
+        let root = CertificateBuilder.root_ca(DistinguishedName.new().common_name("Req Root"), validity).self_sign(root_key)?
+        let issuer = Issuer.new(root.clone(), move root_key)?
+        let profile = CertificateBuilder.from_request(csr, validity)?
+        let issued = issuer.issue_request(csr, profile)?
+        assert issued.subject()?.common_name_value() == .Some("req.example")
+        assert issued.sans().len() == 1u64
+        assert issued.extended_key_usage() == [ExtendedKeyUsage.ClientAuth, ExtendedKeyUsage.OcspSigning]
+        assert issued.key_usage() == .Some(ku)
+        issued.verify_signature_with(issuer.public_key())?
+    }
+}
+
+test "issuer and pkcs12 builder wipe" {
+    provide { std.sys.Random.Fixed } {
+        let validity = test_validity()?
+        let root_key = PrivateKey.generate_ed25519()?
+        let root = CertificateBuilder.root_ca(DistinguishedName.new().common_name("Wipe Root"), validity).self_sign(root_key)?
+        let issuer = Issuer.new(root.clone(), root_key)?
+        let leaf_key = PrivateKey.generate_p256()?
+        let mut_issuer = issuer
+        mut_issuer.wipe()
+        assert (try mut_issuer.issue(CertificateBuilder.tls_client(DistinguishedName.new().common_name("w.example"), [], validity), leaf_key.public_key())).is_err()
+        // The certificate half remains readable after the wipe.
+        assert mut_issuer.certificate().is_ca()
+        let leaf = CertificateBuilder.tls_server(DistinguishedName.new().common_name("w.example"), [SubjectAltName.Dns("w.example")], validity).self_sign(leaf_key)?
+        let builder = Pkcs12Builder.new(leaf, leaf_key)?
+        let wiped_builder = builder
+        wiped_builder.wipe()
+        assert (try wiped_builder.build("pw")).is_err()
+    }
+}
