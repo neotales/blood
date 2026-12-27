@@ -46,8 +46,12 @@ pub struct RunningContainer {
 /// container name instead. A malformed request fails
 /// `InvalidConfig` before Docker is invoked at all.
 pub fn ContainerRequest.start(move req: ContainerRequest) -> RunningContainer needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { ContainerError } {
-    req.name_value = unique_container_name(req)
+    // Validate BEFORE generating the unique name: validation
+    // judges the caller's `name_prefix`, and overwriting it with
+    // the sanitized generated name first would silently bypass
+    // the whitespace/`-`/NUL checks on the prefix.
     validate(req)?
+    req.name_value = unique_container_name(req)
     let prog = docker_program()
     let unique_name = req.name_value.clone()
     let secrets = env_secret_values(req)
@@ -85,8 +89,9 @@ pub fn ContainerRequest.start(move req: ContainerRequest) -> RunningContainer ne
         fail ContainerError.StartFailed("docker run produced an invalid container id")
     }
     let container = RunningContainer { container_id }
+    let waits_started = std.sys.Clock.now()
     for wait in req.log_waits {
-        match log_ready(container, prog, wait.0, wait.1) {
+        match log_ready(container, prog, wait.0, effective_wait_timeout_ms(wait.1, req.startup_timeout_value, elapsed_ms(waits_started)), secrets) {
             .Ok(true) => {}
             .Ok(false) => {
                 let tail = logs_tail_for(container, prog, secrets)
@@ -100,7 +105,7 @@ pub fn ContainerRequest.start(move req: ContainerRequest) -> RunningContainer ne
         }
     }
     for wait in req.tcp_waits {
-        match tcp_ready(container, prog, wait.0, wait.1) {
+        match tcp_ready(container, prog, wait.0, effective_wait_timeout_ms(wait.1, req.startup_timeout_value, elapsed_ms(waits_started))) {
             .Ok(true) => {}
             .Ok(false) => {
                 let tail = logs_tail_for(container, prog, secrets)
@@ -114,7 +119,7 @@ pub fn ContainerRequest.start(move req: ContainerRequest) -> RunningContainer ne
         }
     }
     for wait in req.http_waits {
-        match http_ready(container, prog, wait.0, wait.1, wait.2, wait.3) {
+        match http_ready(container, prog, wait.0, wait.1, wait.2, effective_wait_timeout_ms(wait.3, req.startup_timeout_value, elapsed_ms(waits_started))) {
             .Ok(true) => {}
             .Ok(false) => {
                 let tail = logs_tail_for(container, prog, secrets)
@@ -346,6 +351,67 @@ pub fn RunningContainer.mapped_endpoint(c: RunningContainer, container_port: u16
     mapped_endpoint_with(c, docker_program(), PORT_TIMEOUT_MS, container_port)?
 }
 
+/// Whether the container is currently running (parity with
+/// `neotales.test_containers.Container.is_running`). Resolved
+/// live via `docker inspect` (bounded to 10 s); fails
+/// `ExecFailed` when the container is gone or Docker cannot run.
+pub fn RunningContainer.is_running(c: RunningContainer) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { ContainerError } {
+    inspect_running_exit_with(c, docker_program(), PORT_TIMEOUT_MS)?.0
+}
+
+/// The container exit code, or `.None` while it is still running
+/// (parity with `neotales.test_containers.Container.exit_code`).
+/// Fails like `is_running`.
+pub fn RunningContainer.exit_code(c: RunningContainer) -> Option<i64> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { ContainerError } {
+    let state = inspect_running_exit_with(c, docker_program(), PORT_TIMEOUT_MS)?
+    if state.0 {
+        .None
+    } else {
+        .Some(state.1)
+    }
+}
+
+/// `(running, exit_code)` from one `docker inspect` against an
+/// explicit program and budget.
+priv fn inspect_running_exit_with(c: RunningContainer, program: str, timeout_ms: u64) -> (bool, i64) needs { std.sys.Process } fails { ContainerError } {
+    if !is_valid_container_id(c.container_id) {
+        fail ContainerError.ExecFailed("invalid container id")
+    }
+    let out = run_docker_timed(["inspect", "--format={{.State.Running}} {{.State.ExitCode}}", c.container_id.clone()], program, timeout_ms)?
+    if !out.is_ok() {
+        fail ContainerError.ExecFailed(failure_message(out))
+    }
+    match parse_inspect_running_exit(out.text()) {
+        .Some(state) => state,
+        .None => fail ContainerError.ExecFailed("unparseable docker inspect output"),
+    }
+}
+
+/// Parses `docker inspect --format='{{.State.Running}} {{.State.ExitCode}}'`
+/// output (`"true 0\n"`, `"false 137\n"`) into `(running, exit_code)`.
+/// Pure: anything else (empty, extra fields, non-numeric code)
+/// yields `.None`.
+priv fn parse_inspect_running_exit(output: str) -> Option<(bool, i64)> {
+    let parts = output.trim().split(" ")
+    if parts.len() != 2u64 {
+        return .None
+    }
+    let running = if parts[0u64] == "true" {
+        true
+    } else if parts[0u64] == "false" {
+        false
+    } else {
+        return .None
+    }
+    let code: Option<i64> = try { .Some(std.num.parse_i64(parts[1u64])?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    match code {
+        .Some(value) => .Some((running, value)),
+        .None => .None,
+    }
+}
+
 /// `mapped_endpoint` against an explicit docker program and budget;
 /// the readiness loops thread one resolved program and the
 /// remaining budget through every poll instead of re-resolving
@@ -384,6 +450,11 @@ priv fn exec_with(c: RunningContainer, program: str, timeout_ms: u64, cmd_args: 
     if cmd_args.is_empty() {
         fail ContainerError.ExecFailed("docker exec needs at least one command argument")
     }
+    for a in cmd_args {
+        if has_nul(a) {
+            fail ContainerError.ExecFailed("docker exec argument must not contain NUL")
+        }
+    }
     if !is_valid_container_id(c.container_id) {
         fail ContainerError.ExecFailed("invalid container id")
     }
@@ -409,14 +480,34 @@ pub fn RunningContainer.logs(c: RunningContainer) -> str needs { std.sys.Process
 /// `logs` against an explicit docker program and budget, scrubbing
 /// `secrets` out of any failure message.
 priv fn logs_with(c: RunningContainer, program: str, timeout_ms: u64, secrets: Vec<str>) -> str needs { std.sys.Process } fails { ContainerError } {
+    logs_with_tail(c, program, timeout_ms, secrets, 0u64)?
+}
+
+/// `logs_with` bounded daemon-side: with `tail_lines > 0` the
+/// fetch passes `--tail <n>` to `docker logs`, so a container
+/// with gigabytes of logs is never captured in full just to be
+/// sliced client-side afterwards. `0` fetches everything.
+priv fn logs_with_tail(c: RunningContainer, program: str, timeout_ms: u64, secrets: Vec<str>, tail_lines: u64) -> str needs { std.sys.Process } fails { ContainerError } {
     if !is_valid_container_id(c.container_id) {
         fail ContainerError.ExecFailed("invalid container id")
     }
-    let out = run_docker_timed(["logs", c.container_id.clone()], program, timeout_ms)?
+    let argv = docker_logs_args(c.container_id, tail_lines)
+    let out = run_docker_timed(argv, program, timeout_ms)?
     if !out.is_ok() {
         fail ContainerError.ExecFailed(failure_message_with(out, secrets))
     }
     combined_log_text(out)
+}
+
+/// The `docker logs` argv (after `docker`) for `container_id`,
+/// optionally bounded with `--tail`. Pure so the bound is
+/// unit-testable without Docker.
+priv fn docker_logs_args(container_id: str, tail_lines: u64) -> Vec<str> {
+    if tail_lines == 0u64 {
+        ["logs", container_id.clone()]
+    } else {
+        ["logs", "--tail", "${tail_lines}", container_id.clone()]
+    }
 }
 
 /// Combines the stdout and stderr of a `docker logs` invocation into
@@ -447,7 +538,10 @@ pub fn RunningContainer.stop(c: RunningContainer) -> () needs { std.sys.Process,
 /// secrets removed, or `""` when logs cannot be fetched. Bounded
 /// and best-effort by construction — it never fails.
 priv fn logs_tail_for(c: RunningContainer, program: str, secrets: Vec<str>) -> str needs { std.sys.Process } {
-    let fetched: Result<str, ContainerError> = try { .Ok(logs_with(c, program, 5000u64, secrets)?) } catch {
+    // `--tail 100`: only the last 100 lines are shipped by the
+    // daemon, never the container's entire log history, just to
+    // keep the last 512 bytes of it.
+    let fetched: Result<str, ContainerError> = try { .Ok(logs_with_tail(c, program, 5000u64, secrets, 100u64)?) } catch {
         ContainerError.DockerUnavailable => .Err(ContainerError.DockerUnavailable),
         ContainerError.StartFailed(message) => .Err(ContainerError.StartFailed(message)),
         ContainerError.PortNotMapped(port) => .Err(ContainerError.PortNotMapped(port)),
@@ -603,6 +697,21 @@ priv fn remove_quiet_prog(program: str, target: str) -> () needs { std.sys.Proce
     ()
 }
 
+/// A wait's timeout clamped to an overall startup budget: with
+/// no overall budget (`overall_ms == 0`) the wait's own timeout
+/// stands; otherwise it is `min(wait_ms, overall_ms - elapsed)`
+/// (0 once the overall budget is exhausted). Pure so the clamp
+/// is unit-testable without Docker or a clock.
+priv fn effective_wait_timeout_ms(wait_ms: u64, overall_ms: u64, elapsed_ms: u64) -> u64 {
+    if overall_ms == 0u64 {
+        wait_ms
+    } else if elapsed_ms >= overall_ms {
+        0u64
+    } else {
+        std.num.min(wait_ms, overall_ms - elapsed_ms)
+    }
+}
+
 /// Milliseconds left in a readiness budget that started at
 /// `started`, or 0 once exhausted. Subprocess and connect budgets
 /// inside the loops are clamped to this remainder so one stalled
@@ -680,10 +789,14 @@ priv fn fatal_for_port_wait(e: ContainerError) -> bool {
 /// (see `fatal_for_log_wait`); the result is `.Ok(false)` only when
 /// the budget genuinely ran out. Each poll's subprocess budget is
 /// the remaining readiness budget.
-priv fn log_ready(c: RunningContainer, program: str, needle: str, timeout_ms: u64) -> Result<bool, ContainerError> needs { std.sys.Process, std.sys.Clock } {
+priv fn log_ready(c: RunningContainer, program: str, needle: str, timeout_ms: u64, secrets: Vec<str>) -> Result<bool, ContainerError> needs { std.sys.Process, std.sys.Clock } {
     let started = std.sys.Clock.now()
     while elapsed_ms(started) < timeout_ms {
-        let attempt: Result<str, ContainerError> = try { .Ok(logs_with(c, program, bounded_ms(remaining_ms(started, timeout_ms)), [])?) } catch {
+        // Bounded fetch (`--tail 1000`) and scrubbed failures:
+        // env secrets travel with the poll so a `docker logs`
+        // failure message can never echo one back, and a huge
+        // log history is not re-captured in full every 100 ms.
+        let attempt: Result<str, ContainerError> = try { .Ok(logs_with_tail(c, program, bounded_ms(remaining_ms(started, timeout_ms)), secrets, 1000u64)?) } catch {
             ContainerError.DockerUnavailable => .Err(ContainerError.DockerUnavailable),
             ContainerError.StartFailed(message) => .Err(ContainerError.StartFailed(message)),
             ContainerError.PortNotMapped(port) => .Err(ContainerError.PortNotMapped(port)),
@@ -721,6 +834,40 @@ priv fn probe_addr(host: str, port: u16) -> std.sys.SocketAddr {
     }
 }
 
+/// The fatal error a periodic liveness check produces when the
+/// container is known dead, or `.None` when it is alive (or the
+/// check was inconclusive-transient and the poll should simply
+/// retry). The TCP/HTTP loops cache the mapped endpoint, so
+/// without this check a container that crashes after the
+/// endpoint resolves would spin for the whole budget (up to
+/// 90 s) reporting a misleading timeout instead of failing fast.
+priv fn dead_container_error(c: RunningContainer, program: str, timeout_ms: u64) -> Option<ContainerError> needs { std.sys.Process } {
+    let checked: Result<(bool, i64), ContainerError> = try { .Ok(inspect_running_exit_with(c, program, timeout_ms)?) } catch {
+        ContainerError.DockerUnavailable => .Err(ContainerError.DockerUnavailable),
+        ContainerError.StartFailed(message) => .Err(ContainerError.StartFailed(message)),
+        ContainerError.PortNotMapped(port) => .Err(ContainerError.PortNotMapped(port)),
+        ContainerError.Timeout(message) => .Err(ContainerError.Timeout(message)),
+        ContainerError.ExecFailed(message) => .Err(ContainerError.ExecFailed(message)),
+        ContainerError.InvalidConfig(message) => .Err(ContainerError.InvalidConfig(message)),
+    }
+    match checked {
+        .Ok(state) => {
+            if state.0 {
+                .None
+            } else {
+                .Some(ContainerError.ExecFailed("container exited before becoming ready"))
+            }
+        }
+        .Err(e) => {
+            if fatal_for_port_wait(e.clone()) {
+                .Some(e)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
 /// Whether a TCP connect to the mapped host port for
 /// `container_port` succeeds within `timeout_ms`, polling every
 /// 100 ms (each refused connect returns immediately on loopback).
@@ -736,7 +883,17 @@ priv fn tcp_ready(c: RunningContainer, program: str, container_port: u16, timeou
     let have_endpoint = false
     let endpoint_host = ""
     let endpoint_port = 0u16
+    let tick = 0u64
     while elapsed_ms(started) < timeout_ms {
+        // Periodic liveness check even once the endpoint is
+        // cached: a container that crashes mid-wait must fail
+        // fast, not spin out the budget.
+        if have_endpoint && tick > 0u64 && tick % 10u64 == 0u64 {
+            match dead_container_error(c, program, bounded_ms(remaining_ms(started, timeout_ms))) {
+                .Some(e) => return .Err(e),
+                .None => (),
+            }
+        }
         if !have_endpoint {
             let resolved: Result<(str, u16), ContainerError> = try { .Ok(mapped_endpoint_with(c, program, bounded_ms(remaining_ms(started, timeout_ms)), container_port)?) } catch {
                 ContainerError.DockerUnavailable => .Err(ContainerError.DockerUnavailable),
@@ -772,6 +929,7 @@ priv fn tcp_ready(c: RunningContainer, program: str, container_port: u16, timeou
                 .None => {}
             }
         }
+        tick = tick + 1u64
         sleep_poll()
     }
     .Ok(false)
@@ -787,7 +945,14 @@ priv fn http_ready(c: RunningContainer, program: str, container_port: u16, path:
     let have_endpoint = false
     let endpoint_host = ""
     let endpoint_port = 0u16
+    let tick = 0u64
     while elapsed_ms(started) < timeout_ms {
+        if have_endpoint && tick > 0u64 && tick % 10u64 == 0u64 {
+            match dead_container_error(c, program, bounded_ms(remaining_ms(started, timeout_ms))) {
+                .Some(e) => return .Err(e),
+                .None => (),
+            }
+        }
         if !have_endpoint {
             let resolved: Result<(str, u16), ContainerError> = try { .Ok(mapped_endpoint_with(c, program, bounded_ms(remaining_ms(started, timeout_ms)), container_port)?) } catch {
                 ContainerError.DockerUnavailable => .Err(ContainerError.DockerUnavailable),
@@ -821,6 +986,7 @@ priv fn http_ready(c: RunningContainer, program: str, container_port: u16, path:
                 .None => {}
             }
         }
+        tick = tick + 1u64
         sleep_poll()
     }
     .Ok(false)
@@ -853,7 +1019,7 @@ priv fn http_probe(host: str, port: u16, path: str, budget_ms: u64) -> Option<u1
         .Some(_) => return .None,
         .None => {}
     }
-    let request = "GET ${path} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n"
+    let request = "GET ${path} HTTP/1.1\r\nHost: ${http_host_header_value(host, port)}\r\nConnection: close\r\n\r\n"
     let sent: Option<std.sys.IoError> = try {
         std.sys.Net.send(socket, std.bytes.of_str(request))?
         .None
@@ -866,89 +1032,125 @@ priv fn http_probe(host: str, port: u16, path: str, budget_ms: u64) -> Option<u1
     }
     let buf = std.bytes.Bytes.new()
     let done = false
-    while !done && elapsed_ms(started) < budget_ms && buf.len() <= HTTP_PROBE_MAX_BYTES {
-        let step: Result<u64, std.sys.IoKind> = try { .Ok(std.sys.Net.recv_upto(socket, mut buf, 4096u64)?) } catch {
-            err => .Err(err.kind),
-        }
-        match step {
-            .Ok(0u64) => done = true,
-            .Ok(_) => {
-                match http_status_of(std.text.from_utf8_lossy(buf.view_of())) {
-                    .Some(_) => done = true,
-                    .None => {}
-                }
+    // Strictly capped: each recv asks for at most the remaining
+    // room under HTTP_PROBE_MAX_BYTES, so the buffer can never
+    // overshoot the cap (the old fixed 4096-byte recv could reach
+    // cap + 4096). The status line is recognised on raw bytes
+    // during the loop (no UTF-8 decode per chunk); the result is
+    // parsed once more from the final buffer after reading.
+    while !done && elapsed_ms(started) < budget_ms && buf.len() < HTTP_PROBE_MAX_BYTES {
+        let want = http_probe_want(buf.len())
+        if want == 0u64 {
+            done = true
+        } else {
+            let step: Result<u64, std.sys.IoKind> = try { .Ok(std.sys.Net.recv_upto(socket, mut buf, want)?) } catch {
+                err => .Err(err.kind),
             }
-            .Err(kind) => {
-                if io_kind_retryable(kind) {
-                    std.sys.Clock.sleep(std.time.millis(20))
-                } else {
-                    done = true
+            match step {
+                .Ok(0u64) => done = true,
+                .Ok(_) => {
+                    match http_status_of_bytes(buf.view_of()) {
+                        .Some(_) => done = true,
+                        .None => {}
+                    }
+                }
+                .Err(kind) => {
+                    if io_kind_retryable(kind) {
+                        std.sys.Clock.sleep(std.time.millis(20))
+                    } else {
+                        done = true
+                    }
                 }
             }
         }
     }
-    http_status_of(std.text.from_utf8_lossy(buf.view_of()))
+    http_status_of_bytes(buf.view_of())
+}
+
+/// The `Host:` header value for a probe: always includes
+/// `:<port>` (virtual hosts/ports route on it), with bare IPv6
+/// literals bracketed and already-bracketed hosts kept bracketed.
+priv fn http_host_header_value(host: str, port: u16) -> str {
+    if host.starts_with("[") {
+        "${host}:${port}"
+    } else if host.contains(":") {
+        "[${host}]:${port}"
+    } else {
+        "${host}:${port}"
+    }
+}
+
+/// Bytes to ask `recv_upto` for next given `buf_len` already
+/// buffered: at most 4096, and never past the probe cap.
+priv fn http_probe_want(buf_len: u64) -> u64 {
+    if buf_len >= HTTP_PROBE_MAX_BYTES {
+        0u64
+    } else {
+        std.num.min(4096u64, HTTP_PROBE_MAX_BYTES - buf_len)
+    }
 }
 
 /// The HTTP status code from a response head (`"HTTP/1.1 200 OK"`),
 /// or `.None` when the first line is not a parseable HTTP status
 /// line. Only bare decimal digits are accepted after `"HTTP/x.y "`.
 priv fn http_status_of(head: str) -> Option<u16> {
-    let line: view str = first_line_of(head)
-    if !line.starts_with("HTTP/") {
+    http_status_of_bytes(std.bytes.of_str(head))
+}
+
+/// Byte-level twin of `http_status_of`: parses the status code
+/// from the first line of raw response bytes without decoding
+/// UTF-8, so `http_probe` never decodes the buffer on every recv.
+priv fn http_status_of_bytes(bytes: [u8]) -> Option<u16> {
+    let line_end = {
+        let at = bytes.len()
+        let i = 0u64
+        let found = false
+        while i < bytes.len() && !found {
+            if bytes[i] == 10u8 {
+                at = i
+                found = true
+            }
+            i = i + 1u64
+        }
+        at
+    }
+    let end = if line_end > 0u64 && bytes[line_end - 1u64] == 13u8 {
+        line_end - 1u64
+    } else {
+        line_end
+    }
+    if end < 5u64 || bytes[0u64] != 72u8 || bytes[1u64] != 84u8 || bytes[2u64] != 84u8 || bytes[3u64] != 80u8 || bytes[4u64] != 47u8 {
         return .None
     }
-    let bytes: [u8] = line
     let space = 0u64
-    let found = false
-    let i = 0u64
-    while i < line.len() {
-        if bytes[i] == 32u8 && !found {
+    let found_space = false
+    let i = 5u64
+    while i < end {
+        if bytes[i] == 32u8 && !found_space {
             space = i
-            found = true
+            found_space = true
         }
         i = i + 1u64
     }
-    if !found {
+    if !found_space || space + 1u64 >= end {
         return .None
     }
-    let tail: view str = line[space + 1u64..line.len()]
-    let end = tail.len()
-    let j = 0u64
-    while j < tail.len() {
-        let b = tail.byte(j)
-        if b == 32u8 {
-            end = j
-            j = tail.len()
-        } else {
-            j = j + 1u64
-        }
-    }
-    let code: view str = tail[0u64..end]
-    if code.is_empty() {
-        return .None
-    }
-    let k = 0u64
-    while k < code.len() {
-        let b = code.byte(k)
+    let value = 0u64
+    let digits = 0u64
+    let j = space + 1u64
+    while j < end && bytes[j] != 32u8 {
+        let b = bytes[j]
         if b < 48u8 || b > 57u8 {
             return .None
         }
-        k = k + 1u64
+        value = value * 10u64 + (b - 48u8).to_u64()
+        digits = digits + 1u64
+        j = j + 1u64
     }
-    let parsed: Option<u64> = try { .Some(std.num.parse_u64(code)?) } catch {
-        std.Malformed { .. } | std.Overflow { .. } => .None,
+    if digits == 0u64 || digits > 5u64 || value < 100u64 || value > 599u64 {
+        return .None
     }
-    match parsed {
-        .Some(value) => {
-            if value < 100u64 || value > 599u64 {
-                .None
-            } else {
-                .Some(value.to_u16())
-            }
-        }
-        .None => .None,
-    }
+    .Some(value.to_u16())
 }
 
 /// Milliseconds elapsed since `started` on the monotonic clock.
