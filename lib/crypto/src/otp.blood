@@ -5,8 +5,8 @@ namespace neotales.crypto
 // secrets, percent-encoded label and query values). Adapted from
 // vaelkeep's `pkgs/seal/src/otp.blood` to this package's `OtpError`
 // surface and current Blood syntax. `verify_totp_at` compares every
-// candidate in the skew window with a constant-time difference
-// accumulator and never exits early.
+// valid candidate in the (capped) skew window with `std.crypto.ct_eq`
+// without short-circuiting on a match.
 
 /// One-time password mode (`otpauth://totp` or `otpauth://hotp`).
 @derive(Copy, Eq, std.Show)
@@ -31,7 +31,15 @@ pub enum OtpError {
     InvalidPeriod,
     InvalidUri,
     InvalidBase32,
+    InvalidSkew,
 }
+
+/// Maximum `skew_steps` `verify_totp_at` accepts on either side of the
+/// base counter (21 candidate counters in total including the base).
+/// A larger skew — in particular `u64::MAX`, which would also trap a
+/// naive `s + 1` loop at the top of its range — fails with
+/// `OtpError.InvalidSkew` instead of doing unbounded verification work.
+pub const TOTP_MAX_SKEW_STEPS: u64 = 10u64;
 
 /// A computed TOTP code and its remaining validity in seconds.
 @derive(Eq, std.Show)
@@ -43,8 +51,9 @@ pub struct TotpCode {
 /// A parsed `otpauth://` URI. `label` is the full percent-decoded
 /// label (an `Issuer:account` prefix, when a producer emits one, is
 /// kept as part of the label); `period` defaults to 30 and `counter`
-/// to 0 when the URI omits them.
-@derive(Eq, std.Show)
+/// to 0 when the URI omits them. `secret` is secret material and is
+/// deliberately not `Show`-formatted; call `wipe` when done with it.
+@derive(Eq)
 pub struct OtpAuthUri {
     pub kind: OtpKind,
     pub label: str,
@@ -56,9 +65,14 @@ pub struct OtpAuthUri {
     pub counter: u64,
 }
 
+/// Zero this URI's `secret` in place (volatile stores).
+pub fn OtpAuthUri.wipe(mut u: OtpAuthUri) {
+    std.mem.volatile_zero_slice(mut u.secret)
+}
+
 /// Copy an array slice into an owned byte vector.
 priv fn otp_copy_bytes(v: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.new<u8>()
+    let out: Vec<u8> = Vec.with_capacity<u8>(v.len())
     let i: u64 = 0u64
     while i < v.len() {
         out.push(v[i])
@@ -78,7 +92,7 @@ priv fn otp_pow10(digits: u32) -> u64 {
     result
 }
 
-/// RFC 4226 HOTP (section 5.3): HMAC-SHA1/256/512 over the 8-byte
+/// RFC 4226 HOTP (sections 5.3-5.4): HMAC-SHA1/256/512 over the 8-byte
 /// big-endian counter, dynamic truncation, reduction modulo
 /// `10^digits` (6..=8), zero-padded to `digits` characters.
 ///
@@ -98,6 +112,7 @@ pub fn hotp(secret: [u8], counter: u64, digits: u32, alg: OtpAlgorithm) -> str f
         OtpAlgorithm.Sha256 => otp_copy_bytes(std.crypto.hmac_sha256(secret, msg_buf.view_of())),
         OtpAlgorithm.Sha512 => otp_copy_bytes(std.crypto.hmac_sha512(secret, msg_buf.view_of())),
     }
+    defer std.mem.volatile_zero_slice(mut hash)
     let offset: u64 = (hash[hash.len() - 1u64] & 0x0Fu8).to_u64()
     let bin_code: u64 = (((hash[offset] & 0x7Fu8).to_u64() << 24u64)
         | (hash[offset + 1u64].to_u64() << 16u64)
@@ -135,38 +150,25 @@ pub fn totp_at(secret: [u8], unix_secs: u64, period: u64, digits: u32, alg: OtpA
     }
 }
 
-/// Constant-time-ish difference between two code strings: nonzero iff
-/// the lengths differ or any byte differs. Always scans to the longer
-/// length without early exit.
-priv fn otp_code_diff(a: str, b: str) -> u64 {
-    let diff: u64 = if a.len() != b.len() { 1u64 } else { 0u64 }
-    let n: u64 = if a.len() > b.len() { a.len() } else { b.len() }
-    let i: u64 = 0u64
-    while i < n {
-        let av: u8 = if i < a.len() { a.byte(i) } else { 0u8 }
-        let bv: u8 = if i < b.len() { b.byte(i) } else { 0u8 }
-        diff = diff | (av ^ bv).to_u64()
-        i = i + 1u64
-    }
-    diff
-}
-
-/// Match bit for one candidate: 1 iff its constant-time difference
-/// is zero, else 0 (used to accumulate an any-match over a window).
-priv fn otp_match_bit(diff: u64) -> u64 {
-    if diff == 0u64 { 1u64 } else { 0u64 }
-}
-
 /// Verify a TOTP `code` at `unix_secs`, accepting counters within
 /// `[-skew_steps, +skew_steps]` of `unix_secs / period`.
 ///
-/// Every candidate in the window is computed and compared without
-/// early exit: an any-match accumulator is OR-ed with each
-/// candidate's match bit (`otp_code_diff(...) == 0`), and verified
-/// iff the accumulator ends nonzero. Counters that would
-/// underflow/overflow `u64` contribute a mismatch via an empty
-/// sentinel candidate rather than wrapping. Validation matches
-/// `hotp`/`totp_at`.
+/// `skew_steps` above `TOTP_MAX_SKEW_STEPS` (10) fails with
+/// `OtpError.InvalidSkew`, bounding the verification work. A `code`
+/// whose length is not exactly `digits` never matches and returns
+/// `false` up front: `digits` is public (6..=8), so this rejects an
+/// empty code, short and oversized codes alike before any candidate
+/// comparison (an unbounded `code` would otherwise force an
+/// unbounded comparison scan).
+///
+/// Every valid candidate in `[base - skew_steps, base + skew_steps]`
+/// is computed and compared with `std.crypto.ct_eq` without
+/// short-circuiting, so timing does not leak which skew step (if
+/// any) matched: each comparison is fully evaluated into a variable
+/// before being OR-ed into the any-match accumulator. Counters that
+/// would underflow/overflow `u64` are skipped outright (never
+/// compared against an empty sentinel, never wrapped). Validation
+/// otherwise matches `hotp`/`totp_at`.
 pub fn verify_totp_at(secret: [u8], code: str, unix_secs: u64, period: u64, digits: u32, alg: OtpAlgorithm, skew_steps: u64) -> bool fails { OtpError } {
     if period == 0u64 {
         fail OtpError.InvalidPeriod
@@ -177,26 +179,32 @@ pub fn verify_totp_at(secret: [u8], code: str, unix_secs: u64, period: u64, digi
     if digits < 6u32 || digits > 8u32 {
         fail OtpError.InvalidDigits
     }
+    if skew_steps > TOTP_MAX_SKEW_STEPS {
+        fail OtpError.InvalidSkew
+    }
+    if code.len() != digits.to_u64() {
+        return false
+    }
     let base: u64 = unix_secs / period
-    let matched: u64 = 0u64
-    matched = matched | otp_match_bit(otp_code_diff(code, hotp(secret, base, digits, alg)?))
+    let matched: bool = false
+    let cand_base: str = hotp(secret, base, digits, alg)?
+    let base_eq: bool = std.crypto.ct_eq(std.bytes.of_str(code).view_of(), std.bytes.of_str(cand_base).view_of())
+    matched = matched || base_eq
     let s: u64 = 1u64
     while s <= skew_steps {
-        let cand_plus: str = if s > 18446744073709551615u64 - base {
-            ""
-        } else {
-            hotp(secret, base + s, digits, alg)?
+        if s <= base {
+            let cand_minus: str = hotp(secret, base - s, digits, alg)?
+            let minus_eq: bool = std.crypto.ct_eq(std.bytes.of_str(code).view_of(), std.bytes.of_str(cand_minus).view_of())
+            matched = matched || minus_eq
         }
-        matched = matched | otp_match_bit(otp_code_diff(code, cand_plus))
-        let cand_minus: str = if s > base {
-            ""
-        } else {
-            hotp(secret, base - s, digits, alg)?
+        if s <= 18446744073709551615u64 - base {
+            let cand_plus: str = hotp(secret, base + s, digits, alg)?
+            let plus_eq: bool = std.crypto.ct_eq(std.bytes.of_str(code).view_of(), std.bytes.of_str(cand_plus).view_of())
+            matched = matched || plus_eq
         }
-        matched = matched | otp_match_bit(otp_code_diff(code, cand_minus))
         s = s + 1u64
     }
-    matched == 1u64
+    matched
 }
 
 /// Find `needle` in `text`, as an `Option` (no failure channel).
@@ -274,22 +282,67 @@ priv fn otp_ascii_upper(text: str) -> str {
     std.text.from_utf8_lossy(out)
 }
 
-/// Parse a decimal query value; the caller maps the failure to the
-/// error for the parameter being parsed.
+/// Parse a decimal query value strictly: ASCII digits only — no
+/// leading `+`, no whitespace, no sign — with an overflow guard so an
+/// over-long digit string fails instead of trapping. The caller maps
+/// the failure to the error for the parameter being parsed.
 priv fn otp_parse_u64(text: str) -> u64 fails { OtpError } {
-    try { std.num.parse_u64(text.trim().clone())? } catch { e => fail OtpError.InvalidUri }
+    if text.is_empty() {
+        fail OtpError.InvalidUri
+    }
+    let result: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail OtpError.InvalidUri
+        }
+        let digit: u64 = (b - 48u8).to_u64()
+        if result > (18446744073709551615u64 - digit) / 10u64 {
+            fail OtpError.InvalidUri
+        }
+        result = result * 10u64 + digit
+        i = i + 1u64
+    }
+    result
 }
 
-/// Decode an RFC 4648 Base32 secret: `=` padding is stripped and
-/// lowercase is accepted before standard-alphabet decoding.
+/// Decode an RFC 4648 Base32 secret. Lowercase is accepted before
+/// standard-alphabet decoding. Padding is strict: `=` may appear
+/// only as a trailing run, never in the interior or leading the
+/// input; when any `=` is present the total length must be a
+/// multiple of 8 and the padding count must be a valid RFC 4648
+/// count (0, 1, 3, 4, or 6 — here 0 is the unpadded case, accepted
+/// at any length the decoder accepts). Only the trailing padding
+/// run is stripped.
 priv fn otp_decode_base32(raw: str) -> Vec<u8> fails { OtpError } {
     let bytes: Vec<u8> = std.bytes.of_str(raw)
-    let clean: Vec<u8> = Vec.new<u8>()
+    // Trailing '=' run: `end` is the first padding index (or the
+    // full length when unpadded); `pad` counts the run.
+    let end: u64 = bytes.len()
+    let pad: u64 = 0u64
+    while end > 0u64 {
+        if bytes[end - 1u64] != 61u8 {
+            break
+        }
+        end = end - 1u64
+        pad = pad + 1u64
+    }
+    if pad > 0u64 {
+        if bytes.len() % 8u64 != 0u64 {
+            fail OtpError.InvalidBase32
+        }
+        if pad != 1u64 && pad != 3u64 && pad != 4u64 && pad != 6u64 {
+            fail OtpError.InvalidBase32
+        }
+    }
+    let clean: Vec<u8> = Vec.with_capacity<u8>(end)
+    defer std.mem.volatile_zero_slice(mut clean)
     let i: u64 = 0u64
-    while i < bytes.len() {
+    while i < end {
         let b: u8 = bytes[i]
         if b == 61u8 {
-            // Skip optional '=' padding.
+            fail OtpError.InvalidBase32
         } else if b >= 97u8 && b <= 122u8 {
             clean.push(b - 32u8)
         } else {
@@ -324,7 +377,10 @@ priv fn otp_algorithm_name(alg: OtpAlgorithm) -> str {
 /// Parse an `otpauth://totp/...` or `otpauth://hotp/...` URI.
 ///
 /// Defaults: SHA1, 6 digits, period 30, counter 0. HOTP requires a
-/// `counter` parameter. Structural problems (scheme, separator,
+/// `counter` parameter. The `otpauth://` scheme is matched
+/// case-insensitively (RFC 3986 section 3.1). The decoded secret is
+/// zeroized (`errdefer`, plus explicit wipes below) on every failure
+/// path. Structural problems (scheme, separator,
 /// label, query shape, duplicate or unknown-algorithm parameters,
 /// bad percent-encoding) fail with `InvalidUri`; an undecodable
 /// secret fails with `InvalidBase32`; out-of-range `digits`/`period`
@@ -333,7 +389,7 @@ priv fn otp_algorithm_name(alg: OtpAlgorithm) -> str {
 pub fn OtpAuthUri.parse(uri: str) -> OtpAuthUri fails { OtpError } {
     let trimmed: str = uri.trim().clone()
     let prefix: str = "otpauth://"
-    if !trimmed.starts_with(prefix) {
+    if !otp_ascii_lower(trimmed).starts_with(prefix) {
         fail OtpError.InvalidUri
     }
     let rest: str = trimmed[prefix.len()..trimmed.len()].clone()
@@ -361,7 +417,8 @@ pub fn OtpAuthUri.parse(uri: str) -> OtpAuthUri fails { OtpError } {
     }
     let query: str = after_type[qpos + 1u64..after_type.len()].clone()
 
-    let secret_opt: Option<Vec<u8>> = .None
+    let secret_bytes: Vec<u8> = Vec.new<u8>()
+    errdefer secret_bytes.zeroize()
     let issuer: Option<str> = .None
     let algorithm: OtpAlgorithm = OtpAlgorithm.Sha1
     let digits: u32 = 6u32
@@ -390,7 +447,7 @@ pub fn OtpAuthUri.parse(uri: str) -> OtpAuthUri fails { OtpError } {
                     fail OtpError.InvalidUri
                 }
                 seen_secret = true
-                secret_opt = .Some(otp_decode_base32(value)?)
+                secret_bytes = otp_decode_base32(value)?
             } else if key == "issuer" {
                 if seen_issuer {
                     fail OtpError.InvalidUri
@@ -419,7 +476,7 @@ pub fn OtpAuthUri.parse(uri: str) -> OtpAuthUri fails { OtpError } {
                     fail OtpError.InvalidUri
                 }
                 seen_digits = true
-                let d: u64 = try { std.num.parse_u64(value)? } catch { e => fail OtpError.InvalidDigits }
+                let d: u64 = try { otp_parse_u64(value)? } catch { e => fail OtpError.InvalidDigits }
                 if d < 6u64 || d > 8u64 {
                     fail OtpError.InvalidDigits
                 }
@@ -445,14 +502,15 @@ pub fn OtpAuthUri.parse(uri: str) -> OtpAuthUri fails { OtpError } {
         pi = pi + 1u64
     }
 
-    let secret: Vec<u8> = match secret_opt {
-        .Some(v) => v,
-        .None => fail OtpError.InvalidUri,
+    if !seen_secret {
+        fail OtpError.InvalidUri
     }
-    if secret.is_empty() {
+    if secret_bytes.is_empty() {
+        std.mem.volatile_zero_slice(mut secret_bytes)
         fail OtpError.InvalidSecret
     }
     if kind == OtpKind.Hotp && !seen_counter {
+        std.mem.volatile_zero_slice(mut secret_bytes)
         fail OtpError.InvalidUri
     }
 
@@ -460,7 +518,7 @@ pub fn OtpAuthUri.parse(uri: str) -> OtpAuthUri fails { OtpError } {
         kind: kind,
         label: label,
         issuer: issuer,
-        secret: secret,
+        secret: secret_bytes,
         algorithm: algorithm,
         digits: digits,
         period: period,

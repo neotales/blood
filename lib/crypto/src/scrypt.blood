@@ -4,8 +4,10 @@ namespace neotales.crypto
 // around ROMix with Salsa20/8 and BlockMix. This mirrors the proven
 // implementation in `neotales.age` (lib/age/src/scrypt.blood), adapted
 // to this package's `ScryptParams`/`ScryptError` surface and tighter
-// bounds (log_n <= 22, 512 MiB peak-memory cap, 1 MiB output cap) so a
-// hostile parameter set is rejected before any large allocation.
+// bounds (log_n <= 22, 512 MiB total peak-memory cap estimated as
+// `128 * r * (2^log_n + p + 4)` — PBKDF2 block plus ROMix array plus
+// live scratch/working blocks — and 1 MiB output cap) so a hostile
+// parameter set is rejected before any large allocation.
 
 /// Errors returned by the scrypt KDF.
 @derive(Copy, Eq, std.Show)
@@ -18,6 +20,8 @@ pub enum ScryptError {
 }
 
 /// Validated scrypt cost parameters: `N = 2^log_n`, `r`, `p`.
+/// Validation also bounds the estimated total peak memory
+/// `128 * r * (2^log_n + p + 4)` bytes to at most 512 MiB.
 @derive(Copy, Eq, std.Show)
 pub struct ScryptParams {
     pub log_n: u8,
@@ -27,8 +31,12 @@ pub struct ScryptParams {
 
 /// Check `params` against every scrypt bound, in subtraction/division
 /// form so no checked multiplication can trap: `1 <= log_n <= 22`,
-/// `r >= 1`, `p >= 1`, `r * p < 2^30`, and the per-block memory
-/// `128 * r * 2^log_n` at most 512 MiB (the DoS cap).
+/// `r >= 1`, `p >= 1`, `r * p < 2^30`, and the estimated total peak
+/// memory `128 * r * (2^log_n + p + 4)` at most 512 MiB (the DoS cap).
+/// The estimate counts live `128*r`-byte blocks: the PBKDF2 output
+/// (`p` blocks), the ROMix `v` array (`2^log_n` blocks), and 4
+/// working/scratch blocks (the current block and its word form plus
+/// the two BlockMix scratch buffers).
 priv fn scrypt_validate(params: ScryptParams) -> () fails { ScryptError } {
     if params.log_n == 0u8 || params.log_n > 22u8 {
         fail ScryptError.InvalidLogN
@@ -45,9 +53,15 @@ priv fn scrypt_validate(params: ScryptParams) -> () fails { ScryptError } {
     if r64 > 1073741823u64 / p64 {
         fail ScryptError.ParametersTooLarge
     }
-    // 128 * r * 2^log_n <= 512 MiB, also in division form.
-    let denom: u64 = 128u64 << params.log_n.to_u32()
-    if r64 > 536870912u64 / denom {
+    // Total peak estimate in `128*r`-byte blocks: n (ROMix v) + p
+    // (PBKDF2 block) + 4 (live working/scratch blocks). Saturating
+    // addition guards the sum against overflow; a saturated estimate
+    // makes the division form below reject. Then
+    // `128 * r * blocks_est <= 512 MiB` in division form (mirrors
+    // `neotales.age`): reject iff `128 * r64 > cap / blocks_est`.
+    let n64: u64 = 1u64 << params.log_n.to_u32()
+    let blocks_est: u64 = std.u64.saturating_add(std.u64.saturating_add(n64, p64), 4u64)
+    if 128u64 * r64 > 536870912u64 / blocks_est {
         fail ScryptError.ParametersTooLarge
     }
 }
@@ -55,8 +69,9 @@ priv fn scrypt_validate(params: ScryptParams) -> () fails { ScryptError } {
 /// Build validated scrypt parameters (RFC 7914 section 6).
 ///
 /// Rejects `log_n` outside `1..=22`, `r == 0`, `p == 0`, `r * p >= 2^30`,
-/// and parameters whose per-block memory `128 * r * 2^log_n` exceeds
-/// 512 MiB, all before any allocation.
+/// and parameters whose estimated total peak memory
+/// `128 * r * (2^log_n + p + 4)` exceeds 512 MiB (PBKDF2 block, ROMix
+/// array, and live scratch/working blocks), all before any allocation.
 pub fn ScryptParams.new(log_n: u8, r: u32, p: u32) -> ScryptParams fails { ScryptError } {
     let params: ScryptParams = ScryptParams { log_n: log_n, r: r, p: p }
     scrypt_validate(params)?
@@ -68,7 +83,7 @@ priv fn scrypt_rol32(v: u32, n: u32) -> u32 {
     (v << n) | (v >> (32u32 - n))
 }
 
-/// Salsa20/8 core over one 64-byte block held as 16 words (RFC 7914 section 8).
+/// Salsa20/8 core over one 64-byte block held as 16 words (RFC 7914 section 3).
 priv fn scrypt_salsa208(input: [u32; 16]) -> [u32; 16] {
     let x: [u32; 16] = input
     let round: u64 = 0u64
@@ -186,7 +201,9 @@ priv fn scrypt_romix(move start: Vec<u32>, n: u64, r: u64) -> Vec<u32> {
     while i2 < n {
         let last_block: u64 = (2u64 * r - 1u64) * 16u64
         let low: u64 = x[last_block].to_u64() | (x[last_block + 1u64].to_u64() << 32u64)
-        let j_idx: u64 = low % n
+        // `n` is a validated power of two, so masking selects the same
+        // block as `low % n` without a division.
+        let j_idx: u64 = low & (n - 1u64)
         let j: u64 = 0u64
         while j < width {
             x[j] = x[j] ^ v[j_idx * width + j]
@@ -211,13 +228,13 @@ priv fn scrypt_bytes_to_words(bytes: [u8]) -> Vec<u32> {
 
 /// Words back to little-endian bytes, wiping the word buffer.
 priv fn scrypt_words_to_bytes(mut words: Vec<u32>) -> Vec<u8> {
-    let out: Vec<u8> = Vec.filled(words.len() * 4u64, 0u8)
+    let out: Vec<u8> = Vec.with_capacity<u8>(words.len() * 4u64)
     let i: u64 = 0u64
     while i < words.len() {
-        out[i * 4u64] = (words[i] & 0xFFu32).to_u8()
-        out[i * 4u64 + 1u64] = ((words[i] >> 8u32) & 0xFFu32).to_u8()
-        out[i * 4u64 + 2u64] = ((words[i] >> 16u32) & 0xFFu32).to_u8()
-        out[i * 4u64 + 3u64] = ((words[i] >> 24u32) & 0xFFu32).to_u8()
+        out.push((words[i] & 0xFFu32).to_u8())
+        out.push(((words[i] >> 8u32) & 0xFFu32).to_u8())
+        out.push(((words[i] >> 16u32) & 0xFFu32).to_u8())
+        out.push(((words[i] >> 24u32) & 0xFFu32).to_u8())
         i = i + 1u64
     }
     std.mem.volatile_zero_slice(mut words)
@@ -226,7 +243,7 @@ priv fn scrypt_words_to_bytes(mut words: Vec<u32>) -> Vec<u8> {
 
 /// A copy of `len` bytes of `v` starting at `off` (caller guarantees range).
 priv fn scrypt_slice(v: [u8], off: u64, len: u64) -> Vec<u8> {
-    let out: Vec<u8> = Vec.new<u8>()
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
     let i: u64 = 0u64
     while i < len {
         out.push(v[off + i])
