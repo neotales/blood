@@ -1,0 +1,627 @@
+namespace neotales.ssh
+
+// Wave-2 security/parity regression suite: secret-wipe ownership,
+// hybrid ML-KEM KEX, EtM MACs, channel window flow control, DoS
+// caps, transport read-cursor buffering, and SFTP helper coverage.
+
+test "poly1305 fixed-limb short blocks and empty message" {
+    let key: Vec<u8> = []
+    let ki: u64 = 0u64
+    while ki < 32u64 {
+        key.push(ki.to_u8())
+        ki = ki + 1u64
+    }
+    // Expected tags computed independently from RFC 8439 section
+    // 2.5.2 arithmetic for these inputs (empty, partial-block,
+    // exact-block, and block-plus-one messages).
+    assert openssh_poly1305_tag(key.clone(), []) == [
+        16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8,
+        24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8,
+    ]
+    assert openssh_poly1305_tag(key.clone(), std.bytes.of_str("hello")) == [
+        34u8, 187u8, 173u8, 132u8, 68u8, 64u8, 88u8, 112u8,
+        136u8, 160u8, 184u8, 208u8, 232u8, 0u8, 25u8, 49u8,
+    ]
+    assert openssh_poly1305_tag(key.clone(), std.bytes.of_str("0123456789abcdef")) == [
+        33u8, 66u8, 192u8, 93u8, 218u8, 245u8, 111u8, 8u8,
+        127u8, 147u8, 57u8, 48u8, 58u8, 23u8, 135u8, 73u8,
+    ]
+    assert openssh_poly1305_tag(key.clone(), std.bytes.of_str("0123456789abcdefg")) == [
+        180u8, 217u8, 195u8, 200u8, 146u8, 25u8, 178u8, 30u8,
+        159u8, 0u8, 158u8, 194u8, 174u8, 226u8, 46u8, 196u8,
+    ]
+    // A short key still fails closed with sixteen zero bytes.
+    assert openssh_poly1305_tag([1u8, 2u8], [3u8]) == [0u8; 16].to_vec()
+}
+
+test "hybrid mlkem768x25519 shared secret agrees and rejects zero x25519" {
+    provide { std.sys.Random.Fixed } {
+        let kp_res = try { neotales.crypto.MlKemKeypair.generate(neotales.crypto.MlKemParam.MlKem768)? }
+        let kp: neotales.crypto.MlKemKeypair = match kp_res { .Ok(v) => v, .Err(_) => fail SshError.CryptoError }
+        let cpriv: [u8; 32] = fill32(0xC1u8)
+        let cpub: [u8; 32] = std.crypto.x25519_public(cpriv)
+        let spriv: [u8; 32] = fill32(0x51u8)
+        let spub: [u8; 32] = std.crypto.x25519_public(spriv)
+        let c_init: Vec<u8> = kp.encapsulation_key().to_bytes()
+        append_bytes(mut c_init, cpub)
+        assert c_init.len() == HYBRID_C_INIT_LEN
+        let hr = hybrid_server_reply(c_init.clone(), spriv, spub)?
+        assert hr.0.len() == HYBRID_S_REPLY_LEN
+        let dk_bytes: Vec<u8> = kp.decapsulation_key().to_bytes()
+        let shared_client: Vec<u8> = hybrid_client_shared(dk_bytes.clone(), cpriv, hr.0.clone())?
+        assert shared_client.len() == 32u64
+        assert shared_client == hr.1
+        // An all-zero X25519 server public key is rejected even
+        // though the ML-KEM ciphertext in the reply is genuine.
+        let bad_reply: Vec<u8> = hr.0.clone()
+        let zi: u64 = MLKEM768_CT_LEN
+        while zi < HYBRID_S_REPLY_LEN {
+            bad_reply[zi] = 0u8
+            zi = zi + 1u64
+        }
+        let rejected = try { hybrid_client_shared(dk_bytes, cpriv, bad_reply)? }
+        assert rejected.is_err()
+        // Truncated replies are rejected on length alone.
+        let short_rejected = try { hybrid_client_shared(dk_bytes.clone(), cpriv, [1u8, 2u8])? }
+        assert short_rejected.is_err()
+    }
+}
+
+test "mlkem768x25519-sha256 end to end handshake and rekey" {
+    provide { std.sys.Random.Fixed } {
+        let scfg: ServerConfig = make_server_config("chacha20-poly1305@openssh.com", false, false)?
+        let ccfg: SshClientConfig = make_client_config("chacha20-poly1305@openssh.com", false, false, false)?
+        let hybrid_only_s: Vec<str> = [KEX_MLKEM768X25519.clone()]
+        let hybrid_only_c: Vec<str> = [KEX_MLKEM768X25519.clone()]
+        scfg.kex_algorithms = hybrid_only_s
+        ccfg.kex_algorithms = hybrid_only_c
+        ccfg.mlkem_seed = .Some([7u8; 64])
+        let d = MemoryDuplex.new(move ccfg, move scfg)?
+        let result = d.exec("echo hybrid")?
+        assert result.stdout == text_bytes("hello stdout\n")
+        assert result.exit_status == 42u32
+        assert d.client.kex_algo == KEX_MLKEM768X25519
+        assert d.server.kex_algo == KEX_MLKEM768X25519
+        assert d.client.my_eph_pub.len() == HYBRID_C_INIT_LEN
+        assert d.server.my_eph_pub.len() == HYBRID_S_REPLY_LEN
+        // The ML-KEM decapsulation key is gone once the reply is in.
+        assert d.client.mlkem_dk.is_empty()
+        d.rekey()?
+        let again = d.exec("echo after hybrid rekey")?
+        assert again.stdout == text_bytes("hello stdout\n")
+        assert d.client.mlkem_dk.is_empty()
+    }
+}
+
+priv fn etm_transport_round_trip(mac_name: str, mac_key: [u8]) -> () needs { std.sys.Random } fails { SshError } {
+    assert mac_is_etm(mac_name)
+    assert mac_key_len(mac_name) == mac_key.len()
+    let key: Vec<u8> = fill32(0x44u8).to_vec()
+    let iv: Vec<u8> = fill16(0x55u8).to_vec()
+    let ea = Transport.new()
+    let eb = Transport.new()
+    eb.feed(ea.take_output())?
+    ea.set_mac_out_name(mac_name)
+    eb.set_mac_in_name(mac_name)
+    ea.set_cipher_out("aes256-ctr", key, iv, mac_key)
+    eb.set_cipher_in("aes256-ctr", key, iv, mac_key)
+    ea.send_packet([9u8, 8u8, 7u8])?
+    let wire: Vec<u8> = ea.take_output()
+    // EtM sends the packet length (16 here: 1 + 3 payload
+    // + 12 padding) in the clear ahead of the ciphertext.
+    assert wire[0] == 0u8
+    assert wire[3] == 16u8
+    eb.feed(wire)?
+    assert eb.recv_packet()? == .Some([9u8, 8u8, 7u8])
+    // Tampering with the ciphertext fails the MAC before
+    // any decryption.
+    let ta = Transport.new()
+    let tb = Transport.new()
+    tb.feed(ta.take_output())?
+    ta.set_mac_out_name(mac_name)
+    tb.set_mac_in_name(mac_name)
+    ta.set_cipher_out("aes256-ctr", key, iv, mac_key)
+    tb.set_cipher_in("aes256-ctr", key, iv, mac_key)
+    ta.send_packet([1u8, 2u8, 3u8])?
+    let tampered: Vec<u8> = ta.take_output()
+    tampered[10u64] = tampered[10u64] ^ 0xFFu8
+    tb.feed(tampered)?
+    let tres = try { tb.recv_packet()? }
+    let t_is_crypto: bool = match tres { .Err(e) => e == SshError.CryptoError, .Ok(_) => false }
+    assert t_is_crypto
+    ()
+}
+
+test "etm mac transport round trip and tamper rejection" {
+    provide { std.sys.Random.Fixed } {
+        let mac256: Vec<u8> = fill32(0x66u8).to_vec()
+        let mac512: Vec<u8> = []
+        let mi: u64 = 0u64
+        while mi < 64u64 {
+            mac512.push(0x77u8)
+            mi = mi + 1u64
+        }
+        etm_transport_round_trip("hmac-sha2-256-etm@openssh.com", mac256)?
+        etm_transport_round_trip("hmac-sha2-512-etm@openssh.com", mac512)?
+    }
+}
+
+test "etm mac end to end handshake over aes256-ctr" {
+    provide { std.sys.Random.Fixed } {
+        let macs256: Vec<str> = ["hmac-sha2-256-etm@openssh.com"]
+        let scfg: ServerConfig = make_server_config("aes256-ctr", false, false)?
+        let ccfg: SshClientConfig = make_client_config("aes256-ctr", false, false, false)?
+        scfg.mac_algorithms = macs256.clone()
+        ccfg.mac_algorithms = macs256
+        let d = MemoryDuplex.new(move ccfg, move scfg)?
+        let result = d.exec("echo etm256")?
+        assert result.stdout == text_bytes("hello stdout\n")
+        let macs512: Vec<str> = ["hmac-sha2-512-etm@openssh.com"]
+        let scfg2: ServerConfig = make_server_config("aes256-ctr", false, false)?
+        let ccfg2: SshClientConfig = make_client_config("aes256-ctr", false, false, false)?
+        scfg2.mac_algorithms = macs512.clone()
+        ccfg2.mac_algorithms = macs512
+        let d2 = MemoryDuplex.new(move ccfg2, move scfg2)?
+        let result2 = d2.exec("echo etm512")?
+        assert result2.stdout == text_bytes("hello stdout\n")
+        // EtM paired with an AEAD cipher is allowed, matching
+        // OpenSSH: AEAD ciphers ignore the negotiated MAC and use
+        // their own tag, so the handshake and exec succeed.
+        let scfg3: ServerConfig = make_server_config("chacha20-poly1305@openssh.com", false, false)?
+        let ccfg3: SshClientConfig = make_client_config("chacha20-poly1305@openssh.com", false, false, false)?
+        let macs_etm: Vec<str> = ["hmac-sha2-256-etm@openssh.com"]
+        scfg3.mac_algorithms = macs_etm.clone()
+        ccfg3.mac_algorithms = macs_etm
+        let d3 = MemoryDuplex.new(move ccfg3, move scfg3)?
+        let result3 = d3.exec("echo aead etm chacha")?
+        assert result3.stdout == text_bytes("hello stdout\n")
+        let scfg4: ServerConfig = make_server_config("aes256-gcm@openssh.com", false, false)?
+        let ccfg4: SshClientConfig = make_client_config("aes256-gcm@openssh.com", false, false, false)?
+        let macs_etm512: Vec<str> = ["hmac-sha2-512-etm@openssh.com"]
+        scfg4.mac_algorithms = macs_etm512.clone()
+        ccfg4.mac_algorithms = macs_etm512
+        let d4 = MemoryDuplex.new(move ccfg4, move scfg4)?
+        let result4 = d4.exec("echo aead etm gcm")?
+        assert result4.stdout == text_bytes("hello stdout\n")
+    }
+}
+
+test "asymmetric directional mac names transport both ways" {
+    provide { std.sys.Random.Fixed } {
+        let key: Vec<u8> = fill32(0x44u8).to_vec()
+        let iv: Vec<u8> = fill16(0x55u8).to_vec()
+        let mac256: Vec<u8> = fill32(0x66u8).to_vec()
+        let mac512: Vec<u8> = []
+        let mi: u64 = 0u64
+        while mi < 64u64 {
+            mac512.push(0x77u8)
+            mi = mi + 1u64
+        }
+        let a = Transport.new()
+        let b = Transport.new()
+        b.feed(a.take_output())?
+        a.feed(b.take_output())?
+        // Client-like `a`: out = hmac-sha2-256 (non-EtM, 32-byte
+        // key), in = hmac-sha2-512-etm (64-byte key). `b` mirrors.
+        a.set_mac_out_name("hmac-sha2-256")
+        a.set_mac_in_name("hmac-sha2-512-etm@openssh.com")
+        assert a.mac_out_name() == "hmac-sha2-256"
+        assert a.mac_in_name() == "hmac-sha2-512-etm@openssh.com"
+        b.set_mac_out_name("hmac-sha2-512-etm@openssh.com")
+        b.set_mac_in_name("hmac-sha2-256")
+        assert b.mac_out_name() == "hmac-sha2-512-etm@openssh.com"
+        assert b.mac_in_name() == "hmac-sha2-256"
+        a.set_cipher_out("aes256-ctr", key.clone(), iv.clone(), mac256)
+        a.set_cipher_in("aes256-ctr", key.clone(), iv.clone(), mac512.clone())
+        b.set_cipher_out("aes256-ctr", key, iv, mac512)
+        b.set_cipher_in("aes256-ctr", key, iv, mac256)
+        a.send_packet([1u8, 2u8, 3u8])?
+        b.feed(a.take_output())?
+        assert b.recv_packet()? == .Some([1u8, 2u8, 3u8])
+        b.send_packet([4u8, 5u8, 6u8, 7u8])?
+        a.feed(b.take_output())?
+        assert a.recv_packet()? == .Some([4u8, 5u8, 6u8, 7u8])
+    }
+}
+
+test "cross cipher cross mac rekey aead to ctr etm and back" {
+    provide { std.sys.Random.Fixed } {
+        let scfg: ServerConfig = make_server_config("chacha20-poly1305@openssh.com", false, false)?
+        let ccfg: SshClientConfig = make_client_config("chacha20-poly1305@openssh.com", false, false, false)?
+        let d = MemoryDuplex.new(move ccfg, move scfg)?
+        let before = d.exec("echo before rekey")?
+        assert before.stdout == text_bytes("hello stdout\n")
+        assert d.client.enc_c2s == "chacha20-poly1305@openssh.com"
+        // Rekey AEAD -> aes256-ctr + EtM: the peer NEWKEYS packet
+        // still arrives under the old AEAD keys, so switching the
+        // incoming MAC name/cipher early would corrupt it.
+        let enc_ctr: Vec<str> = ["aes256-ctr"]
+        let mac_etm: Vec<str> = ["hmac-sha2-256-etm@openssh.com"]
+        d.client.cfg.encryption_algorithms = enc_ctr.clone()
+        d.server.cfg.encryption_algorithms = enc_ctr
+        d.client.cfg.mac_algorithms = mac_etm.clone()
+        d.server.cfg.mac_algorithms = mac_etm
+        d.rekey()?
+        assert d.client.enc_c2s == "aes256-ctr"
+        assert d.client.enc_s2c == "aes256-ctr"
+        assert d.client.mac_c2s == "hmac-sha2-256-etm@openssh.com"
+        assert d.client.mac_s2c == "hmac-sha2-256-etm@openssh.com"
+        assert d.server.mac_c2s == "hmac-sha2-256-etm@openssh.com"
+        assert d.server.mac_s2c == "hmac-sha2-256-etm@openssh.com"
+        assert d.client.transport.mac_out_name() == "hmac-sha2-256-etm@openssh.com"
+        assert d.client.transport.mac_in_name() == "hmac-sha2-256-etm@openssh.com"
+        assert d.server.transport.mac_out_name() == "hmac-sha2-256-etm@openssh.com"
+        assert d.server.transport.mac_in_name() == "hmac-sha2-256-etm@openssh.com"
+        let after_etm = d.exec("echo after etm rekey")?
+        assert after_etm.stdout == text_bytes("hello stdout\n")
+        assert after_etm.exit_status == 42u32
+        // And back: ctr+EtM -> aes256-gcm + hmac-sha2-512 (a
+        // different MAC length), again crossing ciphers.
+        let enc_gcm: Vec<str> = ["aes256-gcm@openssh.com"]
+        let mac512: Vec<str> = ["hmac-sha2-512"]
+        d.client.cfg.encryption_algorithms = enc_gcm.clone()
+        d.server.cfg.encryption_algorithms = enc_gcm
+        d.client.cfg.mac_algorithms = mac512.clone()
+        d.server.cfg.mac_algorithms = mac512
+        d.rekey()?
+        assert d.client.enc_c2s == "aes256-gcm@openssh.com"
+        assert d.client.mac_s2c == "hmac-sha2-512"
+        assert d.server.transport.mac_out_name() == "hmac-sha2-512"
+        let after_gcm = d.exec("echo after gcm rekey")?
+        assert after_gcm.stdout == text_bytes("hello stdout\n")
+        assert after_gcm.exit_status == 42u32
+    }
+}
+
+test "channel window adjust carries output beyond one window" {
+    provide { std.sys.Random.Fixed } {
+        let scfg: ServerConfig = make_server_config("chacha20-poly1305@openssh.com", false, false)?
+        let ccfg: SshClientConfig = make_client_config("chacha20-poly1305@openssh.com", false, false, false)?
+        let big: Vec<u8> = []
+        let i: u64 = 0u64
+        while i < 1572864u64 {
+            big.push((i % 251u64).to_u8())
+            i = i + 1u64
+        }
+        scfg.exec_stdout = big.clone()
+        let d = MemoryDuplex.new(move ccfg, move scfg)?
+        let result = d.exec("echo big")?
+        assert result.stdout == big
+        // The client must have replenished its 1 MiB window at
+        // least once (the server counts the adjusts it receives).
+        assert d.server.window_adjusts_received >= 1u64
+        assert d.client.local_window_remaining > CHANNEL_WINDOW_ADJUST_THRESHOLD - 32768u64
+    }
+}
+
+test "sftp server readdir eof open attrs mkdir cap rename stat" {
+    let srv = SftpServer.new()
+    srv.add_file("/tmp/a.txt", text_bytes("hello"))
+    srv.add_file("/tmp/old.txt", text_bytes("rename me"))
+    // READDIR: first call lists, second call on the same handle is EOF.
+    let dir_open: Vec<u8> = sftp_unframe(build_sftp_opendir(1u32, "/tmp")?)?
+    let dir_resp: Vec<u8> = srv.handle_packet(dir_open)?
+    let dir_handle: str = parse_sftp_handle(dir_resp)?
+    let rd1: Vec<u8> = sftp_unframe(build_sftp_readdir(2u32, dir_handle)?)?
+    let rd1_resp: Vec<u8> = srv.handle_packet(rd1)?
+    let names: Vec<str> = parse_sftp_names(rd1_resp)?
+    assert names.len() == 2u64
+    assert names.contains("/tmp/a.txt")
+    let rd2: Vec<u8> = sftp_unframe(build_sftp_readdir(3u32, dir_handle)?)?
+    let rd2_resp: Vec<u8> = srv.handle_packet(rd2)?
+    assert parse_sftp_status(rd2_resp)?.1 == SSH_FX_EOF
+    // READDIR on a plain file handle is refused.
+    let file_open: Vec<u8> = sftp_unframe(build_sftp_open(4u32, "/tmp/a.txt", SftpOpenFlags.read_only())?)?
+    let file_resp: Vec<u8> = srv.handle_packet(file_open)?
+    let file_handle: str = parse_sftp_handle(file_resp)?
+    let rd_bad: Vec<u8> = sftp_unframe(build_sftp_readdir(5u32, file_handle)?)?
+    let rd_bad_resp: Vec<u8> = srv.handle_packet(rd_bad)?
+    assert parse_sftp_status(rd_bad_resp)?.1 == SSH_FX_PERMISSION_DENIED
+    // OPEN with a full attrs field (flags=size, size=999) works;
+    // OPEN with truncated attrs fails instead of being ignored.
+    let ow = WireWriter.new()
+    ow.write_u8(SSH_FXP_OPEN)
+    ow.write_u32(6u32)
+    ow.write_string_str("/tmp/attrs.txt")?
+    ow.write_u32(SftpOpenFlags.write_create().to_u32())
+    ow.write_u32(1u32)
+    ow.write_u64(999u64)
+    let attrs_resp: Vec<u8> = srv.handle_packet(ow.into_vec())?
+    assert attrs_resp[0] == SSH_FXP_HANDLE
+    let tw = WireWriter.new()
+    tw.write_u8(SSH_FXP_OPEN)
+    tw.write_u32(7u32)
+    tw.write_string_str("/tmp/trunc.txt")?
+    tw.write_u32(SftpOpenFlags.write_create().to_u32())
+    tw.write_u32(1u32)
+    let trunc_res = try { srv.handle_packet(tw.into_vec())? }
+    assert trunc_res.is_err()
+    // RENAME moves the file; renaming onto an existing path fails.
+    let rn: Vec<u8> = sftp_unframe(build_sftp_rename(8u32, "/tmp/old.txt", "/tmp/new.txt")?)?
+    let rn_resp: Vec<u8> = srv.handle_packet(rn)?
+    assert parse_sftp_status(rn_resp)?.1 == SSH_FX_OK
+    assert srv.get_file("/tmp/new.txt") == .Some(text_bytes("rename me"))
+    assert srv.get_file("/tmp/old.txt") == .None
+    let rn2: Vec<u8> = sftp_unframe(build_sftp_rename(9u32, "/tmp/new.txt", "/tmp/a.txt")?)?
+    let rn2_resp: Vec<u8> = srv.handle_packet(rn2)?
+    assert parse_sftp_status(rn2_resp)?.1 != SSH_FX_OK
+    // STAT on a created directory returns ATTRS; REMOVE/RMDIR work.
+    let mk: Vec<u8> = sftp_unframe(build_sftp_mkdir(10u32, "/tmp/subdir")?)?
+    let mk_resp: Vec<u8> = srv.handle_packet(mk)?
+    assert parse_sftp_status(mk_resp)?.1 == SSH_FX_OK
+    let st: Vec<u8> = sftp_unframe(build_sftp_stat(11u32, "/tmp/subdir")?)?
+    let st_resp: Vec<u8> = srv.handle_packet(st)?
+    assert st_resp[0] == SSH_FXP_ATTRS
+    let rm: Vec<u8> = sftp_unframe(build_sftp_remove(12u32, "/tmp/new.txt")?)?
+    let rm_resp: Vec<u8> = srv.handle_packet(rm)?
+    assert parse_sftp_status(rm_resp)?.1 == SSH_FX_OK
+    let rd: Vec<u8> = sftp_unframe(build_sftp_rmdir(13u32, "/tmp/subdir")?)?
+    let rd_resp: Vec<u8> = srv.handle_packet(rd)?
+    assert parse_sftp_status(rd_resp)?.1 == SSH_FX_OK
+    // MKDIR is capped at MAX_SFTP_DIRS directories.
+    let capped = SftpServer.new()
+    let di: u64 = 0u64
+    let mk_id: u32 = 100u32
+    while di < MAX_SFTP_DIRS {
+        let p: str = "/capdir-"
+        p.push_u64(di)
+        let pkt: Vec<u8> = sftp_unframe(build_sftp_mkdir(mk_id, p)?)?
+        let resp: Vec<u8> = capped.handle_packet(pkt)?
+        assert parse_sftp_status(resp)?.1 == SSH_FX_OK
+        di = di + 1u64
+        mk_id = mk_id + 1u32
+    }
+    let over_pkt: Vec<u8> = sftp_unframe(build_sftp_mkdir(mk_id, "/capdir-overflow")?)?
+    let over_resp: Vec<u8> = capped.handle_packet(over_pkt)?
+    assert parse_sftp_status(over_resp)?.1 == SSH_FX_FAILURE
+}
+
+test "wipe secrets move out and zeroize originals" {
+    provide { std.sys.Random.Fixed } {
+        // Password client: the stored password is gone after wipe.
+        let ccfg: SshClientConfig = make_client_config("chacha20-poly1305@openssh.com", false, false, false)?
+        let c = SshClient.new(move ccfg)?
+        assert c.cfg.password == .Some("wonderland")
+        c.wipe_secrets()
+        assert c.cfg.password == .None
+        assert c.cfg.x25519_private == .None
+        assert c.cfg.p256_scalar == .None
+        // Public-key client: the stored signer is gone after wipe.
+        let ccfg2: SshClientConfig = make_client_config("chacha20-poly1305@openssh.com", false, true, false)?
+        ccfg2.mlkem_seed = .Some([9u8; 64])
+        let c2 = SshClient.new(move ccfg2)?
+        assert c2.cfg.signer.is_some()
+        assert c2.cfg.mlkem_seed.is_some()
+        c2.wipe_secrets()
+        assert c2.cfg.signer.is_none()
+        assert c2.cfg.mlkem_seed == .None
+        assert c2.mlkem_dk.is_empty()
+        // Server wipe drops the auth password and kills the signer.
+        let signer = HostKeySigner.from_ed25519_seed(fill32(77u8))
+        let server_pub: HostKey = signer.public_key()?
+        let scfg = ServerConfig.new(signer.clone())
+        let policy: ServerAuthPolicy = {
+            let p = ServerAuthPolicy.new()
+            p.with_password("alice", "wonderland")
+            p
+        }
+        scfg.auth = policy
+        let srv = SshServer.new(move scfg)?
+        srv.wipe()
+        assert srv.cfg.auth.password == .None
+        assert !srv.cfg.auth.check_password("alice", "wonderland")
+        let data: Vec<u8> = text_bytes("wipe check")
+        let sig_after: Vec<u8> = srv.cfg.signer.sign(data.clone())?
+        assert !server_pub.verify(data, sig_after)
+        // AuthRequest, ServerAuthPolicy, SessionKeys, MockAgent.
+        let req: AuthRequest = parse_auth_request(build_password_request("alice", "secret")?)?
+        req.wipe()
+        assert req.password == .None
+        assert req.signature_blob == .None
+        let keys: SessionKeys = derive_session_keys([1u8, 2u8, 3u8], fill32(5u8).to_vec(), fill32(6u8).to_vec(), "aes256-ctr")?
+        keys.wipe()
+        assert keys.enc_client_to_server == [0u8; 32].to_vec()
+        assert keys.mac_server_to_client == [0u8; 32].to_vec()
+        let agent = MockAgent.with_key(HostKeySigner.from_ed25519_seed(fill32(78u8)), "wipe-me")
+        assert agent.len() == 1u64
+        agent.wipe()
+        assert agent.is_empty()
+        assert agent.identities().is_empty()
+    }
+}
+
+test "derive session keys match manual rfc4253 block" {
+    // First encryption key block: SHA256(string(K) || H || 'C' ||
+    // session_id). Guards the derive-material wipe not destroying
+    // the returned slice.
+    let shared: Vec<u8> = [1u8, 2u8, 3u8]
+    let h: Vec<u8> = fill32(5u8).to_vec()
+    let session: Vec<u8> = fill32(6u8).to_vec()
+    let keys: SessionKeys = derive_session_keys(shared.clone(), h.clone(), session.clone(), "aes256-ctr")?
+    let kw = WireWriter.new()
+    kw.write_string(shared)?
+    let block_input: Vec<u8> = []
+    append_bytes(mut block_input, kw.into_vec())
+    append_bytes(mut block_input, h.clone())
+    let letter: [u8; 1] = [0x43u8]
+    append_bytes(mut block_input, letter)
+    append_bytes(mut block_input, session.clone())
+    let expect: [u8; 32] = std.crypto.sha256(block_input)
+    assert keys.enc_client_to_server == expect.to_vec()
+    // SHA-512 MAC names derive 64-byte MAC keys.
+    let keys512: SessionKeys = derive_session_keys_with_mac(shared.clone(), h.clone(), session.clone(), "aes256-ctr", "hmac-sha2-512-etm@openssh.com")?
+    assert keys512.mac_client_to_server.len() == 64u64
+    assert keys512.enc_client_to_server == expect.to_vec()
+}
+
+test "known hosts add_line entry cap" {
+    let signer = HostKeySigner.from_ed25519_seed(fill32(21u8))
+    let key: HostKey = signer.public_key()?
+    let kh = KnownHosts.new()
+    let i: u64 = 0u64
+    while i < MAX_KNOWN_HOSTS_ENTRIES {
+        let host: str = "h"
+        host.push_u64(i)
+        host.push(".example")
+        kh.add_host_key(host, 22u64, key, "")?
+        i = i + 1u64
+    }
+    assert kh.len() == MAX_KNOWN_HOSTS_ENTRIES
+    let line: str = key.to_openssh("")
+    let prefixed: str = "overflow.example "
+    prefixed.push(line)
+    let res = try { kh.add_line(prefixed)? }
+    assert res.is_err()
+    let add_res = try { kh.add_host_key("overflow.example", 22u64, key, "")? }
+    assert add_res.is_err()
+}
+
+test "ssh config input size and entry caps" {
+    let many: str = ""
+    let i: u64 = 0u64
+    while i < 1100u64 {
+        many.push("Host h\n")
+        i = i + 1u64
+    }
+    let res = try { parse_ssh_config(many)? }
+    assert res.is_err()
+    let huge: str = ""
+    let j: u64 = 0u64
+    while j < MAX_SSH_CONFIG_LEN + 1u64 {
+        huge.push("a")
+        j = j + 1u64
+    }
+    let res2 = try { parse_ssh_config(huge)? }
+    assert res2.is_err()
+}
+
+test "p256 ecdh rejects non 32 byte scalars" {
+    let sk = neotales.crypto.P256SecretKey.from_bytes(fill32(0x11u8))?
+    let peer: Vec<u8> = sk.public_key().to_sec1_uncompressed().to_vec()
+    let short_res = try { p256_ecdh_shared_x([1u8], peer.clone())? }
+    assert short_res.is_err()
+    let long_scalar: Vec<u8> = fill32(0x22u8).to_vec()
+    long_scalar.push(3u8)
+    let long_res = try { p256_ecdh_shared_x(long_scalar, peer.clone())? }
+    assert long_res.is_err()
+    // A well-formed 32-byte scalar still agrees with itself: the
+    // shared x of (scalar, scalar*G) is the scalar's own x.
+    let own: Vec<u8> = p256_ecdh_shared_x(fill32(0x11u8), peer.clone())?
+    assert own.len() == 32u64
+    // (d, d*G) agrees on d^2*G, whose x differs from d*G's x.
+    let expect_x: Vec<u8> = peer.slice(1u64, 33u64)
+    assert own != expect_x
+}
+
+test "transport read cursor buffers multiple packets" {
+    provide { std.sys.Random.Fixed } {
+        let a = Transport.new()
+        let b = Transport.new()
+        b.feed(a.take_output())?
+        a.send_packet([1u8, 2u8])?
+        a.send_packet([3u8, 4u8, 5u8])?
+        let wire: Vec<u8> = a.take_output()
+        // Feed in two chunks splitting the second packet.
+        let mid: u64 = wire.len() - 3u64
+        b.feed(wire.slice(0u64, mid))?
+        assert b.recv_packet()? == .Some([1u8, 2u8])
+        assert b.buffered() > 0u64
+        b.feed(wire.slice(mid, wire.len()))?
+        assert b.recv_packet()? == .Some([3u8, 4u8, 5u8])
+        assert b.buffered() == 0u64
+    }
+}
+
+test "gcm packet counters reset on set cipher" {
+    provide { std.sys.Random.Fixed } {
+        let t = Transport.new()
+        let key: Vec<u8> = fill32(0x44u8).to_vec()
+        let iv: Vec<u8> = fill32(0x55u8).to_vec().slice(0u64, 12u64)
+        let mac_key: Vec<u8> = fill32(0x66u8).to_vec()
+        t.set_cipher_out("aes256-gcm@openssh.com", key.clone(), iv.clone(), mac_key.clone())
+        t.set_cipher_in("aes256-gcm@openssh.com", key.clone(), iv.clone(), mac_key.clone())
+        t.send_packet([1u8])?
+        t.send_packet([2u8])?
+        assert t.gcm_out_count == 2u64
+        t.set_cipher_out("aes256-gcm@openssh.com", key.clone(), iv.clone(), mac_key.clone())
+        assert t.gcm_out_count == 0u64
+        t.set_cipher_in("aes256-gcm@openssh.com", key.clone(), iv.clone(), mac_key.clone())
+        assert t.gcm_in_count == 0u64
+    }
+}
+
+test "rsa sha512 signer produces rsa-sha2-512 blobs" {
+    provide { SeqRandom(move std.sync.Atomic.new(1234u64)) } {
+        let sk = neotales.crypto.RsaPrivateKey.generate(2048u64)?
+        let sk512 = sk.clone()
+        let signer512 = HostKeySigner.from_rsa_sha512(move sk512)
+        let signer256 = HostKeySigner.from_rsa(move sk)
+        assert signer512.algorithm_name() == "rsa-sha2-512"
+        let pub512: HostKey = signer512.public_key()?
+        let msg: Vec<u8> = text_bytes("rsa512 wave2")
+        let sig512: Vec<u8> = signer512.sign(msg.clone())?
+        assert pub512.verify(msg.clone(), sig512)
+        assert !pub512.verify(text_bytes("other"), sig512.clone())
+        let sr = WireReader.new(sig512.clone())
+        assert sr.read_string_str()? == "rsa-sha2-512"
+        let _sig_part: Vec<u8> = sr.read_string()?
+        sr.finish()?
+        // sign_as on the plain RSA signer also yields a
+        // verifiable rsa-sha2-512 blob, and refuses other names.
+        let sig_as: Vec<u8> = signer256.sign_as(msg.clone(), "rsa-sha2-512")?
+        assert pub512.verify(msg.clone(), sig_as)
+        let bad = try { signer256.sign_as(msg.clone(), "ssh-rsa")? }
+        assert bad.is_err()
+        let ed = HostKeySigner.from_ed25519_seed(fill32(3u8))
+        let bad2 = try { ed.sign_as(msg.clone(), "rsa-sha2-512")? }
+        assert bad2.is_err()
+    }
+}
+
+test "dial tcp resolves localhost and tcp_send_all delivers every byte" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u64 = std.sys.Net.local_port(listener)?.to_u64()
+        assert port != 0u64
+        let fd: std.os.Fd = dial_tcp("localhost", port)?
+        defer std.sys.Net.close_quiet(move fd)
+        let payload: Vec<u8> = []
+        let i: u64 = 0u64
+        while i < 70000u64 {
+            payload.push(((i * 7u64) % 251u64).to_u8())
+            i = i + 1u64
+        }
+        tcp_send_all(fd, payload.clone())?
+        let server_fd: std.os.Fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server_fd)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let got: u64 = 0u64
+        let rounds: u64 = 0u64
+        while got < payload.len() {
+            if rounds > 1000u64 {
+                break ()
+            }
+            let n: u64 = std.sys.Net.recv_upto(server_fd, mut buf, payload.len() - got)?
+            if n == 0u64 {
+                break ()
+            }
+            got = got + n
+            rounds = rounds + 1u64
+        }
+        assert got == payload.len()
+        assert buf.view_of().to_vec() == payload
+        // A zero-length send is a no-op, and an unroutable port on
+        // a resolvable host fails cleanly with IoError.
+        tcp_send_all(fd, [])?
+        let closed: bool = false
+        let dres = try { dial_tcp("localhost", 1u64)? }
+        match dres {
+            .Ok(leaked) => {
+                std.sys.Net.close_quiet(move leaked)
+            }
+            .Err(_) => closed = true,
+        }
+        assert closed
+    }
+}

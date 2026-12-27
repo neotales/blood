@@ -67,9 +67,22 @@ priv fn TcpSshClient.pump_until_auth(mut c: TcpSshClient) -> () needs { std.sys.
     fail .ProtocolError
 }
 
-priv fn tcp_connect(move cfg: SshClientConfig, host: str, port: u64) -> TcpSshClient needs { std.sys.Random, std.sys.Net } fails { SshError } {
+priv fn tcp_connect(move cfg: SshClientConfig, host: str, port: u64) -> TcpSshClient needs { std.sys.Random, std.sys.Net, std.sys.Dns } fails { SshError } {
     let client: SshClient = SshClient.new(move cfg)?
-    let fd: std.os.Fd = dial_tcp(host, port)?
+    // Wipe the freshly created client (password/signer/key
+    // material) if the dial itself fails — the `?` alone would
+    // drop it unzeroized.
+    let fd_res: Result<std.os.Fd, SshError> = try { .Ok(dial_tcp(host, port)?) } catch {
+        SshError.IoError => .Err(SshError.IoError),
+        _ => ?,
+    }
+    let fd: std.os.Fd = match fd_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            client.wipe_secrets()
+            fail e
+        }
+    }
     let tc = TcpSshClient {
         client: client,
         fd: fd,
@@ -101,7 +114,7 @@ priv fn tcp_connect(move cfg: SshClientConfig, host: str, port: u64) -> TcpSshCl
 /// Connect and authenticate over TCP with a prepared client config.
 /// `host`/`port` select the dial target (the config's `host`/`port`
 /// drive host-key verification).
-pub fn TcpSshClient.connect_with_config(move cfg: SshClientConfig, host: str, port: u64) -> TcpSshClient needs { std.sys.Random, std.sys.Net } fails { SshError } {
+pub fn TcpSshClient.connect_with_config(move cfg: SshClientConfig, host: str, port: u64) -> TcpSshClient needs { std.sys.Random, std.sys.Net, std.sys.Dns } fails { SshError } {
     tcp_connect(move cfg, host, port)?
 }
 
@@ -111,7 +124,7 @@ pub fn TcpSshClient.connect_with_config(move cfg: SshClientConfig, host: str, po
 /// (any self-consistent exchange signature is accepted), so it is
 /// exposed to man-in-the-middle attacks. Prefer
 /// `connect_with_config` with `known_hosts` configured.
-pub fn TcpSshClient.connect_password(host: str, port: u64, username: str, password: str, encryption: str) -> TcpSshClient needs { std.sys.Random, std.sys.Net } fails { SshError } {
+pub fn TcpSshClient.connect_password(host: str, port: u64, username: str, password: str, encryption: str) -> TcpSshClient needs { std.sys.Random, std.sys.Net, std.sys.Dns } fails { SshError } {
     let cfg = SshClientConfig.new(username, host)
     cfg.port = port
     cfg.allow_unverified_host_key = true
@@ -130,7 +143,7 @@ pub fn TcpSshClient.connect_password(host: str, port: u64, username: str, passwo
 /// in to unverified host keys and is exposed to
 /// man-in-the-middle attacks; prefer `connect_with_config` with
 /// `known_hosts` configured.
-pub fn TcpSshClient.connect_pubkey(host: str, port: u64, username: str, signer: HostKeySigner, encryption: str) -> TcpSshClient needs { std.sys.Random, std.sys.Net } fails { SshError } {
+pub fn TcpSshClient.connect_pubkey(host: str, port: u64, username: str, signer: HostKeySigner, encryption: str) -> TcpSshClient needs { std.sys.Random, std.sys.Net, std.sys.Dns } fails { SshError } {
     let cfg = SshClientConfig.new(username, host)
     cfg.port = port
     cfg.allow_unverified_host_key = true
@@ -342,8 +355,17 @@ pub fn TcpSshClient.sftp_write_file(mut c: TcpSshClient, path: str, data: [u8]) 
     ()
 }
 
-/// Read the whole of `path` over the SFTP subsystem.
+/// Read the whole of `path` over the SFTP subsystem, capped at
+/// `MAX_SFTP_FILE_LEN` (64 MiB): a file growing past the cap fails
+/// with `OutputLimitExceeded` instead of buffering unboundedly.
 pub fn TcpSshClient.sftp_read_file(mut c: TcpSshClient, path: str) -> Vec<u8> needs { std.sys.Random, std.sys.Net } fails { SshError } {
+    c.sftp_read_file_with_limit(path, MAX_SFTP_FILE_LEN)?
+}
+
+/// Read the whole of `path` over the SFTP subsystem, failing with
+/// `OutputLimitExceeded` as soon as the accumulated contents would
+/// exceed `max_len` bytes.
+pub fn TcpSshClient.sftp_read_file_with_limit(mut c: TcpSshClient, path: str, max_len: u64) -> Vec<u8> needs { std.sys.Random, std.sys.Net } fails { SshError } {
     tcp_ensure_sftp(mut c)?
     let open_id: u32 = tcp_next_sftp_id(mut c)
     let open_resp: Vec<u8> = c.sftp_rpc(build_sftp_open(open_id, path, SftpOpenFlags.read_only())?, .Some(open_id))?
@@ -359,6 +381,11 @@ pub fn TcpSshClient.sftp_read_file(mut c: TcpSshClient, path: str) -> Vec<u8> ne
         }
         if resp[0] == SSH_FXP_DATA {
             let chunk: Vec<u8> = parse_sftp_data(resp)?
+            if chunk.len() > max_len || out.len() > max_len - chunk.len() {
+                let close_id_cap: u32 = tcp_next_sftp_id(mut c)
+                let _cres_cap = try { c.sftp_rpc(build_sftp_close_b(close_id_cap, handle.clone())?, .Some(close_id_cap))? }
+                fail .OutputLimitExceeded
+            }
             append_bytes(mut out, chunk.clone())
             offset = offset + chunk.len()
             if chunk.is_empty() {
@@ -382,4 +409,136 @@ pub fn TcpSshClient.sftp_read_file(mut c: TcpSshClient, path: str) -> Vec<u8> ne
         fail .SftpError
     }
     out
+}
+
+/// Close one SFTP handle, expecting `SSH_FX_OK`.
+priv fn tcp_sftp_close_handle(mut c: TcpSshClient, handle: [u8]) -> () needs { std.sys.Random, std.sys.Net } fails { SshError } {
+    let close_id: u32 = tcp_next_sftp_id(mut c)
+    let close_resp: Vec<u8> = c.sftp_rpc(build_sftp_close_b(close_id, handle)?, .Some(close_id))?
+    let close_status = parse_sftp_status(close_resp)?
+    if close_status.1 != SSH_FX_OK {
+        fail .SftpError
+    }
+    ()
+}
+
+/// Stat `path` over the SFTP subsystem (`SSH_FXP_STAT`), returning
+/// its attributes. A status reply (missing file, permission, ...)
+/// fails with `SftpError`.
+pub fn TcpSshClient.sftp_stat(mut c: TcpSshClient, path: str) -> SftpAttrs needs { std.sys.Random, std.sys.Net } fails { SshError } {
+    tcp_ensure_sftp(mut c)?
+    let req_id: u32 = tcp_next_sftp_id(mut c)
+    let resp: Vec<u8> = c.sftp_rpc(build_sftp_stat(req_id, path)?, .Some(req_id))?
+    if resp.is_empty() {
+        fail .SftpError
+    }
+    if resp[0] == SSH_FXP_STATUS {
+        fail .SftpError
+    }
+    if resp[0] != SSH_FXP_ATTRS {
+        fail .SftpError
+    }
+    let r = WireReader.new(resp)
+    let _ty: u8 = r.read_u8()?
+    let _id: u32 = r.read_u32()?
+    let attrs: SftpAttrs = decode_sftp_attrs(mut r)?
+    attrs
+}
+
+/// List the filenames in directory `path` over the SFTP subsystem
+/// (`SSH_FXP_OPENDIR` + repeated `SSH_FXP_READDIR` until the
+/// server answers `SSH_FX_EOF`). Names are returned exactly as the
+/// server sends them (basenames from a real `sftp-server`, full
+/// paths from this package's in-memory `SftpServer`).
+pub fn TcpSshClient.sftp_readdir(mut c: TcpSshClient, path: str) -> Vec<str> needs { std.sys.Random, std.sys.Net } fails { SshError } {
+    tcp_ensure_sftp(mut c)?
+    let open_id: u32 = tcp_next_sftp_id(mut c)
+    let open_resp: Vec<u8> = c.sftp_rpc(build_sftp_opendir(open_id, path)?, .Some(open_id))?
+    let handle: Vec<u8> = parse_sftp_handle_bytes(open_resp)?
+    let names: Vec<str> = []
+    let done: bool = false
+    let rounds: u64 = 0u64
+    while !done {
+        if rounds > 10000u64 {
+            let _close_rounds = try { tcp_sftp_close_handle(mut c, handle.clone())? }
+            fail .SftpError
+        }
+        let read_id: u32 = tcp_next_sftp_id(mut c)
+        let resp: Vec<u8> = c.sftp_rpc(build_sftp_readdir_b(read_id, handle)?, .Some(read_id))?
+        if resp.is_empty() {
+            fail .SftpError
+        }
+        if resp[0] == SSH_FXP_NAME {
+            let batch: Vec<str> = parse_sftp_names(resp)?
+            let bi: u64 = 0u64
+            while bi < batch.len() {
+                names.push(batch[bi].clone())
+                bi = bi + 1u64
+            }
+        } else if resp[0] == SSH_FXP_STATUS {
+            let status = parse_sftp_status(resp)?
+            if status.1 == SSH_FX_EOF {
+                done = true
+            } else {
+                fail .SftpError
+            }
+        } else {
+            fail .SftpError
+        }
+        rounds = rounds + 1u64
+    }
+    tcp_sftp_close_handle(mut c, handle)?;
+    names
+}
+
+/// Create directory `path` over the SFTP subsystem
+/// (`SSH_FXP_MKDIR` with empty attrs).
+pub fn TcpSshClient.sftp_mkdir(mut c: TcpSshClient, path: str) -> () needs { std.sys.Random, std.sys.Net } fails { SshError } {
+    tcp_ensure_sftp(mut c)?
+    let req_id: u32 = tcp_next_sftp_id(mut c)
+    let resp: Vec<u8> = c.sftp_rpc(build_sftp_mkdir(req_id, path)?, .Some(req_id))?
+    let status = parse_sftp_status(resp)?
+    if status.1 != SSH_FX_OK {
+        fail .SftpError
+    }
+    ()
+}
+
+/// Remove directory `path` over the SFTP subsystem
+/// (`SSH_FXP_RMDIR`).
+pub fn TcpSshClient.sftp_rmdir(mut c: TcpSshClient, path: str) -> () needs { std.sys.Random, std.sys.Net } fails { SshError } {
+    tcp_ensure_sftp(mut c)?
+    let req_id: u32 = tcp_next_sftp_id(mut c)
+    let resp: Vec<u8> = c.sftp_rpc(build_sftp_rmdir(req_id, path)?, .Some(req_id))?
+    let status = parse_sftp_status(resp)?
+    if status.1 != SSH_FX_OK {
+        fail .SftpError
+    }
+    ()
+}
+
+/// Remove file `path` over the SFTP subsystem (`SSH_FXP_REMOVE`).
+pub fn TcpSshClient.sftp_remove(mut c: TcpSshClient, path: str) -> () needs { std.sys.Random, std.sys.Net } fails { SshError } {
+    tcp_ensure_sftp(mut c)?
+    let req_id: u32 = tcp_next_sftp_id(mut c)
+    let resp: Vec<u8> = c.sftp_rpc(build_sftp_remove(req_id, path)?, .Some(req_id))?
+    let status = parse_sftp_status(resp)?
+    if status.1 != SSH_FX_OK {
+        fail .SftpError
+    }
+    ()
+}
+
+/// Rename `old_path` to `new_path` over the SFTP subsystem
+/// (`SSH_FXP_RENAME`, SFTP v3 semantics: `new_path` must not
+/// already exist).
+pub fn TcpSshClient.sftp_rename(mut c: TcpSshClient, old_path: str, new_path: str) -> () needs { std.sys.Random, std.sys.Net } fails { SshError } {
+    tcp_ensure_sftp(mut c)?
+    let req_id: u32 = tcp_next_sftp_id(mut c)
+    let resp: Vec<u8> = c.sftp_rpc(build_sftp_rename(req_id, old_path, new_path)?, .Some(req_id))?
+    let status = parse_sftp_status(resp)?
+    if status.1 != SSH_FX_OK {
+        fail .SftpError
+    }
+    ()
 }
