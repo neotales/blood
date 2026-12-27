@@ -1,6 +1,6 @@
 # neotales/blood
 
-A Blood workspace containing 78 libraries for databases, operating systems, cloud services, and developer tools.
+A Blood workspace containing 79 libraries for databases, operating systems, cloud services, and developer tools.
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/blood)
 
@@ -25,7 +25,7 @@ blood lint
 
 ## Packages
 
-All 78 workspace packages are listed below. Each package name links to its README.
+All 79 workspace packages are listed below. Each package name links to its README.
 
 | Package | Path | Description |
 | --- | --- | --- |
@@ -80,6 +80,7 @@ All 78 workspace packages are listed below. Each package name links to its READM
 | [`neotales.notifications`](lib/notifications/README.md) | [`notifications`](lib/notifications/README.md) | Multi-sink alerting router (Webhook/HMAC, Slack, Discord, Teams, Gotify, ntfy, SMS, Email seam) with SSRF policy and dedupe |
 | [`neotales.os`](lib/os/elevated/README.md) | [`os/elevated`](lib/os/elevated/README.md) | Process elevation |
 | [`neotales.os.env`](lib/os/env/README.md) | [`os/env`](lib/os/env/README.md) | Environment and PATH management |
+| [`neotales.os.env.unsafe`](lib/os/env_unsafe/README.md) | [`os/env_unsafe`](lib/os/env_unsafe/README.md) | Opt-in OS process-environment FFI (`unsafe_set_var`/`unsafe_unset_var`/`unsafe_get_var`) over `neotales.os.env` |
 | [`neotales.os.keyring`](lib/os/keyring/README.md) | [`os/keyring`](lib/os/keyring/README.md) | Cross-platform keyring |
 | [`neotales.os.user`](lib/os/user/README.md) | [`os/user`](lib/os/user/README.md) | User and group lookups |
 | [`neotales.ospm`](lib/ospm/facade/README.md) | [`ospm/facade`](lib/ospm/facade/README.md) | Unified manager facade and host detection |

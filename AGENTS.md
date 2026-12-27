@@ -86,6 +86,7 @@ packages nested under their platform group:
 | `lib/x509/` | `neotales.x509` |
 | `lib/os/elevated/` | `neotales.os` |
 | `lib/os/env/` | `neotales.os.env` |
+| `lib/os/env_unsafe/` | `neotales.os.env.unsafe` |
 | `lib/os/keyring/` | `neotales.os.keyring` |
 | `lib/os/user/` | `neotales.os.user` |
 | `lib/ospm/facade/` | `neotales.ospm` |

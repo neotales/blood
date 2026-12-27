@@ -18,7 +18,7 @@ Replace `lib/args` with the path in the table. Packages that use FFI require `al
 
 ## What you can do
 
-**Choose a package.** Browse the 78 linked READMEs to find its API and a package-specific example. 🧭
+**Choose a package.** Browse the 79 linked READMEs to find its API and a package-specific example. 🧭
 
 ```sh
 blood pkg add github:neotales/blood@v0.0.0 --path lib/os/env
@@ -79,6 +79,7 @@ blood pkg add github:neotales/blood@v0.0.0 --path lib/os/env
 | [`neotales.notifications`](notifications/README.md) | `notifications` | Multi-sink alerting router (Webhook/HMAC, Slack, Discord, Teams, Gotify, ntfy, SMS, Email seam) with SSRF policy and dedupe |
 | [`neotales.os`](os/elevated/README.md) | `os/elevated` | Process elevation |
 | [`neotales.os.env`](os/env/README.md) | `os/env` | Environment and PATH management |
+| [`neotales.os.env.unsafe`](os/env_unsafe/README.md) | `os/env_unsafe` | Opt-in OS process-environment FFI (`unsafe_set_var`/`unsafe_unset_var`/`unsafe_get_var`) over `neotales.os.env` |
 | [`neotales.os.keyring`](os/keyring/README.md) | `os/keyring` | Cross-platform keyring |
 | [`neotales.os.user`](os/user/README.md) | `os/user` | User and group lookups |
 | [`neotales.ospm`](ospm/facade/README.md) | `ospm/facade` | Unified manager facade and host detection |
