@@ -64,8 +64,7 @@ AuthEngine.enroll_mfa(engine, user_id: str, now: u64) -> MfaEnrollment
 AuthEngine.confirm_mfa(engine, user_id: str, code: str, now: u64) -> Vec<str>  // recovery codes
 AuthEngine.rotate_session(engine, raw_token: str, now: u64) -> IssuedSession
 AuthEngine.resolve_session(engine, raw_token: str, now: u64) -> Session needs { AuthStore }
-AuthEngine.create_api_key_for(engine, request: ApiKeyRequest, now: u64) -> (ApiKeySummary, str)  // typed ApiKeyOwner.User/ServiceAccount (preferred)
-AuthEngine.create_api_key(engine, tenant_id: str, user_id: str, service_account_id: str, name: str, prefix: str, scopes: Vec<str>, ttl_secs: u64, now: u64) -> (ApiKeySummary, str)  // legacy wrapper, empty-string XOR sentinel
+AuthEngine.create_api_key_for(engine, request: ApiKeyRequest, now: u64) -> (ApiKeySummary, str)  // typed ApiKeyOwner.User/ServiceAccount
 AuthEngine.verify_api_key(engine, presented: str, now: u64) -> ApiKeyPrincipal needs { AuthStore }
 AuthEngine.check_permission(engine, tenant_id: str, user_id: str, permission: str) -> bool needs { AuthStore } fails { AuthError }
 AuthEngine.invite(engine, tenant_id: str, email: str, role_ids: Vec<str>, now: u64) -> (Invitation, str)
@@ -150,9 +149,7 @@ blood lint lib/auth    # 0 findings under lib/auth/
 `blood test lib/auth/` runs auth + oidc + web (103 tests at last
 count); keep `neotales.auth.oidc`/`neotales.auth.web` compiling —
 they consume `JwtVerifier.only/with_algorithms`, `sign_es256/384`,
-`create_api_key`, and `Session` fields. The workspace-root
-`blood-lint.json` allows only `swappable_str_params` (legacy
-`create_api_key` wrapper, kept for caller compatibility).
+`create_api_key_for`, and `Session` fields.
 
 Commit on the task branch (never `main`/`master`; default branch is
 `dev` upstream). Deferred: bcrypt verification, passkeys/WebAuthn,
