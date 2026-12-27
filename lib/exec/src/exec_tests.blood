@@ -981,7 +981,7 @@ test "real stdin-fed capture is capped" {
     }
 }
 
-test "real pipeline stderr capture is capped" {
+test "real pipeline intermediate stderr is discarded unbuffered" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.test.TempDir.with_prefix("exec-cap-pipe")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -990,17 +990,15 @@ test "real pipeline stderr capture is capped" {
         let cat_body = "fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\n    let buf = std.bytes.Bytes.new()\n    let n = std.sys.Stdio.read_in(mut buf)?\n    while n > 0u64 {\n        std.sys.Stdio.write_out(buf.view_of())?\n        buf.clear()\n        n = std.sys.Stdio.read_in(mut buf)?\n    }\n}\n"
         let cat = write_script_file(dir, "cat.blood", cat_body)?
         let blood = which("blood") ?? "blood"
-        let tag = try {
-            Pipeline.new()
-                .pipe(Command.new(blood).arg("run").arg(script))
-                .pipe(Command.new(blood).arg("run").arg(cat))
-                .output()?
-            "ran"
-        } catch {
-            ExecError.IoError { .. } => "ioerror",
-            _ => ?,
-        }
-        assert tag == "ioerror"
+        // Intermediate stderr goes to Stream.Null now: even a flooding
+        // first stage neither buffers up to the capture cap nor fails
+        // the pipeline, and the last stage's stderr stays empty.
+        let out = Pipeline.new()
+            .pipe(Command.new(blood).arg("run").arg(script))
+            .pipe(Command.new(blood).arg("run").arg(cat))
+            .output()?
+        assert out.is_ok()
+        assert out.stderr.is_empty()
     }
 }
 
@@ -1124,5 +1122,313 @@ test "real stdin-fed timeout kills the process group" {
             }
             assert !alive
         }
+    }
+}
+
+test "show implementations never leak secrets or captured output" {
+    let cmd = Command.new("blood").arg("--version").env("SECRET_TOKEN", "hunter2").stdin_text("stdin-secret")
+    let shown = std.text.show(cmd)
+    assert shown.contains("blood")
+    assert shown.contains("REDACTED")
+    assert !shown.contains("hunter2")
+    assert !shown.contains("stdin-secret")
+    assert !shown.contains("SECRET_TOKEN")
+    let out = Output.from_parts(3, std.bytes.of_str("secret-out"), std.bytes.of_str("secret-err"))
+    let shown_out = std.text.show(out)
+    assert shown_out.contains("code: 3")
+    assert shown_out.contains("stdout_bytes: 10")
+    assert shown_out.contains("stderr_bytes: 10")
+    assert !shown_out.contains("secret")
+    let err = ExecError.NonZeroExit {
+        program: "blood",
+        code: 2,
+        stdout: std.bytes.of_str("secret-out"),
+        stderr: std.bytes.of_str("secret-err"),
+    }
+    let shown_err = std.text.show(err)
+    assert shown_err.contains("blood")
+    assert shown_err.contains("code: 2")
+    assert !shown_err.contains("secret")
+    let newline_err = std.text.show(ExecError.Timeout { program: "a\nb" })
+    assert !newline_err.contains("\n")
+    assert newline_err.contains("\\n")
+    let pipe = Pipeline.new().stdin_text("pipe-secret").pipe(Command.new("blood").arg("--version"))
+    let shown_pipe = std.text.show(pipe)
+    assert shown_pipe.contains("stages: 1")
+    assert !shown_pipe.contains("pipe-secret")
+    assert std.text.show(Output.new()) == "Output { code: 0, stdout_bytes: 0, stderr_bytes: 0 }"
+}
+
+test "command arg_if arg_opt status_ok bytes and lines" {
+    provide { std.sys.Process.Test } {
+        let cmd = Command.new("anything").arg_if(true, "a").arg_if(false, "b").arg_opt(.Some("c")).arg_opt(.None)
+        assert cmd.get_args() == ["a", "c"]
+        assert Command.new("anything").status_ok()?
+        assert Command.new("anything").bytes()? == []
+        assert Command.new("anything").lines()? == []
+    }
+    provide { std.sys.Host } {
+        let out = Command.new("blood").arg("--version").bytes()?
+        assert std.text.from_utf8_lossy(out).contains("blood")
+        assert Command.new("blood").arg("--version").lines()?.len() >= 1u64
+        assert Command.new("blood").arg("--version").status_ok()?
+        assert !Command.new("blood").arg("frobnicate-xyz").status_ok()?
+    }
+}
+
+test "command stderr_to_stdout merges stderr into stdout" {
+    let cmd = Command.new("blood").stderr_to_stdout()
+    assert cmd.stderr_mode == .MergeStdout
+    provide { std.sys.Host } {
+        let out = Command.new("blood").arg("frobnicate-xyz").stderr_to_stdout().output()?
+        assert !out.is_ok()
+        assert out.stderr.is_empty()
+        assert out.text().contains("frobnicate-xyz")
+    }
+}
+
+test "max_output_bytes caps effective limits and defaults compose" {
+    assert effective_max_output(Command.new("x")) == std.sys.MAX_CAPTURE_BYTES
+    assert effective_max_output(Command.new("x").max_output_bytes(10u64)) == 10u64
+    assert effective_max_output(Command.new("x").max_output_bytes(0u64)) == std.sys.MAX_CAPTURE_BYTES
+    assert effective_max_output(Command.new("x").max_output_bytes(std.sys.MAX_CAPTURE_BYTES + 1u64)) == std.sys.MAX_CAPTURE_BYTES
+    let defaulted = Command.new("x").with_defaults(CommandDefaults.new().with_max_output_bytes(7u64))
+    assert effective_max_output(defaulted) == 7u64
+    let defaulted2 = Command.new("x").with_defaults(CommandDefaults.new().with_max_output_bytes(8u64))
+    assert effective_max_output(defaulted2) == 8u64
+    let explicit = Command.new("x").max_output_bytes(9u64).with_defaults(CommandDefaults.new().with_max_output_bytes(7u64))
+    assert effective_max_output(explicit) == 9u64
+    // Pipeline settings tighten (never loosen) stage caps and supply a
+    // timeout only to stages that have none.
+    let stages = apply_pipeline_settings([Command.new("x").timeout_ms(99u64), Command.new("y")], 25u64, true, 10u64)
+    assert stages[0u64].timeout_ns_value == 99000000u64
+    assert stages[0u64].max_output_limit == 10u64
+    assert stages[1u64].timeout_ns_value == 25000000u64
+    let loose = apply_pipeline_settings([Command.new("x").max_output_bytes(5u64)], 0u64, false, 10u64)
+    assert loose[0u64].max_output_limit == 5u64
+}
+
+test "real max_output_bytes caps stdout with and without stdin" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("exec-maxout")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let body = "fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\n    let buf = std.bytes.Bytes.new()\n    let i = 0u64\n    while i < 1048576u64 {\n        buf.push_byte(120u8)\n        i = i + 1u64\n    }\n    let n = 0u64\n    while n < 4u64 {\n        std.sys.Stdio.write_out(buf.view_of())?\n        n = n + 1u64\n    }\n}\n"
+        let script = write_script_file(dir, "flood4.blood", body)?
+        let blood = which("blood") ?? "blood"
+        let tag = try {
+            Command.new(blood).arg("run").arg(script).max_output_bytes(4096u64).output()?
+            "ran"
+        } catch {
+            ExecError.IoError { .. } => "ioerror",
+            _ => ?,
+        }
+        assert tag == "ioerror"
+        let tag = try {
+            Command.new(blood).arg("run").arg(script).stdin_text("x").max_output_bytes(4096u64).output()?
+            "ran"
+        } catch {
+            ExecError.IoError { .. } => "ioerror",
+            _ => ?,
+        }
+        assert tag == "ioerror"
+        // The same flood under the default cap succeeds.
+        let out = Command.new(blood).arg("run").arg(script).output()?
+        assert out.is_ok()
+        assert out.stdout.len() == 4194304u64
+    }
+}
+
+test "pipeline timeout max_output status text bytes and pipefail" {
+    provide { std.sys.Process.Test, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        assert Pipeline.new().timeout_ms(5u64).pipe(Command.new("anything")).status()? == 0
+        assert Pipeline.new().pipe(Command.new("anything")).text()? == ""
+        assert Pipeline.new().pipe(Command.new("anything")).bytes()? == []
+        assert Pipeline.new().pipefail(true).pipe(Command.new("anything")).pipe(Command.new("other")).output()?.is_ok()
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let text = Pipeline.new().timeout_ms(60000u64)
+            .pipe(Command.new("blood").arg("--version"))
+            .pipe(Command.new("blood").arg("--version"))
+            .text()?
+        assert text.contains("blood")
+        assert !text.ends_with("\n")
+        let bytes = Pipeline.new()
+            .pipe(Command.new("blood").arg("--version"))
+            .bytes()?
+        assert std.text.from_utf8_lossy(bytes).contains("blood")
+        assert Pipeline.new()
+            .pipe(Command.new("blood").arg("--version"))
+            .status()? == 0
+        // Without pipefail only the last stage decides; with it the
+        // middle failure surfaces even though the last stage succeeds.
+        let plain = Pipeline.new()
+            .pipe(Command.new("blood").arg("--version"))
+            .pipe(Command.new("blood").arg("frobnicate-xyz"))
+            .pipe(Command.new("blood").arg("--version"))
+            .output()?
+        assert plain.is_ok()
+        // The downstream `cat` cannot finish before the failing stage
+        // exits (it waits for EOF), so the stage's real non-zero exit is
+        // deterministic here; a downstream stage that exits immediately
+        // (`blood --version`) would race to cancel a still-starting
+        // middle stage, whose cancelled -1 must not count as pipefail.
+        if !(std.os.target() is .Windows) {
+            let tag = try {
+                Pipeline.new().pipefail(true)
+                    .pipe(Command.new("sh").arg("-c").arg("printf x; exit 3"))
+                    .pipe(Command.new("sh").arg("-c").arg("cat"))
+                    .output()?
+                "ran"
+            } catch {
+                ExecError.NonZeroExit { program, code, .. } => "nonzero:${program}:${code}",
+                _ => ?,
+            }
+            assert tag == "nonzero:sh:3"
+        } else {
+            let tag = try {
+                Pipeline.new().pipefail(true)
+                    .pipe(Command.new("blood").arg("--version"))
+                    .pipe(Command.new("blood").arg("frobnicate-xyz"))
+                    .pipe(Command.new("blood").arg("--version"))
+                    .output()?
+                "ran"
+            } catch {
+                ExecError.NonZeroExit { program, .. } => "nonzero:${program}",
+                _ => ?,
+            }
+            assert tag == "nonzero:blood"
+        }
+    }
+}
+
+test "real pipefail pipeline ignores cancelled upstream when downstream exits early" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // `yes | head -n 1` under pipefail: head exits 0 early, the
+        // flooding upstream is cancelled (code -1 outcome), and that
+        // cancellation must never surface as NonZeroExit { code: -1 }.
+        if !(std.os.target() is .Windows) {
+            let out = Pipeline.new().pipefail(true)
+                .pipe(Command.new("sh").arg("-c").arg("while :; do printf 'yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\n'; done").timeout_ms(10000u64))
+                .pipe(Command.new("sh").arg("-c").arg("head -n 1"))
+                .output()?
+            assert out.is_ok()
+            assert !out.stdout.is_empty()
+        } else {
+            // No portable flooding producer exists here without building
+            // executables (covered by the `yes | head` test above, whose
+            // Windows branch builds them); assert the branch taken.
+            assert std.os.target() is .Windows
+        }
+    }
+}
+
+test "real pipeline max_output_bytes caps the last stage" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("exec-pipe-cap")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let body = "fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\n    let buf = std.bytes.Bytes.new()\n    let i = 0u64\n    while i < 1048576u64 {\n        buf.push_byte(120u8)\n        i = i + 1u64\n    }\n    let n = 0u64\n    while n < 4u64 {\n        std.sys.Stdio.write_out(buf.view_of())?\n        n = n + 1u64\n    }\n}\n"
+        let script = write_script_file(dir, "floodpipe.blood", body)?
+        let blood = which("blood") ?? "blood"
+        let tag = try {
+            Pipeline.new().max_output_bytes(4096u64)
+                .pipe(Command.new(blood).arg("run").arg(script))
+                .output()?
+            "ran"
+        } catch {
+            ExecError.IoError { .. } => "ioerror",
+            _ => ?,
+        }
+        assert tag == "ioerror"
+    }
+}
+
+test "exec logger collect bounded drops oldest and sanitizes display" {
+    assert EXEC_LOGGER_COLLECT_CAP == 4096u64
+    assert push_bounded_test_tag(0u64) == ""
+    assert push_bounded_test_tag(1u64) == "2"
+    assert push_bounded_test_tag(2u64) == "1,2"
+    provide { std.sys.Process.Test, ExecLogger.CollectBounded(2u64) } {
+        ExecLogger.log_command(LogEntry { program: "p1", args: [], cwd: "", display: "x\ny" })
+        ExecLogger.log_command(LogEntry { program: "p2", args: [], cwd: "", display: "plain" })
+        ExecLogger.log_command(LogEntry { program: "p3", args: [], cwd: "", display: "third" })
+        let entries = ExecLogger.entries()
+        assert entries.len() == 2u64
+        assert entries[0u64].program == "p2"
+        assert entries[1u64].program == "p3"
+    }
+    provide { std.sys.Process.Test, ExecLogger.CollectBounded(0u64) } {
+        ExecLogger.log_command(LogEntry { program: "p1", args: [], cwd: "", display: "x" })
+        assert ExecLogger.entries() == []
+    }
+    provide { std.sys.Process.Test, ExecLogger.Collect } {
+        ExecLogger.log_command(LogEntry { program: "p1", args: ["a\nb"], cwd: "", display: "run a\nb" })
+        let entries = ExecLogger.entries()
+        assert entries.len() == 1u64
+        assert entries[0u64].display == "run a\\nb"
+        assert !entries[0u64].display.contains("\n")
+    }
+}
+
+/// Tag of the programs retained after pushing p1,p2 at capacity `cap`
+/// (existing entries [p1] plus p2, i.e. a 2-cap keeps "1,2").
+priv fn push_bounded_test_tag(cap: u64) -> str {
+    let entries: Vec<LogEntry> = [LogEntry { program: "p1", args: [], cwd: "", display: "" }]
+    push_bounded(mut entries, LogEntry { program: "p2", args: [], cwd: "", display: "" }, cap)
+    let tag = ""
+    for entry in entries {
+        if !tag.is_empty() {
+            tag.push(",")
+        }
+        tag.push(entry.program[1u64..])
+    }
+    tag
+}
+
+test "windows path finder overrides must pass explicit path rules" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/win")?
+        std.sys.Fs.write("C:/win/tool.exe", std.bytes.of_str("x"))?
+        std.sys.Fs.write("C:/win/tool.txt", std.bytes.of_str("x"))?
+        // A .txt override never bypasses PATHEXT: search still finds the .exe.
+        let finder = PathFinder.with_paths(["C:/win"], true).register("tool", "C:/win/tool.txt")
+        assert finder.find("tool") == .Some("C:/win/tool.exe")
+        // An ambiguous drive-relative override is likewise ignored.
+        let finder = finder.register("tool", "C:tool.exe")
+        assert finder.find("tool") == .Some("C:/win/tool.exe")
+        // A missing override falls through; a valid .exe override wins
+        // (here it is the same file the search would find).
+        let finder = finder.register("tool", "C:/win/missing.exe")
+        assert finder.find("tool") == .Some("C:/win/tool.exe")
+        let finder = finder.register("tool", "C:/win/tool.exe")
+        assert finder.find("tool") == .Some("C:/win/tool.exe")
+        // Direct validation helper: allowed ext passes, .txt/ambiguous fail.
+        assert override_matches("C:/win/tool.exe", [".exe"], true) == .Some("C:/win/tool.exe")
+        assert override_matches("C:/win/tool.txt", [".exe"], true) == .None
+        assert override_matches("C:tool.exe", [".exe"], true) == .None
+        assert override_matches("/tool.exe", [".exe"], true) == .None
+    }
+}
+
+test "env entry matching folds case only on windows" {
+    assert entry_key_is_in("Path=1", "PATH", true)
+    assert entry_key_is_in("PATH=1", "path", true)
+    assert entry_key_is_in("Path=1", "Path", true)
+    assert !entry_key_is_in("Path=1", "PATH", false)
+    assert entry_key_is_in("PATH=1", "PATH", false)
+    assert !entry_key_is_in("Other=1", "PATH", true)
+    assert !entry_key_is_in("PATHLESS=1", "PATH", true)
+}
+
+test "which glob stops at the first directory with a match" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/bin")?
+        std.sys.Fs.write("/bin/py-b", std.bytes.of_str("x"))?
+        std.sys.Fs.make_dir_all("/opt/bin")?
+        std.sys.Fs.write("/opt/bin/py-a", std.bytes.of_str("x"))?
+        let opts = WhichOptions.new().with_windows(false).with_path("/bin:/opt/bin")
+        assert which_all_with("py-*", opts) == ["/bin/py-b", "/opt/bin/py-a"]
+        // First directory wins even though the later directory holds the
+        // lexicographically smaller name.
+        assert which_with("py-*", opts) == .Some("/bin/py-b")
     }
 }
