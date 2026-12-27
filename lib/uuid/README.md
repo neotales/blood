@@ -9,7 +9,7 @@ Parses and generates RFC 9562 UUIDs in canonical text and 16-byte forms.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/uuid
+blood pkg add github:neotales/blood@v0.0.3 --path lib/uuid --name neotales.uuid
 ```
 
 ## What you can do

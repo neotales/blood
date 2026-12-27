@@ -9,7 +9,7 @@ Acquires and caches Azure Entra ID and managed identity access tokens.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/azure/auth
+blood pkg add github:neotales/blood@v0.0.3 --path lib/azure/auth --name neotales.azure.auth
 ```
 
 ## What you can do

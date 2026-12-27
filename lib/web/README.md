@@ -9,7 +9,7 @@ A web framework layer over `pkg/http` with routing, request context, sessions, C
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/web
+blood pkg add github:neotales/blood@v0.0.3 --path lib/web --name neotales.web
 ```
 
 The `http` dependency declares caps `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`. Blood and `pkg/http` are pre-alpha and unaudited. Do not use this package in production.

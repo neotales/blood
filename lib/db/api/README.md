@@ -9,7 +9,7 @@ Defines shared database types, SQL builders, migrations, and the `Db` service us
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/db/api
+blood pkg add github:neotales/blood@v0.0.3 --path lib/db/api --name neotales.db
 ```
 
 ## What you can do 🧩

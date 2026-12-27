@@ -9,7 +9,7 @@ AWS SigV4 header signing, presigned URLs, and a credential chain over environmen
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/aws/auth
+blood pkg add github:neotales/blood@v0.0.3 --path lib/aws/auth --name neotales.aws.auth
 ```
 
 This package depends on `neotales.os.env` with `allow_ffi: true`. Plain `http://` credential endpoints are accepted only for IMDS and ECS link-local addresses, or literal loopback hosts when a provider is built with `with_allow_http_loopback()`. `https://` endpoints fail closed with `UnsupportedTls` because this package ships no TLS transport.

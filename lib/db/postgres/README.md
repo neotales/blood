@@ -9,7 +9,7 @@ Provides PostgreSQL connections, pooling, and `neotales.db` service layers over 
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/db/postgres
+blood pkg add github:neotales/blood@v0.0.3 --path lib/db/postgres --name neotales.db.postgres
 ```
 
 TLS is not available in the current Blood transport. TLS-required modes fail closed, and Blood crypto is unaudited.

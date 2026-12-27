@@ -9,7 +9,7 @@ Sprig-compatible template helpers for the `neotales.gotmpl` engine, covering str
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/sprig
+blood pkg add github:neotales/blood@v0.0.3 --path lib/sprig --name neotales.sprig
 ```
 
 No helper reads the clock, environment, filesystem, network, or a random source on its own. Environment values and the current time arrive only through an explicit `SprigContext`.

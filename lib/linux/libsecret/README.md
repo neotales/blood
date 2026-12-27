@@ -9,7 +9,7 @@ Stores and searches secrets through the Linux Secret Service.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/linux/libsecret
+blood pkg add github:neotales/blood@v0.0.3 --path lib/linux/libsecret --name neotales.linux.libsecret
 ```
 
 ## What you can do

@@ -9,7 +9,7 @@ Creates and manages local Windows users, groups, and group membership.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/win/accounts
+blood pkg add github:neotales/blood@v0.0.3 --path lib/win/accounts --name neotales.win.accounts
 ```
 
 Add `Dep { name: "neotales.win.accounts", allow_ffi: true }` to enable the native C shim.

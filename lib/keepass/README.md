@@ -9,7 +9,7 @@ Reads and writes KeePass KDBX databases, including entries, groups, key files, a
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/keepass
+blood pkg add github:neotales/blood@v0.0.3 --path lib/keepass --name neotales.keepass
 ```
 
 Blood and its crypto are pre-alpha and unaudited. Do not use this package to protect production credentials.

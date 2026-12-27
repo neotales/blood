@@ -9,7 +9,7 @@ Runs retry policies with bounded backoff, injected time, and optional retry budg
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/retry
+blood pkg add github:neotales/blood@v0.0.3 --path lib/retry --name neotales.retry
 ```
 
 ## What you can do

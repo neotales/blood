@@ -9,7 +9,7 @@ Parses and renders Go-style templates with a configurable function map.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/gotmpl
+blood pkg add github:neotales/blood@v0.0.3 --path lib/gotmpl --name neotales.gotmpl
 ```
 
 ## What you can do

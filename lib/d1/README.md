@@ -9,7 +9,7 @@ Encodes Cloudflare D1 requests and results, and runs them through a configurable
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/d1
+blood pkg add github:neotales/blood@v0.0.3 --path lib/d1 --name neotales.d1
 ```
 
 ## What you can do

@@ -9,7 +9,7 @@ Strict ASN.1 DER encoding and decoding, with OID, X.509 time, and RFC 7468 PEM s
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/asn1
+blood pkg add github:neotales/blood@v0.0.3 --path lib/asn1 --name neotales.asn1
 ```
 
 ## What you can do

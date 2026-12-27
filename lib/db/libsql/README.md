@@ -9,7 +9,7 @@ Adapts the libSQL Hrana client to the `neotales.db.Db` service.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/db/libsql
+blood pkg add github:neotales/blood@v0.0.3 --path lib/db/libsql --name neotales.db.libsql
 ```
 
 ## What you can do

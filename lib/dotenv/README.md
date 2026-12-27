@@ -9,7 +9,7 @@ Parse and edit dotenv documents in memory while preserving comments, blank lines
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/dotenv
+blood pkg add github:neotales/blood@v0.0.3 --path lib/dotenv --name neotales.dotenv
 ```
 
 This package does no file I/O and no `$NAME` interpolation. Callers read and write the files themselves.

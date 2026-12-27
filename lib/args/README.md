@@ -9,7 +9,7 @@ Splits, parses, joins, and builds command-line argument vectors.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/args
+blood pkg add github:neotales/blood@v0.0.3 --path lib/args --name neotales.args
 ```
 
 ## What you can do ⚙️

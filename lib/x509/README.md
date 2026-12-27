@@ -9,7 +9,7 @@ Creates and inspects X.509 certificates, CSRs, CRLs, and private-key formats.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/x509
+blood pkg add github:neotales/blood@v0.0.3 --path lib/x509 --name neotales.x509
 ```
 
 ## What you can do

@@ -9,7 +9,7 @@ Inspects PE32 and PE32+ headers, sections, imports, exports, resources, and over
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/win/pe
+blood pkg add github:neotales/blood@v0.0.3 --path lib/win/pe --name neotales.win.pe
 ```
 
 ## What you can do

@@ -11,8 +11,18 @@ A Blood workspace containing 79 libraries for databases, operating systems, clou
 **Add a library.** From a Blood project, choose a package path from the list and add it from this repository:
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/args
+blood pkg add github:neotales/blood@v0.0.3 --path lib/args --name neotales.args
 ```
+
+The `--name neotales.<...>` argument is required. Without it, Blood derives the package name from the subfolder basename, and subfolder basenames do not match the dotted `neotales.*` package names declared in `package.blood`. For example, `lib/db/api` declares `neotales.db`, `lib/docker/engine` declares `neotales.docker`, and `lib/os/env_unsafe` declares `neotales.os.env.unsafe`. Pass the exact `name:` from the package manifest with `--name`, and keep `--allow-ffi` on packages that require FFI.
+
+`neotales.db.sqlite` also requires a grant for its `bsqlite` dependency in the consuming project's root `workspace.blood`:
+
+```blood
+Grant { via: ["neotales.db.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+```
+
+See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 **Run the workspace checks.** Install or update the Blood toolchain, then run the checks from the repository root. Blood is pre-alpha and has no backward compatibility before 1.0. 🧪
 
@@ -113,6 +123,7 @@ All 79 workspace packages are listed below. Each package name links to its READM
 
 - [`workspace.blood`](workspace.blood) defines the workspace with `members: ["lib/**"]`.
 - [`lib/README.md`](lib/README.md) lists package dependencies and install details.
+- [`CHANGELOG.md`](CHANGELOG.md) records changes for each release.
 - [`eng/`](eng/update-blood.vts) contains Blood toolchain automation.
 - [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs the workspace checks.
 

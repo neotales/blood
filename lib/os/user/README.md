@@ -9,7 +9,7 @@ Looks up users and groups through native operating-system account databases.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/os/user
+blood pkg add github:neotales/blood@v0.0.3 --path lib/os/user --name neotales.os.user
 ```
 
 Add `Dep { name: "neotales.os.user", allow_ffi: true }` to enable the native C shims.

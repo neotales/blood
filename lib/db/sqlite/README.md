@@ -9,10 +9,16 @@ SQLite support for the unified `neotales.db.Db` service, backed by the pure Bloo
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/db/sqlite
+blood pkg add github:neotales/blood@v0.0.3 --path lib/db/sqlite --name neotales.db.sqlite
 ```
 
-The `bsqlite` dependency declares caps `[.Clock, .Fs, .Stdio]`. `SqliteConnection` wraps one connection, used from one place at a time. Values bind as typed parameters and never interpolate into SQL text.
+In the consuming project's root `workspace.blood`, grant the `bsqlite` dependency:
+
+```blood
+Grant { via: ["neotales.db.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+```
+
+The `bsqlite` dependency declares caps `[.Clock, .Fs, .Stdio]`. `WITH RECURSIVE` and `CREATE TEMP TABLE` are upstream `bsqlite` SQLite-subset limitations, not `neotales.db.sqlite` limitations. `SqliteConnection` wraps one connection, used from one place at a time. Values bind as typed parameters and never interpolate into SQL text.
 
 ## What you can do
 

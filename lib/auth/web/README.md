@@ -9,7 +9,7 @@ Connects `neotales.auth` authentication services to `neotales.web` routes and CS
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/auth/web
+blood pkg add github:neotales/blood@v0.0.3 --path lib/auth/web --name neotales.auth.web
 ```
 
 Blood, its crypto, `pkg/http`, and `pkg/jwt` are pre-alpha and unaudited. Do not use this package with production secrets.

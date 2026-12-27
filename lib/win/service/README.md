@@ -9,7 +9,7 @@ Installs, starts, stops, queries, and removes Windows services through the Servi
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/win/service
+blood pkg add github:neotales/blood@v0.0.3 --path lib/win/service --name neotales.win.service
 ```
 
 Add `Dep { name: "neotales.win.service", allow_ffi: true }` to enable the native C shim.

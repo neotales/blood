@@ -9,7 +9,7 @@ Records structured audit events, applies privacy rules, and routes them to memor
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/audit
+blood pkg add github:neotales/blood@v0.0.3 --path lib/audit --name neotales.audit
 ```
 
 ## What you can do

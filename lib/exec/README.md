@@ -9,7 +9,7 @@ Builds and runs external commands without shell evaluation, and searches `PATH` 
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/exec
+blood pkg add github:neotales/blood@v0.0.3 --path lib/exec --name neotales.exec
 ```
 
 ## What you can do

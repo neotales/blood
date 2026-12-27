@@ -9,7 +9,7 @@ Builds and runs package-management commands for seventeen language toolchains us
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/ospm/lang_tools
+blood pkg add github:neotales/blood@v0.0.3 --path lib/ospm/lang_tools --name neotales.ospm.lang_tools
 ```
 
 ## What you can do 🛠️

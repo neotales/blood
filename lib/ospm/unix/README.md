@@ -9,7 +9,7 @@ Builds and runs package-manager commands for macOS and BSD systems using validat
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/ospm/unix
+blood pkg add github:neotales/blood@v0.0.3 --path lib/ospm/unix --name neotales.ospm.unix
 ```
 
 ## What you can do

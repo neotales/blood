@@ -9,7 +9,7 @@ Standalone pure Blood Microsoft SQL Server support with a TDS 7.4 codec, a live 
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/mssql
+blood pkg add github:neotales/blood@v0.0.3 --path lib/mssql --name neotales.mssql
 ```
 
 This package has no dependency on `neotales.db`. `EncryptMode.On` and `EncryptMode.Strict` fail closed because no TLS transport is wired in. Plaintext authentication to a non-loopback host requires `with_allow_remote_plaintext(true)`. Blood is pre-alpha, so do not use this package with production secrets.

@@ -9,7 +9,7 @@ Parses OCI image references and validates registry content metadata without perf
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/docker/oci
+blood pkg add github:neotales/blood@v0.0.3 --path lib/docker/oci --name neotales.docker.oci
 ```
 
 ## What you can do 📦

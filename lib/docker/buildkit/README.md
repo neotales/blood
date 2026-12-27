@@ -9,7 +9,7 @@ Builds and validates explicit BuildKit solve requests with a deterministic fixtu
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/docker/buildkit
+blood pkg add github:neotales/blood@v0.0.3 --path lib/docker/buildkit --name neotales.docker.buildkit
 ```
 
 ## What you can do

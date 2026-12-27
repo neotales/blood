@@ -9,7 +9,7 @@ Checks whether the current process has an elevated Unix user ID or Windows token
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/os/elevated
+blood pkg add github:neotales/blood@v0.0.3 --path lib/os/elevated --name neotales.os
 ```
 
 This package uses FFI. Declare `Dep { name: "neotales.os", allow_ffi: true }`.

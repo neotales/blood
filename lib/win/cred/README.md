@@ -9,7 +9,7 @@ Read and manage Windows Credential Manager entries through a mockable Blood serv
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/win/cred
+blood pkg add github:neotales/blood@v0.0.3 --path lib/win/cred --name neotales.win.cred
 ```
 
 FFI required: consumers must set allow_ffi: true; Windows links advapi32, other platforms use a stub.

@@ -9,7 +9,7 @@ Compose circuit breakers, bulkheads, rate limiting, and time-bounded execution.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/resilience
+blood pkg add github:neotales/blood@v0.0.3 --path lib/resilience --name neotales.resilience
 ```
 
 No FFI; depends on neotales.retry.

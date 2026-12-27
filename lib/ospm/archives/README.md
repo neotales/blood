@@ -9,7 +9,7 @@ Validates checksums and archive paths, then builds safe download and extraction 
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/ospm/archives
+blood pkg add github:neotales/blood@v0.0.3 --path lib/ospm/archives --name neotales.ospm.archives
 ```
 
 ## What you can do

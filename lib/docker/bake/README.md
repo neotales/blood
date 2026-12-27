@@ -9,7 +9,7 @@ Parses Docker Bake JSON, resolves target inheritance, and plans selected targets
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/docker/bake
+blood pkg add github:neotales/blood@v0.0.3 --path lib/docker/bake --name neotales.docker.bake
 ```
 
 ## What you can do

@@ -9,7 +9,7 @@ Implement OpenID Connect and OAuth 2.0 provider and relying-party flows for Bloo
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/auth/oidc
+blood pkg add github:neotales/blood@v0.0.3 --path lib/auth/oidc --name neotales.auth.oidc
 ```
 
 Manifest declares `caps: [.Clock, .Random, .Fs, .Net, .Process, .Scheduler]` through its dependencies.

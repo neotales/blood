@@ -9,7 +9,7 @@ Stores and retrieves secrets through the macOS Data Protection Keychain.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/darwin/keychain
+blood pkg add github:neotales/blood@v0.0.3 --path lib/darwin/keychain --name neotales.darwin.keychain
 ```
 
 ## What you can do

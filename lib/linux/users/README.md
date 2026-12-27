@@ -9,7 +9,7 @@ Looks up Linux users and groups and manages accounts through native libc calls a
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/linux/users
+blood pkg add github:neotales/blood@v0.0.3 --path lib/linux/users --name neotales.linux.users
 ```
 
 Add `Dep { name: "neotales.linux.users", allow_ffi: true }`. The live layer can modify system accounts; use `LinuxUsers.Memory` in tests. Native operations are unsupported off Linux.

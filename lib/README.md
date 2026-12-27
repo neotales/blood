@@ -11,7 +11,7 @@ Packages in this directory are members of the [`neotales/blood`](../README.md) B
 Add a package from the repository at a tag:
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/args
+blood pkg add github:neotales/blood@v0.0.3 --path lib/args --name neotales.args
 ```
 
 Replace `lib/args` with the path in the table. Packages that use FFI require `allow_ffi: true` in the consuming dependency declaration. Packages with capability requirements declare them in their manifests.
@@ -21,7 +21,7 @@ Replace `lib/args` with the path in the table. Packages that use FFI require `al
 **Choose a package.** Browse the 79 linked READMEs to find its API and a package-specific example. 🧭
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/os/env
+blood pkg add github:neotales/blood@v0.0.3 --path lib/os/env --name neotales.os.env
 ```
 
 ## Packages

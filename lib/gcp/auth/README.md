@@ -9,7 +9,7 @@ Authenticate to Google Cloud services using Application Default Credentials.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/gcp/auth
+blood pkg add github:neotales/blood@v0.0.3 --path lib/gcp/auth --name neotales.gcp.auth
 ```
 
 The dependency on `neotales.os.env` requires `allow_ffi: true` in your manifest.
