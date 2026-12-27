@@ -16,7 +16,7 @@ External consumers need `allow_ffi: true` on `neotales.os.keyring` and on all th
 
 ## What you can do
 
-**Wire a backend.** 🔑 `Keyring.Auto` dispatches on `std.os.target()` and needs all three native stores wired. Only the host store runs. `Keyring.Memory` gives deterministic behaviour on every platform.
+**Wire a backend once at the root.** 🔑 `Keyring.Auto` dispatches on `std.os.target()` and needs all three native stores wired. Only the host store runs. `Keyring.Memory` is deterministic on every platform.
 
 ```blood
 provide { neotales.win.cred.WinCredStore.Memory, neotales.linux.libsecret.SecretStore.Memory, neotales.darwin.keychain.KeychainStore.Memory, neotales.os.keyring.Keyring.Auto } {
@@ -24,7 +24,7 @@ provide { neotales.win.cred.WinCredStore.Memory, neotales.linux.libsecret.Secret
 }
 ```
 
-**Store and read a text secret.** 🔐 Application code calls the `Keyring` service and never learns which native vault answered.
+**Store and read text without naming the vault.** 🔐 Application code calls the `Keyring` service and never learns which native store answered.
 
 ```blood
 pub fn store_key() -> str needs { neotales.os.keyring.Keyring } fails { neotales.os.keyring.KeyringError } {
@@ -33,7 +33,7 @@ pub fn store_key() -> str needs { neotales.os.keyring.Keyring } fails { neotales
 }
 ```
 
-**Store raw bytes and wipe them.** 🧹 `Secret` round trips byte secrets. Call `wipe()` when you finish with one.
+**Store bytes, then wipe your copy.** 🧹
 
 ```blood
 pub fn store_blob() -> () needs { neotales.os.keyring.Keyring } fails { neotales.os.keyring.KeyringError } {
@@ -44,18 +44,7 @@ pub fn store_blob() -> () needs { neotales.os.keyring.Keyring } fails { neotales
 }
 ```
 
-**List accounts and remove a secret.** 📋 `list()` returns entries without reading secret values.
-
-```blood
-pub fn my_accounts() -> Vec<str> needs { neotales.os.keyring.Keyring } fails { neotales.os.keyring.KeyringError } {
-    let out: Vec<str> = []
-    for entry in neotales.os.keyring.list(.Some("com.myapp"))? {
-        out.push(entry.account.clone())
-    }
-    neotales.os.keyring.delete("com.myapp", "alice")?
-    out
-}
-```
+**List metadata and delete.** 📋 `list()` returns entries without reading secret values. See [recipes](docs/recipes.md) and [reference](docs/reference.md) for limits and errors.
 
 ## Licence
 
