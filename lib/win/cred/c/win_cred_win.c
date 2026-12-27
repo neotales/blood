@@ -305,17 +305,18 @@ static int32_t finish_pack(writer_t *w) {
 /* --- entry points ------------------------------------------------------ */
 
 int32_t blood_win_cred_available(void) {
-    /* CredEnumerateW returns an array of pointers to credentials. */
+    /* Targeted probe: enumerate only a filter that matches nothing
+     * real, so availability probing never loads every user secret
+     * into memory (CredEnumerateW populates CredentialBlob for every
+     * entry it returns). A successful enumerate (or "no such
+     * credential", ERROR_NOT_FOUND) proves the Credential Manager API
+     * is callable in this session; a locked / non-interactive session
+     * fails with access-denied / RPC errors and probes cleanly as
+     * unavailable instead of crashing. */
     PCREDENTIALW *creds = NULL;
     DWORD count = 0;
     DWORD i;
-    /* A successful enumerate (or "no credentials", ERROR_NOT_FOUND) proves
-     * the Credential Manager API is callable in this session. A locked /
-     * non-interactive session fails with access-denied / RPC errors and
-     * probes cleanly as unavailable instead of crashing. */
-    if (CredEnumerateW(NULL, 0, &count, &creds)) {
-        /* The probe populates CredentialBlob for every entry: wipe
-         * before freeing even though no secret is used here. */
+    if (CredEnumerateW(L"blood-win-cred.__probe__", 0, &count, &creds)) {
         if (creds != NULL) {
             for (i = 0; i < count; i++) {
                 wipe_cred_blob(creds[i]);

@@ -1256,11 +1256,34 @@ int32_t blood_win_reg_list_values(int32_t hive_idx, const uint8_t *subkey,
         brc = build_payload(reg_type, data, (size_t)data_size, &payload,
                             &vt);
         if (brc == 1) {
-            free(payload.data);
-            free(name_buf);
-            free(data);
-            close_key(key, owned);
-            return ST_TYPE_MISMATCH;
+            /* Unrepresented REG_* type (including REG_NONE): list it
+             * losslessly as Binary raw bytes instead of aborting the
+             * whole listing. A single get_value stays strict. */
+            if ((size_t)data_size > (size_t)MAX_DATA_BYTES ||
+                ((size_t)data_size > 0 && data == NULL)) {
+                free(payload.data);
+                free(name_buf);
+                free(data);
+                close_key(key, owned);
+                return ST_INVALID_VALUE;
+            }
+            vt = VT_BINARY;
+            blob_put(&payload, data, (size_t)data_size);
+            if (payload.oom) {
+                free(payload.data);
+                free(name_buf);
+                free(data);
+                close_key(key, owned);
+                return -(int32_t)ERROR_OUTOFMEMORY;
+            }
+            if (payload.invalid) {
+                free(payload.data);
+                free(name_buf);
+                free(data);
+                close_key(key, owned);
+                return ST_INVALID_VALUE;
+            }
+            brc = 0;
         }
         if (brc == -2) {
             free(payload.data);
