@@ -20,10 +20,15 @@ namespace neotales.exec
 /// terminates instead of pumping forever). The earliest stage's real
 /// failure is reported, and only the last stage's exit code decides
 /// success. Intermediate stages are always captured (their configured
-/// stdout mode is overridden so the bytes can reach the next stage);
-/// the last stage's configured modes apply. Captured stderr (every
-/// stage) and captured last-stage stdout are capped per stream at
-/// `std.sys.MAX_CAPTURE_BYTES`. Two cases fall back to the sequential
+/// stdout mode is overridden so the bytes can reach the next stage,
+/// and their stderr is discarded via `Stream.Null` instead of being
+/// buffered); the last stage's configured modes apply. Captured
+/// last-stage stdout and stderr are capped per stream at the tighter
+/// of the stage's and the pipeline's `max_output_bytes` limit
+/// (default `std.sys.MAX_CAPTURE_BYTES`). `pipefail(true)` makes
+/// `output` fail with the first non-zero stage's `NonZeroExit`
+/// instead of applying the last-stage-only rule above;
+/// `timeout_ms` supplies a timeout to stages that have none. Two cases fall back to the sequential
 /// buffered handoff (each stage to completion, its captured stdout
 /// the next stdin): a single stage, and layers that cannot spawn
 /// natively (`!std.sys.allows_native_spawn()`, such as
@@ -37,11 +42,15 @@ pub struct Pipeline {
     priv stages: Vec<Command>,
     priv stdin_data: Vec<u8>,
     priv stdin_set: bool,
+    priv timeout_ms_value: u64,
+    priv timeout_set: bool,
+    priv max_output_limit: u64,
+    priv pipefail_flag: bool,
 }
 
 /// Creates an empty pipeline; add stages with `pipe`.
 pub fn Pipeline.new() -> Pipeline {
-    Pipeline { stages: [], stdin_data: [], stdin_set: false }
+    Pipeline { stages: [], stdin_data: [], stdin_set: false, timeout_ms_value: 0, timeout_set: false, max_output_limit: 0, pipefail_flag: false }
 }
 
 /// Appends a stage whose stdin is the previous stage's stdout (or this
@@ -70,6 +79,61 @@ pub fn Pipeline.stage_count(p: Pipeline) -> u64 {
     p.stages.len()
 }
 
+impl std.Show for Pipeline {
+    fn show(x: Self, mut s: str) {
+        // Redacted: stage details and stdin bytes are never shown.
+        s.push("Pipeline { stages: ${x.stages.len()}, stdin_bytes: ${x.stdin_data.len()}, pipefail: ${x.pipefail_flag} }")
+    }
+}
+
+/// Bounds each stage at `ms` milliseconds (`0` means no timeout):
+/// stages with their own `Command.timeout_ms` keep theirs, the rest
+/// inherit this bound.
+pub fn Pipeline.timeout_ms(move p: Pipeline, ms: u64) -> Pipeline {
+    p.timeout_ms_value = ms
+    p.timeout_set = true
+    p
+}
+
+/// Caps each captured stream at `limit` bytes (`0` means the stdlib
+/// default): the tighter of a stage's own limit and this pipeline
+/// limit applies to that stage's captured output.
+pub fn Pipeline.max_output_bytes(move p: Pipeline, limit: u64) -> Pipeline {
+    p.max_output_limit = limit
+    p
+}
+
+/// When `enabled`, `output` (and therefore `run`) fails with the first
+/// non-zero stage's `NonZeroExit` rather than reporting only the last
+/// stage's exit code (shell `pipefail` semantics). The default keeps
+/// the last-stage-only rule.
+pub fn Pipeline.pipefail(move p: Pipeline, enabled: bool) -> Pipeline {
+    p.pipefail_flag = enabled
+    p
+}
+
+/// Applies this pipeline's timeout/cap settings to stages that do not
+/// already carry a tighter (or explicit) setting; see `timeout_ms`
+/// and `max_output_bytes`.
+priv fn apply_pipeline_settings(move stages: Vec<Command>, timeout_ms_value: u64, timeout_set: bool, max_output_limit: u64) -> Vec<Command> {
+    let out: Vec<Command> = Vec.with_capacity(stages.len())
+    for stage in move stages {
+        if timeout_set && !stage.timeout_set {
+            stage.timeout_ns_value = ms_to_ns(timeout_ms_value)
+            stage.timeout_set = true
+        }
+        if max_output_limit > 0u64 {
+            let pipe_cap = cap_limit(max_output_limit)
+            if pipe_cap < effective_max_output(stage) {
+                stage.max_output_limit = pipe_cap
+                stage.max_set = true
+            }
+        }
+        out.push(move stage)
+    }
+    out
+}
+
 /// Runs the pipeline, streaming each stage's stdout into the next
 /// stage's stdin concurrently, and returns the last stage's output.
 /// Fails with `EmptyPipeline` when there are no stages, or with
@@ -79,7 +143,8 @@ pub fn Pipeline.output(move p: Pipeline) -> Output needs { std.sys.Process, std.
     if p.stages.is_empty() {
         fail ExecError.EmptyPipeline
     }
-    let Pipeline { stages, stdin_data, stdin_set } = move p
+    let Pipeline { stages, stdin_data, stdin_set, timeout_ms_value, timeout_set, max_output_limit, pipefail_flag } = move p
+    let stages = apply_pipeline_settings(stages, timeout_ms_value, timeout_set, max_output_limit)
     // Validate every stage before spawning any of them (and before
     // the feeder sends a byte), so a malformed later stage can never
     // fire an earlier stage or a `ExecLogger` entry.
@@ -89,14 +154,18 @@ pub fn Pipeline.output(move p: Pipeline) -> Output needs { std.sys.Process, std.
         vi = vi + 1u64
     }
     if stages.len() == 1u64 {
-        return run_sequential_seeded(stages, stdin_data, stdin_set)?
+        return run_sequential_seeded(stages, stdin_data, stdin_set, pipefail_flag)?
     }
     if !std.sys.allows_native_spawn() {
         // The layer cannot spawn natively (std.sys.Process.Test):
         // go straight to the sequential buffered handoff. A real OS
         // EACCES under a native layer never reaches this branch and
         // is reported as SpawnFailed by the streaming stages below.
-        return run_sequential_seeded(stages, stdin_data, stdin_set)?
+        return run_sequential_seeded(stages, stdin_data, stdin_set, pipefail_flag)?
+    }
+    let programs: Vec<str> = Vec.with_capacity(stages.len())
+    for stage in stages {
+        programs.push(stage.prog.clone())
     }
     let in_ch = std.sync.Channel.new<Vec<u8>>(STREAM_CHANNEL_CAP)
     let feeder = in_ch.sink()
@@ -114,6 +183,8 @@ pub fn Pipeline.output(move p: Pipeline) -> Output needs { std.sys.Process, std.
     let last_had_error = false
     let first_cancelled_error: Option<ExecError> = std.Option.None
     let first_real_error: Option<ExecError> = std.Option.None
+    let first_nonzero: Option<ExecError> = std.Option.None
+    let outcome_index = 0u64
     for outcome in move outcomes {
         let StageOutcome { code, stdout, stderr, error, cancelled } = move outcome
         last_had_error = error.is_some()
@@ -129,13 +200,24 @@ pub fn Pipeline.output(move p: Pipeline) -> Output needs { std.sys.Process, std.
             }
             .None => {},
         }
+        if pipefail_flag && code != 0i32 && first_nonzero.is_none() && outcome_index < programs.len() {
+            first_nonzero = .Some(ExecError.NonZeroExit {
+                program: programs[outcome_index].clone(),
+                code,
+                stdout: stdout.clone(),
+                stderr: stderr.clone(),
+            })
+        }
+        outcome_index = outcome_index + 1u64
         last_code = code
         last_stdout = stdout
         last_stderr = stderr
     }
     match first_real_error {
         .Some(e) => fail e,
-        .None => {
+        .None => match first_nonzero {
+            .Some(e) => fail e,
+            .None => {
             if !last_had_error {
                 // The last stage succeeded: a cancelled upstream stage
                 // (stopped because a downstream stage exited early,
@@ -147,6 +229,7 @@ pub fn Pipeline.output(move p: Pipeline) -> Output needs { std.sys.Process, std.
                     .None => Output { code: last_code, stdout: last_stdout, stderr: last_stderr },
                 }
             }
+            }
         }
     }
 }
@@ -156,6 +239,38 @@ pub fn Pipeline.output(move p: Pipeline) -> Output needs { std.sys.Process, std.
 pub fn Pipeline.run(move p: Pipeline) -> Output needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { ExecError } {
     let prog = last_program(p.stages)
     p.output()?.require_ok(prog)?
+}
+
+/// Runs the pipeline like `output` and returns only the last stage's
+/// exit code. With `pipefail(true)` a non-zero earlier stage fails
+/// with `NonZeroExit` instead of reporting a code.
+pub fn Pipeline.status(move p: Pipeline) -> i32 needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { ExecError } {
+    p.output()?.code
+}
+
+/// Runs the pipeline like `run`, then returns its stdout decoded as
+/// strict UTF-8 (`Utf8Error` on invalid bytes) and trimmed.
+pub fn Pipeline.text(move p: Pipeline) -> str needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { ExecError } {
+    let prog = last_program(p.stages)
+    let out = p.output()?.require_ok(prog)?
+    let decoded: Result<str, ExecError> = try {
+        .Ok(std.text.from_utf8_slice(out.stdout)?)
+    } catch {
+        std.Malformed { .. } => .Err(ExecError.Utf8Error { program: prog })
+    }
+    match decoded {
+        .Ok(s) => s.trim(),
+        .Err(e) => fail e,
+    }
+}
+
+/// Runs the pipeline like `run`, then returns its captured stdout
+/// bytes exactly.
+pub fn Pipeline.bytes(move p: Pipeline) -> Vec<u8> needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { ExecError } {
+    let prog = last_program(p.stages)
+    let out = p.output()?.require_ok(prog)?
+    let Output { stdout, .. } = move out
+    stdout
 }
 
 /// The program name of the last stage, or `""` for an empty pipeline.
@@ -174,18 +289,38 @@ priv fn last_program(stages: Vec<Command>) -> str {
 /// pipe buffer on any OS. Only the last stage's output is returned.
 /// The buffered handoff starting from an explicit first-stage input;
 /// `stdin_data` is used only when `stdin_set` holds.
-priv fn run_sequential_seeded(move stages: Vec<Command>, stdin_data: Vec<u8>, stdin_set: bool) -> Output needs { std.sys.Process } fails { ExecError } {
+priv fn run_sequential_seeded(move stages: Vec<Command>, stdin_data: Vec<u8>, stdin_set: bool, pipefail: bool) -> Output needs { std.sys.Process } fails { ExecError } {
     let input: Vec<u8> = if stdin_set { stdin_data } else { [] }
     let last = Output.new()
+    let first_failure: Option<ExecError> = std.Option.None
     let total = stages.len()
-    let idx = 0u64
+    let position = 0u64
     for stage in move stages {
-        stage.stdin_data = input.clone()
+        let is_last_stage = position + 1u64 >= total
+        if !is_last_stage {
+            // Intermediate stderr is discarded, not buffered (see the
+            // streaming path's `Stream.Null`): the bytes are dropped
+            // with the stage's `Output` either way.
+            stage.stderr_mode = .Null
+            stage.stderr_set = true
+        }
+        let prog = stage.prog.clone()
+        // `move input`: the previous stage's stdout buffer becomes this
+        // stage's stdin without a clone.
+        stage.stdin_data = input
         stage.stdin_set = true
         let out = stage.output()?
         let Output { code, stdout, stderr } = move out
-        idx = idx + 1u64
-        if idx >= total {
+        if pipefail && code != 0i32 && first_failure.is_none() {
+            first_failure = .Some(ExecError.NonZeroExit {
+                program: prog,
+                code,
+                stdout: stdout.clone(),
+                stderr: stderr.clone(),
+            })
+        }
+        position = position + 1u64
+        if is_last_stage {
             last = Output { code, stdout, stderr }
             input = []
         } else {
@@ -193,7 +328,10 @@ priv fn run_sequential_seeded(move stages: Vec<Command>, stdin_data: Vec<u8>, st
             last = Output.new()
         }
     }
-    last
+    match first_failure {
+        .Some(e) => fail e,
+        .None => last,
+    }
 }
 
 /// What one streaming stage finished with: its exit code and captured
@@ -326,10 +464,11 @@ priv fn run_stage(cmd: Command, in_ch: std.sync.Channel<Vec<u8>>, out_ch: std.sy
     } else {
         0u64
     }
+    let capture_limit = effective_max_output(cmd)
     let sc = build_sys_command(cmd)
     let opts = std.sys.SpawnOptions.piped()
     opts.stdin = std.sys.StdinMode.Pipe
-    opts.stderr = stream_for(cmd.stderr_mode)
+    opts.stderr = if is_last { stream_for(cmd.stderr_mode) } else { std.sys.Stream.Null }
     if is_last {
         opts.stdout = stream_for(cmd.stdout_mode)
     } else {
@@ -359,6 +498,11 @@ priv fn run_stage(cmd: Command, in_ch: std.sync.Channel<Vec<u8>>, out_ch: std.sy
     let exited = false
     let stdout_buf = std.bytes.Bytes.new()
     let stderr_buf = std.bytes.Bytes.new()
+    // Reusable per-stage scratch, hoisted out of the 1ms poll loop: a
+    // timed-out slice now allocates nothing (the buffers are only
+    // cleared and refilled when bytes actually arrive).
+    let out_scratch = std.bytes.Bytes.new()
+    let err_scratch = std.bytes.Bytes.new()
     let failure: Option<ExecError> = std.Option.None
     let was_cancelled = false
     let downstream_closed = false
@@ -439,9 +583,9 @@ priv fn run_stage(cmd: Command, in_ch: std.sync.Channel<Vec<u8>>, out_ch: std.sy
             }
         }
         if failure.is_none() && !stdout_done && (is_last || !out_pending_ready) {
-            let scratch = std.bytes.Bytes.new()
+            out_scratch.clear()
             let rr: Result<u64, std.sys.IoKind> = try {
-                .Ok(child.read_stdout_within(mut scratch, STAGE_POLL_NS)?)
+                .Ok(child.read_stdout_within(mut out_scratch, STAGE_POLL_NS)?)
             } catch {
                 std.sys.IoError { kind, .. } => .Err(kind)
             }
@@ -449,15 +593,15 @@ priv fn run_stage(cmd: Command, in_ch: std.sync.Channel<Vec<u8>>, out_ch: std.sy
                 .Ok(0u64) => stdout_done = true,
                 .Ok(_) => {
                     if is_last {
-                        stdout_buf.push_bytes(scratch.view_of())
-                        if stdout_buf.len() > std.sys.MAX_CAPTURE_BYTES {
+                        stdout_buf.push_bytes(out_scratch.view_of())
+                        if stdout_buf.len() > capture_limit {
                             failure = .Some(ExecError.IoError {
                                 program: prog.clone(),
                                 message: "captured output exceeded the capture limit",
                             })
                         }
                     } else {
-                        match sink.try_send(scratch.into_vec()) {
+                        match sink.try_send(out_scratch.view_of().to_vec()) {
                             .Ok(()) => {},
                             .Err(std.sync.SendError.Full { item }) => {
                                 out_pending = item
@@ -484,17 +628,22 @@ priv fn run_stage(cmd: Command, in_ch: std.sync.Channel<Vec<u8>>, out_ch: std.sy
             }
         }
         if failure.is_none() && !stderr_done {
-            let scratch = std.bytes.Bytes.new()
+            err_scratch.clear()
             let rr: Result<u64, std.sys.IoKind> = try {
-                .Ok(child.read_stderr_within(mut scratch, STAGE_POLL_NS)?)
+                .Ok(child.read_stderr_within(mut err_scratch, STAGE_POLL_NS)?)
             } catch {
                 std.sys.IoError { kind, .. } => .Err(kind)
             }
             match rr {
                 .Ok(0u64) => stderr_done = true,
                 .Ok(_) => {
-                    stderr_buf.push_bytes(scratch.view_of())
-                    if stderr_buf.len() > std.sys.MAX_CAPTURE_BYTES {
+                    // Intermediate stderr is spawned to `Stream.Null`
+                    // and discarded here unbuffered; only the last
+                    // stage's stderr is captured (and capped).
+                    if is_last {
+                        stderr_buf.push_bytes(err_scratch.view_of())
+                    }
+                    if is_last && stderr_buf.len() > capture_limit {
                         failure = .Some(ExecError.IoError {
                             program: prog.clone(),
                             message: "captured output exceeded the capture limit",
