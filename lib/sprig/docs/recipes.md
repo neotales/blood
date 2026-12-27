@@ -61,7 +61,7 @@ Dates and semver: `now`, `ago`, `date`, `dateInZone`, `dateModify`, `date_in_zon
 
 Environment and flow: `env`, `expandenv`, `fail`, `required`.
 
-`must*` family: `mustAppend`, `mustChunk`, `mustCompact`, `mustDateModify`, `must_date_modify`, `mustDeepCopy`, `mustFirst`, `mustFromJson`, `mustHas`, `mustInitial`, `mustLast`, `mustMerge`, `mustMergeOverwrite`, `mustPrepend`, `mustPush`, `mustRegexFind`, `mustRegexFindAll`, `mustRegexMatch`, `mustRegexReplaceAll`, `mustRegexReplaceAllLiteral`, `mustRegexSplit`, `mustRest`, `mustReverse`, `mustSlice`, `mustToDate`, `mustToJson`, `mustToPrettyJson`, `mustToRawJson`, `mustUniq`, `mustWithout`. The non-`must` forms of fallible helpers return a benign empty or zero result on bad input where the reference does; the `must*` forms fail the render. `fail` and `required` always refuse the render with the rendered message.
+`must*` family: `mustAppend`, `mustChunk`, `mustCompact`, `mustDateModify`, `must_date_modify`, `mustDeepCopy`, `mustFirst`, `mustFromJson`, `mustHas`, `mustInitial`, `mustLast`, `mustMerge`, `mustMergeOverwrite`, `mustPrepend`, `mustPush`, `mustRegexFind`, `mustRegexFindAll`, `mustRegexMatch`, `mustRegexReplaceAll`, `mustRegexReplaceAllLiteral`, `mustRegexSplit`, `mustRest`, `mustReverse`, `mustSlice`, `mustToDate`, `mustToJson`, `mustToPrettyJson`, `mustToRawJson`, `mustUniq`, `mustWithout`. The non-`must` forms of fallible helpers return a benign empty or zero result on bad input where the reference does; the `must*` forms fail the render. `fail` always refuses the render with the rendered message; `required "msg" $val` returns `$val` when non-empty and refuses with `msg` when it is empty.
 
 ## Supported versus not yet supported
 
