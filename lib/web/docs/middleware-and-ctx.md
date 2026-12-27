@@ -31,16 +31,18 @@ ones in `src/`.
 
 ### `handle` (dispatch pipeline)
 
-1. **CORS preflight.** When the route mask allows CORS,
-   `http.cors_preflight` answers `OPTIONS`+`Origin` with `204` before
-   any other work.
-2. **Rate limit.** When enabled for the route, `check_limiter_slot`
+1. **Rate limit.** When enabled for the route, `check_limiter_slot`
    runs one GCRA check keyed by `rate_key(key_header_value,
-   client_ip)` at `meta.start_ns` — *before* session load/mint, CSRF
-   mint/sign, or body form-parsing, so floods are rejected before
-   CSPRNG/store/body costs. Denial answers `429` with `Retry-After`
-   and `X-RateLimit-*` (no minted cookies), and emits `RateLimited`.
-   A misconfigured limiter (`LimiterSlot.valid == false`) denies closed.
+   client_ip)` at `meta.start_ns` — *before* the CORS preflight
+   short-circuit, session load/mint, CSRF mint/sign, or body
+   form-parsing, so preflight and mutation floods alike are rejected
+   before CSPRNG/store/body costs. Denial answers `429` with
+   `Retry-After` and `X-RateLimit-*` (no minted cookies), and emits
+   `RateLimited`. A misconfigured limiter (`LimiterSlot.valid == false`)
+   denies closed.
+2. **CORS preflight.** When the route mask allows CORS (and the request
+   was not rate-limited), `http.cors_preflight` answers
+   `OPTIONS`+`Origin` with `204`.
 3. **Session load.** When `session.enabled` and the mask allows it, the
    session cookie (`SessionConfig.cookie_name`) is loaded through the
    provided `SessionStore` (flash buckets already promoted by the
@@ -58,7 +60,8 @@ ones in `src/`.
    `csrf_check(cfg, method, cookie, presented, origin, host,
    sec_fetch_site)` — safe methods pass; `Sec-Fetch-Site: cross-site`
    always rejects; `Origin` must match `Host` when both are present
-   (or the configured `CsrfConfig.canonical_origin` exactly, when set);
+   (or the configured `CsrfConfig.canonical_origin` exactly, when set) —
+   a present `Origin` with neither fails closed;
    the presented token (first configured header in `cfg.header_names`
    with a non-empty value, else the `cfg.form_field` form field of a
    urlencoded body) must constant-time-equal the verified cookie
@@ -88,17 +91,22 @@ head — including `check_head` rejections, `404`/`405`s, SSE/Pull heads.
 
 `resolve_client_ip(set, xff, peer)`:
 
+- No peer → `"unknown"`: `X-Forwarded-For` is never trusted without a
+  transport peer that matches `proxy.trusted` (fail closed).
 - Present **untrusted** peer → peer wins, `X-Forwarded-For` ignored.
-- Trusted/absent peer → walk XFF right-to-left skipping trusted hops;
-  first untrusted hop is the client; all-trusted → leftmost.
+- **Trusted** peer → walk XFF right-to-left skipping trusted hops;
+  first untrusted hop is the client; all-trusted → leftmost. Hops must
+  be plausible IP literals (`is_plausible_ip_literal`: digits/hex/`.`/`:`
+  only, ≤ 45 bytes); an implausible hop stops the walk at the peer.
 - No source → `"unknown"` (never a guessed loopback address).
 
 `http.Exchange` does not expose the transport peer in `RequestMeta`, so
-the spine passes `peer = None` and the XFF walk is the mechanism. Behind
-a correctly configured edge proxy that walk is sound; a direct client
-bypassing the proxy can claim arbitrary *left* entries, which is why
-only the first untrusted hop is ever reported. Never authorize on
-`client_ip()` values left of that hop. `TrustedProxySet.from_strs`
+the spine passes `peer = None` and, through the spine, `client_ip()` is
+`"unknown"` until the transport grows a peer source (per-client rate
+limiting then keys on `rate.key_header` or the shared `"unknown"`
+bucket). Chain entries left of the first untrusted hop are
+attacker-claimable: only the first untrusted hop is ever reported, and
+never authorize on values left of that hop. `TrustedProxySet.from_strs`
 parses `"10.0.0.0/8"`, exact IPv4 (`/32`), and exact IPv6 literals;
 unparseable entries are dropped (fail closed).
 

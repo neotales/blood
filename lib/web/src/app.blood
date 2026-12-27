@@ -82,13 +82,14 @@ priv fn lookup_mask(
 /// test layers).
 ///
 /// Middleware order (see README for the full table):
-/// `check_head` (request id + extras, host allowlist `421`) → CORS
-/// preflight → rate limit → session load → CSRF mint/check →
+/// `check_head` (request id + extras, host allowlist `421`) → rate limit
+/// → CORS preflight → session load → CSRF mint/check →
 /// `WebApp.handle_outcome` → redirect rewrite (Inertia 303) → compression
 /// → session/CSRF cookies (session only when modified/created, clearing
 /// cookie when destroyed) → CORS headers → `on_send` (security headers +
 /// `X-Request-Id`) → access/metrics events → `on_close` extras eviction.
-/// Rate limiting runs before any session/CSRF/form work so floods are
+/// Rate limiting runs before the CORS preflight short-circuit and any
+/// session/CSRF/form work, so preflight floods and mutations alike are
 /// rejected before CSPRNG, store, or body-parse costs are paid.
 ///
 /// The layer clones the dispatched `http.Request` into each `Ctx` (the
@@ -111,7 +112,10 @@ pub layer AsExchange(move cfg: WebConfig): http.Exchange needs { WebApp, Session
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let router: WebRouter = WebRouter.new()
         WebApp.register(mut router)
-        router.compile_into(mut b)?
+        // The app-level `body_limit` applies to every route (tighter of
+        // the global cap and any per-route mask cap) — without threading
+        // it here the parsed config cap would silently never take effect.
+        router.compile_into_with_body_limit(mut b, cfg.body_limit)?
         std.sync.Shared.with_mutex(masks, { mut map => {
             for id in router.route_ids() {
                 match router.flags_for(id) {
@@ -179,19 +183,13 @@ pub layer AsExchange(move cfg: WebConfig): http.Exchange needs { WebApp, Session
             },
         }
         let extras_live: RequestExtras = extras_base
-        // CORS preflight short-circuit (before rate/session/CSRF work).
-        if flags.cors {
-            match http.cors_preflight(req.wire(), req.rx.view_of(), cfg.cors) {
-                .Some(resp) => return http.Outcome.Reply(resp),
-                .None => (),
-            }
-        }
         // Early-exit response (rate limiting or CSRF rejection), if any.
         let early_resp: Option<http.Response> = Option.None
         let csrf_set_cookie: Option<str> = Option.None
-        // Rate limit FIRST: before session load/mint, CSRF mint/sign, or
-        // any body form-parsing, so floods cost one GCRA check and the
-        // 429 never carries a freshly minted CSRF/session cookie.
+        // Rate limit FIRST: before the CORS preflight short-circuit,
+        // session load/mint, CSRF mint/sign, or any body form-parsing, so
+        // floods (preflight and mutation alike) cost one GCRA check and
+        // the 429 never carries a freshly minted CSRF/session cookie.
         if cfg.rate_limit.enabled && flags.rate_limit {
             let key_header_value: Option<str> = if cfg.rate_limit.key_header.len() > 0u64 {
                 req.header(cfg.rate_limit.key_header)
@@ -203,6 +201,14 @@ pub layer AsExchange(move cfg: WebConfig): http.Exchange needs { WebApp, Session
             if !decision.allowed {
                 EventSink.emit(WebEvent.RateLimited { key, retry_after_secs: decision.retry_after_secs })
                 early_resp = Option.Some(rate_limited_response(decision, cfg.problem_policy))
+            }
+        }
+        // CORS preflight short-circuit (after rate limiting, so preflight
+        // floods are rate-limited too; never overrides a 429 above).
+        if early_resp.is_none() && flags.cors {
+            match http.cors_preflight(req.wire(), req.rx.view_of(), cfg.cors) {
+                .Some(resp) => return http.Outcome.Reply(resp),
+                .None => (),
             }
         }
         // The Cookie header is parsed once and shared by session + CSRF.
@@ -410,19 +416,12 @@ pub layer AsExchange(move cfg: WebConfig): http.Exchange needs { WebApp, Session
             .Some(found) => found.request_id.clone(),
             .None => "req-${meta.request_id}",
         }
-        // Sanitized/generated ids are visible ASCII, so the head can be
-        // moved through the fallible add (clone only as the fallback).
-        if header_value_plausible(rid) {
-            let saved_status: u16 = head.status
-            match (try http.ResponseHead.with_added_header(move head, "X-Request-Id", rid)) {
-                .Ok(updated) => head = updated,
-                .Err(_) => head = http.ResponseHead.new(saved_status),
-            }
-        } else {
-            match (try http.ResponseHead.with_added_header(head.clone(), "X-Request-Id", rid)) {
-                .Ok(updated) => head = updated,
-                .Err(_) => (),
-            }
+        // Clone-then-add: on failure the previous head is preserved
+        // unchanged (moving the head through the fallible add and
+        // substituting a bare head on `Err` would wipe every header).
+        match (try http.ResponseHead.with_added_header(head.clone(), "X-Request-Id", rid)) {
+            .Ok(updated) => head = updated,
+            .Err(_) => (),
         }
     }
 
@@ -553,6 +552,57 @@ pub fn TestClient.get(client: TestClient, target: str) -> http.TestRes needs { h
 /// Dispatches `POST target` with a JSON body.
 pub fn TestClient.post_json<T: std.Json>(client: TestClient, target: str, value: T) -> http.TestRes needs { http.Exchange } {
     client.server.post_json<T>(target, value)
+}
+
+/// Dispatches `POST target` with a text body (`""` body omitted when the
+/// argument is left at its default — `post("/login")` stays a bodiless
+/// POST like `TestReq.post`).
+pub fn TestClient.post(client: TestClient, target: str, body: str = "") -> http.TestRes needs { http.Exchange } {
+    if body.len() == 0u64 {
+        client.server.call(http.TestReq.post(target))
+    } else {
+        client.server.call(http.TestReq.post(target).body_text(body))
+    }
+}
+
+/// Dispatches `PUT target` with a text body (bodiless when `body` is
+/// omitted, like `post`).
+pub fn TestClient.put(client: TestClient, target: str, body: str = "") -> http.TestRes needs { http.Exchange } {
+    if body.len() == 0u64 {
+        client.server.call(http.TestReq.put(target))
+    } else {
+        client.server.call(http.TestReq.put(target).body_text(body))
+    }
+}
+
+/// Dispatches `PUT target` with a JSON body.
+pub fn TestClient.put_json<T: std.Json>(client: TestClient, target: str, value: T) -> http.TestRes needs { http.Exchange } {
+    client.server.call(http.TestReq.put(target).json<T>(value))
+}
+
+/// Dispatches `PATCH target` with a text body (bodiless when `body` is
+/// omitted, like `post`).
+pub fn TestClient.patch(client: TestClient, target: str, body: str = "") -> http.TestRes needs { http.Exchange } {
+    if body.len() == 0u64 {
+        client.server.call(http.TestReq.patch(target))
+    } else {
+        client.server.call(http.TestReq.patch(target).body_text(body))
+    }
+}
+
+/// Dispatches `PATCH target` with a JSON body.
+pub fn TestClient.patch_json<T: std.Json>(client: TestClient, target: str, value: T) -> http.TestRes needs { http.Exchange } {
+    client.server.call(http.TestReq.patch(target).json<T>(value))
+}
+
+/// Dispatches `DELETE target` (with a text body only when `body` is
+/// given — the common case stays bodiless).
+pub fn TestClient.delete(client: TestClient, target: str, body: str = "") -> http.TestRes needs { http.Exchange } {
+    if body.len() == 0u64 {
+        client.server.call(http.TestReq.delete(target))
+    } else {
+        client.server.call(http.TestReq.delete(target).body_text(body))
+    }
 }
 
 /// Serves the provided Exchange with default options (loopback bind;

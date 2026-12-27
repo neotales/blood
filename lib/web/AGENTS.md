@@ -78,7 +78,7 @@ options (no fake nesting):
 ## Middleware order cheatsheet
 
 `check_head`: request-id/extras → host allowlist (`421`).
-`handle`: CORS preflight → rate limit → session load → CSRF mint/check
+`handle`: rate limit → CORS preflight → session load → CSRF mint/check
 (matched routes only) → dispatch → Inertia 303 rewrite →
 compression → session/CSRF cookies (session only when dirty/created;
 clearing cookie when destroyed) → CORS headers → `on_send`
@@ -191,9 +191,11 @@ handler result, and assert the `BodyPlan.Worker` registration purely via
 5. **`as` casts, bare `Some(x)`/`Ok(x)`, `let mut`, `::` paths.**
    Blood: `x.to_u64()`, `.Some(x)`/`Option.Some(x)`, plain `let` (mutable
    until borrowed), dotted paths only.
-6. **Trusting `X-Forwarded-For` without `ProxyConfig.trusted`.**
-   Empty trust = ignore the header (fail closed). Entries left of the
-   first untrusted hop are attacker-claimable — never ACL on them.
+6. **Trusting `X-Forwarded-For` without a trusted peer.** The header is
+   only walked when the transport peer matches `ProxyConfig.trusted`;
+   no peer (the spine passes `None`) or empty trust = ignore it (fail
+   closed to `"unknown"`). Entries left of the first untrusted hop are
+   attacker-claimable — never ACL on them.
 7. **Compression on secret-reflecting pages (BREACH).** Keep compression
    off globally; opt in per public route via the mask.
 8. **Empty secrets.** `csrf.secret == ""` fails every mutation closed;
