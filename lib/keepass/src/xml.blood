@@ -85,19 +85,6 @@ pub fn XmlNode.child(node: XmlNode, name: str) -> Option<XmlNode> {
     .None
 }
 
-/// Returns the index of the first child with the given name (internal:
-/// lets callers borrow the child instead of cloning its subtree).
-priv fn xml_child_index(node: XmlNode, name: str) -> Option<u64> {
-    let i: u64 = 0u64
-    while i < node.children.len() {
-        if node.children[i].name == name {
-            return .Some(i)
-        }
-        i = i + 1u64
-    }
-    .None
-}
-
 /// Returns the text of the first child with the given name, or empty.
 pub fn XmlNode.child_text(node: XmlNode, name: str) -> str {
     match XmlNode.child(node, name) {
@@ -201,7 +188,23 @@ priv fn xml_check_legal_text(text: str) -> () fails { KeepassError } {
 /// decimal and hex numeric character references).
 pub fn xml_unescape(text: str) -> str fails { KeepassError } {
     let bytes = std.bytes.of_str(text)
-    let out: str = ""
+    // Fast path: no entity introducer anywhere -> validate legal
+    // scalars and return the text as-is (one copy), avoiding the
+    // per-scalar rebuild below.
+    let has_amp: bool = false
+    let scan: u64 = 0u64
+    while scan < bytes.len() {
+        if bytes[scan] == 38u8 {
+            has_amp = true
+            break
+        }
+        scan = scan + 1u64
+    }
+    if !has_amp {
+        xml_check_legal_text(text)?
+        return text.clone()
+    }
+    let out: str = std.text.with_capacity(text.len())
     let pos: u64 = 0u64
     while pos < bytes.len() {
         let b: u8 = bytes[pos]
@@ -296,7 +299,18 @@ priv fn xml_parse_dec_cp(digits: str) -> u32 fails { KeepassError } {
 /// and carriage return (as `&#13;` so it survives line-ending
 /// normalization on re-read).
 pub fn xml_escape(text: str) -> str {
-    let out: str = ""
+    // Fast path: nothing to escape -> one clone, no rebuild.
+    let needs: bool = for c0 in text.chars() {
+        if c0 == 38u32 || c0 == 60u32 || c0 == 62u32 || c0 == 34u32 || c0 == 39u32 || c0 == 13u32 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs {
+        return text.clone()
+    }
+    let out: str = std.text.with_capacity(text.len())
     for c in text.chars() {
         if c == 38u32 {
             out.push("&amp;")
@@ -535,10 +549,10 @@ pub fn parse_xml_document(text: str) -> XmlNode fails { KeepassError } {
 pub fn parse_xml_document_with_limits(text: str, limits: Limits) -> XmlNode fails { KeepassError } {
     let data = std.bytes.of_str(text)
     let pos: u64 = 0u64
-    xml_skip_prolog(data.clone(), mut pos)?
+    xml_skip_prolog(data, mut pos)?
     let nodes_seen: u64 = 0u64
-    let root: XmlNode = parse_xml_element_limited(data.clone(), mut pos, 0u64, limits, mut nodes_seen)?
-    xml_skip_prolog(data.clone(), mut pos)?
+    let root: XmlNode = parse_xml_element_limited(data, mut pos, 0u64, limits, mut nodes_seen)?
+    xml_skip_prolog(data, mut pos)?
     if pos != data.len() {
         fail .MalformedXml
     }
@@ -786,7 +800,7 @@ priv fn xml_encode_time(iso: str, is_kdbx4: bool) -> str fails { KeepassError } 
     push_i64_le(mut bytes, seconds)
     std.enc.base64_str(bytes.clone(), std.enc.Base64.Standard)
 }
-priv fn xml_parse_times(node: XmlNode, is_kdbx4: bool) -> Times fails { KeepassError } {
+priv fn xml_parse_times(node: XmlNode, is_kdbx4: bool, mut stream: InnerStream) -> Times fails { KeepassError } {
     let t: Times = Times.new()
     let i: u64 = 0u64
     while i < node.children.len() {
@@ -805,6 +819,8 @@ priv fn xml_parse_times(node: XmlNode, is_kdbx4: bool) -> Times fails { KeepassE
             t.expires = xml_bool_true(child.text)
         } else if child.name == "UsageCount" {
             t.usage_count = xml_parse_u64_or(child.text, 0u64)
+        } else {
+            xml_advance_unknown(child, mut stream)?
         }
         i = i + 1u64
     }
@@ -830,30 +846,165 @@ priv fn xml_decode_protected_text(text: str, protected: bool, mut stream: InnerS
     }
     let compact: str = xml_compact_ws(text)
     let bytes = try { std.enc.base64_decode_vec(std.bytes.of_str(compact), std.enc.Base64.Standard)? } catch { e => fail .MalformedXml }
-    let plain: Vec<u8> = InnerStream.transform(mut stream, bytes.clone())
+    let plain: Vec<u8> = InnerStream.transform(mut stream, bytes)
+    defer std.mem.volatile_zero_slice(mut plain)
     let decoded_text: str = try { std.text.from_utf8_slice(plain)? } catch { e => fail .MalformedXml }
-    std.mem.volatile_zero(mut plain)
+    std.mem.volatile_zero_slice(mut plain)
     decoded_text
 }
 
-priv fn xml_parse_string_field(node: XmlNode, mut stream: InnerStream) -> Field fails { KeepassError } {
-    let key: str = XmlNode.child_text(node, "Key")
-    let value_node: Option<XmlNode> = XmlNode.child(node, "Value")
-    match value_node {
-        .Some(value) => {
-            let protected_flag: bool = xml_bool_true(XmlNode.attr(value, "Protected"))
-            let decoded: str = xml_decode_protected_text(value.text, protected_flag, mut stream)?
-            Field { key: key, value: decoded, protected: protected_flag }
+/// Advances the inner stream past every `Protected="True"` payload in
+/// an unrecognized subtree, in document order. KeePass consumes
+/// keystream for protected values wherever they appear; skipping an
+/// unknown protected element without advancing would silently corrupt
+/// every subsequently decoded password. Malformed base64 in such an
+/// element fails explicitly instead of guessing a length.
+priv fn xml_advance_unknown(node: XmlNode, mut stream: InnerStream) -> () fails { KeepassError } {
+    if xml_bool_true(XmlNode.attr(node, "Protected")) {
+        let compact: str = xml_compact_ws(node.text)
+        if !compact.is_empty() {
+            let bytes = try { std.enc.base64_decode_vec(std.bytes.of_str(compact), std.enc.Base64.Standard)? } catch { e => fail .MalformedXml }
+            InnerStream.advance(mut stream, bytes.len())
         }
-        .None => Field { key: key, value: "", protected: false },
+        return
+    }
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        xml_advance_unknown(node.children[i], mut stream)?
+        i = i + 1u64
+    }
+}
+
+/// Parses a KeePass tri-state boolean element (`True`/`False`/`null`).
+priv fn xml_parse_opt_bool(text: str) -> Option<bool> {
+    let t: str = text.trim().clone()
+    if t == "True" || t == "true" || t == "TRUE" || t == "1" {
+        .Some(true)
+    } else if t == "False" || t == "false" || t == "FALSE" || t == "0" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Parses an optional UUID element: empty text (for example
+/// `<CustomIconUUID/>` or `<PreviousParentGroup/>`) means absent
+/// (`.None`), not the zero UUID. A present non-empty value is parsed
+/// normally (including an explicit zero UUID).
+priv fn xml_parse_opt_uuid(text: str) -> Option<Uuid> fails { KeepassError } {
+    if text.trim().is_empty() {
+        return .None
+    }
+    .Some(Uuid.from_base64(text)?)
+}
+
+/// Parses a `CustomData` element (`String` items pre-4.1, `Item` items
+/// in 4.1 with per-item modification times), in document order.
+priv fn xml_parse_custom_data(node: XmlNode, is_kdbx4: bool, mut stream: InnerStream) -> Vec<CustomDataItem> fails { KeepassError } {
+    let out: Vec<CustomDataItem> = []
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        let item: XmlNode = node.children[i]
+        if item.name == "String" || item.name == "Item" {
+            let key: str = ""
+            let value: str = ""
+            let lmt: str = ""
+            let prot: bool = false
+            let j: u64 = 0u64
+            while j < item.children.len() {
+                let child: XmlNode = item.children[j]
+                if child.name == "Key" {
+                    key = child.text.clone()
+                } else if child.name == "Value" {
+                    prot = xml_bool_true(XmlNode.attr(child, "Protected"))
+                    value = xml_decode_protected_text(child.text, prot, mut stream)?
+                } else if child.name == "LastModificationTime" {
+                    lmt = xml_decode_time(child.text, is_kdbx4)?
+                } else {
+                    xml_advance_unknown(child, mut stream)?
+                }
+                j = j + 1u64
+            }
+            out.push(CustomDataItem { key: key, value: value, last_modification_time: lmt, protected: prot })
+        } else {
+            xml_advance_unknown(item, mut stream)?
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Parses an `AutoType` element.
+priv fn xml_parse_auto_type(node: XmlNode, mut stream: InnerStream) -> AutoType fails { KeepassError } {
+    let at: AutoType = AutoType.new()
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        let child: XmlNode = node.children[i]
+        if child.name == "Enabled" {
+            at.enabled = xml_bool_true(child.text)
+        } else if child.name == "DataTransferObfuscation" {
+            at.obfuscation = xml_clamp_i32(xml_parse_i64_or(child.text, at.obfuscation.to_i64()))
+        } else if child.name == "DefaultSequence" {
+            at.default_sequence = child.text.clone()
+        } else if child.name == "Association" {
+            let assoc: AutoTypeAssociation = AutoTypeAssociation { window: "", keystroke_sequence: "" }
+            let j: u64 = 0u64
+            while j < child.children.len() {
+                let sub: XmlNode = child.children[j]
+                if sub.name == "Window" {
+                    assoc.window = sub.text.clone()
+                } else if sub.name == "KeystrokeSequence" {
+                    assoc.keystroke_sequence = sub.text.clone()
+                } else {
+                    xml_advance_unknown(sub, mut stream)?
+                }
+                j = j + 1u64
+            }
+            at.associations.push(assoc)
+        } else {
+            xml_advance_unknown(child, mut stream)?
+        }
+        i = i + 1u64
+    }
+    at
+}
+
+priv fn xml_parse_string_field(node: XmlNode, mut stream: InnerStream) -> Field fails { KeepassError } {
+    let key: str = ""
+    let value: str = ""
+    let protected_flag: bool = false
+    let seen_value: bool = false
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        let child: XmlNode = node.children[i]
+        if child.name == "Key" {
+            key = child.text.clone()
+        } else if child.name == "Value" {
+            seen_value = true
+            protected_flag = xml_bool_true(XmlNode.attr(child, "Protected"))
+            value = xml_decode_protected_text(child.text, protected_flag, mut stream)?
+        } else {
+            xml_advance_unknown(child, mut stream)?
+        }
+        i = i + 1u64
+    }
+    if seen_value {
+        Field { key: key, value: value, protected: protected_flag }
+    } else {
+        Field { key: key, value: "", protected: false }
     }
 }
 
 priv fn xml_parse_binary(node: XmlNode, mut stream: InnerStream, pool: Vec<BinaryAttachment>, limits: Limits, mut binary_total: u64) -> Attachment fails { KeepassError } {
-    let key: str = XmlNode.child_text(node, "Key")
-    let value_node: Option<XmlNode> = XmlNode.child(node, "Value")
-    match value_node {
-        .Some(value) => {
+    let key: str = ""
+    let data: Vec<u8> = []
+    let att_protected: bool = false
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        let value: XmlNode = node.children[i]
+        if value.name == "Key" {
+            key = value.text.clone()
+        } else if value.name == "Value" {
             if XmlNode.has_attr(value, "Ref") {
                 let ref_text: str = XmlNode.attr(value, "Ref")
                 let idx: u64 = xml_parse_u64_or(ref_text, 18446744073709551615u64)
@@ -861,10 +1012,11 @@ priv fn xml_parse_binary(node: XmlNode, mut stream: InnerStream, pool: Vec<Binar
                     fail .MalformedXml
                 }
                 xml_charge_binary(pool[idx].data.len(), limits, mut binary_total)?
-                let record: BinaryAttachment = pool[idx].clone()
-                Attachment { name: key, data: record.data.clone(), protected: record.protected }
+                att_protected = pool[idx].protected
+                data = pool[idx].data.clone()
             } else {
                 let protected_flag: bool = xml_bool_true(XmlNode.attr(value, "Protected"))
+                att_protected = protected_flag
                 let compact: str = xml_compact_ws(value.text)
                 let decoded: Vec<u8> = []
                 if compact.is_empty() {
@@ -873,14 +1025,17 @@ priv fn xml_parse_binary(node: XmlNode, mut stream: InnerStream, pool: Vec<Binar
                     decoded = try { std.enc.base64_decode_vec(std.bytes.of_str(compact), std.enc.Base64.Standard)? } catch { e => fail .MalformedXml }
                 }
                 if protected_flag {
-                    decoded = InnerStream.transform(mut stream, decoded.clone())
+                    decoded = InnerStream.transform(mut stream, decoded)
                 }
                 xml_charge_binary(decoded.len(), limits, mut binary_total)?
-                Attachment { name: key, data: decoded, protected: protected_flag }
+                data = decoded
             }
+        } else {
+            xml_advance_unknown(value, mut stream)?
         }
-        .None => Attachment { name: key, data: [], protected: false },
+        i = i + 1u64
     }
+    Attachment { name: key, data: data, protected: att_protected }
 }
 
 priv fn xml_parse_entry(node: XmlNode, mut stream: InnerStream, mut pool: Vec<BinaryAttachment>, is_kdbx4: bool, limits: Limits, mut binary_total: u64) -> Entry fails { KeepassError } {
@@ -892,6 +1047,8 @@ priv fn xml_parse_entry(node: XmlNode, mut stream: InnerStream, mut pool: Vec<Bi
             e.uuid = Uuid.from_base64(child.text)?
         } else if child.name == "IconID" {
             e.icon_id = xml_clamp_u32(xml_parse_u64_or(child.text, 0u64))
+        } else if child.name == "CustomIconUUID" {
+            e.custom_icon_uuid = xml_parse_opt_uuid(child.text)?
         } else if child.name == "ForegroundColor" {
             e.foreground_color = child.text.clone()
         } else if child.name == "BackgroundColor" {
@@ -899,7 +1056,7 @@ priv fn xml_parse_entry(node: XmlNode, mut stream: InnerStream, mut pool: Vec<Bi
         } else if child.name == "OverrideURL" {
             e.override_url = child.text.clone()
         } else if child.name == "Times" {
-            e.times = xml_parse_times(child, is_kdbx4)?
+            e.times = xml_parse_times(child, is_kdbx4, mut stream)?
         } else if child.name == "Tags" {
             e.tags = xml_parse_tags(child.text)
         } else if child.name == "String" {
@@ -908,6 +1065,14 @@ priv fn xml_parse_entry(node: XmlNode, mut stream: InnerStream, mut pool: Vec<Bi
         } else if child.name == "Binary" {
             let attachment: Attachment = xml_parse_binary(child, mut stream, pool, limits, mut binary_total)?
             e.attachments.push(attachment)
+        } else if child.name == "AutoType" {
+            e.auto_type = .Some(xml_parse_auto_type(child, mut stream)?)
+        } else if child.name == "QualityCheck" {
+            e.quality_check = xml_parse_opt_bool(child.text)
+        } else if child.name == "PreviousParentGroup" {
+            e.previous_parent_group = xml_parse_opt_uuid(child.text)?
+        } else if child.name == "CustomData" {
+            e.custom_data = xml_parse_custom_data(child, is_kdbx4, mut stream)?
         } else if child.name == "History" {
             let j: u64 = 0u64
             while j < child.children.len() {
@@ -915,9 +1080,13 @@ priv fn xml_parse_entry(node: XmlNode, mut stream: InnerStream, mut pool: Vec<Bi
                 if hist.name == "Entry" {
                     let snapshot: Entry = xml_parse_entry(hist, mut stream, mut pool, is_kdbx4, limits, mut binary_total)?
                     e.history.push(snapshot)
+                } else {
+                    xml_advance_unknown(hist, mut stream)?
                 }
                 j = j + 1u64
             }
+        } else {
+            xml_advance_unknown(child, mut stream)?
         }
         i = i + 1u64
     }
@@ -937,8 +1106,22 @@ priv fn xml_parse_group(node: XmlNode, mut stream: InnerStream, mut pool: Vec<Bi
             g.notes = child.text.clone()
         } else if child.name == "IconID" {
             g.icon_id = xml_clamp_u32(xml_parse_u64_or(child.text, 0u64))
+        } else if child.name == "CustomIconUUID" {
+            g.custom_icon_uuid = xml_parse_opt_uuid(child.text)?
         } else if child.name == "Times" {
-            g.times = xml_parse_times(child, is_kdbx4)?
+            g.times = xml_parse_times(child, is_kdbx4, mut stream)?
+        } else if child.name == "IsExpanded" {
+            g.is_expanded = xml_bool_true(child.text)
+        } else if child.name == "DefaultAutoTypeSequence" {
+            g.default_auto_type_sequence = child.text.clone()
+        } else if child.name == "EnableAutoType" {
+            g.enable_auto_type = xml_parse_opt_bool(child.text)
+        } else if child.name == "EnableSearching" {
+            g.enable_searching = xml_parse_opt_bool(child.text)
+        } else if child.name == "PreviousParentGroup" {
+            g.previous_parent_group = xml_parse_opt_uuid(child.text)?
+        } else if child.name == "CustomData" {
+            g.custom_data = xml_parse_custom_data(child, is_kdbx4, mut stream)?
         } else if child.name == "Tags" {
             g.tags = xml_parse_tags(child.text)
         } else if child.name == "Group" {
@@ -947,13 +1130,15 @@ priv fn xml_parse_group(node: XmlNode, mut stream: InnerStream, mut pool: Vec<Bi
         } else if child.name == "Entry" {
             let entry: Entry = xml_parse_entry(child, mut stream, mut pool, is_kdbx4, limits, mut binary_total)?
             g.entries.push(entry)
+        } else {
+            xml_advance_unknown(child, mut stream)?
         }
         i = i + 1u64
     }
     g
 }
 
-priv fn xml_parse_meta(node: XmlNode, meta: Meta, mut stream: InnerStream, mut pool: Vec<BinaryAttachment>, limits: Limits, mut binary_total: u64) -> Meta fails { KeepassError } {
+priv fn xml_parse_meta(node: XmlNode, meta: Meta, mut stream: InnerStream, mut pool: Vec<BinaryAttachment>, is_kdbx4: bool, limits: Limits, mut binary_total: u64) -> Meta fails { KeepassError } {
     let m: Meta = meta.clone()
     let i: u64 = 0u64
     while i < node.children.len() {
@@ -972,6 +1157,73 @@ priv fn xml_parse_meta(node: XmlNode, meta: Meta, mut stream: InnerStream, mut p
             m.history_max_items = xml_clamp_i32(xml_parse_i64_or(child.text, m.history_max_items.to_i64()))
         } else if child.name == "HistoryMaxSize" {
             m.history_max_size = xml_parse_i64_or(child.text, m.history_max_size)
+        } else if child.name == "HeaderHash" {
+            m.header_hash = child.text.trim().clone()
+        } else if child.name == "DefaultUserName" {
+            m.default_user_name = child.text.clone()
+        } else if child.name == "Color" {
+            m.color = child.text.clone()
+        } else if child.name == "MaintenanceHistoryDays" {
+            m.maintenance_history_days = xml_parse_i64_or(child.text, m.maintenance_history_days)
+        } else if child.name == "MemoryProtection" {
+            let mp_i: u64 = 0u64
+            while mp_i < child.children.len() {
+                let mp_child: XmlNode = child.children[mp_i]
+                if mp_child.name == "ProtectTitle" {
+                    m.memory_protection.protect_title = xml_bool_true(mp_child.text)
+                } else if mp_child.name == "ProtectUserName" {
+                    m.memory_protection.protect_user_name = xml_bool_true(mp_child.text)
+                } else if mp_child.name == "ProtectPassword" {
+                    m.memory_protection.protect_password = xml_bool_true(mp_child.text)
+                } else if mp_child.name == "ProtectURL" {
+                    m.memory_protection.protect_url = xml_bool_true(mp_child.text)
+                } else if mp_child.name == "ProtectNotes" {
+                    m.memory_protection.protect_notes = xml_bool_true(mp_child.text)
+                } else {
+                    xml_advance_unknown(mp_child, mut stream)?
+                }
+                mp_i = mp_i + 1u64
+            }
+        } else if child.name == "CustomIcons" {
+            let ic_i: u64 = 0u64
+            while ic_i < child.children.len() {
+                let icon_node: XmlNode = child.children[ic_i]
+                if icon_node.name == "Icon" {
+                    let icon: CustomIcon = CustomIcon { uuid: Uuid.zero(), data: [], name: "", last_modification_time: "" }
+                    let ic_j: u64 = 0u64
+                    while ic_j < icon_node.children.len() {
+                        let ic_child: XmlNode = icon_node.children[ic_j]
+                        if ic_child.name == "UUID" {
+                            icon.uuid = Uuid.from_base64(ic_child.text)?
+                        } else if ic_child.name == "Name" {
+                            icon.name = ic_child.text.clone()
+                        } else if ic_child.name == "LastModificationTime" {
+                            icon.last_modification_time = xml_decode_time(ic_child.text, is_kdbx4)?
+                        } else if ic_child.name == "Data" {
+                            let compact_ic: str = xml_compact_ws(ic_child.text)
+                            if !compact_ic.is_empty() {
+                                icon.data = try { std.enc.base64_decode_vec(std.bytes.of_str(compact_ic), std.enc.Base64.Standard)? } catch { e => fail .MalformedXml }
+                            }
+                        } else {
+                            xml_advance_unknown(ic_child, mut stream)?
+                        }
+                        ic_j = ic_j + 1u64
+                    }
+                    // Custom icon payloads share the cumulative binary
+                    // budget (per-record and total bytes, and record
+                    // count) with every other binary in the vault.
+                    if m.custom_icons.len() >= limits.max_binary_records {
+                        fail .LimitExceeded
+                    }
+                    xml_charge_binary(icon.data.len(), limits, mut binary_total)?
+                    m.custom_icons.push(icon)
+                } else {
+                    xml_advance_unknown(icon_node, mut stream)?
+                }
+                ic_i = ic_i + 1u64
+            }
+        } else if child.name == "CustomData" {
+            m.custom_data = xml_parse_custom_data(child, is_kdbx4, mut stream)?
         } else if child.name == "Binaries" {
             let seen_ids: Vec<u64> = []
             let j: u64 = 0u64
@@ -986,7 +1238,7 @@ priv fn xml_parse_meta(node: XmlNode, meta: Meta, mut stream: InnerStream, mut p
                         decoded = try { std.enc.base64_decode_vec(std.bytes.of_str(compact), std.enc.Base64.Standard)? } catch { e => fail .MalformedXml }
                     }
                     if protected_flag {
-                        decoded = InnerStream.transform(mut stream, decoded.clone())
+                        decoded = InnerStream.transform(mut stream, decoded)
                     }
                     if compressed_flag {
                         // Cumulative budget, not a fresh per-record one:
@@ -995,7 +1247,7 @@ priv fn xml_parse_meta(node: XmlNode, meta: Meta, mut stream: InnerStream, mut p
                         let remaining_total: u64 = if binary_total > limits.max_binary_bytes { 0u64 } else { limits.max_binary_bytes - binary_total }
                         let per_record: u64 = if limits.max_binary_record_bytes < remaining_total { limits.max_binary_record_bytes } else { remaining_total }
                         let eff_limits: Limits = Limits { max_decompressed_bytes: per_record, ..limits }
-                        decoded = decompress_payload(.Gzip, decoded.clone(), eff_limits)?
+                        decoded = decompress_payload(.Gzip, decoded, eff_limits)?
                     }
                     xml_charge_binary(decoded.len(), limits, mut binary_total)?
                     let record: BinaryAttachment = BinaryAttachment { data: decoded, protected: protected_flag }
@@ -1029,9 +1281,13 @@ priv fn xml_parse_meta(node: XmlNode, meta: Meta, mut stream: InnerStream, mut p
                     } else {
                         pool.push(record)
                     }
+                } else {
+                    xml_advance_unknown(binary, mut stream)?
                 }
                 j = j + 1u64
             }
+        } else {
+            xml_advance_unknown(child, mut stream)?
         }
         i = i + 1u64
     }
@@ -1062,28 +1318,85 @@ pub fn parse_database_xml(xml_data: [u8], mut stream: InnerStream, mut pool: Vec
         binary_total = binary_total + pool[pool_i].data.len()
         pool_i = pool_i + 1u64
     }
+    // Single document-order pass over the root's children: Meta and
+    // Root are dispatched in position, and any unrecognized element
+    // (at any level) has its protected payloads advanced past, so the
+    // inner stream never desynchronizes.
     let meta: Meta = Meta.new()
-    match xml_child_index(root, "Meta") {
-        .Some(meta_idx) => {
-            meta = xml_parse_meta(root.children[meta_idx], meta, mut stream, mut pool, limits, mut binary_total)?
+    let root_group_opt: Option<Group> = .None
+    let deleted: Vec<DeletedObject> = []
+    let ri: u64 = 0u64
+    while ri < root.children.len() {
+        let child: XmlNode = root.children[ri]
+        if child.name == "Meta" {
+            meta = xml_parse_meta(child, meta, mut stream, mut pool, is_kdbx4, limits, mut binary_total)?
+        } else if child.name == "Root" {
+            let rj: u64 = 0u64
+            while rj < child.children.len() {
+                let rchild: XmlNode = child.children[rj]
+                if rchild.name == "Group" {
+                    root_group_opt = .Some(xml_parse_group(rchild, mut stream, mut pool, is_kdbx4, limits, mut binary_total)?)
+                } else if rchild.name == "DeletedObjects" {
+                    let dj: u64 = 0u64
+                    while dj < rchild.children.len() {
+                        let dobj: XmlNode = rchild.children[dj]
+                        if dobj.name == "DeletedObject" {
+                            let deleted_obj: DeletedObject = DeletedObject { uuid: Uuid.zero(), deletion_time: "" }
+                            let dk: u64 = 0u64
+                            while dk < dobj.children.len() {
+                                let dchild: XmlNode = dobj.children[dk]
+                                if dchild.name == "UUID" {
+                                    deleted_obj.uuid = Uuid.from_base64(dchild.text)?
+                                } else if dchild.name == "DeletionTime" {
+                                    deleted_obj.deletion_time = xml_decode_time(dchild.text, is_kdbx4)?
+                                } else {
+                                    xml_advance_unknown(dchild, mut stream)?
+                                }
+                                dk = dk + 1u64
+                            }
+                            deleted.push(deleted_obj)
+                        } else {
+                            xml_advance_unknown(dobj, mut stream)?
+                        }
+                        dj = dj + 1u64
+                    }
+                } else {
+                    xml_advance_unknown(rchild, mut stream)?
+                }
+                rj = rj + 1u64
+            }
+        } else {
+            xml_advance_unknown(child, mut stream)?
         }
-        .None => {}
+        ri = ri + 1u64
     }
-    let root_group: Group = match xml_child_index(root, "Root") {
-        .Some(root_idx) => match xml_child_index(root.children[root_idx], "Group") {
-            .Some(group_idx) => xml_parse_group(root.children[root_idx].children[group_idx], mut stream, mut pool, is_kdbx4, limits, mut binary_total)?,
-            .None => fail .MalformedXml,
-        },
+    let root_group: Group = match move root_group_opt {
+        .Some(g) => g,
         .None => fail .MalformedXml,
     }
     KeePassDb {
-        meta: meta.clone(),
+        meta: meta,
         root: root_group,
         binaries: pool.clone(),
         public_custom_data: VariantDictionary.new(),
+        deleted_objects: deleted,
     }
 }
 
+/// Hash-index key for one binary record: protection flag plus the
+/// hex of the payload's SHA-256 digest (never the payload itself, so
+/// no unwipeable `str` copy of attachment plaintext is retained as a
+/// map key). Collisions are resolved by byte equality in
+/// `xml_ensure_binary`.
+priv fn xml_binary_index_key(data: [u8], protected: bool) -> str {
+    let flag: str = if protected { "1:" } else { "0:" }
+    let digest: [u8; 32] = std.crypto.sha256(data)
+    let hex: str = std.enc.hex_str(digest)
+    std.mem.volatile_zero(mut digest)
+    "${flag}${hex}"
+}
+
+/// Byte-for-byte equality of two byte slices.
 priv fn xml_bytes_equal(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() {
         return false
@@ -1098,41 +1411,56 @@ priv fn xml_bytes_equal(a: [u8], b: [u8]) -> bool {
     true
 }
 
-priv fn xml_ensure_binary(mut pool: Vec<BinaryAttachment>, data: [u8], protected: bool) -> u64 {
-    let i: u64 = 0u64
-    while i < pool.len() {
-        if pool[i].protected == protected && xml_bytes_equal(pool[i].data, data) {
-            return i
+priv fn xml_ensure_binary(mut pool: Vec<BinaryAttachment>, data: [u8], protected: bool, mut index: Map<str, u64>) -> u64 {
+    let key: str = xml_binary_index_key(data, protected)
+    match Map.get_view(index, key.clone()) {
+        .Some(idx) => {
+            let found_at: u64 = idx.to_owned()
+            if found_at < pool.len() && pool[found_at].protected == protected && xml_bytes_equal(pool[found_at].data, data) {
+                found_at
+            } else {
+                // Hash collision with different payload bytes: append
+                // the new record (the index keeps pointing at the
+                // first record for this key; a later lookup of this
+                // payload will collide again and append again rather
+                // than ever aliasing the wrong bytes).
+                let at: u64 = pool.len()
+                pool.push(BinaryAttachment { data: bytes_slice(data, 0u64, data.len()), protected: protected })
+                at
+            }
         }
-        i = i + 1u64
+        .None => {
+            let at: u64 = pool.len()
+            pool.push(BinaryAttachment { data: bytes_slice(data, 0u64, data.len()), protected: protected })
+            Map.insert(mut index, key, at)
+            at
+        }
     }
-    pool.push(BinaryAttachment { data: bytes_slice(data, 0u64, data.len()), protected: protected })
-    pool.len() - 1u64
 }
 
-priv fn xml_collect_entry_binaries(e: Entry, mut pool: Vec<BinaryAttachment>) {
+priv fn xml_collect_entry_binaries(e: Entry, mut pool: Vec<BinaryAttachment>, mut index: Map<str, u64>) {
     let i: u64 = 0u64
     while i < e.attachments.len() {
-        let att: Attachment = e.attachments[i].clone()
-        xml_ensure_binary(mut pool, att.data.clone(), att.protected)
+        let att: Attachment = e.attachments[i]
+        xml_ensure_binary(mut pool, att.data, att.protected, mut index)
         i = i + 1u64
     }
     let j: u64 = 0u64
     while j < e.history.len() {
-        xml_collect_entry_binaries(e.history[j].clone(), mut pool)
+        xml_collect_entry_binaries(e.history[j], mut pool, mut index)
         j = j + 1u64
     }
 }
 
-priv fn xml_collect_group_binaries(g: Group, mut pool: Vec<BinaryAttachment>) {
+priv fn xml_collect_group_binaries(g: Group, mut pool: Vec<BinaryAttachment>, mut index: Map<str, u64>) {
     let i: u64 = 0u64
     while i < g.groups.len() {
-        xml_collect_group_binaries(g.groups[i].clone(), mut pool)
+        xml_collect_group_binaries(g.groups[i], mut pool, mut index)
         i = i + 1u64
     }
     let j: u64 = 0u64
     while j < g.entries.len() {
-        xml_collect_entry_binaries(g.entries[j].clone(), mut pool)
+        xml_collect_entry_binaries(g.entries[j], mut pool, mut index)
         j = j + 1u64
     }
 }
@@ -1140,8 +1468,19 @@ priv fn xml_collect_group_binaries(g: Group, mut pool: Vec<BinaryAttachment>) {
 /// Ensures every attachment payload in the database is present in
 /// `pool`, returning the completed pool through the mutable borrow.
 /// Used before serialization so binary references are stable.
+/// Deduplication is hash-indexed (`Map` from payload key to pool
+/// index, seeded from any records already in `pool`).
 pub fn collect_database_binaries(db: KeePassDb, mut pool: Vec<BinaryAttachment>) {
-    xml_collect_group_binaries(db.root, mut pool)
+    let index: Map<str, u64> = Map.new<str, u64>()
+    let i: u64 = 0u64
+    while i < pool.len() {
+        let seed_key: str = xml_binary_index_key(pool[i].data, pool[i].protected)
+        if !Map.contains(index, seed_key.clone()) {
+            Map.insert(mut index, seed_key, i)
+        }
+        i = i + 1u64
+    }
+    xml_collect_group_binaries(db.root, mut pool, mut index)
 }
 
 priv fn xml_write_times(mut out: str, t: Times, is_kdbx4: bool) -> () fails { KeepassError } {
@@ -1182,16 +1521,69 @@ priv fn xml_write_tags(mut out: str, tags: Vec<str>) {
         if i > 0u64 {
             joined.push(";")
         }
-        joined.push(xml_escape(tags[i].clone()))
+        joined.push(xml_escape(tags[i]))
         i = i + 1u64
     }
     out.push("<Tags>${joined}</Tags>")
+}
+
+/// Writes a `CustomData` element (skipped when empty). Items with a
+/// modification time use the KDBX 4.1 `Item` form; others use the
+/// legacy `String` form. Protected items are XORed with `stream`
+/// (consumed in document order) and written as
+/// `<Value Protected="True">`, so they round-trip as protected
+/// instead of plaintext.
+priv fn xml_write_custom_data(mut out: str, items: Vec<CustomDataItem>, is_kdbx4: bool, mut stream: InnerStream) -> () fails { KeepassError } {
+    if items.is_empty() {
+        return
+    }
+    out.push("<CustomData>")
+    let i: u64 = 0u64
+    while i < items.len() {
+        let item: CustomDataItem = items[i]
+        let value_xml: str = if item.protected {
+            let plain: Vec<u8> = std.bytes.of_str(item.value)
+            let encrypted: Vec<u8> = InnerStream.transform(mut stream, plain)
+            std.mem.volatile_zero_slice(mut plain)
+            "<Value Protected=\"True\">${xml_escape(std.enc.base64_str(encrypted, std.enc.Base64.Standard))}</Value>"
+        } else {
+            "<Value>${xml_escape(item.value)}</Value>"
+        }
+        if item.last_modification_time.is_empty() {
+            out.push("<String><Key>${xml_escape(item.key)}</Key>${value_xml}</String>")
+        } else {
+            out.push("<Item><Key>${xml_escape(item.key)}</Key>${value_xml}<LastModificationTime>${xml_escape(xml_encode_time(item.last_modification_time, is_kdbx4)?)}</LastModificationTime></Item>")
+        }
+        i = i + 1u64
+    }
+    out.push("</CustomData>")
+}
+
+/// Writes an `AutoType` element.
+priv fn xml_write_auto_type(mut out: str, at: AutoType) {
+    out.push("<AutoType><Enabled>${if at.enabled { "True" } else { "False" }}</Enabled><DataTransferObfuscation>${at.obfuscation}</DataTransferObfuscation>")
+    if !at.default_sequence.is_empty() {
+        out.push("<DefaultSequence>${xml_escape(at.default_sequence)}</DefaultSequence>")
+    }
+    let i: u64 = 0u64
+    while i < at.associations.len() {
+        let assoc: AutoTypeAssociation = at.associations[i]
+        out.push("<Association><Window>${xml_escape(assoc.window)}</Window><KeystrokeSequence>${xml_escape(assoc.keystroke_sequence)}</KeystrokeSequence></Association>")
+        i = i + 1u64
+    }
+    out.push("</AutoType>")
 }
 
 priv fn xml_write_entry(mut out: str, e: Entry, mut stream: InnerStream, pool: Vec<BinaryAttachment>, is_kdbx4: bool) -> () fails { KeepassError } {
     out.push("<Entry>")
     out.push("<UUID>${Uuid.to_base64(e.uuid)}</UUID>")
     out.push("<IconID>${e.icon_id}</IconID>")
+    match e.custom_icon_uuid {
+        .Some(icon_uuid) => {
+            out.push("<CustomIconUUID>${Uuid.to_base64(icon_uuid)}</CustomIconUUID>")
+        }
+        .None => {}
+    }
     if !e.foreground_color.is_empty() {
         out.push("<ForegroundColor>${xml_escape(e.foreground_color)}</ForegroundColor>")
     }
@@ -1201,17 +1593,23 @@ priv fn xml_write_entry(mut out: str, e: Entry, mut stream: InnerStream, pool: V
     if !e.override_url.is_empty() {
         out.push("<OverrideURL>${xml_escape(e.override_url)}</OverrideURL>")
     }
+    match e.previous_parent_group {
+        .Some(parent_uuid) => {
+            out.push("<PreviousParentGroup>${Uuid.to_base64(parent_uuid)}</PreviousParentGroup>")
+        }
+        .None => {}
+    }
     xml_write_times(mut out, e.times, is_kdbx4)?
     xml_write_tags(mut out, e.tags)
     let i: u64 = 0u64
     while i < e.fields.len() {
-        let field: Field = e.fields[i].clone()
+        let field: Field = e.fields[i]
         out.push("<String><Key>${xml_escape(field.key)}</Key>")
         if field.protected {
             let plain: Vec<u8> = std.bytes.of_str(field.value)
-            let encrypted: Vec<u8> = InnerStream.transform(mut stream, plain.clone())
-            std.mem.volatile_zero(mut plain)
-            out.push("<Value Protected=\"True\">${xml_escape(std.enc.base64_str(encrypted.clone(), std.enc.Base64.Standard))}</Value>")
+            let encrypted: Vec<u8> = InnerStream.transform(mut stream, plain)
+            std.mem.volatile_zero_slice(mut plain)
+            out.push("<Value Protected=\"True\">${xml_escape(std.enc.base64_str(encrypted, std.enc.Base64.Standard))}</Value>")
         } else {
             out.push("<Value>${xml_escape(field.value)}</Value>")
         }
@@ -1220,7 +1618,7 @@ priv fn xml_write_entry(mut out: str, e: Entry, mut stream: InnerStream, pool: V
     }
     let j: u64 = 0u64
     while j < e.attachments.len() {
-        let att: Attachment = e.attachments[j].clone()
+        let att: Attachment = e.attachments[j]
         let idx: u64 = 0u64
         let found: bool = false
         let k: u64 = 0u64
@@ -1241,15 +1639,28 @@ priv fn xml_write_entry(mut out: str, e: Entry, mut stream: InnerStream, pool: V
         out.push("<Binary><Key>${xml_escape(att.name)}</Key><Value Ref=\"${idx}\"/></Binary>")
         j = j + 1u64
     }
+    match e.auto_type {
+        .Some(at) => {
+            xml_write_auto_type(mut out, at)
+        }
+        .None => {}
+    }
+    match e.quality_check {
+        .Some(qc) => {
+            out.push("<QualityCheck>${if qc { "True" } else { "False" }}</QualityCheck>")
+        }
+        .None => {}
+    }
     if !e.history.is_empty() {
         out.push("<History>")
         let h: u64 = 0u64
         while h < e.history.len() {
-            xml_write_entry(mut out, e.history[h].clone(), mut stream, pool, is_kdbx4)?
+            xml_write_entry(mut out, e.history[h], mut stream, pool, is_kdbx4)?
             h = h + 1u64
         }
         out.push("</History>")
     }
+    xml_write_custom_data(mut out, e.custom_data, is_kdbx4, mut stream)?
     out.push("</Entry>")
 }
 
@@ -1261,18 +1672,47 @@ priv fn xml_write_group(mut out: str, g: Group, mut stream: InnerStream, pool: V
         out.push("<Notes>${xml_escape(g.notes)}</Notes>")
     }
     out.push("<IconID>${g.icon_id}</IconID>")
+    match g.custom_icon_uuid {
+        .Some(icon_uuid) => {
+            out.push("<CustomIconUUID>${Uuid.to_base64(icon_uuid)}</CustomIconUUID>")
+        }
+        .None => {}
+    }
     xml_write_times(mut out, g.times, is_kdbx4)?
+    out.push("<IsExpanded>${if g.is_expanded { "True" } else { "False" }}</IsExpanded>")
+    if !g.default_auto_type_sequence.is_empty() {
+        out.push("<DefaultAutoTypeSequence>${xml_escape(g.default_auto_type_sequence)}</DefaultAutoTypeSequence>")
+    }
+    match g.enable_auto_type {
+        .Some(v) => {
+            out.push("<EnableAutoType>${if v { "True" } else { "False" }}</EnableAutoType>")
+        }
+        .None => {}
+    }
+    match g.enable_searching {
+        .Some(v) => {
+            out.push("<EnableSearching>${if v { "True" } else { "False" }}</EnableSearching>")
+        }
+        .None => {}
+    }
+    match g.previous_parent_group {
+        .Some(parent_uuid) => {
+            out.push("<PreviousParentGroup>${Uuid.to_base64(parent_uuid)}</PreviousParentGroup>")
+        }
+        .None => {}
+    }
     xml_write_tags(mut out, g.tags)
     let i: u64 = 0u64
     while i < g.groups.len() {
-        xml_write_group(mut out, g.groups[i].clone(), mut stream, pool, is_kdbx4)?
+        xml_write_group(mut out, g.groups[i], mut stream, pool, is_kdbx4)?
         i = i + 1u64
     }
     let j: u64 = 0u64
     while j < g.entries.len() {
-        xml_write_entry(mut out, g.entries[j].clone(), mut stream, pool, is_kdbx4)?
+        xml_write_entry(mut out, g.entries[j], mut stream, pool, is_kdbx4)?
         j = j + 1u64
     }
+    xml_write_custom_data(mut out, g.custom_data, is_kdbx4, mut stream)?
     out.push("</Group>")
 }
 
@@ -1283,16 +1723,55 @@ priv fn xml_write_group(mut out: str, g: Group, mut stream: InnerStream, pool: V
 /// completed pool (the file layer serializes the same pool into the
 /// KDBX 4 inner header, or the KDBX 3 `Meta/Binaries` element).
 pub fn serialize_database_xml(db: KeePassDb, mut stream: InnerStream, pool: Vec<BinaryAttachment>, is_kdbx4: bool) -> str fails { KeepassError } {
-    let out: str = ""
+    serialize_database_xml_with_header_hash(db, mut stream, pool, is_kdbx4, "")?
+}
+
+/// Like `serialize_database_xml`, plus a KDBX 3.1 `<Meta><HeaderHash>`
+/// element carrying `header_hash` (base64 SHA-256 of the outer
+/// header) when non-empty and `is_kdbx4` is false. The KDBX 3 save
+/// path computes the hash from the serialized outer header and passes
+/// it here before any compression/encryption happens.
+pub fn serialize_database_xml_with_header_hash(db: KeePassDb, mut stream: InnerStream, pool: Vec<BinaryAttachment>, is_kdbx4: bool, header_hash: str) -> str fails { KeepassError } {
+    let out: str = std.text.with_capacity(4096u64)
     out.push("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
     out.push("<KeePassFile>")
     out.push("<Meta>")
     out.push("<Generator>${xml_escape(db.meta.generator)}</Generator>")
+    if !is_kdbx4 && !header_hash.is_empty() {
+        out.push("<HeaderHash>${xml_escape(header_hash)}</HeaderHash>")
+    }
     if !db.meta.database_name.is_empty() {
         out.push("<DatabaseName>${xml_escape(db.meta.database_name)}</DatabaseName>")
     }
     if !db.meta.database_description.is_empty() {
         out.push("<DatabaseDescription>${xml_escape(db.meta.database_description)}</DatabaseDescription>")
+    }
+    if !db.meta.default_user_name.is_empty() {
+        out.push("<DefaultUserName>${xml_escape(db.meta.default_user_name)}</DefaultUserName>")
+    }
+    if !db.meta.color.is_empty() {
+        out.push("<Color>${xml_escape(db.meta.color)}</Color>")
+    }
+    if db.meta.maintenance_history_days != 365i64 {
+        out.push("<MaintenanceHistoryDays>${db.meta.maintenance_history_days}</MaintenanceHistoryDays>")
+    }
+    out.push("<MemoryProtection><ProtectTitle>${if db.meta.memory_protection.protect_title { "True" } else { "False" }}</ProtectTitle><ProtectUserName>${if db.meta.memory_protection.protect_user_name { "True" } else { "False" }}</ProtectUserName><ProtectPassword>${if db.meta.memory_protection.protect_password { "True" } else { "False" }}</ProtectPassword><ProtectURL>${if db.meta.memory_protection.protect_url { "True" } else { "False" }}</ProtectURL><ProtectNotes>${if db.meta.memory_protection.protect_notes { "True" } else { "False" }}</ProtectNotes></MemoryProtection>")
+    if !db.meta.custom_icons.is_empty() {
+        out.push("<CustomIcons>")
+        let ci: u64 = 0u64
+        while ci < db.meta.custom_icons.len() {
+            let icon: CustomIcon = db.meta.custom_icons[ci]
+            out.push("<Icon><UUID>${Uuid.to_base64(icon.uuid)}</UUID><Data>${std.enc.base64_str(icon.data, std.enc.Base64.Standard)}</Data>")
+            if !icon.name.is_empty() {
+                out.push("<Name>${xml_escape(icon.name)}</Name>")
+            }
+            if !icon.last_modification_time.is_empty() {
+                out.push("<LastModificationTime>${xml_escape(xml_encode_time(icon.last_modification_time, is_kdbx4)?)}</LastModificationTime>")
+            }
+            out.push("</Icon>")
+            ci = ci + 1u64
+        }
+        out.push("</CustomIcons>")
     }
     out.push("<RecycleBinEnabled>${if db.meta.recycle_bin_enabled { "True" } else { "False" }}</RecycleBinEnabled>")
     out.push("<RecycleBinUUID>${Uuid.to_base64(db.meta.recycle_bin_uuid)}</RecycleBinUUID>")
@@ -1302,20 +1781,31 @@ pub fn serialize_database_xml(db: KeePassDb, mut stream: InnerStream, pool: Vec<
         out.push("<Binaries>")
         let i: u64 = 0u64
         while i < pool.len() {
-            let record: BinaryAttachment = pool[i].clone()
+            let record: BinaryAttachment = pool[i]
             if record.protected {
-                let encrypted: Vec<u8> = InnerStream.transform(mut stream, record.data.clone())
-                out.push("<Binary ID=\"${i}\" Compressed=\"False\" Protected=\"True\">${std.enc.base64_str(encrypted.clone(), std.enc.Base64.Standard)}</Binary>")
+                let encrypted: Vec<u8> = InnerStream.transform(mut stream, record.data)
+                out.push("<Binary ID=\"${i}\" Compressed=\"False\" Protected=\"True\">${std.enc.base64_str(encrypted, std.enc.Base64.Standard)}</Binary>")
             } else {
-                out.push("<Binary ID=\"${i}\" Compressed=\"False\">${std.enc.base64_str(record.data.clone(), std.enc.Base64.Standard)}</Binary>")
+                out.push("<Binary ID=\"${i}\" Compressed=\"False\">${std.enc.base64_str(record.data, std.enc.Base64.Standard)}</Binary>")
             }
             i = i + 1u64
         }
         out.push("</Binaries>")
     }
+    xml_write_custom_data(mut out, db.meta.custom_data, is_kdbx4, mut stream)?
     out.push("</Meta>")
     out.push("<Root>")
     xml_write_group(mut out, db.root, mut stream, pool, is_kdbx4)?
+    if !db.deleted_objects.is_empty() {
+        out.push("<DeletedObjects>")
+        let di: u64 = 0u64
+        while di < db.deleted_objects.len() {
+            let dobj: DeletedObject = db.deleted_objects[di]
+            out.push("<DeletedObject><UUID>${Uuid.to_base64(dobj.uuid)}</UUID><DeletionTime>${xml_escape(xml_encode_time(dobj.deletion_time, is_kdbx4)?)}</DeletionTime></DeletedObject>")
+            di = di + 1u64
+        }
+        out.push("</DeletedObjects>")
+    }
     out.push("</Root>")
     out.push("</KeePassFile>")
     out
