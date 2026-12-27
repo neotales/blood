@@ -52,19 +52,26 @@ pub fn etag_for(bytes: [u8]) -> str {
     for i in 0..bytes.len {
         hash = (hash ^ bytes[i].to_u64()).wrapping_mul(0x100_0000_01b3u64)
     }
-    let out: str = "\"${bytes.len}-"
+    // Push ASCII bytes directly (quote, decimal length, `-`, 16 hex
+    // nibbles, quote) instead of allocating a string per nibble.
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    out.push_byte(34u8)
+    out.push_str("${bytes.len}-")
     let hex: str = "0123456789abcdef"
     let shift: u64 = 60u64
     while true {
         let nibble: u64 = (hash >> shift) & 15u64
-        out.push(hex[nibble..nibble + 1u64].clone())
+        out.push_byte(hex.byte(nibble))
         if shift == 0u64 {
             break
         }
         shift = shift - 4u64
     }
-    out.push("\"")
-    out
+    out.push_byte(34u8)
+    match (try out.to_str()) {
+        .Ok(text) => text,
+        .Err(_) => "\"0-0\"",
+    }
 }
 
 /// One servable asset: bytes, media type, ETag, and cache policy.
@@ -159,15 +166,18 @@ priv fn lookup_key(path: str) -> str {
 }
 
 /// An in-memory static asset map with ETag/`Cache-Control` serving and
-/// optional SPA `index.html` fallback for extensionless routes.
+/// optional SPA `index.html` fallback for extensionless routes. Assets
+/// live in a `SecureMap` keyed by normalized path, so per-request
+/// lookups are hash lookups (not linear scans) and `serve` can answer
+/// conditional hits from a borrowed view without cloning file bytes.
 pub struct StaticAssets {
-    priv files: Vec<(str, StaticFile)>,
+    priv files: std.SecureMap<str, StaticFile>,
     priv spa_index: Option<str>,
 }
 
 /// An empty asset set.
 pub fn StaticAssets.new() -> StaticAssets {
-    StaticAssets { files: Vec.new(), spa_index: Option.None }
+    StaticAssets { files: fresh_string_map<StaticFile>(), spa_index: Option.None }
 }
 
 /// Registers `file` at `path` (stored under its normalized `/key` form).
@@ -175,13 +185,7 @@ pub fn StaticAssets.new() -> StaticAssets {
 /// wins), matching `get`'s lookup instead of shadowing it forever.
 pub fn StaticAssets.add(mut assets: StaticAssets, path: str, move file: StaticFile) {
     let key: str = lookup_key(path)
-    for i in 0..assets.files.len() {
-        if assets.files[i].0 == key {
-            assets.files[i] = (key.clone(), file)
-            return
-        }
-    }
-    assets.files.push((key, file))
+    assets.files.insert(key, file)
 }
 
 /// Registers UTF-8 `text` at `path` with an explicit media type.
@@ -208,13 +212,7 @@ pub fn StaticAssets.with_spa_fallback(move assets: StaticAssets, index_path: str
 
 /// The file registered at `path` (normalized), if any.
 pub fn StaticAssets.get(assets: StaticAssets, path: str) -> Option<StaticFile> {
-    let key: str = lookup_key(path)
-    for i in 0..assets.files.len() {
-        if assets.files[i].0 == key {
-            return Option.Some(assets.files[i].1.clone())
-        }
-    }
-    Option.None
+    assets.files.get_cloned_str(lookup_key(path))
 }
 
 /// Whether an `If-None-Match` header value matches `etag`: a plain tag,
@@ -275,19 +273,11 @@ pub fn static_file_response_for_method(file: StaticFile, if_none_match: Option<s
     tagged.with_added_header("Cache-Control", file.cache_control)
 }
 
-/// Index of the entry for `key`, if registered (avoids cloning file
-/// bytes just to answer a conditional `304`).
-priv fn find_file_index(assets: StaticAssets, key: str) -> Option<u64> {
-    for i in 0..assets.files.len() {
-        if assets.files[i].0 == key {
-            return Option.Some(i)
-        }
-    }
-    Option.None
-}
-
 /// Serves `path` from the set (`None` on miss or unsafe path). Lookups
-/// that hit `If-None-Match` answer `304` without cloning the file.
+/// that hit `If-None-Match` answer `304` without cloning the file, and a
+/// full `200` copies the asset bytes exactly once — straight from the
+/// borrowed map view into the response body — instead of cloning the
+/// whole `StaticFile` and then its bytes again.
 pub fn StaticAssets.serve(assets: StaticAssets, path: str, if_none_match: Option<str>) -> Option<http.Response> {
     assets.serve_for_method(path, if_none_match, http.Method.Get)
 }
@@ -297,17 +287,24 @@ pub fn StaticAssets.serve_for_method(assets: StaticAssets, path: str, if_none_ma
     if !path_is_safe(path) {
         return Option.None
     }
-    match find_file_index(assets, lookup_key(path)) {
-        .Some(idx) => {
-            let etag: str = assets.files[idx].1.etag.clone()
+    match assets.files.get_view_str(lookup_key(path)) {
+        .Some(file) => {
+            let etag: str = file.etag.clone()
             if if_none_match_hits(if_none_match, etag) {
-                let cache_control: str = assets.files[idx].1.cache_control.clone()
-                return Option.Some(not_modified_response(etag, cache_control))
+                return Option.Some(not_modified_response(etag, file.cache_control.clone()))
             }
-            match assets.get(path) {
-                .Some(file) => Option.Some(static_file_response_for_method(file, if_none_match, method)),
-                .None => Option.None,
+            if method is http.Method.Head {
+                let resp: http.Response = http.Response.empty(200u16)
+                let typed: http.Response = resp.with_content_type(file.content_type.clone())
+                let tagged: http.Response = typed.with_added_header("ETag", etag)
+                return Option.Some(tagged.with_added_header("Cache-Control", file.cache_control.clone()))
             }
+            let body: Vec<u8> = Vec.new()
+            body.push_bytes(file.bytes.view_of())
+            let resp: http.Response = http.Response.bytes(200u16, body)
+            let typed: http.Response = resp.with_content_type(file.content_type.clone())
+            let tagged: http.Response = typed.with_added_header("ETag", etag)
+            Option.Some(tagged.with_added_header("Cache-Control", file.cache_control.clone()))
         },
         .None => Option.None,
     }
@@ -323,6 +320,11 @@ pub fn StaticAssets.serve_or_spa(assets: StaticAssets, path: str, if_none_match:
 /// Method-aware `serve_or_spa` (see `serve_or_spa`): `HEAD` gets headers
 /// only, on both direct hits and the SPA fallback.
 pub fn StaticAssets.serve_or_spa_for_method(assets: StaticAssets, path: str, if_none_match: Option<str>, method: http.Method) -> Option<http.Response> {
+    // Unsafe paths (traversal, encoded separators, backslashes) never
+    // fall through to the SPA shell either: they answer `None` at once.
+    if !path_is_safe(path) {
+        return Option.None
+    }
     match assets.serve_for_method(path, if_none_match, method) {
         .Some(resp) => Option.Some(resp),
         .None => {
@@ -385,6 +387,13 @@ pub fn StaticAssets.from_dir(root: str, url_prefix: str) -> StaticAssets needs {
     assets
 }
 
+/// Whether loading a file of `file_len` bytes keeps the running total
+/// within `STATIC_FROM_DIR_MAX_TOTAL_BYTES` (saturating, so a hostile
+/// near-`u64::MAX` length can never wrap under the cap).
+priv fn from_dir_fits(total_loaded: u64, file_len: u64) -> bool {
+    total_loaded.saturating_add(file_len) <= STATIC_FROM_DIR_MAX_TOTAL_BYTES
+}
+
 /// Recursive worker for `StaticAssets.from_dir`.
 priv fn load_dir_into(dir: str, url_prefix: str, mut assets: StaticAssets, mut counts: Vec<u64>, depth: u64) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
     if depth > STATIC_FROM_DIR_MAX_DEPTH {
@@ -400,8 +409,22 @@ priv fn load_dir_into(dir: str, url_prefix: str, mut assets: StaticAssets, mut c
                 if counts[0] >= STATIC_FROM_DIR_MAX_FILES {
                     continue
                 }
+                // Check metadata *before* reading: a single huge file
+                // must be skipped unread, never buffered into memory at
+                // startup. Only regular files load (a re-typed symlink
+                // between listing and stat is skipped, not followed).
+                let meta: std.sys.Stat = std.sys.Fs.stat(child_dir)?
+                match meta.kind {
+                    .File => (),
+                    _ => continue,
+                }
+                if !from_dir_fits(counts[1], meta.len) {
+                    continue
+                }
                 let bytes: Vec<u8> = std.sys.Fs.read(child_dir)?
-                if counts[1].saturating_add(bytes.len()) > STATIC_FROM_DIR_MAX_TOTAL_BYTES {
+                // Re-check after the read in case the file grew between
+                // stat and read.
+                if !from_dir_fits(counts[1], bytes.len()) {
                     continue
                 }
                 counts[0] = counts[0] + 1u64

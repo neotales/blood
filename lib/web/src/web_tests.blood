@@ -44,7 +44,7 @@ priv fn extract_cookie(res: http.TestRes, name: str) -> str {
 }
 
 /// Test application: one route per framework feature (ids in `register`).
-layer WebTestApp: WebApp {
+layer WebTestApp: WebApp needs { std.sys.Random } {
     fn register(mut router: WebRouter) {
         router.get("/", 0u32)
         router.get("/users/{id}", 1u32)
@@ -62,6 +62,7 @@ layer WebTestApp: WebApp {
         router.get("/headers", 13u32)
         router.fallback(14u32)
         router.add_with_flags(http.Method.Post, "/logout", 15u32, MiddlewareMask { csrf: false })
+        router.add_with_flags(http.Method.Post, "/rotate-session", 16u32, MiddlewareMask { csrf: false })
     }
 
     fn handle_ctx(mut ctx: Ctx) -> http.Response {
@@ -140,6 +141,12 @@ layer WebTestApp: WebApp {
             15u32 => {
                 ctx.destroy_session()
                 Reply.text(200u16, "logged out").into_response()
+            },
+            16u32 => {
+                match (try ctx.rotate_session()) {
+                    .Ok(_) => Reply.text(200u16, "rotated user=${ctx.session_get("user") ?? "anon"}").into_response(),
+                    .Err(err) => Reply.problem_default(err).into_response(),
+                }
             },
             _ => unmatched_ctx_response(ctx),
         }
@@ -281,9 +288,14 @@ test "host allowlist, client IP resolution, request id sanitize" {
     assert !host_allowed(["example.com"], Option.Some("evil.com"))
     assert !host_allowed(["example.com"], Option.None)
     let trust: TrustedProxySet = TrustedProxySet.from_strs(["10.0.0.0/8", "192.0.2.1"])
-    assert resolve_client_ip(trust, Option.Some("203.0.113.9"), Option.None) == "203.0.113.9"
-    assert resolve_client_ip(trust, Option.Some("1.1.1.1, 10.0.0.5"), Option.None) == "1.1.1.1"
-    assert resolve_client_ip(trust, Option.Some("10.0.0.9, 10.0.0.5"), Option.None) == "10.0.0.9"
+    // No transport peer: X-Forwarded-For is never trusted on its own
+    // (fail closed), even with a non-empty trusted-proxy set.
+    assert resolve_client_ip(trust, Option.Some("203.0.113.9"), Option.None) == "unknown"
+    assert resolve_client_ip(trust, Option.Some("1.1.1.1, 10.0.0.5"), Option.None) == "unknown"
+    assert resolve_client_ip(trust, Option.Some("10.0.0.9, 10.0.0.5"), Option.None) == "unknown"
+    // A trusted peer unlocks the right-to-left XFF walk.
+    assert resolve_client_ip(trust, Option.Some("1.1.1.1, 10.0.0.5"), Option.Some("10.0.0.1")) == "1.1.1.1"
+    assert resolve_client_ip(trust, Option.Some("10.0.0.9, 10.0.0.5"), Option.Some("10.0.0.1")) == "10.0.0.9"
     assert resolve_client_ip(trust, Option.Some("1.1.1.1"), Option.Some("203.0.113.7")) == "203.0.113.7"
     let no_trust: TrustedProxySet = TrustedProxySet.new(Vec.new())
     assert resolve_client_ip(no_trust, Option.Some("1.1.1.1"), Option.None) == "unknown"
@@ -1776,6 +1788,394 @@ test "audit perf CSP nonce minted only when configured on" {
             .Some(csp) => assert csp.contains("'nonce-") && !csp.contains("{nonce}"),
             .None => assert false,
         }
+    }
+}
+
+test "wave3 body_limit threads into compiled route policy (tighter wins)" {
+    assert tighter_body_limit(Option.None, Option.None).is_none()
+    assert tighter_body_limit(Option.Some(10u64), Option.Some(5u64)) == .Some(5u64)
+    assert tighter_body_limit(Option.Some(5u64), Option.Some(10u64)) == .Some(5u64)
+    assert tighter_body_limit(Option.None, Option.Some(7u64)) == .Some(7u64)
+    assert tighter_body_limit(Option.Some(7u64), Option.None) == .Some(7u64)
+    let router: WebRouter = WebRouter.new()
+    router.get("/capped", 1u32)
+    router.add_with_flags(http.Method.Post, "/tight", 2u32, MiddlewareMask { body_limit: Option.Some(64u64) })
+    // Legacy compile: no app-level cap anywhere.
+    let plain: http.Router = match (try router.compile()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            panic_router()
+        },
+    }
+    match plain.policy(1u32) {
+        .Some(summary) => assert summary.max_body.is_none(),
+        .None => assert false,
+    }
+    // App-level cap applies, but a tighter per-route cap still wins.
+    let capped: http.Router = match (try router.compile_with_body_limit(Option.Some(1024u64))) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            panic_router()
+        },
+    }
+    match capped.policy(1u32) {
+        .Some(summary) => assert summary.max_body == .Some(1024u64),
+        .None => assert false,
+    }
+    match capped.policy(2u32) {
+        .Some(summary) => assert summary.max_body == .Some(64u64),
+        .None => assert false,
+    }
+}
+
+test "wave3 resolve_client_ip validates hops and fails closed" {
+    let trust: TrustedProxySet = TrustedProxySet.from_strs(["10.0.0.0/8"])
+    // Implausible XFF hops stop the walk at the trusted peer.
+    assert resolve_client_ip(trust, Option.Some("not-an-ip"), Option.Some("10.0.0.1")) == "10.0.0.1"
+    assert resolve_client_ip(trust, Option.Some("203.0.113.9, garbage!!"), Option.Some("10.0.0.1")) == "10.0.0.1"
+    // Implausible peer is never returned as the client.
+    assert resolve_client_ip(trust, Option.None, Option.Some("proxy.internal")) == "unknown"
+    // IPv6 hops are plausible literals and walk normally.
+    let v6trust: TrustedProxySet = TrustedProxySet.from_strs(["fd00::1"])
+    assert resolve_client_ip(v6trust, Option.Some("2001:db8::1, fd00::1"), Option.Some("fd00::1")) == "2001:db8::1"
+    assert is_plausible_ip_literal("203.0.113.9")
+    assert is_plausible_ip_literal("2001:db8::1")
+    assert is_plausible_ip_literal("::1")
+    assert !is_plausible_ip_literal("")
+    assert !is_plausible_ip_literal("example.com")
+    assert !is_plausible_ip_literal("[::1]")
+    assert !is_plausible_ip_literal("1.2.3.4 ")
+    assert !is_plausible_ip_literal(std.text.repeat("1", 46u64))
+    assert is_plausible_ip_literal(std.text.repeat("1", 45u64))
+    // Log-bound first hop gets the same plausibility gate.
+    assert first_forwarded_hop(Option.Some("garbage!!, 10.0.0.5")) == "unknown"
+    assert first_forwarded_hop(Option.Some("203.0.113.9, 10.0.0.5")) == "203.0.113.9"
+}
+
+test "wave3 rate_key caps client IP and unlimited fallback builds" {
+    let long_ip: str = std.text.repeat("9", 100u64)
+    assert rate_key(Option.None, long_ip).len() == 64u64
+    assert rate_key(Option.Some("  "), long_ip).len() == 64u64
+    assert rate_key(Option.None, "203.0.113.9") == "203.0.113.9"
+    assert rate_key(Option.Some("tenant-1"), long_ip) == "tenant-1"
+    // The defensive unlimited limiter builds without unbounded recursion
+    // and admits below its (unlimited) burst.
+    let lim: ratelimit.ShardedKeyedLimiter<str> = unlimited_limiter()
+    assert rate_check(lim, "k", 0u64, 10u64).allowed
+    ratelimit.ShardedKeyedLimiter.release(move lim)
+}
+
+test "wave3 CORS wildcard with credentials rejected in from_pairs" {
+    let cfg: WebConfig = WebConfig.from_pairs([
+        ("cors.origins", "https://app.example.com, *"),
+        ("cors.credentials", "true"),
+    ])
+    assert cfg.cors.allow_credentials == false
+    assert cfg.cors.allow_origins.contains("*")
+    match (try WebConfig.from_pairs_checked([("cors.origins", "*"), ("cors.credentials", "true")])) {
+        .Err(WebConfigError.WildcardOriginWithCredentials) => (),
+        _ => assert false,
+    }
+    match (try WebConfig.from_pairs_checked([("cors.origins", "https://app.example.com"), ("cors.credentials", "true")])) {
+        .Ok(checked) => assert checked.cors.allow_credentials,
+        _ => assert false,
+    }
+    match (try WebConfig.from_pairs_checked([("cors.origins", "*")])) {
+        .Ok(checked) => assert !checked.cors.allow_credentials,
+        _ => assert false,
+    }
+}
+
+test "wave3 CORS preflight is rate limited before short-circuit" {
+    let cfg: WebConfig = test_cfg()
+    cfg.cors = http.CorsConfig { allow_origins: ["https://app.example.com"], allow_credentials: true }
+    cfg.rate_limit = RateLimitConfig { enabled: true, per_second: 1u64, burst: 1u64 }
+    provide { WebTestApp, AsExchange(move cfg), SessionStore.Memory, EventSink.None, AuditEventHook.None, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let client: TestClient = TestClient.new()?
+        let mk_preflight = http.TestReq.options("/users/42")
+            .header("Origin", "https://app.example.com")
+            .header("Access-Control-Request-Method", "GET")
+        let first: http.TestRes = client.call(mk_preflight)
+        assert first.status == 204u16
+        let second: http.TestRes = client.call(mk_preflight)
+        assert second.status == 429u16
+    }
+}
+
+test "wave3 static SPA fallback refuses unsafe paths; etag bytes; from_dir caps" {
+    let assets: StaticAssets = StaticAssets.new().with_spa_fallback("/index.html")
+    assets.add_text("/index.html", "<html>app</html>", "text/html; charset=utf-8")
+    // Unsafe paths answer None instead of falling through to index.html.
+    assert assets.serve_or_spa("/../secret", Option.None).is_none()
+    assert assets.serve_or_spa("/%2e%2e/secret", Option.None).is_none()
+    assert assets.serve_or_spa("/a//b", Option.None).is_none()
+    match assets.serve_or_spa("/deep/route", Option.None) {
+        .Some(resp) => assert resp.status == 200u16,
+        .None => assert false,
+    }
+    // ETag form is unchanged by the byte-push rewrite.
+    assert etag_for(std.bytes.of_str("hello").view_of()) == etag_for(std.bytes.of_str("hello").view_of())
+    assert etag_for(std.bytes.of_str("hello").view_of()).starts_with("\"5-")
+    assert etag_for(std.bytes.of_str("hello").view_of()) != etag_for(std.bytes.of_str("hellp").view_of())
+    // from_dir budget predicate (pre-read stat guard): boundary behavior.
+    assert from_dir_fits(0u64, STATIC_FROM_DIR_MAX_TOTAL_BYTES)
+    assert !from_dir_fits(0u64, STATIC_FROM_DIR_MAX_TOTAL_BYTES + 1u64)
+    assert !from_dir_fits(STATIC_FROM_DIR_MAX_TOTAL_BYTES, 1u64)
+    assert !from_dir_fits(std.u64.MAX, 1u64)
+    // Reserve/replace semantics survive the SecureMap storage.
+    assets.add_text("/app.js", "v1", "text/javascript")
+    assets.add_text("/app.js", "v2-longer", "text/javascript")
+    match assets.get("/app.js") {
+        .Some(file) => assert file.bytes.len() == 9u64,
+        .None => assert false,
+    }
+}
+
+test "wave3 StaticAssets.from_dir loads small tree via MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("site/assets")?
+        std.sys.Fs.write("site/index.html", std.bytes.of_str("<html>hi</html>"))?
+        std.sys.Fs.write("site/assets/app.js", std.bytes.of_str("console.log(2)"))?
+        let loaded: StaticAssets = match (try StaticAssets.from_dir("site", "/static")) {
+            .Ok(assets) => assets,
+            .Err(_) => {
+                assert false
+                StaticAssets.new()
+            },
+        }
+        assert loaded.get("/static/index.html").is_some()
+        match loaded.get("/static/assets/app.js") {
+            .Some(file) => assert file.bytes.len() == 14u64,
+            .None => assert false,
+        }
+        match loaded.serve("/static/assets/app.js", Option.None) {
+            .Some(resp) => assert resp.status == 200u16,
+            .None => assert false,
+        }
+    }
+}
+
+test "wave3 CSRF fails closed when Origin present but no Host or canonical origin" {
+    provide { std.sys.Random.Fixed } {
+        let cfg: CsrfConfig = CsrfConfig { secret: "csrf-secret-0123456789" }
+        let pair: CsrfToken = new_csrf_token(cfg)?
+        // Origin present, Host absent, no canonical origin: previously
+        // skipped Origin validation; now fails closed.
+        match (try csrf_check(
+            cfg,
+            http.Method.Post,
+            Option.Some(pair.cookie_value.clone()),
+            Option.Some(pair.token.clone()),
+            Option.Some("https://example.com"),
+            Option.None,
+            Option.None,
+        )) {
+            .Ok(_) => assert false,
+            .Err(_) => (),
+        }
+        // No Origin at all still relies on the token check alone.
+        assert (try csrf_check(
+            cfg,
+            http.Method.Post,
+            Option.Some(pair.cookie_value.clone()),
+            Option.Some(pair.token.clone()),
+            Option.None,
+            Option.None,
+            Option.None,
+        )).is_ok()
+        // Canonical origin set: Host absence no longer matters.
+        let canon: CsrfConfig = CsrfConfig { secret: "csrf-secret-0123456789", canonical_origin: "https://example.com" }
+        assert (try csrf_check(
+            canon,
+            http.Method.Post,
+            Option.Some(pair.cookie_value.clone()),
+            Option.Some(pair.token.clone()),
+            Option.Some("https://example.com"),
+            Option.None,
+            Option.None,
+        )).is_ok()
+    }
+}
+
+test "wave3 validation problem carries about:blank type" {
+    let errors: ValidationErrors = ValidationErrors.new()
+    errors.add("name", "is required")
+    let resp: http.Response = validation_problem_response(errors, http.ProblemPolicy.production())
+    assert resp.status == 422u16
+    match resp.body.clone() {
+        .Text(body) => {
+            assert body.contains("\"type\":\"about:blank\"")
+            assert body.contains("\"errors\":{\"name\":[\"is required\"]}")
+        },
+        _ => assert false,
+    }
+    let via_error: http.Response = WebError.Validation(ValidationErrors.new().with_bag("signup")).to_response(http.ProblemPolicy.production())
+    match via_error.body.clone() {
+        .Text(body) => assert body.contains("\"type\":\"about:blank\""),
+        _ => assert false,
+    }
+}
+
+test "wave3 sensitive headers include CSRF and auth tokens" {
+    assert is_sensitive_header("X-CSRF-Token")
+    assert is_sensitive_header("x-xsrf-token")
+    assert is_sensitive_header("X-Auth-Token")
+    assert redact_header_value("X-CSRF-TOKEN", "secret-token") == "[REDACTED]"
+    assert redact_header_value("x-auth-token", "secret-token") == "[REDACTED]"
+    assert !is_sensitive_header("X-Request-Id")
+}
+
+test "wave3 download filename strips directory prefixes" {
+    let traverse: http.Response = Reply.download("../../etc/passwd.txt", "text/plain", std.bytes.of_str("hi")).into_response()
+    assert traverse.header("Content-Disposition") == .Some("attachment; filename=\"passwd.txt\"")
+    let windows: http.Response = Reply.download("..\\..\\secret.txt", "text/plain", std.bytes.of_str("hi")).into_response()
+    assert windows.header("Content-Disposition") == .Some("attachment; filename=\"secret.txt\"")
+    let dotdot: http.Response = Reply.download("..", "text/plain", std.bytes.of_str("hi")).into_response()
+    assert dotdot.header("Content-Disposition") == .Some("attachment; filename=\"download\"")
+    let trailing: http.Response = Reply.download("some/dir/", "text/plain", std.bytes.of_str("hi")).into_response()
+    assert trailing.header("Content-Disposition") == .Some("attachment; filename=\"download\"")
+    let plain: http.Response = Reply.download("report.pdf", "application/pdf", std.bytes.of_str("hi")).into_response()
+    assert plain.header("Content-Disposition") == .Some("attachment; filename=\"report.pdf\"")
+}
+
+test "wave3 compression pass-through adds Vary for compressible responses" {
+    let cfg: CompressionConfig = CompressionConfig { enabled: true, min_bytes: 1024u64, level: 6u8 }
+    // No Accept-Encoding: uncompressed, but compressible type gains Vary.
+    let plain_resp: http.Response = apply_compression(http.Response.text(200u16, std.text.repeat("a", 2000u64)), http.Method.Get, "", cfg)
+    assert plain_resp.header("Content-Encoding").is_none()
+    assert plain_resp.header("Vary") == .Some("Accept-Encoding")
+    // Below min_bytes: still compressible type, still Vary.
+    let small_resp: http.Response = apply_compression(http.Response.text(200u16, "tiny"), http.Method.Get, "gzip", cfg)
+    assert small_resp.header("Content-Encoding").is_none()
+    assert small_resp.header("Vary") == .Some("Accept-Encoding")
+    // Non-compressible type: no Vary, body untouched.
+    let binary_resp: http.Response = apply_compression(http.Response.bytes(200u16, std.bytes.of_str(std.text.repeat("a", 2000u64))), http.Method.Get, "gzip", cfg)
+    assert binary_resp.header("Vary").is_none()
+    // HEAD and 304 pass through without Vary.
+    let head_resp: http.Response = apply_compression(http.Response.text(200u16, std.text.repeat("a", 2000u64)), http.Method.Head, "gzip", cfg)
+    assert head_resp.header("Vary").is_none()
+    // Compressed path still encodes and varies (single body swap).
+    let gzipped: http.Response = apply_compression(http.Response.text(200u16, std.text.repeat("a", 2000u64)), http.Method.Get, "gzip", cfg)
+    assert gzipped.header("Content-Encoding") == .Some("gzip")
+    assert gzipped.header("Vary") == .Some("Accept-Encoding")
+}
+
+test "wave3 compression never compresses SizedEmpty bodies" {
+    // Regression: `Body.len()` reports the declared 2048 for
+    // `SizedEmpty(2048)` while `as_bytes()` is empty, so gating on
+    // `len()` gzipped zero bytes into a ~20-byte empty gzip body and
+    // discarded the declared length. It must pass through untouched.
+    let cfg: CompressionConfig = CompressionConfig { enabled: true, min_bytes: 1024u64, level: 6u8 }
+    let sized: http.Response = http.Response {
+        status: 200u16,
+        content_type: "text/plain",
+        headers: "",
+        body: http.Body.SizedEmpty(2048u64),
+    }
+    let passed: http.Response = apply_compression(sized, http.Method.Get, "gzip", cfg)
+    assert passed.header("Content-Encoding").is_none()
+    assert passed.header("Vary") == .Some("Accept-Encoding")
+    assert passed.body.len() == 2048u64
+    match passed.body.clone() {
+        .SizedEmpty(n) => assert n == 2048u64,
+        _ => assert false,
+    }
+}
+
+test "wave3 security head preservation keeps prior headers on failure" {
+    // An implausible CSP value (control byte) is rejected by the header
+    // validator; the pre-existing head must survive untouched.
+    let base: http.ResponseHead = http.ResponseHead.ok().with_added_header("X-Custom", "keep-me")?
+    let cfg: SecurityHeadersConfig = SecurityHeadersConfig {
+        hsts: false,
+        content_security_policy: "default-src 'self';\u{1}bad",
+        x_content_type_options: false,
+        x_frame_options: "",
+        referrer_policy: "",
+        permissions_policy: "",
+        cross_origin_opener_policy: "",
+        cross_origin_resource_policy: "",
+    }
+    let out: http.ResponseHead = apply_security_headers_head(base, cfg, "")
+    assert out.header("X-Custom") == .Some("keep-me")
+    assert out.status == 200u16
+    assert out.header("Content-Security-Policy").is_none()
+}
+
+test "wave3 router head and options shorthands register" {
+    let router: WebRouter = WebRouter.new()
+    router.head("/ping", 41u32)
+    router.options("/ping", 42u32)
+    let compiled: http.Router = match (try router.compile()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            panic_router()
+        },
+    }
+    let hit: http.Hit = http.Hit { index: 0u64, params: Vec.new(), query: "" }
+    match compiled.resolve(http.Method.Head, "/ping", "", mut hit) {
+        .Some { index } => assert index == 41u64,
+        _ => assert false,
+    }
+    let hit2: http.Hit = http.Hit { index: 0u64, params: Vec.new(), query: "" }
+    match compiled.resolve(http.Method.Options, "/ping", "", mut hit2) {
+        .Some { index } => assert index == 42u64,
+        _ => assert false,
+    }
+    let group: RouteGroup = RouteGroup.with_default_mask("/api")
+    let grouped: WebRouter = WebRouter.new()
+    group.head(mut grouped, "/status", 43u32)
+    group.options(mut grouped, "/status", 44u32)
+    assert grouped.len() == 2u64
+}
+
+test "wave3 TestClient post put patch delete conveniences" {
+    let cfg: WebConfig = test_cfg()
+    provide { WebTestApp, AsExchange(move cfg), SessionStore.Memory, EventSink.None, AuditEventHook.None, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let client: TestClient = TestClient.new()?
+        // Bodiless + text + JSON variants reach the /echo POST route.
+        let text_post: http.TestRes = client.post("/echo", "{\"text\":\"hey\"}")
+        assert text_post.status == 200u16
+        assert text_post.body_text()? == "{\"text\":\"echo:hey\"}"
+        let json_post: http.TestRes = client.post_json("/echo", EchoIn { text: "json" })
+        assert json_post.status == 200u16
+        // PUT/PATCH/DELETE on a POST-only route answer 405 (proves the
+        // method reached routing), with and without bodies.
+        assert client.put("/echo").status == 405u16
+        assert client.put("/echo", "x").status == 405u16
+        assert client.put_json("/echo", EchoIn { text: "x" }).status == 405u16
+        assert client.patch("/echo").status == 405u16
+        assert client.patch("/echo", "x").status == 405u16
+        assert client.patch_json("/echo", EchoIn { text: "x" }).status == 405u16
+        assert client.delete("/echo").status == 405u16
+        assert client.get("/").status == 200u16
+    }
+}
+
+test "wave3 rotate_session preserves data, kills old id, rotates cookie" {
+    let cfg: WebConfig = test_cfg()
+    // Random.Live (not Fixed): session ids must actually differ per mint.
+    provide { WebTestApp, AsExchange(move cfg), SessionStore.Memory, EventSink.None, AuditEventHook.None, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let client: TestClient = TestClient.new()?
+        let login: http.TestRes = client.call(http.TestReq.post("/login"))
+        assert login.status == 303u16
+        let sid_before: str = extract_cookie(login, "sid")
+        assert sid_before.len() > 0u64
+        let rotated: http.TestRes = client.call(http.TestReq.post("/rotate-session").header("Cookie", "sid=${sid_before}"))
+        assert rotated.status == 200u16
+        assert rotated.body_text()? == "rotated user=ada"
+        let sid_after: str = extract_cookie(rotated, "sid")
+        assert sid_after.len() > 0u64
+        assert sid_after != sid_before
+        // New id carries the preserved session data.
+        let dash_new: http.TestRes = client.call(http.TestReq.get("/dash").header("Cookie", "sid=${sid_after}"))
+        assert dash_new.body_text()? == "user=ada notice=-"
+        // Old id was destroyed by the spine: it no longer loads a session.
+        let dash_old: http.TestRes = client.call(http.TestReq.get("/dash").header("Cookie", "sid=${sid_before}"))
+        assert dash_old.body_text()? == "user=anon notice=-"
     }
 }
 
