@@ -1,0 +1,293 @@
+namespace neotales.crypto.aescbc;
+
+// Cross-language PBKDF2 + AES-CBC + Encrypt-then-MAC (HMAC) single-shot
+// binary envelope codec compatible with neotales/dn-crypto
+// (`Neotales.Crypto.AesCbcEncryptionProvider`) and neotales/js-crypto
+// (`encryptDotNetAes256CbcHmac` / `decryptDotNetAes256CbcHmac`).
+//
+// Scope: in-memory payloads only (64 MiB input, 1 MiB metadata by default).
+// Wire parity reuses the single PBKDF2-derived key for both AES-CBC and
+// HMAC. Authentication is verified in constant time strictly before CBC
+// decryption and PKCS#7 unpadding, preventing padding-oracle attacks.
+// Prefer neotales.crypto.aesgcm for new single-shot payloads.
+
+/// Decrypted plaintext and authenticated metadata from `decrypt`.
+pub struct DecryptedPayload {
+    /// Decrypted plaintext bytes.
+    pub plaintext: Vec<u8>,
+    /// Authenticated, unencrypted metadata bytes carried in the envelope.
+    pub metadata: Vec<u8>,
+}
+
+/// Append all of `bytes` to `out`.
+priv fn append_bytes(mut out: Vec<u8>, bytes: [u8]) -> () {
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        out.push(bytes[i])
+        i = i + 1u64
+    }
+}
+
+/// Append the low 16 bits of `v` little-endian.
+priv fn push_u16_le(mut out: Vec<u8>, v: u64) -> () {
+    out.push((v & 255u64).to_u8())
+    out.push(((v >> 8u64) & 255u64).to_u8())
+}
+
+/// Append the low 32 bits of `v` little-endian.
+priv fn push_u32_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255u64).to_u8())
+    out.push(((v >> 8u64) & 255u64).to_u8())
+    out.push(((v >> 16u64) & 255u64).to_u8())
+    out.push(((v >> 24u64) & 255u64).to_u8())
+}
+
+/// Big-endian 32-bit block index suffix for the local PBKDF2-HMAC-SHA384.
+priv fn block_index_suffix384(index: u64) -> [u8; 4] {
+    let n: u32 = index.to_u32()
+    [(n >> 24u32).to_u8(), (n >> 16u32).to_u8(), (n >> 8u32).to_u8(), n.to_u8()]
+}
+
+/// Derive a key with PBKDF2-HMAC-SHA384 (RFC 8018 Section 5.2).
+priv fn pbkdf2_hmac_sha384(password: [u8], salt: [u8], iterations: u32, dk_len: u64) -> Vec<u8> fails { CbcError } {
+    if iterations == 0u32 { fail .LimitExceeded }
+    if dk_len == 0u64 { fail .LimitExceeded }
+    let out: Vec<u8> = Vec.with_capacity<u8>(dk_len)
+    let base_mac: std.crypto.HmacSha384 = std.crypto.HmacSha384.new(password)
+    defer base_mac.wipe()
+    let blocks: u64 = (dk_len + 47u64) / 48u64
+    let index: u64 = 1u64
+    while index <= blocks {
+        let suffix: [u8; 4] = block_index_suffix384(index)
+        let mac1: std.crypto.HmacSha384 = base_mac.fork()
+        mac1.update(salt)
+        mac1.update(suffix)
+        let u: [u8; 48] = mac1.finish()
+        let t: [u8; 48] = u
+        let round: u32 = 1u32
+        while round < iterations {
+            let mac2: std.crypto.HmacSha384 = base_mac.fork()
+            mac2.update(u)
+            u = mac2.finish()
+            for i in 0..48u64 {
+                t[i] = t[i] ^ u[i]
+            }
+            round = round + 1u32
+        }
+        std.mem.volatile_zero_slice(mut u)
+        let remaining: u64 = dk_len - out.len()
+        let take: u64 = if remaining < 48u64 { remaining } else { 48u64 }
+        for i in 0..take {
+            out.push(t[i])
+        }
+        std.mem.volatile_zero_slice(mut t)
+        index = index + 1u64
+    }
+    out
+}
+
+/// Derive `dk_len` key bytes with PBKDF2-HMAC under `hash`.
+priv fn derive_key(password: [u8], salt: [u8], iterations: u32, hash: HashAlgorithm, dk_len: u64) -> Vec<u8> fails { CbcError } {
+    match hash {
+        .Sha256 => {
+            let r = try { neotales.crypto.pbkdf2_hmac_sha256(password, salt, iterations, dk_len)? }
+            match r {
+                .Ok(v) => v,
+                .Err(_) => fail .LimitExceeded,
+            }
+        },
+        .Sha384 => pbkdf2_hmac_sha384(password, salt, iterations, dk_len)?,
+        .Sha512 => {
+            let r = try { neotales.crypto.pbkdf2_hmac_sha512(password, salt, iterations, dk_len)? }
+            match r {
+                .Ok(v) => v,
+                .Err(_) => fail .LimitExceeded,
+            }
+        },
+    }
+}
+
+/// Compute HMAC over `u32_be(metadata_len) || iv || metadata || ciphertext`.
+priv fn compute_hmac(key: [u8], hash: HashAlgorithm, iv: [u8], metadata: [u8], ciphertext: [u8]) -> Vec<u8> {
+    let data = std.bytes.Bytes.with_capacity(4u64 + iv.len() + metadata.len() + ciphertext.len())
+    let mlen: u64 = metadata.len()
+    data.push_byte(((mlen >> 24u64) & 255u64).to_u8())
+    data.push_byte(((mlen >> 16u64) & 255u64).to_u8())
+    data.push_byte(((mlen >> 8u64) & 255u64).to_u8())
+    data.push_byte((mlen & 255u64).to_u8())
+    data.push_bytes(iv)
+    data.push_bytes(metadata)
+    data.push_bytes(ciphertext)
+    let view: [u8] = data.view_of()
+    match hash {
+        .Sha256 => {
+            let tag: [u8; 32] = std.crypto.hmac_sha256(key, view)
+            let out: Vec<u8> = Vec.with_capacity<u8>(32u64)
+            append_bytes(mut out, tag)
+            out
+        },
+        .Sha384 => {
+            let tag: [u8; 48] = std.crypto.hmac_sha384(key, view)
+            let out: Vec<u8> = Vec.with_capacity<u8>(48u64)
+            append_bytes(mut out, tag)
+            out
+        },
+        .Sha512 => {
+            let tag: [u8; 64] = std.crypto.hmac_sha512(key, view)
+            let out: Vec<u8> = Vec.with_capacity<u8>(64u64)
+            append_bytes(mut out, tag)
+            out
+        },
+    }
+}
+
+/// Verify the HMAC tag in constant time; fails with `AuthFailed` on mismatch.
+priv fn verify_hmac(key: [u8], hash: HashAlgorithm, iv: [u8], metadata: [u8], ciphertext: [u8], expected_tag: [u8]) -> () fails { CbcError } {
+    let computed: Vec<u8> = compute_hmac(key, hash, iv, metadata, ciphertext)
+    defer std.mem.volatile_zero_slice(mut computed)
+    if !std.crypto.ct_eq(computed, expected_tag) { fail .AuthFailed }
+    ()
+}
+
+/// Fresh entropy from the operating system.
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { CbcError } {
+    let r = try { std.sys.Random.bytes(n)? }
+    match r {
+        .Ok(v) => {
+            if v.len() != n { fail .RngFailed }
+            v
+        },
+        .Err(_) => fail .RngFailed,
+    }
+}
+
+/// Encrypts `plaintext` with AES-CBC (PKCS#7) and authenticates `metadata`,
+/// `iv`, and `ciphertext` using Encrypt-then-MAC (HMAC).
+///
+/// Empty plaintext is valid and pads to one 16-byte block. Empty metadata is
+/// valid. Empty password fails with `EmptyPassword`.
+pub fn encrypt(password: [u8], plaintext: [u8], metadata: [u8], options: EncryptOptions) -> Vec<u8> needs { std.sys.Random } fails { CbcError } {
+    if password.is_empty() { fail .EmptyPassword }
+    options.validate(plaintext.len(), metadata.len())?
+    let salt: Vec<u8> = random_bytes(options.salt_size)?
+    defer std.mem.volatile_zero_slice(mut salt)
+    let iv: Vec<u8> = random_bytes(IV_LEN)?
+    defer std.mem.volatile_zero_slice(mut iv)
+    encrypt_with_salt_and_iv(password, plaintext, metadata, options, salt, iv)?
+}
+
+/// Encrypts with a caller-supplied salt and IV (deterministic; for
+/// cross-language polyglot test vectors and interop fixtures).
+///
+/// The salt must match `options.salt_size` and the IV must be 16 bytes.
+pub fn encrypt_with_salt_and_iv(password: [u8], plaintext: [u8], metadata: [u8], options: EncryptOptions, salt: [u8], iv: [u8]) -> Vec<u8> fails { CbcError } {
+    if password.is_empty() { fail .EmptyPassword }
+    options.validate(plaintext.len(), metadata.len())?
+    if salt.len() != options.salt_size { fail .InvalidHeader }
+    if iv.len() != IV_LEN { fail .InvalidHeader }
+    let key: Vec<u8> = derive_key(password, salt, options.iterations, options.kdf_hash, options.key_size.bytes())?
+    defer std.mem.volatile_zero_slice(mut key)
+    let ciphertext: Vec<u8> = match options.key_size {
+        .Aes128 => {
+            let r = try { neotales.crypto.aes128_cbc_encrypt(key, iv, plaintext)? }
+            match r {
+                .Ok(v) => v,
+                .Err(_) => fail .LimitExceeded,
+            }
+        },
+        .Aes256 => {
+            let r = try { neotales.crypto.aes256_cbc_encrypt(key, iv, plaintext)? }
+            match r {
+                .Ok(v) => v,
+                .Err(_) => fail .LimitExceeded,
+            }
+        },
+    }
+    defer std.mem.volatile_zero_slice(mut ciphertext)
+    let tag: Vec<u8> = compute_hmac(key, options.hmac_hash, iv, metadata, ciphertext)
+    defer std.mem.volatile_zero_slice(mut tag)
+    let out: Vec<u8> = Vec.with_capacity(HEADER_LEN + salt.len() + IV_LEN + metadata.len() + tag.len() + ciphertext.len())
+    push_u16_le(mut out, FORMAT_VERSION.to_u64())
+    push_u16_le(mut out, salt.len())
+    push_u16_le(mut out, options.key_size.wire_value().to_u64())
+    push_u16_le(mut out, options.kdf_hash.id().to_u64())
+    push_u16_le(mut out, options.hmac_hash.id().to_u64())
+    push_u32_le(mut out, options.iterations.to_u64())
+    push_u32_le(mut out, metadata.len())
+    append_bytes(mut out, salt)
+    append_bytes(mut out, iv)
+    append_bytes(mut out, metadata)
+    append_bytes(mut out, tag)
+    append_bytes(mut out, ciphertext)
+    out
+}
+
+/// Verifies HMAC in constant time and decrypts an AES-CBC + HMAC binary
+/// envelope produced by this package,
+/// `Neotales.Crypto.AesCbcEncryptionProvider`, or `@neotales/crypto`.
+///
+/// Header fields and bounds in `limits` are validated via `parse_header`
+/// before PBKDF2. HMAC verification runs strictly before AES-CBC decryption
+/// or PKCS#7 unpadding, so no padding oracle is exposed.
+pub fn decrypt(password: [u8], envelope: [u8], limits: OpenLimits) -> DecryptedPayload fails { CbcError } {
+    if password.is_empty() { fail .EmptyPassword }
+    let header: EnvelopeHeader = parse_header(envelope, limits)?
+    let salt: [u8] = envelope[header.salt_offset..header.iv_offset]
+    let iv: [u8] = envelope[header.iv_offset..header.metadata_offset]
+    let metadata: [u8] = envelope[header.metadata_offset..header.hmac_offset]
+    let expected_tag: [u8] = envelope[header.hmac_offset..header.ciphertext_offset]
+    let ciphertext: [u8] = envelope[header.ciphertext_offset..envelope.len()]
+    let key: Vec<u8> = derive_key(password, salt, header.iterations, header.kdf_hash, header.key_size.bytes())?
+    defer std.mem.volatile_zero_slice(mut key)
+    // Encrypt-then-MAC: verify BEFORE any decryption or unpadding.
+    verify_hmac(key, header.hmac_hash, iv, metadata, ciphertext, expected_tag)?
+    let plaintext: Vec<u8> = match header.key_size {
+        .Aes128 => {
+            let r = try { neotales.crypto.aes128_cbc_decrypt(key, iv, ciphertext)? }
+            match r {
+                .Ok(v) => v,
+                .Err(_) => fail .AuthFailed,
+            }
+        },
+        .Aes256 => {
+            let r = try { neotales.crypto.aes256_cbc_decrypt(key, iv, ciphertext)? }
+            match r {
+                .Ok(v) => v,
+                .Err(_) => fail .AuthFailed,
+            }
+        },
+    }
+    let meta_out: Vec<u8> = Vec.with_capacity<u8>(metadata.len())
+    append_bytes(mut meta_out, metadata)
+    DecryptedPayload { plaintext: plaintext, metadata: meta_out }
+}
+
+/// Encodes an envelope as padded standard base64 (RFC 4648 Section 4).
+pub fn encode_base64(envelope: [u8]) -> str {
+    std.enc.base64_str(envelope, std.enc.Base64.Standard)
+}
+
+/// Decodes padded standard base64 into bytes.
+pub fn decode_base64(text: str) -> Vec<u8> fails { CbcError } {
+    let bs: Vec<u8> = std.bytes.of_str(text)
+    let r = try { std.enc.base64_decode_vec_with(bs, std.enc.Base64.Standard, std.enc.Base64Mode.Strict)? }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => fail .InvalidHeader,
+    }
+}
+
+/// Encrypts and returns the padded base64 encoding of the envelope.
+pub fn encrypt_base64(password: [u8], plaintext: [u8], metadata: [u8], options: EncryptOptions) -> str needs { std.sys.Random } fails { CbcError } {
+    encode_base64(encrypt(password, plaintext, metadata, options)?)
+}
+
+/// Decodes a base64 envelope and decrypts it.
+pub fn decrypt_base64(password: [u8], text: str, limits: OpenLimits) -> DecryptedPayload fails { CbcError } {
+    decrypt(password, decode_base64(text)?, limits)?
+}
+
+/// Returns the package version string.
+pub fn crate_version() -> str {
+    "0.0.3"
+}
