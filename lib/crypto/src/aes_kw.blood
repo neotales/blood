@@ -1,0 +1,405 @@
+namespace neotales.crypto
+
+// AES Key Wrap (RFC 3394) and AES Key Wrap with Padding (RFC 5649), built
+// on the package AES block ciphers (`Aes128`/`Aes256` and the internal
+// 192-bit key expansion). The default IV is `A6A6A6A6A6A6A6A6` (RFC 3394
+// Section 2.2.3.1); KWP uses the alternative IV `A65959A6 || I2OSP(m, 4)`
+// (RFC 5649 Section 3). Unwrap verifies the IV/AIV with `std.crypto.ct_eq`
+// (constant time, no early exit on the comparison) and returns no key
+// material on an integrity failure. Wrapped-key buffers and the expanded
+// KEK schedules are volatile-wiped with `defer` on every exit path.
+
+/// Errors returned by AES-KW / AES-KWP wrap and unwrap.
+@derive(Copy, Eq, std.Show)
+pub enum AesKwError {
+    InvalidKeyLength,
+    InvalidPlaintextLength,
+    InvalidCiphertextLength,
+    IntegrityCheckFailed,
+}
+
+/// The RFC 3394 default IV, `A6A6A6A6A6A6A6A6`.
+priv const KW_IV: [u8; 8] = [0xA6u8, 0xA6u8, 0xA6u8, 0xA6u8, 0xA6u8, 0xA6u8, 0xA6u8, 0xA6u8]
+
+/// The high 32 bits of the RFC 5649 alternative IV.
+priv const KWP_AIV_HI: [u8; 4] = [0xA6u8, 0x59u8, 0x59u8, 0xA6u8]
+
+/// XOR the 64-bit big-endian counter `t` into `a` in place.
+priv fn kw_xor_t(mut a: [u8; 8], t: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let shift: u64 = (7u64 - i) * 8u64
+        a[i] = a[i] ^ ((t >> shift) & 255u64).to_u8()
+        i = i + 1u64
+    }
+}
+
+/// Copy the 8 bytes at `off` out of `data` as a fixed array.
+priv fn kw_block8(data: [u8], off: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0u8; 8]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out[i] = data[off + i]
+        i = i + 1u64
+    }
+    out
+}
+
+/// Write the 8 bytes of `block` into `dst` at `off`.
+priv fn kw_store8(mut dst: Vec<u8>, off: u64, block: [u8; 8]) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        dst[off + i] = block[i]
+        i = i + 1u64
+    }
+}
+
+/// Copy a byte slice into an owned vector.
+priv fn kw_copy(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    let i: u64 = 0u64
+    while i < data.len() {
+        out.push(data[i])
+        i = i + 1u64
+    }
+    out
+}
+
+/// RFC 3394 Section 2.2.1 (index form) with a caller-chosen IV `a_init`
+/// over `data` (n >= 2 blocks of 8 bytes; callers validate). Returns
+/// `A || R[1] || ... || R[n]`. The working copy of the key data is
+/// volatile-wiped on every exit path.
+priv fn kw_wrap_raw(keys: [u8], rounds: u64, data: [u8], a_init: [u8; 8]) -> Vec<u8> {
+    let n: u64 = data.len() / 8u64
+    let r: Vec<u8> = kw_copy(data)
+    defer r.zeroize()
+    let a: [u8; 8] = a_init
+    let j: u64 = 0u64
+    while j < 6u64 {
+        let i: u64 = 1u64
+        while i <= n {
+            let block: [u8; 16] = [0u8; 16]
+            let k: u64 = 0u64
+            while k < 8u64 {
+                block[k] = a[k]
+                block[8u64 + k] = r[(i - 1u64) * 8u64 + k]
+                k = k + 1u64
+            }
+            let b: [u8; 16] = aes_encrypt_block(keys, rounds, block)
+            std.mem.volatile_zero_slice(mut block)
+            let new_a: [u8; 8] = kw_block8(b, 0u64)
+            let t: u64 = n * j + i
+            kw_xor_t(mut new_a, t)
+            a = new_a
+            kw_store8(mut r, (i - 1u64) * 8u64, kw_block8(b, 8u64))
+            std.mem.volatile_zero_slice(mut b)
+            i = i + 1u64
+        }
+        j = j + 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>((n + 1u64) * 8u64)
+    let k2: u64 = 0u64
+    while k2 < 8u64 {
+        out.push(a[k2])
+        k2 = k2 + 1u64
+    }
+    let m: u64 = 0u64
+    while m < r.len() {
+        out.push(r[m])
+        m = m + 1u64
+    }
+    out
+}
+
+/// RFC 3394 Section 2.2.2 (index form) with no IV check: returns the
+/// recovered `(A, R)` so callers apply their own integrity check
+/// (default IV for KW, AIV rules for KWP). The ciphertext copy is
+/// volatile-wiped on every exit path; the returned `R` is owned by the
+/// caller (and its contents are ciphertext-derived plaintext, wiped by
+/// the caller on failure paths via `defer` there).
+priv fn kw_unwrap_raw(keys: [u8], rounds: u64, ct: [u8]) -> ([u8; 8], Vec<u8>) {
+    let n: u64 = ct.len() / 8u64 - 1u64
+    let r: Vec<u8> = Vec.with_capacity<u8>(n * 8u64)
+    defer r.zeroize()
+    let i0: u64 = 0u64
+    while i0 < n * 8u64 {
+        r.push(ct[8u64 + i0])
+        i0 = i0 + 1u64
+    }
+    let a: [u8; 8] = kw_block8(ct, 0u64)
+    let j: u64 = 6u64
+    while j > 0u64 {
+        let jj: u64 = j - 1u64
+        let i: u64 = n
+        while i >= 1u64 {
+            let t: u64 = n * jj + i
+            kw_xor_t(mut a, t)
+            let block: [u8; 16] = [0u8; 16]
+            let k: u64 = 0u64
+            while k < 8u64 {
+                block[k] = a[k]
+                block[8u64 + k] = r[(i - 1u64) * 8u64 + k]
+                k = k + 1u64
+            }
+            let b: [u8; 16] = aes_decrypt_block(keys, rounds, block)
+            std.mem.volatile_zero_slice(mut block)
+            a = kw_block8(b, 0u64)
+            kw_store8(mut r, (i - 1u64) * 8u64, kw_block8(b, 8u64))
+            std.mem.volatile_zero_slice(mut b)
+            if i == 1u64 { break }
+            i = i - 1u64
+        }
+        j = jj
+    }
+    let out_r: Vec<u8> = kw_copy(r)
+    (a, out_r)
+}
+
+/// Wrap with AES-128-KW (RFC 3394): `plaintext` must be a nonzero multiple
+/// of 8 bytes with at least two 64-bit blocks (`n >= 2`).
+pub fn aes128_kw_wrap(key: [u8], plaintext: [u8]) -> Vec<u8> fails { AesKwError } {
+    let cipher: Aes128 = try { Aes128.new(key)? } catch { _ => fail AesKwError.InvalidKeyLength }
+    defer cipher.wipe()
+    if plaintext.len() < 16u64 || plaintext.len() % 8u64 != 0u64 {
+        fail AesKwError.InvalidPlaintextLength
+    }
+    kw_wrap_raw(cipher.round_keys, cipher.rounds, plaintext, KW_IV)
+}
+
+/// Unwrap AES-128-KW (RFC 3394), verifying the default IV in constant time.
+pub fn aes128_kw_unwrap(key: [u8], ciphertext: [u8]) -> Vec<u8> fails { AesKwError } {
+    let cipher: Aes128 = try { Aes128.new(key)? } catch { _ => fail AesKwError.InvalidKeyLength }
+    defer cipher.wipe()
+    if ciphertext.len() < 24u64 || ciphertext.len() % 8u64 != 0u64 {
+        fail AesKwError.InvalidCiphertextLength
+    }
+    let (a, r) = kw_unwrap_raw(cipher.round_keys, cipher.rounds, ciphertext)
+    defer r.zeroize()
+    let ok: bool = std.crypto.ct_eq(a, KW_IV)
+    if !ok { fail AesKwError.IntegrityCheckFailed }
+    kw_copy(r)
+}
+
+/// Wrap with AES-256-KW (RFC 3394): `plaintext` must be a nonzero multiple
+/// of 8 bytes with at least two 64-bit blocks (`n >= 2`).
+pub fn aes256_kw_wrap(key: [u8], plaintext: [u8]) -> Vec<u8> fails { AesKwError } {
+    let cipher: Aes256 = try { Aes256.new(key)? } catch { _ => fail AesKwError.InvalidKeyLength }
+    defer cipher.wipe()
+    if plaintext.len() < 16u64 || plaintext.len() % 8u64 != 0u64 {
+        fail AesKwError.InvalidPlaintextLength
+    }
+    kw_wrap_raw(cipher.round_keys, cipher.rounds, plaintext, KW_IV)
+}
+
+/// Unwrap AES-256-KW (RFC 3394), verifying the default IV in constant time.
+pub fn aes256_kw_unwrap(key: [u8], ciphertext: [u8]) -> Vec<u8> fails { AesKwError } {
+    let cipher: Aes256 = try { Aes256.new(key)? } catch { _ => fail AesKwError.InvalidKeyLength }
+    defer cipher.wipe()
+    if ciphertext.len() < 24u64 || ciphertext.len() % 8u64 != 0u64 {
+        fail AesKwError.InvalidCiphertextLength
+    }
+    let (a, r) = kw_unwrap_raw(cipher.round_keys, cipher.rounds, ciphertext)
+    defer r.zeroize()
+    let ok: bool = std.crypto.ct_eq(a, KW_IV)
+    if !ok { fail AesKwError.IntegrityCheckFailed }
+    kw_copy(r)
+}
+
+/// Expanded AES-192 round keys (the package has no `Aes192` type; the
+/// RFC 3394/5649 192-bit KEK selects `expand_key` with Nk = 6, Nr = 12).
+priv fn kw_expand192(key: [u8]) -> [u8; 240] fails { AesKwError } {
+    if key.len() != 24u64 { fail AesKwError.InvalidKeyLength }
+    expand_key(key, 6u64, 12u64)
+}
+
+/// Wrap with AES-192-KW (RFC 3394): `plaintext` must be a nonzero multiple
+/// of 8 bytes with at least two 64-bit blocks (`n >= 2`).
+pub fn aes192_kw_wrap(key: [u8], plaintext: [u8]) -> Vec<u8> fails { AesKwError } {
+    let keys: [u8; 240] = kw_expand192(key)?
+    defer std.mem.volatile_zero_slice(mut keys)
+    if plaintext.len() < 16u64 || plaintext.len() % 8u64 != 0u64 {
+        fail AesKwError.InvalidPlaintextLength
+    }
+    kw_wrap_raw(keys, 12u64, plaintext, KW_IV)
+}
+
+/// Unwrap AES-192-KW (RFC 3394), verifying the default IV in constant time.
+pub fn aes192_kw_unwrap(key: [u8], ciphertext: [u8]) -> Vec<u8> fails { AesKwError } {
+    let keys: [u8; 240] = kw_expand192(key)?
+    defer std.mem.volatile_zero_slice(mut keys)
+    if ciphertext.len() < 24u64 || ciphertext.len() % 8u64 != 0u64 {
+        fail AesKwError.InvalidCiphertextLength
+    }
+    let (a, r) = kw_unwrap_raw(keys, 12u64, ciphertext)
+    defer r.zeroize()
+    let ok: bool = std.crypto.ct_eq(a, KW_IV)
+    if !ok { fail AesKwError.IntegrityCheckFailed }
+    kw_copy(r)
+}
+
+/// RFC 5649 Section 3 AIV for an `m`-octet plaintext: `A65959A6` followed
+/// by the 32-bit big-endian octet-length MLI.
+priv fn kwp_aiv(m: u64) -> [u8; 8] {
+    let aiv: [u8; 8] = [0u8; 8]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        aiv[i] = KWP_AIV_HI[i]
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < 4u64 {
+        let shift: u64 = (3u64 - j) * 8u64
+        aiv[4u64 + j] = ((m >> shift) & 255u64).to_u8()
+        j = j + 1u64
+    }
+    aiv
+}
+
+/// RFC 5649 Section 4.1 with expanded `keys`: zero-pad to a multiple of 8,
+/// then the single-block case encrypts `AIV || P[1]` directly and the
+/// general case is RFC 3394 wrapping with the AIV as the initial value.
+priv fn kwp_wrap(keys: [u8], rounds: u64, plaintext: [u8]) -> Vec<u8> fails { AesKwError } {
+    let m: u64 = plaintext.len()
+    if m == 0u64 || m > 4294967295u64 {
+        fail AesKwError.InvalidPlaintextLength
+    }
+    let padded_len: u64 = ((m + 7u64) / 8u64) * 8u64
+    let padded: Vec<u8> = Vec.filled(padded_len, 0u8)
+    defer padded.zeroize()
+    let i: u64 = 0u64
+    while i < m {
+        padded[i] = plaintext[i]
+        i = i + 1u64
+    }
+    let aiv: [u8; 8] = kwp_aiv(m)
+    if padded_len == 8u64 {
+        let block: [u8; 16] = [0u8; 16]
+        let k: u64 = 0u64
+        while k < 8u64 {
+            block[k] = aiv[k]
+            block[8u64 + k] = padded[k]
+            k = k + 1u64
+        }
+        let c: [u8; 16] = aes_encrypt_block(keys, rounds, block)
+        std.mem.volatile_zero_slice(mut block)
+        let out: Vec<u8> = Vec.with_capacity<u8>(16u64)
+        let k2: u64 = 0u64
+        while k2 < 16u64 {
+            out.push(c[k2])
+            k2 = k2 + 1u64
+        }
+        std.mem.volatile_zero_slice(mut c)
+        return out
+    }
+    kw_wrap_raw(keys, rounds, padded, aiv)
+}
+
+/// Verify the RFC 5649 Section 3 AIV checks against the recovered `a` and
+/// padded plaintext `r` (`n` blocks): constant-time `A65959A6` prefix
+/// comparison, the MLI range `8(n-1) < MLI <= 8n`, and zero padding. All
+/// three are always evaluated and combined, with no early exit. The
+/// trailing-padding check always runs a fixed 7 iterations (the maximum
+/// padding length), masking in `r[idx]` only where `idx >= mli`, and the
+/// range check combines its two bounds with `&` on `u64` values instead
+/// of the short-circuiting `&&`. Returns the MLI (`m`) on success.
+priv fn kwp_verify_aiv(a: [u8; 8], r: [u8], n: u64) -> u64 fails { AesKwError } {
+    let hi_ok: bool = std.crypto.ct_eq(a[0u64..4u64], KWP_AIV_HI)
+    let mli: u64 = (a[4u64].to_u64() << 24u64) | (a[5u64].to_u64() << 16u64) | (a[6u64].to_u64() << 8u64) | a[7u64].to_u64()
+    let range_lo: u64 = if mli > 8u64 * (n - 1u64) { 1u64 } else { 0u64 }
+    let range_hi: u64 = if mli <= 8u64 * n { 1u64 } else { 0u64 }
+    let range_ok: bool = (range_lo & range_hi) == 1u64
+    let pad_bad: u64 = 0u64
+    for i in 0u64..7u64 {
+        let idx: u64 = 8u64 * n - 1u64 - i
+        let is_pad: u64 = if idx >= mli { 1u64 } else { 0u64 }
+        let mask: u64 = is_pad * 255u64
+        pad_bad = pad_bad | (r[idx].to_u64() & mask)
+    }
+    let pad_ok: bool = pad_bad == 0u64
+    if !hi_ok || !range_ok || !pad_ok {
+        fail AesKwError.IntegrityCheckFailed
+    }
+    mli
+}
+
+/// RFC 5649 Section 4.2 with expanded `keys`. The recovered padded
+/// plaintext copy is wiped on every exit path; only the truncated key
+/// data is returned.
+priv fn kwp_unwrap(keys: [u8], rounds: u64, ciphertext: [u8]) -> Vec<u8> fails { AesKwError } {
+    if ciphertext.len() < 16u64 || ciphertext.len() % 8u64 != 0u64 {
+        fail AesKwError.InvalidCiphertextLength
+    }
+    let n: u64 = ciphertext.len() / 8u64 - 1u64
+    let (a, r) = if n == 1u64 {
+        let block: [u8; 16] = [0u8; 16]
+        let k: u64 = 0u64
+        while k < 16u64 {
+            block[k] = ciphertext[k]
+            k = k + 1u64
+        }
+        let d: [u8; 16] = aes_decrypt_block(keys, rounds, block)
+        std.mem.volatile_zero_slice(mut block)
+        let aa: [u8; 8] = kw_block8(d, 0u64)
+        let rr: Vec<u8> = Vec.with_capacity<u8>(8u64)
+        let k2: u64 = 0u64
+        while k2 < 8u64 {
+            rr.push(d[8u64 + k2])
+            k2 = k2 + 1u64
+        }
+        std.mem.volatile_zero_slice(mut d)
+        (aa, rr)
+    } else {
+        kw_unwrap_raw(keys, rounds, ciphertext)
+    }
+    defer r.zeroize()
+    let m: u64 = kwp_verify_aiv(a, r, n)?
+    let out: Vec<u8> = Vec.with_capacity<u8>(m)
+    let i: u64 = 0u64
+    while i < m {
+        out.push(r[i])
+        i = i + 1u64
+    }
+    out
+}
+
+/// Wrap with AES-128-KWP (RFC 5649): any plaintext length from 1 octet.
+pub fn aes128_kwp_wrap(key: [u8], plaintext: [u8]) -> Vec<u8> fails { AesKwError } {
+    let cipher: Aes128 = try { Aes128.new(key)? } catch { _ => fail AesKwError.InvalidKeyLength }
+    defer cipher.wipe()
+    kwp_wrap(cipher.round_keys, cipher.rounds, plaintext)?
+}
+
+/// Unwrap AES-128-KWP (RFC 5649), verifying the AIV in constant time.
+pub fn aes128_kwp_unwrap(key: [u8], ciphertext: [u8]) -> Vec<u8> fails { AesKwError } {
+    let cipher: Aes128 = try { Aes128.new(key)? } catch { _ => fail AesKwError.InvalidKeyLength }
+    defer cipher.wipe()
+    kwp_unwrap(cipher.round_keys, cipher.rounds, ciphertext)?
+}
+
+/// Wrap with AES-256-KWP (RFC 5649): any plaintext length from 1 octet.
+pub fn aes256_kwp_wrap(key: [u8], plaintext: [u8]) -> Vec<u8> fails { AesKwError } {
+    let cipher: Aes256 = try { Aes256.new(key)? } catch { _ => fail AesKwError.InvalidKeyLength }
+    defer cipher.wipe()
+    kwp_wrap(cipher.round_keys, cipher.rounds, plaintext)?
+}
+
+/// Unwrap AES-256-KWP (RFC 5649), verifying the AIV in constant time.
+pub fn aes256_kwp_unwrap(key: [u8], ciphertext: [u8]) -> Vec<u8> fails { AesKwError } {
+    let cipher: Aes256 = try { Aes256.new(key)? } catch { _ => fail AesKwError.InvalidKeyLength }
+    defer cipher.wipe()
+    kwp_unwrap(cipher.round_keys, cipher.rounds, ciphertext)?
+}
+
+/// Wrap with AES-192-KWP (RFC 5649): any plaintext length from 1 octet.
+pub fn aes192_kwp_wrap(key: [u8], plaintext: [u8]) -> Vec<u8> fails { AesKwError } {
+    let keys: [u8; 240] = kw_expand192(key)?
+    defer std.mem.volatile_zero_slice(mut keys)
+    kwp_wrap(keys, 12u64, plaintext)?
+}
+
+/// Unwrap AES-192-KWP (RFC 5649), verifying the AIV in constant time.
+pub fn aes192_kwp_unwrap(key: [u8], ciphertext: [u8]) -> Vec<u8> fails { AesKwError } {
+    let keys: [u8; 240] = kw_expand192(key)?
+    defer std.mem.volatile_zero_slice(mut keys)
+    kwp_unwrap(keys, 12u64, ciphertext)?
+}
