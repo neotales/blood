@@ -8,6 +8,13 @@ namespace neotales.age;
 // plaintext is a single empty final chunk; an empty chunk anywhere else
 // (including after a non-empty chunk) is rejected, as are truncation,
 // tampering, and trailing data.
+//
+// Whole-buffer helpers pre-allocate one exact-size `Bytes` buffer and
+// seal/open every chunk directly into it (no per-chunk allocation, no
+// byte-by-byte appends). `StreamEncryptor` / `StreamDecryptor` expose
+// the same encoding sans-I/O in 64 KiB chunks with a single caller-owned
+// output buffer, so large files stream without buffering multiples of
+// the file size in RAM.
 
 /// Plaintext bytes per STREAM chunk.
 pub const STREAM_CHUNK_SIZE: u64 = 65536u64
@@ -32,6 +39,125 @@ pub fn stream_chunk_nonce(counter: u64, is_final: bool) -> [u8; 12] {
     out
 }
 
+/// The 16-byte STREAM payload nonce for `file_key` (internal helper for
+/// the derive step shared by the whole-buffer and streaming paths).
+priv fn stream_derive_key(file_key: [u8], nonce: [u8]) -> [u8; 32] fails { AgeError } {
+    if file_key.len() != 16u64 { fail .InvalidKey }
+    if nonce.len() != 16u64 { fail .InvalidKey }
+    hkdf32(file_key, nonce, std.bytes.of_str("payload"))?
+}
+
+/// A sans-I/O STREAM encryptor: seal one chunk at a time into a
+/// caller-owned `Bytes` buffer. The 16-byte nonce is supplied at
+/// construction and written by the caller ahead of the first chunk.
+/// Call `wipe()` when finished to destroy the derived chunk key.
+pub struct StreamEncryptor {
+    priv key: Vec<u8>
+    priv nonce: [u8; 16]
+    priv counter: u64
+    priv finished: bool
+}
+
+/// A sans-I/O STREAM decryptor: open one chunk at a time from
+/// caller-supplied sealed chunks into a caller-owned `Bytes` buffer.
+/// Call `wipe()` when finished to destroy the derived chunk key.
+pub struct StreamDecryptor {
+    priv key: Vec<u8>
+    priv nonce: [u8; 16]
+    priv counter: u64
+    priv finished: bool
+}
+
+/// Create a STREAM encryptor for `file_key` (16 bytes) and `nonce`
+/// (16 bytes, written ahead of the first sealed chunk by the caller).
+/// The `(file_key, nonce)` pair must never be reused: sealing two
+/// different plaintexts under the same derived key and chunk counters
+/// reuses the ChaCha20-Poly1305 nonce stream, which breaks both
+/// confidentiality (the XOR of the plaintexts leaks) and authenticity
+/// (forgeries become possible). Use a fresh random nonce, and a fresh
+/// file key, for every payload encrypted under a given file key.
+pub fn StreamEncryptor.new(file_key: [u8], nonce: [u8]) -> StreamEncryptor fails { AgeError } {
+    let derived: [u8; 32] = stream_derive_key(file_key, nonce)?
+    let key: Vec<u8> = slice_vec(derived, 0u64, 32u64)
+    std.mem.volatile_zero_slice(mut derived)
+    let nonce_arr: [u8; 16] = to_arr16(nonce)?
+    StreamEncryptor { key: key, nonce: nonce_arr, counter: 0u64, finished: false }
+}
+
+/// The nonce this encryptor was created with (write it before the first
+/// sealed chunk).
+pub fn StreamEncryptor.nonce(e: StreamEncryptor) -> [u8; 16] { e.nonce }
+
+/// Whether the final chunk has been sealed (no further chunks allowed).
+pub fn StreamEncryptor.is_finished(e: StreamEncryptor) -> bool { e.finished }
+
+/// Zero the derived chunk key and nonce (volatile stores).
+pub fn StreamEncryptor.wipe(mut e: StreamEncryptor) {
+    std.mem.volatile_zero_slice(mut e.key)
+    std.mem.volatile_zero_slice(mut e.nonce)
+    e.counter = 0u64
+    e.finished = true
+}
+
+/// Seal `chunk` (at most 64 KiB) into `out`, appending ciphertext+tag.
+/// `is_final` must be set on exactly the last chunk. Empty non-final
+/// chunks, chunks after the final chunk, and over-size chunks fail.
+pub fn StreamEncryptor.encrypt_chunk(mut e: StreamEncryptor, chunk: [u8], is_final: bool, mut out: std.bytes.Bytes) -> () fails { AgeError } {
+    if e.finished { fail .InvalidFormat }
+    if chunk.len() > STREAM_CHUNK_SIZE { fail .InvalidFormat }
+    // Non-final chunks are always full-size in STREAM; an empty chunk
+    // is only legal as the first-and-final chunk.
+    if !is_final && chunk.len() != STREAM_CHUNK_SIZE { fail .InvalidFormat }
+    if chunk.is_empty() && e.counter != 0u64 { fail .InvalidFormat }
+    let key_arr: [u8; 32] = to_arr32(e.key)?
+    defer std.mem.volatile_zero_slice(mut key_arr)
+    aead_seal_into(key_arr, stream_chunk_nonce(e.counter, is_final), [], chunk, mut out)?
+    e.counter = e.counter + 1u64
+    if is_final { e.finished = true }
+    ()
+}
+
+/// Create a STREAM decryptor for `file_key` (16 bytes) and the payload
+/// `nonce` (16 bytes).
+pub fn StreamDecryptor.new(file_key: [u8], nonce: [u8]) -> StreamDecryptor fails { AgeError } {
+    let derived: [u8; 32] = stream_derive_key(file_key, nonce)?
+    let key: Vec<u8> = slice_vec(derived, 0u64, 32u64)
+    std.mem.volatile_zero_slice(mut derived)
+    let nonce_arr: [u8; 16] = to_arr16(nonce)?
+    StreamDecryptor { key: key, nonce: nonce_arr, counter: 0u64, finished: false }
+}
+
+/// The nonce this decryptor was created with.
+pub fn StreamDecryptor.nonce(d: StreamDecryptor) -> [u8; 16] { d.nonce }
+
+/// Whether the final chunk has been opened (no further chunks allowed).
+pub fn StreamDecryptor.is_finished(d: StreamDecryptor) -> bool { d.finished }
+
+/// Zero the derived chunk key and nonce (volatile stores).
+pub fn StreamDecryptor.wipe(mut d: StreamDecryptor) {
+    std.mem.volatile_zero_slice(mut d.key)
+    std.mem.volatile_zero_slice(mut d.nonce)
+    d.counter = 0u64
+    d.finished = true
+}
+
+/// Open `chunk` (sealed bytes, at most 65552) into `out`. `is_final`
+/// asserts this is the last chunk. Empty plaintext chunks are only
+/// legal as the first-and-final chunk; a non-final chunk must be
+/// full-size. On authentication failure `out` is untouched.
+pub fn StreamDecryptor.decrypt_chunk(mut d: StreamDecryptor, chunk: [u8], is_final: bool, mut out: std.bytes.Bytes) -> () fails { AgeError } {
+    if d.finished { fail .InvalidFormat }
+    if chunk.len() < 16u64 || chunk.len() > STREAM_ENCRYPTED_CHUNK_SIZE { fail .InvalidFormat }
+    if chunk.len() == 16u64 && d.counter != 0u64 { fail .InvalidFormat }
+    if !is_final && chunk.len() != STREAM_ENCRYPTED_CHUNK_SIZE { fail .InvalidFormat }
+    let key_arr: [u8; 32] = to_arr32(d.key)?
+    defer std.mem.volatile_zero_slice(mut key_arr)
+    aead_open_into(key_arr, stream_chunk_nonce(d.counter, is_final), [], chunk, mut out)?
+    d.counter = d.counter + 1u64
+    if is_final { d.finished = true }
+    ()
+}
+
 /// Try to open one chunk; `.None` on authentication failure.
 priv fn try_open(key: [u8; 32], counter: u64, is_final: bool, sealed: [u8]) -> Option<Vec<u8>> {
     let nonce: [u8; 12] = stream_chunk_nonce(counter, is_final)
@@ -42,19 +168,27 @@ priv fn try_open(key: [u8; 32], counter: u64, is_final: bool, sealed: [u8]) -> O
     }
 }
 
+/// Number of STREAM chunks for a `plaintext_len`-byte plaintext (an
+/// empty plaintext is one empty final chunk).
+priv fn stream_chunk_count(plaintext_len: u64) -> u64 {
+    if plaintext_len == 0u64 { 1u64 } else { (plaintext_len + STREAM_CHUNK_SIZE - 1u64) / STREAM_CHUNK_SIZE }
+}
+
 /// Encrypt `plaintext` as a STREAM payload under `file_key` (16 bytes):
-/// nonce || sealed chunks.
+/// nonce || sealed chunks. One exact-size output buffer; every chunk is
+/// sealed directly into it.
 pub fn encrypt_payload(file_key: [u8], plaintext: [u8]) -> Vec<u8> needs { std.sys.Random } fails { AgeError } {
     if file_key.len() != 16u64 { fail .InvalidKey }
     let nonce: Vec<u8> = random_bytes(16u64)?
-    let key: [u8; 32] = hkdf32(file_key, nonce, std.bytes.of_str("payload"))?
-    defer std.mem.volatile_zero_slice(mut key)
-    let out: Vec<u8> = Vec.new<u8>()
-    append_bytes(mut out, nonce)
+    defer nonce.zeroize()
+    let encryptor: StreamEncryptor = StreamEncryptor.new(file_key, nonce.clone())?
+    defer encryptor.wipe()
+    let chunks: u64 = stream_chunk_count(plaintext.len())
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 + plaintext.len() + chunks * 16u64)
+    out.push_bytes(encryptor.nonce())
     if plaintext.is_empty() {
-        let sealed: Vec<u8> = aead_seal(key, stream_chunk_nonce(0u64, true), [], [])?
-        append_bytes(mut out, sealed)
-        return out
+        encryptor.encrypt_chunk([], true, mut out)?
+        return out.into_vec()
     }
     let counter: u64 = 0u64
     let off: u64 = 0u64
@@ -62,25 +196,33 @@ pub fn encrypt_payload(file_key: [u8], plaintext: [u8]) -> Vec<u8> needs { std.s
         let remaining: u64 = plaintext.len() - off
         let take: u64 = if remaining < STREAM_CHUNK_SIZE { remaining } else { STREAM_CHUNK_SIZE }
         let is_final: bool = off + take >= plaintext.len()
-        let sealed: Vec<u8> = aead_seal(key, stream_chunk_nonce(counter, is_final), [], plaintext[off..off + take])?
-        append_bytes(mut out, sealed)
+        encryptor.encrypt_chunk(plaintext[off..off + take], is_final, mut out)?
         counter = counter + 1u64
         off = off + take
     }
-    out
+    out.into_vec()
 }
 
 /// Decrypt a STREAM payload under `file_key`. Rejects truncation,
-/// tampering, empty non-initial chunks, and trailing data.
+/// tampering, empty non-initial chunks, and trailing data. One
+/// exact-size output buffer; chunks open directly into it. The output
+/// buffer is wiped on the failure path.
 pub fn decrypt_payload(file_key: [u8], payload: [u8]) -> Vec<u8> fails { AgeError } {
     if file_key.len() != 16u64 { fail .InvalidKey }
     if payload.len() < 16u64 { fail .Truncated }
     let nonce: Vec<u8> = slice_vec(payload, 0u64, 16u64)
+    defer nonce.zeroize()
     let key: [u8; 32] = hkdf32(file_key, nonce, std.bytes.of_str("payload"))?
     defer std.mem.volatile_zero_slice(mut key)
     let total: u64 = payload.len() - 16u64
     if total == 0u64 { fail .Truncated }
-    let out: Vec<u8> = Vec.new<u8>()
+    // Exact plaintext size of a well-formed payload: total minus one
+    // 16-byte tag per chunk. (Capacity only; malformed inputs still go
+    // through the full checks below.)
+    let chunks: u64 = (total + STREAM_ENCRYPTED_CHUNK_SIZE - 1u64) / STREAM_ENCRYPTED_CHUNK_SIZE
+    let cap: u64 = if total >= chunks * 16u64 { total - chunks * 16u64 } else { 0u64 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    errdefer out.zeroize()
     let counter: u64 = 0u64
     let off: u64 = 0u64
     while off < total {
@@ -92,28 +234,31 @@ pub fn decrypt_payload(file_key: [u8], payload: [u8]) -> Vec<u8> fails { AgeErro
         if plain_len == 0u64 && counter != 0u64 { fail .InvalidFormat }
         let sealed: [u8] = payload[16u64 + off..16u64 + off + take]
         if is_last {
-            match try_open(key, counter, true, sealed) {
-                .Some(plain) => append_bytes(mut out, plain),
-                .None => {
+            let r = try { aead_open_into(key, stream_chunk_nonce(counter, true), [], sealed, mut out)? }
+            match r {
+                .Ok(_) => {},
+                .Err(_) => {
                     // A short final chunk sealed as non-final is an
                     // authentication failure, not truncation: only a
-                    // full-size chunk can be a truncated stream.
+                    // full-size chunk can be a truncated stream. The
+                    // probe plaintext (if any) is wiped immediately.
                     if take != STREAM_ENCRYPTED_CHUNK_SIZE { fail .AuthenticationFailed }
                     match try_open(key, counter, false, sealed) {
-                        .Some(_) => fail .Truncated,
+                        .Some(plain) => {
+                            let probe_plain: Vec<u8> = plain
+                            probe_plain.zeroize()
+                            fail .Truncated
+                        },
                         .None => fail .AuthenticationFailed,
                     }
                 },
             }
         } else {
             if take != STREAM_ENCRYPTED_CHUNK_SIZE { fail .InvalidFormat }
-            match try_open(key, counter, false, sealed) {
-                .Some(plain) => append_bytes(mut out, plain),
-                .None => fail .AuthenticationFailed,
-            }
+            aead_open_into(key, stream_chunk_nonce(counter, false), [], sealed, mut out)?
         }
         counter = counter + 1u64
         off = off + take
     }
-    out
+    out.into_vec()
 }
