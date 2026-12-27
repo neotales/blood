@@ -74,6 +74,30 @@ non-empty `target datalayout` lines across shards agree.
   `GLIBC_ABI_DT_RELR` and no `GLIBC_` symbol above the chosen floor (`2.28` or
   `2.31`; note `getentropy` requires `>= 2.25`).
 
+### Linux musl / Alpine Docker Containers (`x86_64-linux-musl`, `aarch64-linux-musl`)
+
+- **Why:** Alpine Linux containers (and minimal, scratch, and distroless
+  images) use `musl` rather than `glibc`, so glibc-linked binaries fail to
+  start on Alpine (`not found`, missing `ld-linux-*.so`).
+- **Pattern:** Emit IR with `BLOOD_CPU=generic`, compile shards with
+  `clang -c` (or `zig cc -target {x86_64,aarch64}-linux-musl -c`), and link
+  static musl binaries using Zig's bundled musl libc:
+  ```sh
+  zig cc -target x86_64-linux-musl -static -s ...
+  zig cc -target aarch64-linux-musl -static -s ...
+  ```
+- **Note:** Static musl binaries run directly in `alpine:*` (and `scratch`)
+  Docker containers without installing `gcompat` or `libc6-compat`, and also
+  work across arbitrary Linux distros regardless of host glibc version.
+- **Verification:** Run `file <bin>` and `readelf -l <bin>` to confirm
+  `statically linked` and no `INTERP` or glibc dynamic dependency, plus a
+  quick smoke run in `alpine:latest`
+  (`docker run --rm -v ... alpine:latest /bin/app`).
+- **Caveat:** If `MANIFEST.txt` contains `native-src:` C FFI entries, compile
+  those C sources with the same
+  `zig cc -target {x86_64,aarch64}-linux-musl -c` toolchain so headers and
+  symbols match musl rather than host glibc.
+
 ### macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`)
 
 - **Pitfall 1 (Zig wrapper flags):** `blood build` passes `--`, `-mcpu=apple-m1`
