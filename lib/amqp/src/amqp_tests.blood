@@ -1251,12 +1251,13 @@ test "regression M6 confirm outcome state machine" {
     assert none_pending.1
 }
 
-/// Builds a channel over a fake (never-dialed) session for queue tests.
-priv fn test_channel_amqp() -> AmqpChannel {
-    let session: std.sync.Shared<std.sync.Mutex<AmqpSession>> = std.sync.Shared.new_mutex(AmqpSession {
+/// Builds a fake (never-dialed) session for queue tests.
+priv fn test_session_amqp() -> std.sync.Shared<std.sync.Mutex<AmqpSession>> {
+    std.sync.Shared.new_mutex(AmqpSession {
         raw_fd_value: -1,
         fd_closed_flag: false,
         peer_closed_flag: false,
+        blocked_flag: false,
         inbox: std.bytes.Bytes.new(),
         frame_max_state: 131072u32,
         channel_max_state: 0u16,
@@ -1265,11 +1266,16 @@ priv fn test_channel_amqp() -> AmqpChannel {
         last_tx_ns: 0u64,
         active_channels_state: [],
     })
+}
+
+/// Builds a channel on `session` for queue tests.
+priv fn test_channel_on_session_amqp(move session: std.sync.Shared<std.sync.Mutex<AmqpSession>>, channel_id: u16) -> AmqpChannel {
     AmqpChannel {
-        session_state: session,
-        channel_id_state: 1u16,
+        session_state: move session,
+        channel_id_state: channel_id,
         closed_flag: false,
-        blocked_flag: false,
+        cleanly_closed_flag: false,
+        released_flag: false,
         confirm_mode_flag: false,
         next_confirm_tag_state: 1u64,
         awaiting_confirm_state: 0u64,
@@ -1285,6 +1291,18 @@ priv fn test_channel_amqp() -> AmqpChannel {
         broker_cancelled_state: .None,
         partial_state: .None,
     }
+}
+
+/// Builds a channel over a fresh fake (never-dialed) session.
+priv fn test_channel_amqp() -> AmqpChannel {
+    test_channel_on_session_amqp(move test_session_amqp(), 1u16)
+}
+
+/// Seeds the session inbox with already-framed bytes (as if read
+/// from the socket), for pump tests. Consumes the session share.
+priv fn test_seed_inbox_amqp(move s: std.sync.Shared<std.sync.Mutex<AmqpSession>>, framed: [u8]) {
+    std.sync.Shared.with_mutex(s, { mut v => v.inbox.push_bytes(framed) })
+    std.sync.Shared.release_mutex(move s)
 }
 
 /// Builds a completed delivery with tag `tag` and body `[1, 2]`.
@@ -1489,4 +1507,91 @@ test "channel ids are reclaimed after release" {
     assert session_alloc_channel_amqp(ch.session_state) == 1u16
     session_release_channel_amqp(ch.session_state, 1u16)
     session_release_channel_amqp(ch.session_state, 2u16)
+}
+
+/// Body of the Connection.Blocked/Unblocked pump test: drives
+/// channel-0 `(10, 60)` / `(10, 61)` frames through
+/// `pump_until_amqp` over a real loopback socket (the inbox is
+/// pre-seeded, so no broker data is needed) and checks the
+/// connection-wide blocked state on two channels sharing the
+/// session transitions false -> true -> false with no Protocol
+/// error (the channel-0 fallthrough regression).
+priv fn test_blocked_pump_body_amqp() -> () needs { std.sys.Net, std.sys.Clock } fails { AmqpError, std.sys.IoError, std.Malformed } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    assert port != 0u16
+    let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", port)?
+    let timeout = std.sys.poll_timespec(.Some(5000u64 * 1000000u64))
+    let fd = std.sys.Net.connect(addr, timeout)?
+    let session = test_session_amqp()
+    defer std.sync.Shared.release_mutex(move session)
+    let raw_share = std.sync.Shared.share(session)
+    std.sync.Shared.with_mutex(raw_share, { mut v => v.raw_fd_value = std.os.into_raw(fd) })
+    std.sync.Shared.release_mutex(move raw_share)
+    let ch = test_channel_on_session_amqp(move std.sync.Shared.share(session), 1u16)
+    defer ch.release()
+    let ch2 = test_channel_on_session_amqp(move std.sync.Shared.share(session), 2u16)
+    defer ch2.release()
+    assert !ch.is_blocked()
+    assert !ch2.is_blocked()
+    // Connection.Blocked (10, 60) on channel 0.
+    let blocked_payload: Vec<u8> = encode_method_header(10u16, 60u16)
+    write_shortstr(mut blocked_payload, "resource alarm")?
+    let blocked_frame = AmqpFrame.new(FRAME_METHOD, 0u16, blocked_payload).encode()?
+    test_seed_inbox_amqp(move std.sync.Shared.share(session), blocked_frame)
+    let pumped_blocked = pump_until_amqp(mut ch, amqp_deadline_after_ms(200u64), 0u16, 0u16, false, false, false)?
+    match pumped_blocked {
+        .Some(_) => assert false,
+        .None => (),
+    }
+    // No Protocol error, and both channels see the connection-wide
+    // blocked state (ch2 never pumped).
+    assert ch.is_blocked()
+    assert ch2.is_blocked()
+    // Connection.Unblocked (10, 61) on channel 0.
+    let unblocked_frame = AmqpFrame.new(FRAME_METHOD, 0u16, encode_method_header(10u16, 61u16)).encode()?
+    test_seed_inbox_amqp(move std.sync.Shared.share(session), unblocked_frame)
+    let pumped_unblocked = pump_until_amqp(mut ch, amqp_deadline_after_ms(200u64), 0u16, 0u16, false, false, false)?
+    match pumped_unblocked {
+        .Some(_) => assert false,
+        .None => (),
+    }
+    assert !ch.is_blocked()
+    assert !ch2.is_blocked()
+    session_close_fd_amqp(session)
+    // The channel shares are released by the deferred channel
+    // releases (declared after the session defer, so they run
+    // first); this test's own share is dropped by its defer.
+}
+
+test "connection blocked frames pump without protocol error" {
+    provide { std.sys.Host } {
+        test_blocked_pump_body_amqp()?
+    }
+}
+
+test "channel ids reclaimed only after clean close" {
+    let session = test_session_amqp()
+    let first = session_alloc_channel_amqp(session)
+    let second = session_alloc_channel_amqp(session)
+    assert first == 1u16
+    assert second == 2u16
+    // Poisoned channel (never cleanly closed): release retires
+    // its id for the session lifetime instead of reclaiming it.
+    let poisoned = test_channel_on_session_amqp(move std.sync.Shared.share(session), first)
+    poisoned.release()
+    assert session_alloc_channel_amqp(session) == 3u16
+    // Cleanly closed channel: the id is reclaimed exactly once
+    // (`released_flag` guards a second release attempt), and
+    // `channel_id_state` is preserved (never zeroed).
+    let clean = test_channel_on_session_amqp(move std.sync.Shared.share(session), second)
+    clean.cleanly_closed_flag = true
+    ch_release_id_if_clean_amqp(mut clean)
+    assert clean.released_flag
+    assert clean.channel_id() == second
+    ch_release_id_if_clean_amqp(mut clean)
+    assert session_alloc_channel_amqp(session) == 2u16
+    clean.release()
+    std.sync.Shared.release_mutex(move session)
 }

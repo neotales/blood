@@ -27,7 +27,9 @@ pub const MAX_PENDING_RETURNS_BYTES: u64 = 16777216u64
 /// `inbox` bytes are never duplicated or dropped when a channel
 /// opens/closes, and `fd_closed_flag` makes every later channel
 /// operation fail closed instead of touching a closed (or
-/// OS-reused) descriptor. `inbox` is a `std.bytes.Bytes` buffer
+/// OS-reused) descriptor. `blocked_flag` is the connection-wide
+/// `Connection.Blocked`/`Unblocked` state, shared by every channel
+/// on this connection. `inbox` is a `std.bytes.Bytes` buffer
 /// read into directly and consumed in O(1) when drained.
 ///
 /// Handles are linear: release them exactly once with
@@ -37,6 +39,7 @@ pub struct AmqpSession {
     priv raw_fd_value: i32,
     priv fd_closed_flag: bool,
     priv peer_closed_flag: bool,
+    priv blocked_flag: bool,
     priv inbox: std.bytes.Bytes,
     priv frame_max_state: u32,
     priv channel_max_state: u16,
@@ -91,13 +94,19 @@ priv struct PendingContent {
 /// `pending_get_ok_state`. Closing a channel (`close`) sends
 /// `Channel.Close`/`CloseOk` and leaves the TCP socket (owned by
 /// the connection session) open; `release` drops the session
-/// handle exactly once.
+/// handle exactly once. A channel id is reclaimed for reuse only
+/// after a clean `Channel.Close`/`CloseOk` handshake
+/// (`cleanly_closed_flag`); poisoned channels (failed/timed-out
+/// operations, failed `open_channel`, failed `close`) retire their
+/// id for the session lifetime, so a late broker frame for a
+/// retired id can never alias a fresh channel.
 pub struct AmqpChannel {
     priv session_state: std.sync.Shared<std.sync.Mutex<AmqpSession>>,
     priv channel_id_state: u16,
     priv closed_flag: bool,
+    priv cleanly_closed_flag: bool,
+    priv released_flag: bool,
     priv confirm_mode_flag: bool,
-    priv blocked_flag: bool,
     priv next_confirm_tag_state: u64,
     priv awaiting_confirm_state: u64,
     priv confirm_failed_state: bool,
@@ -141,6 +150,7 @@ pub fn AmqpConnection.connect(config: AmqpConfig) -> AmqpConnection needs { std.
             raw_fd_value: std.os.into_raw(fd),
             fd_closed_flag: false,
             peer_closed_flag: false,
+            blocked_flag: false,
             inbox: std.bytes.Bytes.new(),
             frame_max_state: DEFAULT_FRAME_MAX,
             channel_max_state: 0u16,
@@ -320,7 +330,9 @@ pub fn AmqpConnection.heartbeat(c: AmqpConnection) -> u16 {
 
 /// Opens the next channel (`Channel.Open` -> `Channel.OpenOk`).
 /// Channel ids are the lowest free id starting at 1 (ids freed by
-/// `AmqpChannel.close`/`release` are reclaimed) and
+/// a cleanly closed `AmqpChannel.close`/`release` are reclaimed;
+/// ids of poisoned or failed channels are retired for the session
+/// lifetime and never reused) and
 /// bounded by the negotiated `channel_max` when non-zero. The
 /// channel shares the connection's session handle: buffered inbox
 /// bytes carry over, and closing either side fails the other's
@@ -338,7 +350,8 @@ pub fn AmqpConnection.open_channel(mut c: AmqpConnection) -> AmqpChannel needs {
         session_state: std.sync.Shared.share(c.session_state),
         channel_id_state: channel_id,
         closed_flag: false,
-        blocked_flag: false,
+        cleanly_closed_flag: false,
+        released_flag: false,
         confirm_mode_flag: false,
         next_confirm_tag_state: 1u64,
         awaiting_confirm_state: 0u64,
@@ -483,6 +496,19 @@ priv fn session_mark_peer_closed_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSess
     std.sync.Shared.with_mutex(s, { mut v => v.peer_closed_flag = true })
 }
 
+/// Whether the broker has sent `Connection.Blocked` on this
+/// session without a following `Connection.Unblocked`
+/// (connection-wide state, shared by every channel).
+priv fn session_is_blocked_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>) -> bool {
+    std.sync.Shared.with_mutex(s, { v => v.blocked_flag })
+}
+
+/// Records the connection-wide blocked state on the session, so
+/// every channel on the connection observes it via `is_blocked`.
+priv fn session_set_blocked_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>, blocked: bool) {
+    std.sync.Shared.with_mutex(s, { mut v => v.blocked_flag = blocked })
+}
+
 /// Stores the negotiated `Tune` limits on the session.
 priv fn session_set_limits_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>, channel_max: u16, frame_max: u32, heartbeat: u16) {
     std.sync.Shared.with_mutex(s, { mut v =>
@@ -585,8 +611,11 @@ priv fn session_send_all_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>, m
 /// Allocates the lowest free channel id in the session (starting
 /// at 1, bounded by the negotiated `channel_max` when non-zero,
 /// at most 65534), recording it active. Returns `0` when the id
-/// space is exhausted. Ids returned by `AmqpChannel.close` /
-/// `release` via `session_release_channel_amqp` are reclaimed.
+/// space is exhausted. Ids returned by a cleanly closed
+/// `AmqpChannel.close` / `release` via
+/// `session_release_channel_amqp` are reclaimed; ids of poisoned
+/// channels are never returned here and stay allocated (retired)
+/// for the session lifetime.
 priv fn session_alloc_channel_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>) -> u16 {
     std.sync.Shared.with_mutex(s, { mut v =>
         let limit: u16 = if v.channel_max_state == 0u16 || v.channel_max_state > 65534u16 {
@@ -644,10 +673,11 @@ priv fn session_release_channel_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSessi
 /// Frames and sends `frame` on the connection (channel 0) session,
 /// bounded by the session frame max.
 priv fn conn_send_frame_amqp(mut c: AmqpConnection, mut frame: AmqpFrame) -> () needs { std.sys.Net, std.sys.Clock } fails { AmqpError } {
-    let framed = frame.encode_with_frame_max(session_frame_max_amqp(c.session_state))?
-    // Wipe the payload copy (it may carry SASL credentials); the
+    // Wipe the payload copy (it may carry SASL credentials) on
+    // every exit path, including an encode failure below; the
     // framed wire copy is wiped in `session_send_status_amqp`.
-    frame.payload.zeroize()
+    defer frame.payload.zeroize()
+    let framed = frame.encode_with_frame_max(session_frame_max_amqp(c.session_state))?
     let deadline = amqp_deadline_after_ms(c.config_state.command_timeout_ms)
     session_send_all_amqp(c.session_state, framed, deadline)?
 }
@@ -655,10 +685,12 @@ priv fn conn_send_frame_amqp(mut c: AmqpConnection, mut frame: AmqpFrame) -> () 
 /// Like `conn_send_frame_amqp` but reports success as a bool and
 /// never fails (for best-effort close paths).
 priv fn conn_send_frame_quiet_amqp(mut c: AmqpConnection, mut frame: AmqpFrame) -> bool needs { std.sys.Net, std.sys.Clock } {
+    // Wipe the payload copy on every exit path, including an
+    // encode failure (the `Err` arm below).
+    defer frame.payload.zeroize()
     let framed_result = try frame.encode_with_frame_max(session_frame_max_amqp(c.session_state))
     match framed_result {
         .Ok(framed) => {
-            frame.payload.zeroize()
             let deadline = amqp_deadline_after_ms(c.config_state.command_timeout_ms)
             let try_result_4 = try session_send_all_amqp(c.session_state, framed, deadline)
             match try_result_4 {
@@ -844,20 +876,37 @@ pub fn AmqpChannel.is_closed(ch: AmqpChannel) -> bool {
 
 /// Whether the broker has sent `Connection.Blocked` (10, 60) on
 /// this channel's connection without a following
-/// `Connection.Unblocked` (10, 61).
+/// `Connection.Unblocked` (10, 61). The state is connection-wide
+/// (held on the shared session), so every channel on the same
+/// connection reports the same value.
 pub fn AmqpChannel.is_blocked(ch: AmqpChannel) -> bool {
-    ch.blocked_flag
+    session_is_blocked_amqp(ch.session_state)
+}
+
+/// Reclaims this channel's id for reuse exactly once, but only
+/// when the channel closed cleanly (`cleanly_closed_flag`: a
+/// `Channel.CloseOk` was received, or `Channel.CloseOk` was
+/// replied to a broker `Channel.Close`). Poisoned channels
+/// (failed/timed-out operations, failed `open_channel`, failed
+/// `close`) retire their id for the session lifetime — a late
+/// broker frame for that id must never alias a fresh channel.
+/// `channel_id_state` is preserved; `released_flag` prevents a
+/// double release instead of zeroing the id.
+priv fn ch_release_id_if_clean_amqp(mut ch: AmqpChannel) {
+    if ch.cleanly_closed_flag && !ch.released_flag && ch.channel_id_state != 0u16 {
+        session_release_channel_amqp(ch.session_state, ch.channel_id_state)
+        ch.released_flag = true
+    }
 }
 
 /// Releases this channel's share of the session state. Every
 /// handle obtained from `open_channel` must be released exactly
 /// once (typically `defer ch.release()` beside creation); call
-/// `close` first for a graceful `Channel.Close` handshake.
+/// `close` first for a graceful `Channel.Close` handshake. The
+/// channel id is reclaimed only if the channel closed cleanly
+/// (see `ch_release_id_if_clean_amqp`).
 pub fn AmqpChannel.release(move ch: AmqpChannel) {
-    let channel_id = ch.channel_id_state
-    if channel_id != 0u16 {
-        session_release_channel_amqp(ch.session_state, channel_id)
-    }
+    ch_release_id_if_clean_amqp(mut ch)
     let AmqpChannel { session_state, .. } = move ch
     std.sync.Shared.release_mutex(move session_state)
 }
@@ -876,10 +925,12 @@ priv fn ch_check_open_amqp(ch: AmqpChannel) -> () fails { AmqpError } {
 }
 
 /// Frames and sends one frame on this channel, bounded by the
-/// negotiated frame max.
+/// negotiated frame max. The payload copy is wiped on every exit
+/// path (registered `defer` before encoding, so an encode error
+/// cannot skip the wipe).
 priv fn ch_send_frame_amqp(mut ch: AmqpChannel, mut frame: AmqpFrame) -> () needs { std.sys.Net, std.sys.Clock } fails { AmqpError } {
+    defer frame.payload.zeroize()
     let framed = frame.encode_with_frame_max(session_frame_max_amqp(ch.session_state))?
-    frame.payload.zeroize()
     let deadline = amqp_deadline_after_ms(ch.command_timeout_state)
     session_send_all_amqp(ch.session_state, framed, deadline)?
 }
@@ -1158,10 +1209,16 @@ priv fn pump_until_amqp(mut ch: AmqpChannel, deadline_ns: u64, want_class: u16, 
                             fail server_close_error("connection", close)
                         } else if ids.0 == 10u16 && ids.1 == 60u16 {
                             let _reason = parse_connection_blocked(frame.payload)?
-                            ch.blocked_flag = true
+                            session_set_blocked_amqp(ch.session_state, true)
+                            // Connection-level frame: handled. Continue
+                            // the pump instead of falling through into
+                            // the channel-id check below (channel 0 is
+                            // never this channel's id).
+                            continue
                         } else if ids.0 == 10u16 && ids.1 == 61u16 {
                             parse_connection_unblocked(frame.payload)?
-                            ch.blocked_flag = false
+                            session_set_blocked_amqp(ch.session_state, false)
+                            continue
                         } else {
                             fail AmqpError.Protocol { message: "unexpected method on amqp connection channel" }
                         }
@@ -1172,7 +1229,10 @@ priv fn pump_until_amqp(mut ch: AmqpChannel, deadline_ns: u64, want_class: u16, 
                     if ids.0 == 20u16 && ids.1 == 40u16 {
                         let close = parse_server_close(frame.payload, 20u16, 40u16)?
                         let sent = try ch_send_frame_amqp(mut ch, mut AmqpFrame.new(FRAME_METHOD, ch.channel_id_state, encode_channel_close_ok()))
-                        let _ = sent
+                        match sent {
+                            .Ok(()) => ch.cleanly_closed_flag = true,
+                            .Err(_) => (),
+                        }
                         ch.closed_flag = true
                         fail server_close_error("channel", close)
                     }
@@ -1620,9 +1680,18 @@ pub fn AmqpChannel.basic_reject(mut ch: AmqpChannel, delivery_tag: u64, requeue:
 /// Closes this channel (`Channel.Close` -> `Channel.CloseOk`,
 /// best-effort with a 5s budget) without closing the underlying
 /// TCP socket or losing session inbox bytes. Idempotent. Never
-/// fails.
+/// fails. The channel id is reclaimed for reuse only when
+/// `Channel.CloseOk` was received (or was replied to a broker
+/// `Channel.Close` during the pump); a failed/timed-out close
+/// retires the id for the session lifetime. `channel_id_state`
+/// is preserved either way (`released_flag` guards against a
+/// double release).
 pub fn AmqpChannel.close(mut ch: AmqpChannel) -> () needs { std.sys.Net, std.sys.Clock } {
     if ch.closed_flag {
+        // Already closed (possibly cleanly, e.g. a broker
+        // `Channel.Close` replied during an RPC): reclaim the id
+        // if cleanly closed, otherwise leave it retired.
+        ch_release_id_if_clean_amqp(mut ch)
         return ()
     }
     ch.closed_flag = true
@@ -1633,17 +1702,22 @@ pub fn AmqpChannel.close(mut ch: AmqpChannel) -> () needs { std.sys.Net, std.sys
             match sent {
                 .Ok(()) => {
                     let deadline = amqp_deadline_after_ms(5000u64)
-                    let _pump = try pump_until_amqp(mut ch, deadline, 20u16, 41u16, false, false, false)
+                    let pump_result = try pump_until_amqp(mut ch, deadline, 20u16, 41u16, false, false, false)
+                    match pump_result {
+                        // `Channel.CloseOk` received: clean close.
+                        // (A broker `Channel.Close` instead sets
+                        // `cleanly_closed_flag` in the pump before
+                        // failing, so the `.Err` arm keeps it.)
+                        .Ok(.Some(_payload)) => ch.cleanly_closed_flag = true,
+                        .Ok(.None) => (),
+                        .Err(_) => (),
+                    }
                 }
                 .Err(_) => (),
             }
         }
         .Err(_) => (),
     }
-    let channel_id = ch.channel_id_state
-    if channel_id != 0u16 {
-        session_release_channel_amqp(ch.session_state, channel_id)
-        ch.channel_id_state = 0u16
-    }
+    ch_release_id_if_clean_amqp(mut ch)
     ()
 }
