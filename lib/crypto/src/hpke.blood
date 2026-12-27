@@ -87,6 +87,7 @@ pub struct HpkeSenderContext {
     priv kdf: HpkeKdf,
     priv aead: HpkeAead,
     priv key: Vec<u8>,
+    priv aes_key: std.crypto.AesGcmKey,
     priv base_nonce: Vec<u8>,
     priv exporter_secret: [u8; 32],
     priv seq: u64,
@@ -103,6 +104,7 @@ pub struct HpkeReceiverContext {
     priv kdf: HpkeKdf,
     priv aead: HpkeAead,
     priv key: Vec<u8>,
+    priv aes_key: std.crypto.AesGcmKey,
     priv base_nonce: Vec<u8>,
     priv exporter_secret: [u8; 32],
     priv seq: u64,
@@ -430,6 +432,7 @@ priv fn hp_key_schedule(kem: HpkeKem, kdf: HpkeKdf, aead: HpkeAead, shared_secre
     let key: Vec<u8> = hp_labeled_expand(secret, suite, std.bytes.of_str("key"), context, aead.key_len())?
     let base_nonce: Vec<u8> = hp_labeled_expand(secret, suite, std.bytes.of_str("base_nonce"), context, aead.nonce_len())?
     let exp: Vec<u8> = hp_labeled_expand(secret, suite, std.bytes.of_str("exp"), context, 32u64)?
+    defer exp.zeroize()
     (key, base_nonce, hp_arr32(exp))
 }
 
@@ -453,6 +456,24 @@ priv fn hp_advance(seq: u64) -> (u64, bool) {
         (seq, true)
     } else {
         (seq + 1u64, false)
+    }
+}
+
+/// The cached AES-GCM key schedule for a context: expanded once from the
+/// AEAD `key` for AES-256-GCM, a wiped blank key for every other AEAD
+/// (never used on those paths). Caching it at setup means multi-message
+/// `seal`/`open` does not re-expand the key schedule per message.
+priv fn hp_cached_aes_key(aead: HpkeAead, key: [u8]) -> std.crypto.AesGcmKey fails { HpkeError } {
+    match aead {
+        .Aes256Gcm => {
+            let r = try { std.crypto.AesGcmKey.new(key)? }
+            match r {
+                .Ok(k) => k,
+                .Err(_) => fail .InvalidKey,
+            }
+        },
+        .ChaCha20Poly1305 => std.crypto.AesGcmKey.wipe_blank(),
+        .ExportOnly => std.crypto.AesGcmKey.wipe_blank(),
     }
 }
 
@@ -516,7 +537,8 @@ pub fn hpke_setup_base_s(kem: HpkeKem, kdf: HpkeKdf, aead: HpkeAead, pk_r: [u8],
     let (ss, enc) = hp_kem_encap_random(kem, pk_r)?
     defer ss.zeroize()
     let (key, base_nonce, exp) = hp_key_schedule(kem, kdf, aead, ss, info)?
-    (enc, HpkeSenderContext { kem: kem, kdf: kdf, aead: aead, key: key, base_nonce: base_nonce, exporter_secret: exp, seq: 0u64, overflowed: false })
+    let aes_key: std.crypto.AesGcmKey = hp_cached_aes_key(aead, key)?
+    (enc, HpkeSenderContext { kem: kem, kdf: kdf, aead: aead, key: key, aes_key: aes_key, base_nonce: base_nonce, exporter_secret: exp, seq: 0u64, overflowed: false })
 }
 
 /// Base-mode sender setup with caller-supplied deterministic KEM input.
@@ -531,7 +553,8 @@ pub fn hpke_setup_base_s_deterministic(kem: HpkeKem, kdf: HpkeKdf, aead: HpkeAea
     let (ss, enc) = hp_kem_encap_deterministic(kem, pk_r, deterministic)?
     defer ss.zeroize()
     let (key, base_nonce, exp) = hp_key_schedule(kem, kdf, aead, ss, info)?
-    (enc, HpkeSenderContext { kem: kem, kdf: kdf, aead: aead, key: key, base_nonce: base_nonce, exporter_secret: exp, seq: 0u64, overflowed: false })
+    let aes_key: std.crypto.AesGcmKey = hp_cached_aes_key(aead, key)?
+    (enc, HpkeSenderContext { kem: kem, kdf: kdf, aead: aead, key: key, aes_key: aes_key, base_nonce: base_nonce, exporter_secret: exp, seq: 0u64, overflowed: false })
 }
 
 /// Base-mode receiver setup from `enc` and the recipient secret key.
@@ -541,7 +564,8 @@ pub fn hpke_setup_base_r(kem: HpkeKem, kdf: HpkeKdf, aead: HpkeAead, enc: [u8], 
     let ss: Vec<u8> = hp_kem_decap(kem, enc, sk_r)?
     defer ss.zeroize()
     let (key, base_nonce, exp) = hp_key_schedule(kem, kdf, aead, ss, info)?
-    HpkeReceiverContext { kem: kem, kdf: kdf, aead: aead, key: key, base_nonce: base_nonce, exporter_secret: exp, seq: 0u64, overflowed: false }
+    let aes_key: std.crypto.AesGcmKey = hp_cached_aes_key(aead, key)?
+    HpkeReceiverContext { kem: kem, kdf: kdf, aead: aead, key: key, aes_key: aes_key, base_nonce: base_nonce, exporter_secret: exp, seq: 0u64, overflowed: false }
 }
 
 /// Seal a message, advancing the sequence counter. Fails with
@@ -551,7 +575,18 @@ pub fn HpkeSenderContext.seal(mut ctx: HpkeSenderContext, aad: [u8], pt: [u8]) -
     if ctx.aead == .ExportOnly { fail .ExportOnlyAead }
     if ctx.overflowed { fail .SeqOverflow }
     let nonce: [u8; 12] = hp_compute_nonce(ctx.base_nonce, ctx.seq)
-    let ct: Vec<u8> = hp_seal_with(ctx.aead, ctx.key, nonce, aad, pt)?
+    let ct: Vec<u8> = match ctx.aead {
+        .Aes256Gcm => {
+            let out = std.bytes.Bytes.with_capacity(pt.len() + 16u64)
+            let r = try { ctx.aes_key.seal(nonce, aad, pt, mut out)? }
+            match r {
+                .Ok(_) => out.into_vec(),
+                .Err(_) => fail .SealFailed,
+            }
+        },
+        .ChaCha20Poly1305 => hp_seal_with(ctx.aead, ctx.key, nonce, aad, pt)?,
+        .ExportOnly => fail .ExportOnlyAead,
+    }
     let (next_seq, next_overflowed) = hp_advance(ctx.seq)
     ctx.seq = next_seq
     ctx.overflowed = next_overflowed
@@ -563,7 +598,19 @@ pub fn HpkeReceiverContext.open(mut ctx: HpkeReceiverContext, aad: [u8], ct: [u8
     if ctx.aead == .ExportOnly { fail .ExportOnlyAead }
     if ctx.overflowed { fail .SeqOverflow }
     let nonce: [u8; 12] = hp_compute_nonce(ctx.base_nonce, ctx.seq)
-    let pt: Vec<u8> = hp_open_with(ctx.aead, ctx.key, nonce, aad, ct)?
+    let pt: Vec<u8> = match ctx.aead {
+        .Aes256Gcm => {
+            if ct.len() < 16u64 { fail .InvalidCiphertext }
+            let out = std.bytes.Bytes.with_capacity(ct.len() - 16u64)
+            let r = try { ctx.aes_key.open(nonce, aad, ct, mut out)? }
+            match r {
+                .Ok(_) => out.into_vec(),
+                .Err(_) => fail .OpenFailed,
+            }
+        },
+        .ChaCha20Poly1305 => hp_open_with(ctx.aead, ctx.key, nonce, aad, ct)?,
+        .ExportOnly => fail .ExportOnlyAead,
+    }
     let (next_seq, next_overflowed) = hp_advance(ctx.seq)
     ctx.seq = next_seq
     ctx.overflowed = next_overflowed
@@ -597,6 +644,7 @@ pub fn HpkeReceiverContext.seq(ctx: HpkeReceiverContext) -> u64 { ctx.seq }
 /// counter, and mark the context overflowed so further `seal` calls fail
 /// with [.SeqOverflow] instead of sealing under zero key material.
 pub fn HpkeSenderContext.wipe(mut ctx: HpkeSenderContext) {
+    ctx.aes_key.wipe()
     std.mem.volatile_zero_slice(mut ctx.key)
     std.mem.volatile_zero_slice(mut ctx.base_nonce)
     std.mem.volatile_zero_slice(mut ctx.exporter_secret)
@@ -619,6 +667,7 @@ impl std.crypto.Wipe for HpkeSenderContext {
             kdf: .HkdfSha256,
             aead: .ExportOnly,
             key: Vec.new<u8>(),
+            aes_key: std.crypto.AesGcmKey.wipe_blank(),
             base_nonce: Vec.new<u8>(),
             exporter_secret: [0u8; 32],
             seq: 0u64,
@@ -626,10 +675,12 @@ impl std.crypto.Wipe for HpkeSenderContext {
         }
     }
     pub fn wipe_transfer(mut src: HpkeSenderContext, mut dst: HpkeSenderContext) {
+        dst.wipe()
         dst.kem = src.kem
         dst.kdf = src.kdf
         dst.aead = src.aead
         dst.key = src.key.clone()
+        std.crypto.AesGcmKey.wipe_transfer(mut src.aes_key, mut dst.aes_key)
         dst.base_nonce = src.base_nonce.clone()
         dst.exporter_secret = src.exporter_secret
         dst.seq = src.seq
@@ -643,6 +694,7 @@ impl std.crypto.Wipe for HpkeSenderContext {
 /// counter, and mark the context overflowed so further `open` calls fail
 /// with [.SeqOverflow] instead of opening under zero key material.
 pub fn HpkeReceiverContext.wipe(mut ctx: HpkeReceiverContext) {
+    ctx.aes_key.wipe()
     std.mem.volatile_zero_slice(mut ctx.key)
     std.mem.volatile_zero_slice(mut ctx.base_nonce)
     std.mem.volatile_zero_slice(mut ctx.exporter_secret)
@@ -664,6 +716,7 @@ impl std.crypto.Wipe for HpkeReceiverContext {
             kdf: .HkdfSha256,
             aead: .ExportOnly,
             key: Vec.new<u8>(),
+            aes_key: std.crypto.AesGcmKey.wipe_blank(),
             base_nonce: Vec.new<u8>(),
             exporter_secret: [0u8; 32],
             seq: 0u64,
@@ -671,10 +724,12 @@ impl std.crypto.Wipe for HpkeReceiverContext {
         }
     }
     pub fn wipe_transfer(mut src: HpkeReceiverContext, mut dst: HpkeReceiverContext) {
+        dst.wipe()
         dst.kem = src.kem
         dst.kdf = src.kdf
         dst.aead = src.aead
         dst.key = src.key.clone()
+        std.crypto.AesGcmKey.wipe_transfer(mut src.aes_key, mut dst.aes_key)
         dst.base_nonce = src.base_nonce.clone()
         dst.exporter_secret = src.exporter_secret
         dst.seq = src.seq
