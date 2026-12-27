@@ -155,7 +155,7 @@ endpoint. See `src/audit_web_tests.blood`.
 - Query values arrive via `Ctx.query`/`query_u64` (the latter fails
   `WebError.BadRequest` — exactly the `parse_audit_query` contract).
 - `AccessRecord.trace_id` from the spine is a formatted
-  `traceparent` (`TraceContext.format`), not a bare trace ID — parse
+  `traceparent` (`std.log.SpanContext.to_traceparent`), not a bare trace ID — parse
   it as one; hand-built records may carry bare hex.
 - Spine `client_ip` is `"unknown"` under loopback unless trusted
   proxies are configured (`ProxyConfig.trusted` + `X-Forwarded-For`).

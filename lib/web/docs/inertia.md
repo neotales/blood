@@ -79,9 +79,9 @@ full loads and honor `X-Inertia-Partial-Except`.)
    object `{component, props, url, version}` plus `deferredProps` /
    `mergeProps` / `deepMergeProps` / history flags when present,
    `X-Inertia: true` response header, `Vary: X-Inertia` merged.
-3. **Initial visit** → HTML root shell via `http.HtmlBuf`:
+3. **Initial visit** → HTML root shell via `html.Buffer`:
    `<div id="{root_id}" data-page="{escaped page JSON}">` — attribute
-   escaping is `HtmlBuf.attr` (`& < > " '`), so prop content can never
+   escaping is `html.Buffer.attr` (`& < > " '`), so prop content can never
    break out of the attribute. `head_tags`/`script_tags` are trusted
    app markup spliced verbatim; `root_title` is escaped text.
 4. **Redirects.** `rewrite_redirect_response` turns `301`/`302` into

@@ -24,7 +24,7 @@ assert cfg.describe() == "amqp://alice@127.0.0.1:5672/myhost (password redacted)
 **Encode a frame.** `try_decode_frame` returns `.None` when it needs more bytes.
 
 ```blood
-let frame = AmqpFrame.new(FRAME_METHOD, 1u16, encode_basic_publish("ex", "rk", true, false)?)
+let frame = AmqpFrame.new(FRAME_METHOD, 1u16, encode_basic_publish("ex", "rk", BasicPublishOptions { mandatory: true, immediate: false })?)
 let bytes = frame.encode()?
 match try_decode_frame(bytes.clone(), 0u32)? {
     .Some(pair) => assert pair.0.frame_type == 1u8,
@@ -40,7 +40,7 @@ let conn = AmqpConnection.connect(cfg)?
 defer conn.release()
 let ch = conn.open_channel()?
 defer ch.release()
-ch.basic_publish("blood.ex", "rk", false, false, BasicProperties.new(), std.bytes.of_str("hello"))?
+ch.basic_publish("blood.ex", "rk", BasicPublishOptions.new(), BasicProperties.new(), std.bytes.of_str("hello"))?
 ```
 
 ## Licence
