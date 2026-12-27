@@ -55,7 +55,6 @@
 
 #include <errno.h>
 #include <pthread.h>
-#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -506,8 +505,11 @@ static void *timeout_thread(void *arg) {
     }
     pthread_mutex_lock(&ctx->mutex);
     while (!ctx->finished) {
-        if (pthread_cond_timedwait(&ctx->cond, &ctx->mutex, &deadline) ==
-            ETIMEDOUT) {
+        int rc = pthread_cond_timedwait(&ctx->cond, &ctx->mutex, &deadline);
+        /* ETIMEDOUT (deadline reached) and any other error both end
+         * the wait; only a clean signal (0) loops to re-check
+         * `finished`, so a failed wait cannot spin past the deadline. */
+        if (rc != 0) {
             break;
         }
     }
