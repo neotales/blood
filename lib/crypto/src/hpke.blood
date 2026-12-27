@@ -1,0 +1,707 @@
+namespace neotales.crypto
+
+// HPKE Base mode (RFC 9180) for DHKEM(X25519, HKDF-SHA256) (KEM 0x0020) and
+// X-Wing (KEM 0x647a, draft-ietf-hpke-pq), HKDF-SHA256 (KDF 0x0001), and
+// AES-256-GCM (AEAD 0x0002), ChaCha20-Poly1305 (AEAD 0x0003), or ExportOnly
+// (AEAD 0xffff). Domain separation is exactly RFC 9180 Section 4:
+// LabeledExtract/LabeledExpand over "HPKE-v1" and the suite identifier.
+
+/// HPKE KEM identifiers: DHKEM X25519 (0x0020) and X-Wing (0x647a).
+@derive(Copy, Eq, std.Show)
+pub enum HpkeKem { DhkemX25519HkdfSha256, XWing }
+
+/// HPKE KDF identifiers: HKDF-SHA256 (0x0001).
+@derive(Copy, Eq, std.Show)
+pub enum HpkeKdf { HkdfSha256 }
+
+/// HPKE AEAD identifiers: AES-256-GCM (0x0002), ChaCha20-Poly1305 (0x0003),
+/// ExportOnly (0xffff, no Seal/Open, export only).
+@derive(Copy, Eq, std.Show)
+pub enum HpkeAead { Aes256Gcm, ChaCha20Poly1305, ExportOnly }
+
+/// Errors returned by HPKE setup, seal/open, and export operations.
+@derive(Copy, Eq, std.Show)
+pub enum HpkeError {
+    InvalidKey,
+    InvalidCiphertext,
+    OpenFailed,
+    SealFailed,
+    ExportOnlyAead,
+    SeqOverflow,
+    InvalidLength,
+    KemError,
+}
+
+/// The IANA KEM identifier: `DHKEM(X25519, HKDF-SHA256) = 0x0020` (RFC 9180
+/// Section 7.1) and `X-Wing = 0x647a` (25722; draft-ietf-hpke-pq, as used by
+/// RustCrypto `hpke`'s `XWing`/`XWingRejectNonContrib`).
+pub fn HpkeKem.kem_id(kem: HpkeKem) -> u64 {
+    match kem {
+        .DhkemX25519HkdfSha256 => 0x0020u64,
+        .XWing => 0x647au64,
+    }
+}
+
+/// The identifier for HKDF-SHA256 (RFC 9180 Section 7.2).
+pub fn HpkeKdf.kdf_id(kdf: HpkeKdf) -> u64 {
+    match kdf {
+        .HkdfSha256 => 1u64,
+    }
+}
+
+/// The identifier for this AEAD (RFC 9180 Section 7.3; ExportOnly is 0xffff).
+pub fn HpkeAead.aead_id(aead: HpkeAead) -> u64 {
+    match aead {
+        .Aes256Gcm => 2u64,
+        .ChaCha20Poly1305 => 3u64,
+        .ExportOnly => 65535u64,
+    }
+}
+
+/// AEAD key length in bytes (`Nk`; zero for ExportOnly).
+pub fn HpkeAead.key_len(aead: HpkeAead) -> u64 {
+    match aead {
+        .Aes256Gcm => 32u64,
+        .ChaCha20Poly1305 => 32u64,
+        .ExportOnly => 0u64,
+    }
+}
+
+/// AEAD nonce length in bytes (`Nn`; zero for ExportOnly).
+pub fn HpkeAead.nonce_len(aead: HpkeAead) -> u64 {
+    match aead {
+        .Aes256Gcm => 12u64,
+        .ChaCha20Poly1305 => 12u64,
+        .ExportOnly => 0u64,
+    }
+}
+
+/// A sender encryption context: AEAD key, base nonce, exporter secret, and
+/// the running sequence counter (RFC 9180 Section 5.2). The sequence
+/// counter is a `u64`, so the usable sequence space is `2^64 - 1` messages
+/// — a strict safe subset of RFC 9180's `2^96 - 1` (the 96-bit nonce space);
+/// `seal` fails with `HpkeError.SeqOverflow` once it is exhausted.
+/// Call `wipe()` when the context is no longer needed.
+pub struct HpkeSenderContext {
+    priv kem: HpkeKem,
+    priv kdf: HpkeKdf,
+    priv aead: HpkeAead,
+    priv key: Vec<u8>,
+    priv base_nonce: Vec<u8>,
+    priv exporter_secret: [u8; 32],
+    priv seq: u64,
+    priv overflowed: bool,
+}
+
+/// A receiver decryption context (RFC 9180 Section 5.2). Like the sender
+/// context, its `u64` sequence counter bounds the usable space to
+/// `2^64 - 1` messages, a strict safe subset of RFC 9180's `2^96 - 1`;
+/// `open` fails with `HpkeError.SeqOverflow` once it is exhausted.
+/// Call `wipe()` when the context is no longer needed.
+pub struct HpkeReceiverContext {
+    priv kem: HpkeKem,
+    priv kdf: HpkeKdf,
+    priv aead: HpkeAead,
+    priv key: Vec<u8>,
+    priv base_nonce: Vec<u8>,
+    priv exporter_secret: [u8; 32],
+    priv seq: u64,
+    priv overflowed: bool,
+}
+
+/// Copy a byte slice into an owned vector.
+priv fn hp_copy(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push(s[i])
+        i = i + 1u64
+    }
+    out
+}
+
+/// Append `more` onto `out` (mutated in place).
+priv fn hp_append(mut out: Vec<u8>, more: [u8]) {
+    let i: u64 = 0u64
+    while i < more.len() {
+        out.push(more[i])
+        i = i + 1u64
+    }
+}
+
+/// The concatenation `a || b` as an owned vector.
+priv fn hp_concat(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = hp_copy(a)
+    hp_append(mut out, b)
+    out
+}
+
+/// Two-byte big-endian encoding (`I2OSP(n, 2)`).
+priv fn hp_u16be(n: u64) -> [u8; 2] {
+    [((n >> 8u64) & 255u64).to_u8(), (n & 255u64).to_u8()]
+}
+
+/// The first 32 bytes of `s` as a fixed array.
+priv fn hp_arr32(s: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = s[i]
+        i = i + 1u64
+    }
+    out
+}
+
+/// The first 12 bytes of `s` as a fixed array.
+priv fn hp_arr12(s: [u8]) -> [u8; 12] {
+    let out: [u8; 12] = [0u8; 12]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        out[i] = s[i]
+        i = i + 1u64
+    }
+    out
+}
+
+/// Whether every byte of `v` is zero.
+priv fn hp_bytes_all_zero(v: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < v.len() {
+        if v[i] != 0u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// KEM suite identifier: `"KEM" || I2OSP(kem_id, 2)` (RFC 9180 Section 4.1).
+priv fn hp_kem_suite(kem: HpkeKem) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str("KEM")
+    hp_append(mut out, hp_u16be(kem.kem_id()))
+    out
+}
+
+/// Full suite identifier: `"HPKE" || kem_id || kdf_id || aead_id` (RFC 9180 Section 5.1).
+priv fn hp_full_suite(kem: HpkeKem, kdf: HpkeKdf, aead: HpkeAead) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str("HPKE")
+    hp_append(mut out, hp_u16be(kem.kem_id()))
+    hp_append(mut out, hp_u16be(kdf.kdf_id()))
+    hp_append(mut out, hp_u16be(aead.aead_id()))
+    out
+}
+
+/// RFC 9180 `LabeledExtract(salt, label, ikm)` with HKDF-SHA256:
+/// `Extract(salt, "HPKE-v1" || suite_id || label || ikm)`.
+priv fn hp_labeled_extract(salt: [u8], suite: [u8], label: [u8], ikm: [u8]) -> [u8; 32] {
+    let input: Vec<u8> = std.bytes.of_str("HPKE-v1")
+    defer input.zeroize()
+    hp_append(mut input, suite)
+    hp_append(mut input, label)
+    hp_append(mut input, ikm)
+    std.crypto.hkdf_sha256_extract(salt, input)
+}
+
+/// RFC 9180 `LabeledExpand(prk, label, info, L)` with HKDF-SHA256:
+/// `Expand(prk, I2OSP(L, 2) || "HPKE-v1" || suite_id || label || info, L)`.
+priv fn hp_labeled_expand(prk: [u8], suite: [u8], label: [u8], info: [u8], len: u64) -> Vec<u8> fails { HpkeError } {
+    if len == 0u64 { return Vec.new<u8>() }
+    if len > 8160u64 { fail .InvalidLength }
+    let labeled_info: Vec<u8> = hp_copy(hp_u16be(len))
+    defer labeled_info.zeroize()
+    hp_append(mut labeled_info, std.bytes.of_str("HPKE-v1"))
+    hp_append(mut labeled_info, suite)
+    hp_append(mut labeled_info, label)
+    hp_append(mut labeled_info, info)
+    let r = try { std.crypto.hkdf_sha256_expand(prk, labeled_info, len)? }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => fail .InvalidLength,
+    }
+}
+
+/// One-stage Shake256 `LabeledDerive` (used only by the X-Wing HPKE
+/// DeriveKeyPair, per draft-ietf-hpke-pq): hashes
+/// `ikm || "HPKE-v1" || suite_id || len(label) || label || len(L) || context`.
+priv fn hp_shake_labeled_derive(ikm: [u8], suite: [u8], label: [u8], context: [u8], len: u64) -> Vec<u8> {
+    let input: Vec<u8> = hp_copy(ikm)
+    defer input.zeroize()
+    hp_append(mut input, std.bytes.of_str("HPKE-v1"))
+    hp_append(mut input, suite)
+    hp_append(mut input, hp_u16be(label.len()))
+    hp_append(mut input, label)
+    hp_append(mut input, hp_u16be(len))
+    hp_append(mut input, context)
+    shake256(input, len)
+}
+
+/// RFC 9180 `ExtractAndExpand` for the DHKEM: extract with label `eae_prk`,
+/// expand with label `shared_secret` over the KEM context, 32 bytes out.
+priv fn hp_extract_and_expand(ikm: [u8], kem: HpkeKem, kem_context: [u8]) -> Vec<u8> fails { HpkeError } {
+    let suite: Vec<u8> = hp_kem_suite(kem)
+    let empty: Vec<u8> = Vec.new<u8>()
+    let eae_prk: [u8; 32] = hp_labeled_extract(empty, suite, std.bytes.of_str("eae_prk"), ikm)
+    defer std.mem.volatile_zero_slice(mut eae_prk)
+    hp_labeled_expand(eae_prk, suite, std.bytes.of_str("shared_secret"), kem_context, 32u64)?
+}
+
+/// X25519 shared secret mapped to [.KemError] on a low-order peer.
+priv fn hp_dh(sk: [u8; 32], pk: [u8; 32]) -> [u8; 32] fails { HpkeError } {
+    let r = try { std.crypto.x25519_shared(sk, pk)? }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => fail .KemError,
+    }
+}
+
+/// The public key for a DHKEM private key or an X-Wing seed.
+priv fn hp_sk_to_pk(kem: HpkeKem, sk: [u8]) -> Vec<u8> fails { HpkeError } {
+    if sk.len() != 32u64 { fail .InvalidKey }
+    let sk_arr: [u8; 32] = hp_arr32(sk)
+    defer std.mem.volatile_zero_slice(mut sk_arr)
+    match kem {
+        .DhkemX25519HkdfSha256 => hp_copy(std.crypto.x25519_public(sk_arr)),
+        .XWing => {
+            let r = try { xwing_public_key(sk_arr)? }
+            match r {
+                .Ok(v) => v,
+                .Err(_) => fail .InvalidKey,
+            }
+        },
+    }
+}
+
+/// DHKEM Encap with a fixed ephemeral secret key (RFC 9180 Section 4.1).
+priv fn hp_dhkem_encap(pk_r: [u8], sk_e: [u8; 32]) -> (Vec<u8>, Vec<u8>) fails { HpkeError } {
+    if pk_r.len() != 32u64 { fail .InvalidKey }
+    let dh: [u8; 32] = hp_dh(sk_e, hp_arr32(pk_r))?
+    defer std.mem.volatile_zero_slice(mut dh)
+    let enc: Vec<u8> = hp_copy(std.crypto.x25519_public(sk_e))
+    let kem_context: Vec<u8> = hp_concat(enc, pk_r)
+    let ss: Vec<u8> = hp_extract_and_expand(dh, .DhkemX25519HkdfSha256, kem_context)?
+    (ss, enc)
+}
+
+/// DHKEM Decap (RFC 9180 Section 4.1).
+priv fn hp_dhkem_decap(enc: [u8], sk_r: [u8]) -> Vec<u8> fails { HpkeError } {
+    if enc.len() != 32u64 { fail .InvalidCiphertext }
+    if sk_r.len() != 32u64 { fail .InvalidKey }
+    let sk_arr: [u8; 32] = hp_arr32(sk_r)
+    let dh: [u8; 32] = hp_dh(sk_arr, hp_arr32(enc))?
+    defer std.mem.volatile_zero_slice(mut dh)
+    let pk_r: Vec<u8> = hp_copy(std.crypto.x25519_public(sk_arr))
+    let kem_context: Vec<u8> = hp_concat(enc, pk_r)
+    hp_extract_and_expand(dh, .DhkemX25519HkdfSha256, kem_context)?
+}
+
+/// Derive an X25519 secret key from IKM (RFC 9180 Section 7.1.3):
+/// `LabeledExpand(LabeledExtract("", "dkp_prk", ikm), "sk", "", 32)` under the KEM suite.
+priv fn hp_derive_x25519_sk(ikm: [u8]) -> [u8; 32] fails { HpkeError } {
+    let suite: Vec<u8> = hp_kem_suite(.DhkemX25519HkdfSha256)
+    let empty: Vec<u8> = Vec.new<u8>()
+    let prk: [u8; 32] = hp_labeled_extract(empty, suite, std.bytes.of_str("dkp_prk"), ikm)
+    defer std.mem.volatile_zero_slice(mut prk)
+    let sk: Vec<u8> = hp_labeled_expand(prk, suite, std.bytes.of_str("sk"), empty, 32u64)?
+    let out: [u8; 32] = hp_arr32(sk)
+    sk.zeroize()
+    out
+}
+
+/// Map an X-Wing error onto the HPKE error set, preserving length/key
+/// precision instead of collapsing every mismatch into `.KemError`:
+/// only genuinely cryptographic failures (non-contributory peer, broken
+/// randomness) become `.KemError`.
+priv fn hp_map_xwing_error(e: XWingError) -> HpkeError {
+    match e {
+        .InvalidKeyLength => .InvalidKey,
+        .InvalidCiphertextLength => .InvalidCiphertext,
+        .InvalidSeedLength => .InvalidLength,
+        .InvalidKey => .InvalidKey,
+        .NonContributory => .KemError,
+        .RandomError => .KemError,
+    }
+}
+
+/// Deterministic KEM encapsulation. For DHKEM the input is ephemeral IKM
+/// (`ikmE`, fed through DeriveKeyPair); for X-Wing it is the 64-byte
+/// encapsulation randomness (`rand_m || rand_x`, as in the hybrid-KEM test
+/// vectors). Returns `(shared_secret, enc)`.
+priv fn hp_kem_encap_deterministic(kem: HpkeKem, pk_r: [u8], deterministic: [u8]) -> (Vec<u8>, Vec<u8>) fails { HpkeError } {
+    match kem {
+        .DhkemX25519HkdfSha256 => {
+            let sk_e: [u8; 32] = hp_derive_x25519_sk(deterministic)?
+            defer std.mem.volatile_zero_slice(mut sk_e)
+            hp_dhkem_encap(pk_r, sk_e)?
+        },
+        .XWing => {
+            if deterministic.len() != 64u64 { fail .InvalidLength }
+            let r = try { xwing_encapsulate_deterministic(pk_r, deterministic)? }
+            match r {
+                .Ok(v) => {
+                    let (ct, ss) = v
+                    (ss, ct)
+                },
+                .Err(e) => fail hp_map_xwing_error(e),
+            }
+        },
+    }
+}
+
+/// Randomized KEM encapsulation (RFC 9180 Encap / X-Wing random encap).
+/// The DHKEM ephemeral IKM buffer is wiped on every exit path.
+priv fn hp_kem_encap_random(kem: HpkeKem, pk_r: [u8]) -> (Vec<u8>, Vec<u8>) needs { std.sys.Random } fails { HpkeError } {
+    match kem {
+        .DhkemX25519HkdfSha256 => {
+            if pk_r.len() != 32u64 { fail .InvalidKey }
+            let bytes = try { std.sys.Random.bytes(32u64)? } catch { std.os.Errno { .. } => fail .KemError }
+            defer bytes.zeroize()
+            if bytes.len() != 32u64 { fail .KemError }
+            hp_dhkem_encap(pk_r, hp_arr32(bytes))?
+        },
+        .XWing => {
+            if pk_r.len() != XWING_PUBLIC_KEY_LEN { fail .InvalidKey }
+            let r = try { xwing_encapsulate(pk_r)? }
+            match r {
+                .Ok(v) => {
+                    let (ct, ss) = v
+                    (ss, ct)
+                },
+                .Err(e) => fail hp_map_xwing_error(e),
+            }
+        },
+    }
+}
+
+/// KEM decapsulation for either KEM (X-Wing rejects non-contributory peers).
+priv fn hp_kem_decap(kem: HpkeKem, enc: [u8], sk_r: [u8]) -> Vec<u8> fails { HpkeError } {
+    match kem {
+        .DhkemX25519HkdfSha256 => hp_dhkem_decap(enc, sk_r)?,
+        .XWing => {
+            if sk_r.len() != 32u64 { fail .InvalidKey }
+            let r = try { xwing_decapsulate(sk_r, enc)? }
+            match r {
+                .Ok(v) => v,
+                .Err(e) => fail hp_map_xwing_error(e),
+            }
+        },
+    }
+}
+
+/// Derive a KEM key pair from IKM (RFC 9180 Section 7.1.3 for DHKEM;
+/// draft-ietf-hpke-pq Section 4.6.3 for X-Wing, whose one-stage Shake256
+/// labeled derive yields the 32-byte X-Wing seed). Returns `(sk, pk)`.
+pub fn hpke_derive_keypair(kem: HpkeKem, ikm: [u8]) -> (Vec<u8>, Vec<u8>) fails { HpkeError } {
+    match kem {
+        .DhkemX25519HkdfSha256 => {
+            let sk_arr: [u8; 32] = hp_derive_x25519_sk(ikm)?
+            defer std.mem.volatile_zero_slice(mut sk_arr)
+            let sk: Vec<u8> = hp_copy(sk_arr)
+            let pk: Vec<u8> = hp_copy(std.crypto.x25519_public(sk_arr))
+            (sk, pk)
+        },
+        .XWing => {
+            let suite: Vec<u8> = hp_kem_suite(.XWing)
+            let empty: Vec<u8> = Vec.new<u8>()
+            let seed_bytes: Vec<u8> = hp_shake_labeled_derive(ikm, suite, std.bytes.of_str("DeriveKeyPair"), empty, 32u64)
+            defer seed_bytes.zeroize()
+            let sk_arr: [u8; 32] = hp_arr32(seed_bytes)
+            defer std.mem.volatile_zero_slice(mut sk_arr)
+            let pk: Vec<u8> = hp_sk_to_pk(.XWing, sk_arr)?
+            (hp_copy(sk_arr), pk)
+        },
+    }
+}
+
+/// RFC 9180 Section 5.1 KeySchedule in Base mode (empty PSK and PSK ID).
+/// Returns `(key, base_nonce, exporter_secret)`.
+priv fn hp_key_schedule(kem: HpkeKem, kdf: HpkeKdf, aead: HpkeAead, shared_secret: [u8], info: [u8]) -> (Vec<u8>, Vec<u8>, [u8; 32]) fails { HpkeError } {
+    let suite: Vec<u8> = hp_full_suite(kem, kdf, aead)
+    let empty: Vec<u8> = Vec.new<u8>()
+    let psk_id_hash: [u8; 32] = hp_labeled_extract(empty, suite, std.bytes.of_str("psk_id_hash"), empty)
+    let info_hash: [u8; 32] = hp_labeled_extract(empty, suite, std.bytes.of_str("info_hash"), info)
+    let context: Vec<u8> = Vec.new<u8>()
+    context.push(0u8)
+    hp_append(mut context, psk_id_hash)
+    hp_append(mut context, info_hash)
+    let secret: [u8; 32] = hp_labeled_extract(shared_secret, suite, std.bytes.of_str("secret"), empty)
+    defer std.mem.volatile_zero_slice(mut secret)
+    let key: Vec<u8> = hp_labeled_expand(secret, suite, std.bytes.of_str("key"), context, aead.key_len())?
+    let base_nonce: Vec<u8> = hp_labeled_expand(secret, suite, std.bytes.of_str("base_nonce"), context, aead.nonce_len())?
+    let exp: Vec<u8> = hp_labeled_expand(secret, suite, std.bytes.of_str("exp"), context, 32u64)?
+    (key, base_nonce, hp_arr32(exp))
+}
+
+/// RFC 9180 `ComputeNonce(seq)`: base nonce XOR `I2OSP(seq, Nn)` (big-endian
+/// in the low bytes of the 12-byte nonce).
+priv fn hp_compute_nonce(base_nonce: [u8], seq: u64) -> [u8; 12] {
+    let out: [u8; 12] = hp_arr12(base_nonce)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let seq_byte: u8 = ((seq >> (56u64 - 8u64 * i)) & 255u64).to_u8()
+        out[4u64 + i] = out[4u64 + i] ^ seq_byte
+        i = i + 1u64
+    }
+    out
+}
+
+/// Advance the sequence counter after a successful seal/open; using the
+/// final counter value marks the context overflowed (RFC 9180 Section 5.2).
+priv fn hp_advance(seq: u64) -> (u64, bool) {
+    if seq == 0xFFFFFFFFFFFFFFFFu64 {
+        (seq, true)
+    } else {
+        (seq + 1u64, false)
+    }
+}
+
+/// Seal one message under this context's key/nonce for sequence `seq`.
+/// AEAD failures surface as [.SealFailed] (distinct from [.OpenFailed], so
+/// a sealing failure is never mistaken for a decryption failure).
+priv fn hp_seal_with(aead: HpkeAead, key: [u8], nonce: [u8; 12], aad: [u8], pt: [u8]) -> Vec<u8> fails { HpkeError } {
+    let out = std.bytes.Bytes.with_capacity(pt.len() + 16u64)
+    match aead {
+        .Aes256Gcm => {
+            let r = try { std.crypto.aes_gcm_seal(key, nonce, aad, pt, mut out)? }
+            match r {
+                .Ok(_) => out.into_vec(),
+                .Err(_) => fail .SealFailed,
+            }
+        },
+        .ChaCha20Poly1305 => {
+            let r = try { std.crypto.chacha20_poly1305_seal(hp_arr32(key), nonce, aad, pt, mut out)? }
+            match r {
+                .Ok(_) => out.into_vec(),
+                .Err(_) => fail .SealFailed,
+            }
+        },
+        .ExportOnly => fail .ExportOnlyAead,
+    }
+}
+
+/// Open one message under this context's key/nonce for sequence `seq`.
+priv fn hp_open_with(aead: HpkeAead, key: [u8], nonce: [u8; 12], aad: [u8], ct: [u8]) -> Vec<u8> fails { HpkeError } {
+    if ct.len() < 16u64 { fail .InvalidCiphertext }
+    let out = std.bytes.Bytes.with_capacity(ct.len() - 16u64)
+    match aead {
+        .Aes256Gcm => {
+            let r = try { std.crypto.aes_gcm_open(key, nonce, aad, ct, mut out)? }
+            match r {
+                .Ok(_) => out.into_vec(),
+                .Err(_) => fail .OpenFailed,
+            }
+        },
+        .ChaCha20Poly1305 => {
+            let r = try { std.crypto.chacha20_poly1305_open(hp_arr32(key), nonce, aad, ct, mut out)? }
+            match r {
+                .Ok(_) => out.into_vec(),
+                .Err(_) => fail .OpenFailed,
+            }
+        },
+        .ExportOnly => fail .ExportOnlyAead,
+    }
+}
+
+/// RFC 9180 Section 5.3 export: `LabeledExpand(exporter_secret, "sec", exporter_context, out_len)`.
+priv fn hp_export_with(kem: HpkeKem, kdf: HpkeKdf, aead: HpkeAead, exporter_secret: [u8; 32], exporter_context: [u8], out_len: u64) -> Vec<u8> fails { HpkeError } {
+    let suite: Vec<u8> = hp_full_suite(kem, kdf, aead)
+    hp_labeled_expand(exporter_secret, suite, std.bytes.of_str("sec"), exporter_context, out_len)?
+}
+
+/// Base-mode sender setup with fresh KEM randomness: returns `(enc, context)`.
+/// The KEM shared-secret buffer is wiped once the key schedule has
+/// consumed it, on every exit path.
+pub fn hpke_setup_base_s(kem: HpkeKem, kdf: HpkeKdf, aead: HpkeAead, pk_r: [u8], info: [u8]) -> (Vec<u8>, HpkeSenderContext) needs { std.sys.Random } fails { HpkeError } {
+    let (ss, enc) = hp_kem_encap_random(kem, pk_r)?
+    defer ss.zeroize()
+    let (key, base_nonce, exp) = hp_key_schedule(kem, kdf, aead, ss, info)?
+    (enc, HpkeSenderContext { kem: kem, kdf: kdf, aead: aead, key: key, base_nonce: base_nonce, exporter_secret: exp, seq: 0u64, overflowed: false })
+}
+
+/// Base-mode sender setup with caller-supplied deterministic KEM input.
+/// The deterministic-input contract is: for `DhkemX25519HkdfSha256` it is
+/// the ephemeral IKM (`ikmE`, 32 bytes expected), fed through
+/// DeriveKeyPair to obtain the ephemeral secret key; for `XWing` it is
+/// exactly 64 bytes of encapsulation randomness (`rand_m || rand_x`, the
+/// 32-byte ML-KEM message followed by the 32-byte ephemeral X25519
+/// secret). Returns `(enc, context)`; the shared-secret buffer is wiped
+/// after the key schedule, on every exit path.
+pub fn hpke_setup_base_s_deterministic(kem: HpkeKem, kdf: HpkeKdf, aead: HpkeAead, pk_r: [u8], info: [u8], deterministic: [u8]) -> (Vec<u8>, HpkeSenderContext) fails { HpkeError } {
+    let (ss, enc) = hp_kem_encap_deterministic(kem, pk_r, deterministic)?
+    defer ss.zeroize()
+    let (key, base_nonce, exp) = hp_key_schedule(kem, kdf, aead, ss, info)?
+    (enc, HpkeSenderContext { kem: kem, kdf: kdf, aead: aead, key: key, base_nonce: base_nonce, exporter_secret: exp, seq: 0u64, overflowed: false })
+}
+
+/// Base-mode receiver setup from `enc` and the recipient secret key.
+/// The decapsulated shared-secret buffer is wiped after the key
+/// schedule, on every exit path.
+pub fn hpke_setup_base_r(kem: HpkeKem, kdf: HpkeKdf, aead: HpkeAead, enc: [u8], sk_r: [u8], info: [u8]) -> HpkeReceiverContext fails { HpkeError } {
+    let ss: Vec<u8> = hp_kem_decap(kem, enc, sk_r)?
+    defer ss.zeroize()
+    let (key, base_nonce, exp) = hp_key_schedule(kem, kdf, aead, ss, info)?
+    HpkeReceiverContext { kem: kem, kdf: kdf, aead: aead, key: key, base_nonce: base_nonce, exporter_secret: exp, seq: 0u64, overflowed: false }
+}
+
+/// Seal a message, advancing the sequence counter. Fails with
+/// [.ExportOnlyAead] for ExportOnly contexts and [.SeqOverflow] once the
+/// counter space is exhausted.
+pub fn HpkeSenderContext.seal(mut ctx: HpkeSenderContext, aad: [u8], pt: [u8]) -> Vec<u8> fails { HpkeError } {
+    if ctx.aead == .ExportOnly { fail .ExportOnlyAead }
+    if ctx.overflowed { fail .SeqOverflow }
+    let nonce: [u8; 12] = hp_compute_nonce(ctx.base_nonce, ctx.seq)
+    let ct: Vec<u8> = hp_seal_with(ctx.aead, ctx.key, nonce, aad, pt)?
+    let (next_seq, next_overflowed) = hp_advance(ctx.seq)
+    ctx.seq = next_seq
+    ctx.overflowed = next_overflowed
+    ct
+}
+
+/// Open a message, advancing the sequence counter only on success.
+pub fn HpkeReceiverContext.open(mut ctx: HpkeReceiverContext, aad: [u8], ct: [u8]) -> Vec<u8> fails { HpkeError } {
+    if ctx.aead == .ExportOnly { fail .ExportOnlyAead }
+    if ctx.overflowed { fail .SeqOverflow }
+    let nonce: [u8; 12] = hp_compute_nonce(ctx.base_nonce, ctx.seq)
+    let pt: Vec<u8> = hp_open_with(ctx.aead, ctx.key, nonce, aad, ct)?
+    let (next_seq, next_overflowed) = hp_advance(ctx.seq)
+    ctx.seq = next_seq
+    ctx.overflowed = next_overflowed
+    pt
+}
+
+/// Export `out_len` bytes bound to `exporter_context` (RFC 9180 Section 5.3).
+/// Fails with [.InvalidKey] on a wiped context instead of exporting from
+/// zeroed exporter-secret material.
+pub fn HpkeSenderContext.export(ctx: HpkeSenderContext, exporter_context: [u8], out_len: u64) -> Vec<u8> fails { HpkeError } {
+    if ctx.is_wiped() { fail .InvalidKey }
+    hp_export_with(ctx.kem, ctx.kdf, ctx.aead, ctx.exporter_secret, exporter_context, out_len)?
+}
+
+/// Export `out_len` bytes bound to `exporter_context` (RFC 9180 Section 5.3).
+/// Fails with [.InvalidKey] on a wiped context instead of exporting from
+/// zeroed exporter-secret material.
+pub fn HpkeReceiverContext.export(ctx: HpkeReceiverContext, exporter_context: [u8], out_len: u64) -> Vec<u8> fails { HpkeError } {
+    if ctx.is_wiped() { fail .InvalidKey }
+    hp_export_with(ctx.kem, ctx.kdf, ctx.aead, ctx.exporter_secret, exporter_context, out_len)?
+}
+
+/// Current sequence counter of a sender context.
+pub fn HpkeSenderContext.seq(ctx: HpkeSenderContext) -> u64 { ctx.seq }
+
+/// Current sequence counter of a receiver context.
+pub fn HpkeReceiverContext.seq(ctx: HpkeReceiverContext) -> u64 { ctx.seq }
+
+/// Zero this sender context's key, base nonce, and exporter secret in
+/// place (volatile stores; lengths preserved), reset the sequence
+/// counter, and mark the context overflowed so further `seal` calls fail
+/// with [.SeqOverflow] instead of sealing under zero key material.
+pub fn HpkeSenderContext.wipe(mut ctx: HpkeSenderContext) {
+    std.mem.volatile_zero_slice(mut ctx.key)
+    std.mem.volatile_zero_slice(mut ctx.base_nonce)
+    std.mem.volatile_zero_slice(mut ctx.exporter_secret)
+    ctx.seq = 0u64
+    ctx.overflowed = true
+}
+
+/// Whether this sender context holds no key material (e.g. after `wipe`,
+/// or a `wipe_blank` from `std.crypto.Wipe`): key, base nonce, and
+/// exporter secret all zero and marked overflowed.
+pub fn HpkeSenderContext.is_wiped(ctx: HpkeSenderContext) -> bool {
+    ctx.overflowed && hp_bytes_all_zero(ctx.key) && hp_bytes_all_zero(ctx.base_nonce) && hp_bytes_all_zero(ctx.exporter_secret)
+}
+
+impl std.crypto.Wipe for HpkeSenderContext {
+    pub fn wipe_in_place(mut x: HpkeSenderContext) { x.wipe() }
+    pub fn wipe_blank() -> HpkeSenderContext {
+        HpkeSenderContext {
+            kem: .DhkemX25519HkdfSha256,
+            kdf: .HkdfSha256,
+            aead: .ExportOnly,
+            key: Vec.new<u8>(),
+            base_nonce: Vec.new<u8>(),
+            exporter_secret: [0u8; 32],
+            seq: 0u64,
+            overflowed: true,
+        }
+    }
+    pub fn wipe_transfer(mut src: HpkeSenderContext, mut dst: HpkeSenderContext) {
+        dst.kem = src.kem
+        dst.kdf = src.kdf
+        dst.aead = src.aead
+        dst.key = src.key.clone()
+        dst.base_nonce = src.base_nonce.clone()
+        dst.exporter_secret = src.exporter_secret
+        dst.seq = src.seq
+        dst.overflowed = src.overflowed
+        src.wipe()
+    }
+}
+
+/// Zero this receiver context's key, base nonce, and exporter secret in
+/// place (volatile stores; lengths preserved), reset the sequence
+/// counter, and mark the context overflowed so further `open` calls fail
+/// with [.SeqOverflow] instead of opening under zero key material.
+pub fn HpkeReceiverContext.wipe(mut ctx: HpkeReceiverContext) {
+    std.mem.volatile_zero_slice(mut ctx.key)
+    std.mem.volatile_zero_slice(mut ctx.base_nonce)
+    std.mem.volatile_zero_slice(mut ctx.exporter_secret)
+    ctx.seq = 0u64
+    ctx.overflowed = true
+}
+
+/// Whether this receiver context holds no key material (e.g. after
+/// `wipe`, or a `wipe_blank` from `std.crypto.Wipe`).
+pub fn HpkeReceiverContext.is_wiped(ctx: HpkeReceiverContext) -> bool {
+    ctx.overflowed && hp_bytes_all_zero(ctx.key) && hp_bytes_all_zero(ctx.base_nonce) && hp_bytes_all_zero(ctx.exporter_secret)
+}
+
+impl std.crypto.Wipe for HpkeReceiverContext {
+    pub fn wipe_in_place(mut x: HpkeReceiverContext) { x.wipe() }
+    pub fn wipe_blank() -> HpkeReceiverContext {
+        HpkeReceiverContext {
+            kem: .DhkemX25519HkdfSha256,
+            kdf: .HkdfSha256,
+            aead: .ExportOnly,
+            key: Vec.new<u8>(),
+            base_nonce: Vec.new<u8>(),
+            exporter_secret: [0u8; 32],
+            seq: 0u64,
+            overflowed: true,
+        }
+    }
+    pub fn wipe_transfer(mut src: HpkeReceiverContext, mut dst: HpkeReceiverContext) {
+        dst.kem = src.kem
+        dst.kdf = src.kdf
+        dst.aead = src.aead
+        dst.key = src.key.clone()
+        dst.base_nonce = src.base_nonce.clone()
+        dst.exporter_secret = src.exporter_secret
+        dst.seq = src.seq
+        dst.overflowed = src.overflowed
+        src.wipe()
+    }
+}
+
+/// Single-shot Base-mode seal with fresh KEM randomness: returns `(enc, ct)`.
+/// The sender context (AEAD key, base nonce, exporter secret) is wiped
+/// on every exit path, including a seal failure.
+pub fn hpke_seal_base(kem: HpkeKem, kdf: HpkeKdf, aead: HpkeAead, pk_r: [u8], info: [u8], aad: [u8], pt: [u8]) -> (Vec<u8>, Vec<u8>) needs { std.sys.Random } fails { HpkeError } {
+    let (enc, ctx) = hpke_setup_base_s(kem, kdf, aead, pk_r, info)?
+    defer ctx.wipe()
+    let ct: Vec<u8> = ctx.seal(aad, pt)?
+    (enc, ct)
+}
+
+/// Single-shot Base-mode seal with deterministic KEM input: returns `(enc, ct)`.
+/// The sender context is wiped on every exit path (see `hpke_seal_base`).
+pub fn hpke_seal_base_deterministic(kem: HpkeKem, kdf: HpkeKdf, aead: HpkeAead, pk_r: [u8], info: [u8], deterministic: [u8], aad: [u8], pt: [u8]) -> (Vec<u8>, Vec<u8>) fails { HpkeError } {
+    let (enc, ctx) = hpke_setup_base_s_deterministic(kem, kdf, aead, pk_r, info, deterministic)?
+    defer ctx.wipe()
+    let ct: Vec<u8> = ctx.seal(aad, pt)?
+    (enc, ct)
+}
+
+/// Single-shot Base-mode open. The receiver context is wiped on every
+/// exit path, including an open failure.
+pub fn hpke_open_base(kem: HpkeKem, kdf: HpkeKdf, aead: HpkeAead, enc: [u8], sk_r: [u8], info: [u8], aad: [u8], ct: [u8]) -> Vec<u8> fails { HpkeError } {
+    let ctx: HpkeReceiverContext = hpke_setup_base_r(kem, kdf, aead, enc, sk_r, info)?
+    defer ctx.wipe()
+    ctx.open(aad, ct)?
+}
