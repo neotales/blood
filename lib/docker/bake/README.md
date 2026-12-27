@@ -12,9 +12,11 @@ Parses Docker Bake JSON, resolves target inheritance, and plans selected targets
 blood pkg add github:neotales/blood@v0.0.3 --path lib/docker/bake --name neotales.docker.bake
 ```
 
+Variable values must be supplied explicitly; planning does not read the process environment or `.env` files. See [recipes](docs/recipes.md) and the [reference](docs/reference.md).
+
 ## What you can do
 
-**Resolve a selected target.** The planner applies inheritance and Docker Bake defaults. 🐳
+**Resolve a selected target.** 🐳 The planner applies inheritance, group selection, and named-target dependencies.
 
 ```blood
 fn plan_example() -> neotales.docker.bake.BakePlan fails { neotales.docker.bake.BakeError } {
@@ -24,7 +26,14 @@ fn plan_example() -> neotales.docker.bake.BakePlan fails { neotales.docker.bake.
 }
 ```
 
-Variable values must be supplied explicitly. Planning does not read the process environment or `.env` files.
+**Supply variables explicitly.** Caller values override declared defaults through `VariableValues`, and undeclared values fail instead of being ignored.
+
+```blood
+let values = neotales.docker.bake.VariableValues.from_pairs([("TAG", "2026.11")])
+let resolved = document.resolve_with_values(values)?
+```
+
+**Inspect plan order.** `execution_order()` returns dependency-first names, `dependencies(name)` lists direct dependencies, and `target(name)` returns the planned target.
 
 ## Licence
 

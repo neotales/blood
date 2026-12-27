@@ -12,12 +12,14 @@ Parses OCI image references and validates registry content metadata without perf
 blood pkg add github:neotales/blood@v0.0.3 --path lib/docker/oci --name neotales.docker.oci
 ```
 
-## What you can do 📦
+No network I/O and no FFI. See [recipes](docs/recipes.md) and the [reference](docs/reference.md).
 
-**Normalize an image reference.** A single-component Docker Hub name gets the `library/` prefix and a missing tag defaults to `latest`.
+## What you can do
+
+**Normalize an image reference.** 📦 A single-component Docker Hub name gets the `library/` prefix and a missing tag defaults to `latest`.
 
 ```blood
-let image = neotales.docker.oci.ImageRef.parse("alpine")
+let image = neotales.docker.oci.ImageRef.parse("alpine")?
 assert image.repository() == "library/alpine"
 assert image.tag() == .Some("latest")
 ```
@@ -26,7 +28,11 @@ assert image.tag() == .Some("latest")
 
 ```blood
 let digest = neotales.docker.oci.Digest.parse("sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")?
+assert digest.verify(std.bytes.of_str("abc"))
+assert neotales.docker.oci.Digest.compute_sha256(std.bytes.of_str("abc")) == digest
 ```
+
+**Model manifests and indexes.** `ImageManifest`, `ImageIndex`, `ImageConfig`, and `Descriptor` round-trip through JSON with `to_json()` and `from_json(text)`.
 
 ## Licence
 

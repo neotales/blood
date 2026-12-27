@@ -1,6 +1,6 @@
 # neotales.nats
 
-Connects to NATS for core pub/sub and request-reply messaging.
+NATS core pub/sub and request-reply client with optional headers, queue groups, NKey auth, and a JetStream subset.
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/blood)
 
@@ -12,13 +12,15 @@ Connects to NATS for core pub/sub and request-reply messaging.
 blood pkg add github:neotales/blood@v0.0.3 --path lib/nats --name neotales.nats
 ```
 
+Provide `std.sys.Host` (Net, Clock, Random, Dns) at the root. TLS configurations fail closed because this package has no TLS transport. See [recipes](docs/recipes.md) and the [reference](docs/reference.md).
+
 ## What you can do
 
-**Publish and receive a message.** A subscription timeout returns `None`. ✨
+**Publish and receive a message.** ✨ A subscription timeout returns `.None` instead of failing.
 
 ```blood
-let mut client = NatsClient.connect(
-    NatsConfig.from_url("nats://127.0.0.1:4222")?)?
+let mut client = neotales.nats.NatsClient.connect(
+    neotales.nats.NatsConfig.from_url("nats://127.0.0.1:4222")?)?
 let sub = client.subscribe("greetings.>")?
 client.flush()?
 client.publish("greetings.world", std.bytes.of_str("hello"))?
@@ -29,7 +31,9 @@ match sub.next_message(mut client, 5000u64)? {
 client.close()
 ```
 
-Provide `std.sys.Host` for network I/O. TLS configurations fail closed because this package has no TLS transport.
+**Request-reply in one call.** `request(subject, payload, timeout_ms)` generates an inbox subject, publishes, and waits for the reply.
+
+**JetStream when you need durability.** `js_create_stream`, `js_publish` (returns a `PubAck`), `js_create_consumer`, and `js_fetch_next` cover the basic stream workflow.
 
 ## Licence
 

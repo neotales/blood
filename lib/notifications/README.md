@@ -1,6 +1,6 @@
 # neotales.notifications
 
-Route events to configured notification sinks with bounded retries and queueing.
+Routes alert events to configured notification sinks with severity rules, deduplication, bounded retries, and queueing.
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/blood)
 
@@ -12,30 +12,11 @@ Route events to configured notification sinks with bounded retries and queueing.
 blood pkg add github:neotales/blood@v0.0.3 --path lib/notifications --name neotales.notifications
 ```
 
-Declare the required HTTP, logging, retry, resilience, and UUID capabilities in the dependency `caps` fields.
+Declare the HTTP, logging, retry, resilience, and UUID capabilities in the dependency `caps` fields. Dispatch needs `http.Client`, `std.Log`, and an `EmailTransport` (or `EmailTransport.None`). See [recipes](docs/recipes.md) and the [reference](docs/reference.md).
 
 ## What you can do
 
-- 📣 Route and deduplicate notification events.
-- ⏱️ Apply sink retries and resilience controls.
-
-## Wire the root
-
-```blood
-namespace app
-
-provide {
-    http.Client.Stub(http.ClientStubConfig.empty())
-    neotales.notifications.EmailTransport.None
-    std.Log.Null
-    std.sys.Clock.Fixed
-    std.sys.Random.Fixed
-} {
-    // Dispatch work here.
-}
-```
-
-## Example
+**Route events by severity.** 📣 Rules match on minimum severity and category prefix, so critical alerts can fan out while debug noise stays in memory.
 
 ```blood
 namespace app
@@ -58,8 +39,10 @@ test "alerts reach the memory sink" {
 }
 ```
 
-`AlertRouter` and `MemorySink` are linear values; close them with `defer` so cleanup also runs on `?` exits. Provide already-redacted personal data in event fields and summaries. Dispatch retries are reported as waits, not slept by the synchronous router.
+**Ship events to real sinks.** Webhook (HMAC-signed), Slack, Discord, Teams, Gotify, ntfy, Twilio SMS, generic SMS, and email sit behind one `Sink` enum and one router. Secrets never appear in `Show` output or error text.
+
+`AlertRouter` and `MemorySink` are linear values; close them with `defer` so cleanup also runs on `?` exits. Provide already-redacted personal data in event fields and summaries.
 
 ## Licence
 
-Licensed under [MIT](../../LICENSE.md).
+[MIT](../../LICENSE.md)
