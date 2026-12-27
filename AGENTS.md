@@ -53,6 +53,8 @@ packages nested under their platform group:
 | `lib/config/` | `neotales.config` |
 | `lib/config/web/` | `neotales.config.web` |
 | `lib/crypto/` | `neotales.crypto` |
+| `lib/crypto/aescbc/` | `neotales.crypto.aescbc` |
+| `lib/crypto/aesgcm/` | `neotales.crypto.aesgcm` |
 | `lib/db/api/` | `neotales.db` |
 | `lib/db/postgres/` | `neotales.db.postgres` |
 | `lib/db/sqlite/` | `neotales.db.sqlite` |

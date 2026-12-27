@@ -18,7 +18,7 @@ Replace `lib/args` with the path in the table. Packages that use FFI require `al
 
 ## What you can do
 
-**Choose a package.** Browse the 79 linked READMEs to find its API and a package-specific example. 🧭
+**Choose a package.** Browse the 81 linked READMEs to find its API and a package-specific example. 🧭
 
 ```sh
 blood pkg add github:neotales/blood@v0.0.3 --path lib/os/env --name neotales.os.env
@@ -43,7 +43,9 @@ blood pkg add github:neotales/blood@v0.0.3 --path lib/os/env --name neotales.os.
 | [`neotales.clickhouse`](clickhouse/README.md) | `clickhouse` | Standalone ClickHouse HTTP client (JSONCompact/JSONEachRow codec, TCP and pluggable transport) |
 | [`neotales.config`](config/README.md) | `config` | Layered configuration loader (JSON/JSONC, dotenv, INI, env, KeePass, Vaults) with interpolation and secret redaction |
 | [`neotales.config.web`](config/web/README.md) | `config/web` | Web config bridge (`neotales.config.Config` -> `neotales.web.WebConfig`), `AppConfig` layer, and non-secret `/config/snapshot` route |
-| [`neotales.crypto`](crypto/README.md) | `crypto` | AES, PBKDF2, ECDSA, RSA, and ML-DSA |
+| [`neotales.crypto`](crypto/README.md) | `crypto` | AES, PBKDF2, scrypt, ECDSA, RSA, ML-DSA, ML-KEM, X-Wing, HPKE, Shamir, and HOTP/TOTP |
+| [`neotales.crypto.aescbc`](crypto/aescbc/README.md) | `crypto/aescbc` | Single-shot PBKDF2 plus AES-CBC and encrypt-then-MAC binary envelopes, wire compatible with dn-crypto and js-crypto |
+| [`neotales.crypto.aesgcm`](crypto/aesgcm/README.md) | `crypto/aesgcm` | Single-shot PBKDF2 plus AES-GCM binary envelopes, wire compatible with dn-crypto and js-crypto |
 | [`neotales.d1`](d1/README.md) | `d1` | Standalone Cloudflare D1 HTTP API v4 client and codec |
 | [`neotales.darwin.keychain`](darwin/keychain/README.md) | `darwin/keychain` | macOS Keychain access |
 | [`neotales.darwin.launchd`](darwin/launchd/README.md) | `darwin/launchd` | Build and inspect launchd service definitions on macOS |

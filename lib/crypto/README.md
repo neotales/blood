@@ -1,6 +1,6 @@
 # neotales.crypto
 
-Pure Blood AES, PBKDF2, bcrypt_pbkdf, SHAKE, ECDSA, RSA, and ML-DSA primitives built only on Blood `std`.
+Pure Blood AES, PBKDF2, scrypt, bcrypt_pbkdf, SHAKE, ECDSA, RSA, ML-DSA, ML-KEM, X-Wing, HPKE, Shamir, and HOTP/TOTP primitives built only on Blood `std`.
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/blood)
 
@@ -12,7 +12,7 @@ Pure Blood AES, PBKDF2, bcrypt_pbkdf, SHAKE, ECDSA, RSA, and ML-DSA primitives b
 blood pkg add github:neotales/blood@v0.0.3 --path lib/crypto --name neotales.crypto
 ```
 
-Blood and this package are pre-alpha and unaudited. Do not use this package in production or for secrets exposed to timing or cache observers. Nothing here is constant-time, and CBC and CTR modes provide no integrity on their own.
+Blood and this package are pre-alpha and unaudited. Do not use this package in production or for secrets exposed to timing or cache observers. The Shamir GF(256) arithmetic is constant-time. The other primitives are not guaranteed constant-time, and CBC and CTR modes provide no integrity on their own.
 
 ## What you can do
 
@@ -65,6 +65,72 @@ provide { std.sys.Random.Fixed } {
     assert !public.verify(b"tampered", signature)
 }
 ```
+
+**Establish a shared secret with ML-KEM.** 🔐 FIPS 203 ML-KEM-768 and ML-KEM-1024 use `MlKemKeypair`, `MlKemEncapsulationKey`, `MlKemDecapsulationKey`, and `MlKemSharedSecret`. Pick the parameter set with `.MlKem768` or `.MlKem1024`.
+
+```blood
+provide { std.sys.Random.Live } {
+    let keypair = neotales.crypto.MlKemKeypair.generate(.MlKem768)?
+    let (ciphertext, shared) = keypair.encapsulation_key().encapsulate()?
+    let recovered = keypair.decapsulation_key().decapsulate(ciphertext.to_bytes())?
+    assert neotales.crypto.MlKemSharedSecret.ct_eq(shared, recovered)
+}
+```
+
+**Combine ML-KEM-768 with X25519 in X-Wing.** 🪽 The X-Wing hybrid KEM pairs ML-KEM-768 with X25519, so the shared secret depends on both. `xwing_generate_keypair()` returns a 32-byte seed and the combined public key.
+
+```blood
+provide { std.sys.Random.Live } {
+    let (seed, public_key) = neotales.crypto.xwing_generate_keypair()?
+    let (ciphertext, shared) = neotales.crypto.xwing_encapsulate(public_key)?
+    assert std.crypto.ct_eq(neotales.crypto.xwing_decapsulate(seed, ciphertext)?, shared)
+}
+```
+
+**Seal a message with HPKE base mode.** 📦 RFC 9180 HPKE base mode supports the `DHKEM(X25519, HKDF-SHA256)` and X-Wing KEMs with HKDF-SHA256 and AES-256-GCM, ChaCha20-Poly1305, or ExportOnly. The one-shot helpers below seal and open; `hpke_setup_base_s` and `hpke_setup_base_r` give you sender and receiver contexts with `seal`, `open`, and `export` for streaming sequences.
+
+```blood
+provide { std.sys.Random.Live } {
+    let (secret_key, public_key) = neotales.crypto.hpke_derive_keypair(.DhkemX25519HkdfSha256, [7u8; 32])?
+    let (encapsulated, ciphertext) = neotales.crypto.hpke_seal_base(.DhkemX25519HkdfSha256, .HkdfSha256, .Aes256Gcm, public_key, b"info", b"aad", b"hello hpke")?
+    let recovered = neotales.crypto.hpke_open_base(.DhkemX25519HkdfSha256, .HkdfSha256, .Aes256Gcm, encapsulated, secret_key, b"info", b"aad", ciphertext)?
+    assert std.crypto.ct_eq(recovered, b"hello hpke")
+}
+```
+
+**Derive a key with scrypt.** 🔑 RFC 7914 `scrypt` takes validated parameters from `ScryptParams.new(log_n, r, p)` and returns the requested output length.
+
+```blood
+let params = neotales.crypto.ScryptParams.new(14u8, 8u32, 1u32)?
+let derived = neotales.crypto.scrypt(b"correct horse", b"random salt", params, 32u64)?
+assert derived.len() == 32u64
+```
+
+**Split a secret with Shamir's secret sharing.** 🧩 `shamir_split` splits a secret into `total` shares and any `threshold` of them recombine with `shamir_combine`. The GF(256) arithmetic is constant-time.
+
+```blood
+provide { std.sys.Random.Live } {
+    let secret: Vec<u8> = std.bytes.of_str("correct horse")
+    let shares = neotales.crypto.shamir_split(secret.clone(), 3u8, 5u8)?
+    let subset = [shares[4].clone(), shares[1].clone(), shares[3].clone()]
+    assert std.crypto.ct_eq(neotales.crypto.shamir_combine(subset)?, secret)
+}
+```
+
+**Generate and verify one-time codes.** ⏱️ RFC 4226 HOTP and RFC 6238 TOTP use SHA-1, SHA-256, or SHA-512. `OtpAuthUri.parse` and `OtpAuthUri.format` read and write `otpauth://` URIs, including the Base32 secret.
+
+```blood
+let secret: Vec<u8> = std.bytes.of_str("12345678901234567890")
+assert neotales.crypto.hotp(secret.clone(), 0u64, 6u32, .Sha1)? == "755224"
+let code = neotales.crypto.totp_at(secret.clone(), 59u64, 30u64, 8u32, .Sha1)?
+assert code.code == "94287082"
+assert neotales.crypto.verify_totp_at(secret.clone(), code.code, 59u64, 30u64, 8u32, .Sha1, 1u64)?
+
+let parsed = neotales.crypto.OtpAuthUri.parse("otpauth://totp/label?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")?
+assert neotales.crypto.OtpAuthUri.parse(neotales.crypto.OtpAuthUri.format(parsed)?)? == parsed
+```
+
+**Seal a payload envelope with a companion package.** 📦 Wire-format envelopes live in [`neotales.crypto.aesgcm`](aesgcm/README.md) for single-shot PBKDF2 plus AES-GCM and [`neotales.crypto.aescbc`](aescbc/README.md) for single-shot PBKDF2 plus AES-CBC with encrypt-then-MAC. Both build on the primitives in this package.
 
 ## Licence
 
