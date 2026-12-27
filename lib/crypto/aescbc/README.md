@@ -62,6 +62,8 @@ provide { std.sys.Random.Live } {
 }
 ```
 
+**Read the envelope spec.** 📚 [Wire format](docs/wire-format.md) specifies every header field, the HMAC input, both profiles, and every error variant byte for byte. [Recipes](docs/recipes.md) has pasteable snippets for authenticated metadata, base64 transport, and error handling.
+
 In-memory payloads only, bounded at 64 MiB by default with metadata bounded at 1 MiB. Prefer
 `neotales.crypto.aesgcm` for new payloads. This package is pre-alpha and unaudited like the rest
 of Blood crypto, so do not use it in production.

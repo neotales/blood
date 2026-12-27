@@ -92,6 +92,8 @@ pub fn pem_chain() -> () fails { neotales.asn1.Asn1Error } {
 }
 ```
 
+**Read the reference.** 📚 [Reference and recipes](docs/reference-and-recipes.md) documents every reader, writer, tag, limit, and PEM helper, with pasteable Blood snippets for nested structures, X.509 times, OIDs, and PEM bundles.
+
 ## Licence
 
 [MIT](../../LICENSE.md)

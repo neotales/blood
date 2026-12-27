@@ -53,6 +53,8 @@ provide { std.sys.Random.Live } {
 }
 ```
 
+**Read the envelope spec.** 📚 [Wire format](docs/wire-format.md) specifies every header field, profile, and error variant byte for byte. [Recipes](docs/recipes.md) has pasteable snippets for the hardened and compatibility profiles, base64 transport, and error handling.
+
 In-memory payloads only, bounded at 64 MiB by default. This package is pre-alpha and unaudited
 like the rest of Blood crypto, so do not use it in production.
 
