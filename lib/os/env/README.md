@@ -25,15 +25,7 @@ provide { std.sys.Env.Test, neotales.os.env.MutableEnv.Live } {
 }
 ```
 
-**Read or change the process environment explicitly.** These `unsafe_*` functions mutate or read OS state and require the OS environment service.
-
-```blood
-pub fn set_process_path(path: str) needs { neotales.os.env.Sys } fails { neotales.os.env.EnvError } {
-    neotales.os.env.unsafe_set_var("APP_PATH", path)?
-    let current = neotales.os.env.unsafe_get_var("APP_PATH")?
-    neotales.os.env.unsafe_unset_var("APP_PATH")?
-}
-```
+**Pure Blood, no FFI.** `neotales.os.env` is 100% pure Blood: `MutableEnv.set_var` / `unset_var` and `ProcessEnv` / `Environment` edits are in-memory only and never call an OS environment API, so pure consumers need no `allow_ffi: true`. For OS-level `unsafe_set_var` / `unsafe_unset_var` / `unsafe_get_var`, use the separate opt-in package [`neotales.os.env.unsafe`](../env_unsafe/README.md), which carries the C FFI and requires `allow_ffi: true`.
 
 ## Licence
 
