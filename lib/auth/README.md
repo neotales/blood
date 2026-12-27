@@ -41,6 +41,30 @@ let claims = verifier.verify(token, now_unix)?
 
 This package and Blood crypto are pre-alpha and unaudited. Do not use them for production secrets.
 
+
+**Enrol in MFA and issue API keys.** 🔑 `enroll_mfa` returns a base32 secret shown once; `confirm_mfa` returns 10 recovery codes once. API-key principals carry scopes, never the owner's roles.
+
+```blood
+let enrollment = engine.enroll_mfa(user.id, 1_700_000_100u64)?
+let secret_bytes = std.enc.base32_decode_vec(
+    std.bytes.of_str(enrollment.secret_base32),
+    std.enc.Base32.StandardNoPad)?
+let codes: Vec<str> = engine.confirm_mfa(user.id, neotales.auth.totp(secret_bytes.clone(), 1_700_000_110u64)?, 1_700_000_110u64)?
+let (summary, presented) = engine.create_api_key_for(
+    neotales.auth.ApiKeyRequest {
+        tenant_id: tenant.id.clone(),
+        owner: .User(user.id.clone()),
+        name: "ci",
+        prefix: "nak",
+        scopes: ["docs.read"],
+        ttl_secs: 3600u64,
+    },
+    1_700_000_200u64)?
+let principal = engine.verify_api_key(presented, 1_700_000_210u64)?
+```
+
+Docs: [recipes](docs/recipes.md) and [reference](docs/reference.md).
+
 ## Licence
 
 [MIT](../../LICENSE.md)

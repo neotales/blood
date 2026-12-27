@@ -34,6 +34,26 @@ provide { std.sys.Host } {
 let supported = neotales.vaults.vault_capabilities()?.supports(.EnsureSecret)
 ```
 
+
+**Open a backend by URI.** 🗝️ One registry opens local, age, keyring, cloud and remote HTTP backends by scheme.
+
+```blood
+let registry = neotales.vaults.VaultRegistry.new().with_passphrase(passphrase)
+let opened = registry.open("local-json:///var/lib/app/secrets.json")?
+provide { neotales.vaults.OpenedVaultLayer(opened) } {
+    let stored = neotales.vaults.vault_get("api/key")?
+}
+```
+
+**Generate secrets.** 🎲
+
+```blood
+let password = neotales.vaults.generate_password(
+    neotales.vaults.PasswordOptions.new().with_size(20u64))?
+```
+
+Docs: [recipes](docs/recipes.md) and [reference](docs/reference.md), including the backend table, capability honesty notes and the TLS transport boundary.
+
 ## Licence
 
 [MIT](../../LICENSE.md)

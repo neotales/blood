@@ -23,6 +23,23 @@ assert !cfg.emit_access_events
 
 `neotales.audit.web` uses `neotales.audit` and `neotales.web`. Synchronous sinks run on the request thread; use a buffered sink for live reactors.
 
+
+**Record from a handler.** 🧾 `record_http_audit` stamps request id, IP, principal and trace context from the `Ctx` onto the record.
+
+```blood
+let report = neotales.audit.web.record_http_audit(
+    bridge, ctx, "http.probe", .Ok, .Some("{\"action\":\"probe\"}"))?
+```
+
+**Mount the history endpoint.** 📜 Read-only, tenant scoped, page limits clamped by the config.
+
+```blood
+let router = neotales.web.WebRouter.new()
+let (router2, ids) = neotales.audit.web.mount_audit_routes(mut router, "/audit", true)
+```
+
+Docs: [recipes](docs/recipes.md) and [reference](docs/reference.md).
+
 ## Licence
 
 [MIT](../../../LICENSE.md)
