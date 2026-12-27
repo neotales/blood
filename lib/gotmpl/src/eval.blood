@@ -282,11 +282,15 @@ priv fn bind_var(mut vars: Vec<(str, Value)>, name: str, value: Value, reassign:
     vars.push((name.clone(), value.clone()))
 }
 
-priv fn find_definition(defs: Vec<(str, Vec<Node>)>, name: str) -> Option<Vec<Node>> {
-    for pair in defs {
-        if pair.0 == name {
-            return .Some(pair.1.clone())
+/// Index of the definition `name`, so callers can borrow its body in
+/// place instead of cloning the whole node list per expansion.
+priv fn find_definition_index(defs: Vec<(str, Vec<Node>)>, name: str) -> Option<u64> {
+    let i = 0u64
+    while i < defs.len() {
+        if defs[i].0 == name {
+            return .Some(i)
         }
+        i = i + 1u64
     }
     .None
 }
@@ -376,27 +380,62 @@ priv fn render_node(node: Node, dot: Value, root: Value, mut vars: Vec<(str, Val
         }
         .If { arms, els } => {
             state_check_depth(state, depth + 1u64)?
-            for arm in arms {
-                let cond = eval_expr(arm.0, dot, root, vars, mut state, depth + 1u64, dispatch)?
-                if cond.is_truthy() {
-                    return render_parts(arm.1, dot, root, mut vars, mut state, defs, depth + 1u64, dispatch)?
+            // Each condition is evaluated once; its inline declaration
+            // (if any) binds from that single evaluation and stays bound
+            // for the arm body and every later `else if` condition and
+            // the `else` body, mirroring Go. `:=` bindings are truncated
+            // on exit; `=` reassigns the outer binding in place and
+            // persists, as reassignment elsewhere does.
+            let saved_if = vars.len()
+            let flow: Flow = loop {
+                let taken: Option<Flow> = .None
+                for arm in arms {
+                    let cond = eval_expr(arm.0, dot, root, vars, mut state, depth + 1u64, dispatch)?
+                    if !arm.2.is_empty() {
+                        bind_var(mut vars, arm.2, cond, arm.3)?
+                    }
+                    if cond.is_truthy() {
+                        taken = .Some(render_parts(arm.1, dot, root, mut vars, mut state, defs, depth + 1u64, dispatch)?)
+                        break
+                    }
+                }
+                match taken.clone() {
+                    .Some(f) => break f,
+                    .None => break render_parts(els, dot, root, mut vars, mut state, defs, depth + 1u64, dispatch)?,
                 }
             }
-            render_parts(els, dot, root, mut vars, mut state, defs, depth + 1u64, dispatch)?
+            truncate_vars(mut vars, saved_if)
+            flow
         }
-        .With { value, body, empty, decl_name, decl_reassign } => {
+        .With { arms, empty } => {
             state_check_depth(state, depth + 1u64)?
-            let evaluated = eval_expr(value, dot, root, vars, mut state, depth + 1u64, dispatch)?
-            // An inline declaration binds in both branches, scoped to
-            // this with block: truncate it away on exit.
+            // Flat `else with` arms, like `if`: each arm's pipeline is
+            // evaluated once against the outer dot; its inline
+            // declaration (if any) binds from that single evaluation and
+            // stays bound for the arm body and every later `else with`
+            // condition/body and the `else` body. The first truthy arm
+            // renders its body with that value as dot; if none is truthy
+            // the `else` body renders with the outer dot. Iterating the
+            // arms keeps a long chain at depth + 1 instead of recursing
+            // one render level per link. `:=` bindings are truncated on
+            // exit; `=` reassigns the outer binding and persists.
             let saved_with = vars.len()
-            if !decl_name.is_empty() {
-                bind_var(mut vars, decl_name, evaluated, decl_reassign)?
-            }
-            let flow = if evaluated.is_truthy() {
-                render_parts(body, evaluated, root, mut vars, mut state, defs, depth + 1u64, dispatch)?
-            } else {
-                render_parts(empty, dot, root, mut vars, mut state, defs, depth + 1u64, dispatch)?
+            let flow: Flow = loop {
+                let taken: Option<Flow> = .None
+                for arm in arms {
+                    let evaluated = eval_expr(arm.0, dot, root, vars, mut state, depth + 1u64, dispatch)?
+                    if !arm.2.is_empty() {
+                        bind_var(mut vars, arm.2, evaluated, arm.3)?
+                    }
+                    if evaluated.is_truthy() {
+                        taken = .Some(render_parts(arm.1, evaluated, root, mut vars, mut state, defs, depth + 1u64, dispatch)?)
+                        break
+                    }
+                }
+                match taken.clone() {
+                    .Some(f) => break f,
+                    .None => break render_parts(empty, dot, root, mut vars, mut state, defs, depth + 1u64, dispatch)?,
+                }
             }
             truncate_vars(mut vars, saved_with)
             flow
@@ -414,13 +453,13 @@ priv fn render_node(node: Node, dot: Value, root: Value, mut vars: Vec<(str, Val
                 .Some(expr) => eval_expr(expr, dot, root, vars, mut state, depth, dispatch)?,
                 .None => Value.Null,
             }
-            let body = match find_definition(defs, name) {
-                .Some(found) => found,
+            let body_index = match find_definition_index(defs, name) {
+                .Some(idx) => idx,
                 .None => fail GotmplError.new(.MissingTemplate { name: name.clone() }),
             }
             state_charge_expansion(mut state)?
             let fresh: Vec<(str, Value)> = []
-            let flow = render_parts(body, arg_dot, arg_dot, mut fresh, mut state, defs, depth + 1u64, dispatch)?
+            let flow = render_parts(defs[body_index].1, arg_dot, arg_dot, mut fresh, mut state, defs, depth + 1u64, dispatch)?
             match flow {
                 .Break => fail GotmplError.new(.UnexpectedControl { action: "break" }),
                 .Continue => fail GotmplError.new(.UnexpectedControl { action: "continue" }),
@@ -431,7 +470,9 @@ priv fn render_node(node: Node, dot: Value, root: Value, mut vars: Vec<(str, Val
 }
 
 priv fn render_range(coll: Value, decl: RangeDecl, reassign: bool, body: Vec<Node>, empty: Vec<Node>, dot: Value, root: Value, mut vars: Vec<(str, Value)>, mut state: EvalState, defs: Vec<(str, Vec<Node>)>, depth: u64, dispatch: (str, Vec<Value>) -> Result<Value, GotmplError>) -> Flow fails { GotmplError } {
-    match coll.clone() {
+    // Match the borrowed collection instead of cloning it whole just to
+    // walk it; elements are borrowed/cloned per iteration below.
+    match coll {
         .List(items) => {
             if items.is_empty() {
                 return render_parts(empty, dot, root, mut vars, mut state, defs, depth, dispatch)?
@@ -1088,7 +1129,7 @@ priv fn sprint_values(values: Vec<Value>, spaces_always: bool, state: EvalState)
     if spaces_always && estimated >= cap {
         fail GotmplError.new(.ResourceLimitExceeded)
     }
-    let out = ""
+    let out = std.text.with_capacity(if estimated > cap { cap } else { estimated })
     let first = true
     let prev_string = false
     for value in values.clone() {
@@ -1233,7 +1274,7 @@ priv fn html_escape(s: str, state: EvalState) -> str fails { GotmplError } {
     if s.len() > cap {
         fail GotmplError.new(.ResourceLimitExceeded)
     }
-    let out = ""
+    let out = std.text.with_capacity(s.len())
     for c in s.chars() {
         if out.len() > cap {
             fail GotmplError.new(.ResourceLimitExceeded)
@@ -1280,7 +1321,7 @@ priv fn js_escape(s: str, state: EvalState) -> str fails { GotmplError } {
     if s.len() > cap {
         fail GotmplError.new(.ResourceLimitExceeded)
     }
-    let out = ""
+    let out = std.text.with_capacity(s.len())
     for c in s.chars() {
         if out.len() > cap {
             fail GotmplError.new(.ResourceLimitExceeded)
@@ -1327,7 +1368,8 @@ priv fn url_query_escape(s: str, state: EvalState) -> str fails { GotmplError } 
     if s.len() > cap {
         fail GotmplError.new(.ResourceLimitExceeded)
     }
-    let out = ""
+    // Escapes expand up to threefold; reserve that (capped) up front.
+    let out = std.text.with_capacity(if s.len() > cap / 3u64 { cap } else { s.len() * 3u64 })
     for byte in std.bytes.of_str(s) {
         if out.len() > cap {
             fail GotmplError.new(.ResourceLimitExceeded)
@@ -1360,6 +1402,56 @@ priv fn go_quote(s: str) -> str {
     }
     out.push("\"")
     out
+}
+
+/// Reports whether `c` is non-printable Unicode that Go's
+/// `strconv.Quote` escapes: C1 controls, NBSP and other no-break/space
+/// separators, format and line/paragraph separators, and the specials
+/// block. (Surrogates cannot occur in a valid `str`; `%q` on an integer
+/// surrogate is handled by the caller.)
+priv fn quote_nonprint(c: u32) -> bool {
+    (c >= 128u32 && c <= 159u32)
+        || c == 160u32
+        || c == 173u32
+        || (c >= 0x2000u32 && c <= 0x200Fu32 && c != 0x2007u32 && c != 0x202Fu32)
+        || c == 0x2028u32
+        || c == 0x2029u32
+        || (c >= 0x202Au32 && c <= 0x202Eu32)
+        || (c >= 0x2060u32 && c <= 0x2064u32)
+        || (c >= 0x2066u32 && c <= 0x206Fu32)
+        || c == 0xFEFFu32
+        || (c >= 0xFFF0u32 && c <= 0xFFFFu32)
+}
+
+/// The exact byte length `go_quote` produces for `s`, counted without
+/// building it (saturating just above `cap`), so `printf` can refuse an
+/// over-budget quoted form before allocating its expansion.
+priv fn go_quote_len(s: str, cap: u64) -> u64 {
+    let total = 2u64
+    for c in s.chars() {
+        let esc = if c == 34u32 || c == 92u32 {
+            2u64
+        } else if c == 7u32 || c == 8u32 || c == 12u32 || c == 10u32 || c == 13u32 || c == 9u32 || c == 11u32 {
+            2u64
+        } else if c < 32u32 || c == 127u32 {
+            4u64
+        } else if quote_nonprint(c) {
+            if c <= 65535u32 { 6u64 } else { 10u64 }
+        } else if c < 128u32 {
+            1u64
+        } else if c < 2048u32 {
+            2u64
+        } else if c < 65536u32 {
+            3u64
+        } else {
+            4u64
+        }
+        total = sat_add(total, esc, cap)
+        if total > cap {
+            return total
+        }
+    }
+    total
 }
 
 priv fn quote_char_escape(c: u32) -> str {
@@ -1395,22 +1487,7 @@ priv fn quote_char_escape(c: u32) -> str {
         out.push(hex_lower_2(c.to_u64()))
         return out
     }
-    // Non-printable Unicode that Go's strconv.Quote escapes: C1 controls,
-    // NBSP and other no-break/space separators, format and line/paragraph
-    // separators, and the specials block. (Surrogates cannot occur in a
-    // valid `str`; `%q` on an integer surrogate is handled by the caller.)
-    let nonprint = (c >= 128u32 && c <= 159u32)
-        || c == 160u32
-        || c == 173u32
-        || (c >= 0x2000u32 && c <= 0x200Fu32 && c != 0x2007u32 && c != 0x202Fu32)
-        || c == 0x2028u32
-        || c == 0x2029u32
-        || (c >= 0x202Au32 && c <= 0x202Eu32)
-        || (c >= 0x2060u32 && c <= 0x2064u32)
-        || (c >= 0x2066u32 && c <= 0x206Fu32)
-        || c == 0xFEFFu32
-        || (c >= 0xFFF0u32 && c <= 0xFFFFu32)
-    if nonprint {
+    if quote_nonprint(c) {
         if c <= 65535u32 {
             let out = "\\u"
             out.push(hex_pad(c.to_u64(), 4u64))
@@ -1630,7 +1707,13 @@ priv fn scalar_text(c: u32) -> str {
     out
 }
 
-priv fn bad_verb(verb: u32, arg: Value) -> str {
+/// The `%!verb(kind=value)` form for a mismatched argument. The
+/// value's display length is estimated against the remaining budget
+/// (`budget`, saturating at `cap`-style accounting in the estimator)
+/// before any display string is materialised, so `%d` on a huge
+/// list/map/string fails `ResourceLimitExceeded` instead of allocating
+/// its display form first.
+priv fn bad_verb(verb: u32, arg: Value, budget: u64, max_depth: u64) -> str fails { GotmplError } {
     let out = "%!"
     out.push_scalar(verb)
     out.push("(")
@@ -1640,6 +1723,13 @@ priv fn bad_verb(verb: u32, arg: Value) -> str {
         }
         other => {
             let kind = if other is .Float(_) { "float64" } else { other.kind_name() }
+            // Overhead beyond the value: kind, "=", and the surrounding
+            // `%!v(...)` punctuation already-accounted in `budget - used`.
+            let overhead = kind.len() + 6u64
+            let room = if budget > overhead { budget - overhead } else { 0u64 }
+            if display_len_estimate(other, 0u64, room, max_depth) > room {
+                fail GotmplError.new(.ResourceLimitExceeded)
+            }
             out.push(kind)
             out.push("=")
             out.push(other.to_display_string())
@@ -1729,7 +1819,11 @@ priv fn pad_int_digits(prefix: str, digits: str, has_prec: bool, prec: u64) -> s
 
 /// Formats one printf verb body (before width padding), plus whether
 /// zero-padding applies to it. `prec`/`has_prec` come from the format.
-priv fn format_verb(verb: u32, arg: Option<Value>, has_prec: bool, prec: u64, plus: bool, space: bool, sharp: bool) -> (str, bool) {
+/// `budget` is the remaining constructed-string room for this verb: any
+/// body that would materialise past it (a list/map display string, a
+/// `go_quote` expansion, a hex expansion, …) fails
+/// `ResourceLimitExceeded` *before* the oversized string is built.
+priv fn format_verb(verb: u32, arg: Option<Value>, has_prec: bool, prec: u64, plus: bool, space: bool, sharp: bool, budget: u64, max_depth: u64) -> (str, bool) fails { GotmplError } {
     match arg.clone() {
         .None => {
             let out = "%!"
@@ -1737,27 +1831,51 @@ priv fn format_verb(verb: u32, arg: Option<Value>, has_prec: bool, prec: u64, pl
             out.push("(MISSING)")
             (out, false)
         }
-        .Some(value) => format_verb_value(verb, value, has_prec, prec, plus, space, sharp),
+        .Some(value) => format_verb_value(verb, value, has_prec, prec, plus, space, sharp, budget, max_depth)?,
     }
 }
 
-priv fn format_verb_value(verb: u32, value: Value, has_prec: bool, prec: u64, plus: bool, space: bool, sharp: bool) -> (str, bool) {
+priv fn format_verb_value(verb: u32, value: Value, has_prec: bool, prec: u64, plus: bool, space: bool, sharp: bool, budget: u64, max_depth: u64) -> (str, bool) fails { GotmplError } {
+    // Precision-driven numeric bodies allocate up to `prec` digits;
+    // refuse a precision past the remaining budget up front (the caller
+    // saturated it at the total cap, this tightens it to what is left).
+    let prec_expands = verb == 102u32 || verb == 70u32 || verb == 101u32 || verb == 69u32
+        || verb == 103u32 || verb == 71u32 || verb == 120u32 || verb == 88u32
+        || verb == 100u32 || verb == 111u32 || verb == 98u32
+    if has_prec && prec_expands && prec > budget {
+        fail GotmplError.new(.ResourceLimitExceeded)
+    }
     if verb == 118u32 {
         // %v, %+v (same for these scalar types), %#v (Go-syntax form:
-        // strings are quoted, null is `nil`).
-        if sharp {
-            let text = match value.clone() {
-                .Str(s) => go_quote(s),
-                .Null => "nil",
-                .Float(f) => format_float_go(f),
-                _ => value.to_display_string(),
-            }
-            return (text, false)
-        }
+        // strings are quoted, null is `nil`). Collections are estimated
+        // before their display string is built; scalars are exact.
         let text = match value.clone() {
+            .Str(s) => {
+                if sharp {
+                    if go_quote_len(s, budget) > budget {
+                        fail GotmplError.new(.ResourceLimitExceeded)
+                    }
+                    go_quote(s)
+                } else {
+                    if s.len() > budget {
+                        fail GotmplError.new(.ResourceLimitExceeded)
+                    }
+                    s.clone()
+                }
+            }
+            .Null => if sharp { "nil" } else { "<no value>" },
             .Float(f) => format_float_go(f),
-            .Str(s) => s.clone(),
-            _ => value.to_display_string(),
+            .Bool(b) => if b { "true" } else { "false" },
+            .Int(n) => i64_text(n),
+            .List(_) | .Map(_) => {
+                if display_len_estimate(value, 0u64, budget, max_depth) > budget {
+                    fail GotmplError.new(.ResourceLimitExceeded)
+                }
+                value.to_display_string()
+            }
+        }
+        if text.len() > budget {
+            fail GotmplError.new(.ResourceLimitExceeded)
         }
         return (text, false)
     }
@@ -1770,16 +1888,22 @@ priv fn format_verb_value(verb: u32, value: Value, has_prec: bool, prec: u64, pl
                     let count = 0u64
                     for c in s.chars() {
                         if count < prec {
+                            if out.len() >= budget {
+                                fail GotmplError.new(.ResourceLimitExceeded)
+                            }
                             out.push_scalar(c)
                         }
                         count = count + 1u64
                     }
                     out
                 } else {
+                    if s.len() > budget {
+                        fail GotmplError.new(.ResourceLimitExceeded)
+                    }
                     s.clone()
                 }
             }
-            _ => return (bad_verb(verb, value), false),
+            _ => return (bad_verb(verb, value, budget, max_depth)?, false),
         }
         return (text, false)
     }
@@ -1787,7 +1911,7 @@ priv fn format_verb_value(verb: u32, value: Value, has_prec: bool, prec: u64, pl
         // %d
         match value.as_i64() {
             .Some(n) => (pad_int_digits(sign_prefix(n < 0i64, plus, space), hex_or_dec_abs(n), has_prec, prec), !has_prec),
-            .None => (bad_verb(verb, value), false),
+            .None => (bad_verb(verb, value, budget, max_depth)?, false),
         }
     } else if verb == 111u32 {
         // %o
@@ -1797,7 +1921,7 @@ priv fn format_verb_value(verb: u32, value: Value, has_prec: bool, prec: u64, pl
                 let prefix = if sharp { join2(sign, "0o") } else { sign }
                 (pad_int_digits(prefix, radix_text_u64(int_mag(n), 8u64), has_prec, prec), !has_prec)
             }
-            .None => (bad_verb(verb, value), false),
+            .None => (bad_verb(verb, value, budget, max_depth)?, false),
         }
     } else if verb == 98u32 {
         // %b
@@ -1806,13 +1930,13 @@ priv fn format_verb_value(verb: u32, value: Value, has_prec: bool, prec: u64, pl
                 let sign = sign_prefix(n < 0i64, plus, space)
                 (pad_int_digits(sign, radix_text_u64(int_mag(n), 2u64), has_prec, prec), !has_prec)
             }
-            .None => (bad_verb(verb, value), false),
+            .None => (bad_verb(verb, value, budget, max_depth)?, false),
         }
     } else if verb == 116u32 {
         // %t
         match value.clone() {
             .Bool(b) => (if b { "true" } else { "false" }, false),
-            _ => (bad_verb(verb, value), false),
+            _ => (bad_verb(verb, value, budget, max_depth)?, false),
         }
     } else if verb == 102u32 || verb == 70u32 {
         // %f %F
@@ -1831,7 +1955,7 @@ priv fn format_verb_value(verb: u32, value: Value, has_prec: bool, prec: u64, pl
             }
             (signed, true)
         } else {
-            (bad_verb(verb, value), false)
+            (bad_verb(verb, value, budget, max_depth)?, false)
         }
     } else if verb == 101u32 || verb == 69u32 {
         // %e %E
@@ -1850,7 +1974,7 @@ priv fn format_verb_value(verb: u32, value: Value, has_prec: bool, prec: u64, pl
             }
             (signed, true)
         } else {
-            (bad_verb(verb, value), false)
+            (bad_verb(verb, value, budget, max_depth)?, false)
         }
     } else if verb == 103u32 || verb == 71u32 {
         // %g %G
@@ -1873,12 +1997,17 @@ priv fn format_verb_value(verb: u32, value: Value, has_prec: bool, prec: u64, pl
             }
             (signed, true)
         } else {
-            (bad_verb(verb, value), false)
+            (bad_verb(verb, value, budget, max_depth)?, false)
         }
     } else if verb == 113u32 {
-        // %q
+        // %q — the quoted expansion is length-checked before it is built.
         match value.clone() {
-            .Str(s) => (go_quote(s), false),
+            .Str(s) => {
+                if go_quote_len(s, budget) > budget {
+                    fail GotmplError.new(.ResourceLimitExceeded)
+                }
+                (go_quote(s), false)
+            }
             .Int(n) => {
                 if n >= 0i64 && n <= 1114111i64 && !(n >= 55296i64 && n <= 57343i64) {
                     (go_quote_rune(n.to_u64().to_u32()), false)
@@ -1887,7 +2016,7 @@ priv fn format_verb_value(verb: u32, value: Value, has_prec: bool, prec: u64, pl
                     (go_quote_rune(65533u32), false)
                 }
             }
-            _ => (bad_verb(verb, value), false),
+            _ => (bad_verb(verb, value, budget, max_depth)?, false),
         }
     } else if verb == 120u32 || verb == 88u32 {
         // %x %X
@@ -1907,13 +2036,18 @@ priv fn format_verb_value(verb: u32, value: Value, has_prec: bool, prec: u64, pl
                 (out, !has_prec)
             }
             .Str(s) => {
-                let out = ""
+                // Hex doubles the byte count; refuse past the budget
+                // before building the doubled string.
+                if s.len() > budget / 2u64 {
+                    fail GotmplError.new(.ResourceLimitExceeded)
+                }
+                let out = std.text.with_capacity(s.len() * 2u64)
                 for byte in std.bytes.of_str(s) {
                     out.push(if upper { hex_upper_2(byte.to_u64()) } else { hex_lower_2(byte.to_u64()) })
                 }
                 (out, false)
             }
-            _ => (bad_verb(verb, value), false),
+            _ => (bad_verb(verb, value, budget, max_depth)?, false),
         }
     } else if verb == 99u32 {
         // %c
@@ -1925,7 +2059,7 @@ priv fn format_verb_value(verb: u32, value: Value, has_prec: bool, prec: u64, pl
                     (scalar_text(65533u32), false)
                 }
             }
-            _ => (bad_verb(verb, value), false),
+            _ => (bad_verb(verb, value, budget, max_depth)?, false),
         }
     } else if verb == 85u32 {
         // %U
@@ -1946,13 +2080,13 @@ priv fn format_verb_value(verb: u32, value: Value, has_prec: bool, prec: u64, pl
                     }
                     (body, false)
                 } else {
-                    (bad_verb(verb, value), false)
+                    (bad_verb(verb, value, budget, max_depth)?, false)
                 }
             }
-            _ => (bad_verb(verb, value), false),
+            _ => (bad_verb(verb, value, budget, max_depth)?, false),
         }
     } else {
-        (bad_verb(verb, value), false)
+        (bad_verb(verb, value, budget, max_depth)?, false)
     }
 }
 
@@ -2089,7 +2223,7 @@ priv fn go_printf(fmt_text: str, args: Vec<Value>, state: EvalState) -> str fail
     for c in fmt_text.chars() {
         fmt_chars.push(c + 0u32)
     }
-    let out = ""
+    let out = std.text.with_capacity(if fmt_text.len() > cap { cap } else { fmt_text.len() })
     let argi = 0u64
     let i = 0u64
     while i < fmt_chars.len() {
@@ -2262,18 +2396,12 @@ priv fn go_printf(fmt_text: str, args: Vec<Value>, state: EvalState) -> str fail
             }
             continue
         }
-        // String bodies are at least as long as their input (hex twice
-        // as long); reject over-cap inputs before formatting.
-        match arg.clone() {
-            .Some(.Str(s)) => {
-                let limit = if verb == 120u32 || verb == 88u32 { cap / 2u64 } else { cap }
-                if (verb == 115u32 || verb == 113u32 || verb == 118u32 || verb == 120u32 || verb == 88u32) && s.len() > limit {
-                    fail GotmplError.new(.ResourceLimitExceeded)
-                }
-            }
-            _ => {}
-        }
-        let formatted = format_verb(verb, arg, has_prec, prec, plus, space, sharp)
+        // `format_verb` enforces the remaining budget per verb before
+        // materialising any body (display strings for collections and
+        // mismatched verbs, quote/hex expansions for strings), so no
+        // oversized intermediate is built here.
+        let budget = if out.len() >= cap { 0u64 } else { cap - out.len() }
+        let formatted = format_verb(verb, arg, has_prec, prec, plus, space, sharp, budget, state.max_depth)?
         let zero_ok = zero && formatted.1 && !left
         let remaining = if out.len() >= cap { 0u64 } else { cap - out.len() }
         let padded = pad_text(formatted.0, width, has_width, left, zero_ok, remaining)?
@@ -2295,6 +2423,12 @@ priv fn go_printf(fmt_text: str, args: Vec<Value>, state: EvalState) -> str fail
             first = false
             let value = args[argi].clone()
             let kind = if value is .Float(_) { "float64" } else { value.kind_name() }
+            // Estimate this extra value against the remaining budget
+            // before materialising its display string.
+            let room = if out.len() + kind.len() + 1u64 >= cap { 0u64 } else { cap - out.len() - kind.len() - 1u64 }
+            if display_len_estimate(value, 0u64, room, state.max_depth) > room {
+                fail GotmplError.new(.ResourceLimitExceeded)
+            }
             out.push(kind)
             out.push("=")
             out.push(value.to_display_string())

@@ -14,6 +14,9 @@ pub enum BreakerError {
     /// `min_calls` exceeds `window_size`: the rate could never trip, because
     /// the window retains at most `window_size` outcomes.
     MinCallsExceedsWindow { min_calls: u64, window_size: u64 },
+    /// `window_size` exceeds `MAX_WINDOW_SIZE`: an untrusted configuration
+    /// must not be able to force an unbounded outcome window.
+    WindowTooLarge { window_size: u64 },
 }
 
 /// Renders the error as a short human-readable message.
@@ -24,6 +27,7 @@ pub fn BreakerError.message(e: BreakerError) -> str {
         BreakerError.BadFailureRate { percent } => "circuit breaker failure rate percent $percent must be within 0..=100",
         BreakerError.ZeroProbes => "circuit breaker must allow at least one half-open probe",
         BreakerError.MinCallsExceedsWindow { min_calls, window_size } => "circuit breaker min_calls $min_calls must not exceed window_size $window_size",
+        BreakerError.WindowTooLarge { window_size } => "circuit breaker window_size $window_size exceeds maximum 100000",
     }
 }
 
@@ -51,9 +55,14 @@ pub enum BreakerState {
 ///   treated as 1, and `min_calls > window_size` is rejected by `validate`).
 ///
 /// After tripping, the breaker stays open for `open_ms` milliseconds of
-/// injected-clock time, then admits probe calls. The first successful probe
-/// closes the breaker; permits from sibling probes of that epoch become
-/// stale and their settlement is ignored.
+/// injected-clock time, then admits probe calls. Successful probes close
+/// the breaker once `half_open_success_threshold` of them have succeeded
+/// (1 by default, so the first successful probe closes it); permits from
+/// sibling probes of that epoch then become stale and their settlement is
+/// ignored. A failed probe reopens the breaker and resets the count.
+///
+/// `window_size` is bounded by `MAX_WINDOW_SIZE` in `validate`, so an
+/// untrusted configuration cannot force an unbounded outcome window.
 @derive(Copy, Eq)
 pub struct CircuitBreakerConfig {
     /// Consecutive failures that trip the breaker (consecutive mode).
@@ -70,7 +79,13 @@ pub struct CircuitBreakerConfig {
     /// Failure-rate percent that trips the breaker; `0` selects consecutive
     /// mode.
     pub failure_rate_percent: u64,
+    /// Successful half-open probes required to close the breaker; `1` (the
+    /// default, and what `0` is treated as) closes on the first success.
+    pub half_open_success_threshold: u64 = 1,
 }
+
+/// The largest failure-rate window a configuration may retain.
+pub const MAX_WINDOW_SIZE: u64 = 100000u64
 
 /// Consecutive-failure mode: trips at `failure_threshold`, stays open
 /// `open_ms`, then admits a single probe at a time.
@@ -82,6 +97,7 @@ pub fn CircuitBreakerConfig.new(failure_threshold: u64, open_ms: u64) -> Circuit
         window_size: 0u64,
         min_calls: 0u64,
         failure_rate_percent: 0u64,
+        half_open_success_threshold: 1u64,
     }
 }
 
@@ -89,6 +105,15 @@ pub fn CircuitBreakerConfig.new(failure_threshold: u64, open_ms: u64) -> Circuit
 /// `Copy`, so the base configuration stays reusable.
 pub fn CircuitBreakerConfig.with_half_open_probes(c: CircuitBreakerConfig, n: u64) -> CircuitBreakerConfig {
     CircuitBreakerConfig { half_open_max_probes: n, ..c }
+}
+
+/// Returns a copy requiring `n` successful half-open probes to close the
+/// breaker (the receiver is `Copy`, so the base configuration stays
+/// reusable). `0` is stored as given and treated as `1` at probe time, so
+/// configurations built before this field existed keep closing on the
+/// first successful probe.
+pub fn CircuitBreakerConfig.with_half_open_success_threshold(c: CircuitBreakerConfig, n: u64) -> CircuitBreakerConfig {
+    CircuitBreakerConfig { half_open_success_threshold: n, ..c }
 }
 
 /// Returns a copy tripping on a failure rate: at least `percent` failures
@@ -104,6 +129,9 @@ pub fn CircuitBreakerConfig.validate(c: CircuitBreakerConfig) -> Option<BreakerE
     }
     if c.failure_rate_percent > 100u64 {
         return .Some(BreakerError.BadFailureRate { percent: c.failure_rate_percent })
+    }
+    if c.window_size > MAX_WINDOW_SIZE {
+        return .Some(BreakerError.WindowTooLarge { window_size: c.window_size })
     }
     if c.failure_rate_percent > 0u64 {
         if c.window_size == 0u64 {
@@ -167,6 +195,7 @@ pub struct CircuitBreaker {
     priv opened_at_ms: u64,
     priv consecutive_failures: u64,
     priv probes_in_flight: u64,
+    priv half_open_successes: u64,
     priv generation: u64,
     priv window: std.VecDeque<bool>,
     priv window_failures: u64,
@@ -187,6 +216,7 @@ pub fn CircuitBreaker.new(config: CircuitBreakerConfig) -> CircuitBreaker fails 
         opened_at_ms: 0u64,
         consecutive_failures: 0u64,
         probes_in_flight: 0u64,
+        half_open_successes: 0u64,
         generation: 0u64,
         window: std.VecDeque.new<bool>(),
         window_failures: 0u64,
@@ -239,6 +269,12 @@ pub fn CircuitBreaker.probes_in_flight(b: CircuitBreaker) -> u64 {
     b.probes_in_flight
 }
 
+/// Returns successful half-open probes counted toward closing in the
+/// current open epoch (reset on trip, close, and probe failure).
+pub fn CircuitBreaker.half_open_successes(b: CircuitBreaker) -> u64 {
+    b.half_open_successes
+}
+
 /// Returns outcomes currently retained in the failure-rate window.
 pub fn CircuitBreaker.window_calls(b: CircuitBreaker) -> u64 {
     b.window.len()
@@ -263,7 +299,9 @@ pub fn CircuitBreaker.try_acquire(mut b: CircuitBreaker, now_ms: u64) -> Option<
 
 /// Settles an admitted call as a success at `now_ms`, consuming the permit.
 ///
-/// A successful probe closes the breaker and clears the failure window. A
+/// A successful probe counts toward `half_open_success_threshold` and
+/// closes the breaker (clearing the failure window) once that many probes
+/// have succeeded; until then it frees its probe slot and stays open. A
 /// non-probe success resets the consecutive-failure run. Stale permits and
 /// permits settling while the breaker is open are ignored.
 pub fn CircuitBreaker.record_success(mut b: CircuitBreaker, now_ms: u64, move permit: BreakerPermit) {
@@ -273,7 +311,18 @@ pub fn CircuitBreaker.record_success(mut b: CircuitBreaker, now_ms: u64, move pe
     }
     if _gone.probe {
         if b.is_open {
-            b.close()
+            let need = if b.config.half_open_success_threshold == 0u64 { 1u64 } else { b.config.half_open_success_threshold }
+            if need <= 1u64 {
+                b.close()
+            } else {
+                b.half_open_successes = b.half_open_successes.saturating_add(1u64)
+                if b.half_open_successes >= need {
+                    b.close()
+                } else if b.probes_in_flight > 0u64 {
+                    // Still open: free this probe's slot for the next probe.
+                    b.probes_in_flight = b.probes_in_flight - 1u64
+                }
+            }
         }
         return
     }
@@ -373,6 +422,34 @@ pub fn CircuitBreaker.execute_at<T, E>(mut b: CircuitBreaker, now_ms: u64, f: ()
     }
 }
 
+/// Runs `f` under the breaker, reading the injected clock for admission
+/// and again after `f` returns to settle the outcome.
+///
+/// The settlement stamp is the *completion* reading: a slow call that
+/// trips the breaker opens it at completion time, so the `open_ms`
+/// cooldown runs from when the failure was known, not from when the call
+/// started. `execute_at` stamps both admission and settlement with its
+/// single `now_ms` argument, which shortens the effective cooldown for
+/// slow calls by their duration. Returns `None` without calling `f` when
+/// no call is admitted.
+pub fn CircuitBreaker.execute_with_clock<T, E>(mut b: CircuitBreaker, now_ms: () -> u64, f: () -> Result<T, E>) -> Option<Result<T, E>> {
+    match b.try_acquire(now_ms()) {
+        .None => .None,
+        .Some(permit) => {
+            match f() {
+                .Ok(v) => {
+                    b.record_success(now_ms(), permit)
+                    .Some(.Ok(v))
+                }
+                .Err(e) => {
+                    b.record_failure(now_ms(), permit)
+                    .Some(.Err(e))
+                }
+            }
+        }
+    }
+}
+
 /// A breaker that never trips, used as the inert component inside a
 /// `Pipeline` built without one (the pipeline's flag gates its use).
 priv fn disabled_breaker() -> CircuitBreaker {
@@ -382,6 +459,7 @@ priv fn disabled_breaker() -> CircuitBreaker {
         opened_at_ms: 0u64,
         consecutive_failures: 0u64,
         probes_in_flight: 0u64,
+        half_open_successes: 0u64,
         generation: 0u64,
         window: std.VecDeque.new<bool>(),
         window_failures: 0u64,
@@ -399,11 +477,12 @@ priv fn cooldown_elapsed(b: CircuitBreaker, now_ms: u64) -> bool {
 /// sibling probes from the epoch that just closed: their later settlement
 /// is stale and cannot reopen the breaker or erase new-epoch failures.
 priv fn CircuitBreaker.close(mut b: CircuitBreaker) {
-    b.generation = b.generation.saturating_add(1u64)
+    b.generation = b.generation.wrapping_add(1u64)
     b.is_open = false
     b.opened_at_ms = 0u64
     b.consecutive_failures = 0u64
     b.probes_in_flight = 0u64
+    b.half_open_successes = 0u64
     b.window.clear()
     b.window_failures = 0u64
 }
@@ -418,7 +497,8 @@ priv fn CircuitBreaker.trip_open(mut b: CircuitBreaker, now_ms: u64) {
     b.opened_at_ms = opened_at_ms
     b.consecutive_failures = 0u64
     b.probes_in_flight = 0u64
-    b.generation = b.generation.saturating_add(1u64)
+    b.half_open_successes = 0u64
+    b.generation = b.generation.wrapping_add(1u64)
     b.window.clear()
     b.window_failures = 0u64
 }

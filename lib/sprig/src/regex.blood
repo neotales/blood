@@ -163,9 +163,122 @@ priv fn fn_regex_find_all(name: str, args: Vec<neotales.gotmpl.Value>, must: boo
     .List(out)
 }
 
+/// Whether `b` may appear in a bare replacement reference (`$name`).
+priv fn tpl_is_ident_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+/// The end of a braced reference starting after `${`, mirroring the
+/// regex engine's template parser: bytes continue while they are
+/// identifier bytes, `.`/`[`/`]`, or non-ASCII.
+priv fn tpl_braced_end_at(tpl: str, start: u64) -> u64 {
+    let end = start
+    while end < tpl.len() {
+        let b = tpl.byte(end)
+        if b < 128u8 && !tpl_is_ident_byte(b) && b != 46u8 && b != 91u8 && b != 93u8 {
+            break
+        }
+        end = end + 1u64
+    }
+    end
+}
+
+/// The length a replacement reference contributes for captures `cap`:
+/// numeric keys index groups, other keys name them, unknown or
+/// out-of-range references contribute nothing — exactly as expansion.
+priv fn capture_ref_len(key: str, cap: regex.Captures) -> u64 {
+    if key.is_empty() {
+        return 0u64
+    }
+    let numeric = true
+    let idx = 0u64
+    let i = 0u64
+    while i < key.len() {
+        let b = key.byte(i)
+        if b < 48u8 || b > 57u8 {
+            numeric = false
+            break
+        }
+        if idx <= 1000000000u64 {
+            idx = idx * 10u64 + (b - 48u8).to_u64()
+        }
+        i = i + 1u64
+    }
+    let span: Option<regex.Span> = if numeric {
+        cap.get(idx)
+    } else {
+        cap.name(key)
+    }
+    match span {
+        .Some(sp) => sp.hi - sp.lo,
+        .None => 0u64,
+    }
+}
+
+/// The exact length `regex.expand_template(replacement, ..)` produces
+/// for captures `cap`, saturating just above `limit`, computed without
+/// expanding. Mirrors the engine's expansion walk (`$$`, `$n`, `$name`,
+/// `${...}`, unclosed-brace and stray-`$` literals) so the caller can
+/// refuse a `$0`-amplified expansion before allocating it.
+priv fn regex_expanded_len(replacement: str, cap: regex.Captures, limit: u64) -> u64 {
+    let total = 0u64
+    let at = 0u64
+    while at < replacement.len() {
+        let dollar = at
+        while dollar < replacement.len() && replacement.byte(dollar) != 36u8 {
+            dollar = dollar + 1u64
+        }
+        if dollar > at {
+            total = total.saturating_add(dollar - at)
+            at = dollar
+            if at >= replacement.len() {
+                break
+            }
+        }
+        if total > limit {
+            return total
+        }
+        if at + 1u64 >= replacement.len() {
+            total = total.saturating_add(1u64)
+            break
+        }
+        let next = replacement.byte(at + 1u64)
+        if next == 36u8 {
+            total = total.saturating_add(1u64)
+            at = at + 2u64
+        } else if next == 123u8 {
+            let end = tpl_braced_end_at(replacement, at + 2u64)
+            if end > at + 2u64 && end < replacement.len() && replacement.byte(end) == 125u8 {
+                let key: view str = replacement[at + 2u64..end]
+                total = total.saturating_add(capture_ref_len(key.to_owned(), cap))
+                at = end + 1u64
+            } else {
+                total = total.saturating_add(1u64)
+                at = at + 1u64
+            }
+        } else if tpl_is_ident_byte(next) {
+            let end = at + 2u64
+            while end < replacement.len() && tpl_is_ident_byte(replacement.byte(end)) {
+                end = end + 1u64
+            }
+            let key: view str = replacement[at + 1u64..end]
+            total = total.saturating_add(capture_ref_len(key.to_owned(), cap))
+            at = end
+        } else {
+            total = total.saturating_add(1u64)
+            at = at + 1u64
+        }
+    }
+    total
+}
+
 /// Replaces every match with `replacement` (expanded, unless literal).
-/// Every piece of the result is charged against the string ceiling
-/// before it is pushed.
+/// Matches are streamed one at a time with `captures_at` (never the
+/// eager `captures_all`), each step charged against `max_work`, and
+/// every piece of the result is charged against the string ceiling
+/// before it is pushed — for expansions, the exact expanded length is
+/// estimated first, so a `$0`-repeat amplification is refused before
+/// the amplified string is allocated.
 priv fn fn_regex_replace_all(name: str, args: Vec<neotales.gotmpl.Value>, literal: bool, must: bool, limits: SprigLimits) -> neotales.gotmpl.Value fails { neotales.gotmpl.GotmplError } {
     need_exact(name, args, 3u64)?
     let pattern = text_arg(name, arg(args, 0u64))?
@@ -175,17 +288,33 @@ priv fn fn_regex_replace_all(name: str, args: Vec<neotales.gotmpl.Value>, litera
     check_string_bytes(name, limits, replacement.len())?
     check_string_bytes(name, limits, subject.len())?
     let m = compile_regex(name, pattern)?
-    let caps = m.captures_all(subject)
-    check_work(name, limits, caps.len())?
-    if caps.is_empty() && must {
-        fail err(name, "pattern does not match")
-    }
-    let out = ""
+    let out = std.text.with_capacity(subject.len())
     let total = 0u64
     let last = 0u64
-    for cap in caps {
-        match cap.get(0u64) {
-            .Some(span) => {
+    let found_any = false
+    let has_last = false
+    let last_end = 0u64
+    let from = 0u64
+    let work = 0u64
+    loop {
+        work = work + 1u64
+        check_work(name, limits, work)?
+        let cap: Option<regex.Captures> = m.captures_at(subject, from)
+        match cap {
+            .None => break,
+            .Some(c) => {
+                let span = match c.get(0u64) {
+                    .Some(sp) => sp,
+                    .None => break,
+                }
+                if span.lo == span.hi && has_last && last_end == span.hi {
+                    if span.hi >= subject.len() {
+                        break
+                    }
+                    from = align_boundary_up(subject, span.hi + 1u64)
+                    continue
+                }
+                found_any = true
                 let gap: view str = subject[last..span.lo]
                 total = charge_bytes(name, limits, total, gap.len())?
                 out.push(gap.to_owned())
@@ -193,14 +322,33 @@ priv fn fn_regex_replace_all(name: str, args: Vec<neotales.gotmpl.Value>, litera
                     total = charge_bytes(name, limits, total, replacement.len())?
                     out.push(replacement)
                 } else {
-                    let expanded = regex.expand_template(replacement, subject, cap)
-                    total = charge_bytes(name, limits, total, expanded.len())?
+                    let estimated = regex_expanded_len(replacement, c, limits.max_string_bytes)
+                    total = charge_bytes(name, limits, total, estimated)?
+                    let expanded = regex.expand_template(replacement, subject, c)
+                    if expanded.len() > estimated {
+                        // Defensive: the estimator mirrors expansion, so
+                        // this should not fire; charge the difference
+                        // rather than silently exceeding the ceiling.
+                        total = charge_bytes(name, limits, total, expanded.len() - estimated)?
+                    }
                     out.push(std.text.from_utf8_lossy(expanded.view_of()))
                 }
                 last = span.hi
+                has_last = true
+                last_end = span.hi
+                if span.lo == span.hi {
+                    if span.hi >= subject.len() {
+                        break
+                    }
+                    from = align_boundary_up(subject, span.hi + 1u64)
+                } else {
+                    from = span.hi
+                }
             }
-            .None => {}
         }
+    }
+    if !found_any && must {
+        fail err(name, "pattern does not match")
     }
     let tail: view str = subject[last..subject.len()]
     total = charge_bytes(name, limits, total, tail.len())?
