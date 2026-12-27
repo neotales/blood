@@ -187,7 +187,8 @@ pub fn Pipeline.output(move p: Pipeline) -> Output needs { std.sys.Process, std.
     let outcome_index = 0u64
     for outcome in move outcomes {
         let StageOutcome { code, stdout, stderr, error, cancelled } = move outcome
-        last_had_error = error.is_some()
+        let outcome_has_error = error.is_some()
+        last_had_error = outcome_has_error
         match error {
             .Some(e) => {
                 if cancelled {
@@ -200,7 +201,11 @@ pub fn Pipeline.output(move p: Pipeline) -> Output needs { std.sys.Process, std.
             }
             .None => {},
         }
-        if pipefail_flag && code != 0i32 && first_nonzero.is_none() && outcome_index < programs.len() {
+        // A cancelled (or otherwise errored) upstream stage reports code
+        // -1: it was stopped because a downstream stage exited early
+        // (e.g. `yes | head -n 1`), so it must never surface as a
+        // pipefail `NonZeroExit { code: -1 }` failure.
+        if pipefail_flag && !cancelled && !outcome_has_error && code != 0i32 && first_nonzero.is_none() && outcome_index < programs.len() {
             first_nonzero = .Some(ExecError.NonZeroExit {
                 program: programs[outcome_index].clone(),
                 code,
@@ -242,8 +247,11 @@ pub fn Pipeline.run(move p: Pipeline) -> Output needs { std.sys.Process, std.tas
 }
 
 /// Runs the pipeline like `output` and returns only the last stage's
-/// exit code. With `pipefail(true)` a non-zero earlier stage fails
-/// with `NonZeroExit` instead of reporting a code.
+/// exit code. Unlike `run`/`text`/`bytes`, a non-zero last-stage code is
+/// returned as data, not turned into `NonZeroExit`. With `pipefail(true)`,
+/// a non-zero earlier stage (or a non-zero last stage) fails with
+/// `NonZeroExit` instead of reporting a code; a cancelled upstream stage
+/// stopped by a downstream stage's early exit never triggers that failure.
 pub fn Pipeline.status(move p: Pipeline) -> i32 needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { ExecError } {
     p.output()?.code
 }
@@ -428,8 +436,12 @@ priv const STREAM_CHANNEL_CAP: u64 = 16u64;
 /// of timed-out slices, which stalls when the child closes its pipes
 /// early or trickles bytes); when both pipes are at EOF but the child
 /// is still running the loop waits in `wait_within` slices instead of
-/// busy-spinning. Captured stderr, and captured stdout for the last
-/// stage, are capped at `std.sys.MAX_CAPTURE_BYTES`. The producer
+/// busy-spinning. Captured stdout and stderr of the last stage are
+/// capped at `effective_max_output(cmd)` — the tighter of the stage's
+/// and the pipeline's `max_output_bytes`, defaulting to
+/// `std.sys.MAX_CAPTURE_BYTES`; intermediate stages' stdout is forwarded
+/// (never buffered here) and their stderr is spawned to `Stream.Null`
+/// and discarded. The producer
 /// sink for `out_ch` is minted before spawning — so even a spawn
 /// failure releases it and closes the next stage's stdin — and
 /// released on every exit path, which is what sends EOF downstream;
@@ -443,7 +455,10 @@ priv const STREAM_CHANNEL_CAP: u64 = 16u64;
 /// exit likewise does not cancel the shared source: upstream is
 /// stopped by the sink release above and by the ancestor frame's
 /// scope-token cancel in `run_stages_from`, never by aborting
-/// downstream stages that have yet to finish. Slice-timed pipe
+/// downstream stages that have yet to finish. If cancellation lands
+/// after this stage already exited on its own, its real exit code is
+/// preserved (see the failure path) instead of a spurious cancelled -1.
+/// Slice-timed pipe
 /// operations can fail `EINTR` (the stdlib surfaces a cancelled task
 /// scope that way, and a signal such as `SIGCHLD` from a sibling's
 /// exit can interrupt a poll the same way): `Interrupted` results
@@ -706,23 +721,71 @@ priv fn run_stage(cmd: Command, in_ch: std.sync.Channel<Vec<u8>>, out_ch: std.sy
     match failure {
         .Some(e) => {
             let sibling_cancelled = was_cancelled || tok.is_cancelled() || shared.is_cancelled() || std.tasks.scope_cancelled()
-            // Only a real failure cancels siblings: a cancelled or
-            // downstream-closed stage has no new failure to propagate,
-            // and cancelling the shared source would abort downstream
-            // stages still draining buffered input.
-            if !sibling_cancelled && !downstream_closed {
-                shared.cancel()
+            // Cancellation race: a stage that already exited on its own
+            // (e.g. a middle stage failing fast) can lose the race with
+            // the ancestor frame's scope-token cancel and land here as
+            // "cancelled" before its exit was ever polled. Preserve the
+            // real exit when the child has in fact already exited, so
+            // pipefail sees its actual code instead of a spurious -1;
+            // a still-running producer (`yes | head`) gets no exit here
+            // and takes the abort path below unchanged. Other failures
+            // (timeout, capture cap, pipe errors) never take this path.
+            let preserved_exit: Option<std.sys.Exit> = if sibling_cancelled || downstream_closed {
+                let tr: Result<std.Option<std.sys.Exit>, std.sys.IoKind> = try {
+                    .Ok(child.try_wait()?)
+                } catch {
+                    std.sys.IoError { kind, .. } => .Err(kind)
+                }
+                match tr {
+                    .Ok(.Some(exit)) => .Some(exit),
+                    _ => std.Option.None,
+                }
+            } else {
+                std.Option.None
             }
-            child.abort()
-            std.sync.Sink.release(move sink)
-            shared.close()
-            let outcome = failed_outcome(-1i32, move e)
-            StageOutcome {
-                code: outcome.code,
-                stdout: outcome.stdout,
-                stderr: outcome.stderr,
-                error: outcome.error,
-                cancelled: sibling_cancelled || downstream_closed,
+            match preserved_exit {
+                .Some(exit) => {
+                    // Consume/reap the (already exited) child like the
+                    // clean path does; its code is `exit` above.
+                    let reaped: Result<std.sys.Exit, std.sys.IoKind> = try {
+                        .Ok(child.wait()?)
+                    } catch {
+                        std.sys.IoError { kind, .. } => .Err(kind)
+                    }
+                    match reaped {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                    std.sync.Sink.release(move sink)
+                    shared.close()
+                    StageOutcome {
+                        code: exit_code_of(exit),
+                        stdout: if is_last { stdout_buf.into_vec() } else { [] },
+                        stderr: stderr_buf.into_vec(),
+                        error: std.Option.None,
+                        cancelled: false,
+                    }
+                }
+                .None => {
+                    // Only a real failure cancels siblings: a cancelled or
+                    // downstream-closed stage has no new failure to propagate,
+                    // and cancelling the shared source would abort downstream
+                    // stages still draining buffered input.
+                    if !sibling_cancelled && !downstream_closed {
+                        shared.cancel()
+                    }
+                    child.abort()
+                    std.sync.Sink.release(move sink)
+                    shared.close()
+                    let outcome = failed_outcome(-1i32, move e)
+                    StageOutcome {
+                        code: outcome.code,
+                        stdout: outcome.stdout,
+                        stderr: outcome.stderr,
+                        error: outcome.error,
+                        cancelled: sibling_cancelled || downstream_closed,
+                    }
+                }
             }
         }
         .None => {
