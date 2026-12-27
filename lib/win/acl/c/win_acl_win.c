@@ -181,14 +181,20 @@ static int open_security_handle(const wchar_t *path, DWORD access,
     return 0;
 }
 
-/* Rebuild `dacl` in canonical order: explicit deny ACEs before
- * explicit allow ACEs (other ACE types last, preserved). Windows
- * evaluates ACEs in order, so an allow listed before a deny can
- * silently bypass that deny; non-canonical DACLs also draw warnings
- * from security tooling. On success returns 0 and stores a malloc'd
- * ACL buffer in *out_buf (caller frees) and its pointer in
- * *out_acl; on failure returns the Win32 error code. AddAce copies
- * each ACE, so the source DACL may be freed independently. */
+/* Rebuild `dacl` in Windows canonical order (four passes):
+ *   1. explicit deny   (AceFlags & INHERITED_ACE) == 0, ACCESS_DENIED
+ *   2. explicit allow  (AceFlags & INHERITED_ACE) == 0, ACCESS_ALLOWED
+ *   3. inherited deny  (AceFlags & INHERITED_ACE) != 0, ACCESS_DENIED
+ *   4. inherited allow (AceFlags & INHERITED_ACE) != 0, ACCESS_ALLOWED
+ * Other ACE types keep their relative order in a final pass.
+ * Windows evaluates ACEs in
+ * order, so an allow listed before a deny can silently bypass that
+ * deny; non-canonical DACLs also draw warnings from security
+ * tooling. The rebuilt ACL uses the source DACL's revision. On
+ * success returns 0 and stores a malloc'd ACL buffer in *out_buf
+ * (caller frees) and its pointer in *out_acl; on failure returns
+ * the Win32 error code. AddAce copies each ACE, so the source DACL
+ * may be freed independently. */
 static DWORD canonicalize_dacl(PACL dacl, void **out_buf, PACL *out_acl) {
     DWORD buf_size = dacl->AclSize;
     BYTE *buf;
@@ -202,31 +208,37 @@ static DWORD canonicalize_dacl(PACL dacl, void **out_buf, PACL *out_acl) {
     if (buf == NULL) {
         return ERROR_NOT_ENOUGH_MEMORY;
     }
-    if (!InitializeAcl((PACL)buf, buf_size, ACL_REVISION)) {
+    if (!InitializeAcl((PACL)buf, buf_size, dacl->AclRevision)) {
         DWORD err = GetLastError();
         free(buf);
         return err != ERROR_SUCCESS ? err : ERROR_INVALID_ACL;
     }
-    for (pass = 0; pass < 3; pass++) {
+    for (pass = 0; pass < 5; pass++) {
         for (idx = 0; idx < dacl->AceCount; idx++) {
             ACE_HEADER *ace = NULL;
             DWORD want;
+            int inherited;
             if (!GetAce(dacl, idx, (LPVOID *)&ace)) {
                 DWORD err = GetLastError();
                 free(buf);
                 return err != ERROR_SUCCESS ? err : ERROR_INVALID_ACL;
             }
-            if (ace->AceType == ACCESS_DENIED_ACE_TYPE) {
+            inherited = (ace->AceFlags & INHERITED_ACE) != 0;
+            if (!inherited && ace->AceType == ACCESS_DENIED_ACE_TYPE) {
                 want = 0;
-            } else if (ace->AceType == ACCESS_ALLOWED_ACE_TYPE) {
+            } else if (!inherited && ace->AceType == ACCESS_ALLOWED_ACE_TYPE) {
                 want = 1;
-            } else {
+            } else if (inherited && ace->AceType == ACCESS_DENIED_ACE_TYPE) {
                 want = 2;
+            } else if (inherited && ace->AceType == ACCESS_ALLOWED_ACE_TYPE) {
+                want = 3;
+            } else {
+                want = 4; /* other ACE types last, preserved */
             }
             if (want != pass) {
                 continue;
             }
-            if (!AddAce((PACL)buf, ACL_REVISION, (DWORD)-1, ace,
+            if (!AddAce((PACL)buf, dacl->AclRevision, (DWORD)-1, ace,
                         ace->AceSize)) {
                 DWORD err = GetLastError();
                 free(buf);

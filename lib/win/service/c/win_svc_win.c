@@ -422,10 +422,12 @@ int32_t blood_win_svc_install(const uint8_t *name, size_t name_len,
     /* An empty display name defaults to the service name (the SCM
      * itself rejects an empty lpDisplayName). An empty account stays
      * NULL, i.e. the LocalSystem account. The returned handle needs
-     * only SERVICE_CHANGE_CONFIG (for the description below). */
+     * SERVICE_CHANGE_CONFIG (for the description below) and DELETE
+     * so the rollback DeleteService below actually succeeds instead
+     * of failing with ERROR_ACCESS_DENIED. */
     service = CreateServiceW(manager, wide_name,
                              display_len > 0 ? wide_display : wide_name,
-                             SERVICE_CHANGE_CONFIG,
+                             SERVICE_CHANGE_CONFIG | DELETE,
                              SERVICE_WIN32_OWN_PROCESS,
                              (DWORD)start_type, SERVICE_ERROR_NORMAL,
                              wide_binary, NULL, NULL, NULL, wide_account,
