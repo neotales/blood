@@ -121,6 +121,29 @@ pub fn poll_export() -> neotales.web.Reply {
 }
 ```
 
+
+**Docs.** Existing guides stay linked here: [Inertia protocol](docs/inertia.md), [middleware and Ctx](docs/middleware-and-ctx.md), [testing and workers](docs/testing-and-workers.md), plus [recipes](docs/recipes.md) for routing groups, validation, static assets, health and resilient outbound calls.
+
+**Group routes and validate.** 🧭 `RouteGroup` scopes a prefix and middleware mask; `Validator` builds a `ValidationErrors` bag you send back with `Reply.rest_error`.
+
+```blood
+let router = neotales.web.WebRouter.new()
+let group = neotales.web.RouteGroup.new("/api/v1", neotales.web.MiddlewareMask.api())
+group.get(mut router, "/widgets/{id}", 1u32)
+let v = neotales.web.Validator.new()
+v.required("name", .Some(name))
+v.min_len("name", name, 2u64)
+let errors: neotales.web.ValidationErrors = v.finish()
+```
+
+**Serve static files and health probes.** 📦
+
+```blood
+let assets = neotales.web.StaticAssets.new()
+assets.add_text("/robots.txt", "User-agent: *\n", "text/plain")
+assert neotales.web.healthz_response().status == 200u16
+```
+
 ## Licence
 
 [MIT](../../LICENSE.md)

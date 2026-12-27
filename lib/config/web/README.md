@@ -25,6 +25,23 @@ let config = builder.build()?
 let loaded = neotales.config.web.load_loaded_web_config(config, "web.")?
 ```
 
+
+**Take a non-secret snapshot.** 🔍 Secret values and sensitive-looking keys are dropped before anything renders.
+
+```blood
+let snapshot = neotales.config.web.NonSecretSnapshot.from_config(config)
+assert snapshot.has("web.bind_addr")
+```
+
+**Mount the snapshot route.** The route is read-only and returns only that snapshot.
+
+```blood
+let router = neotales.web.WebRouter.new()
+let (router2, ids) = neotales.config.web.mount_config_routes(mut router, "/config")
+```
+
+Docs: [recipes](docs/recipes.md) and [reference](docs/reference.md).
+
 ## Licence
 
 [MIT](../../../LICENSE.md)

@@ -34,6 +34,29 @@ let safe_record = policy.apply(record)
 
 Hash-chain verification uses Blood's unaudited pre-alpha crypto. Do not treat it as a production tamper-evidence root.
 
+
+**Send records through a pipeline.** 🧾 Enrichment runs first, then privacy, then the sinks. Sink failures come back in the `DispatchReport`, not as throws.
+
+```blood
+let config = neotales.audit.PipelineConfig.new()
+    .with_privacy(neotales.audit.PrivacyPolicy.with_modes(.Masked, .Subnet))
+let pipe = neotales.audit.AuditPipeline.new(
+    .None, [neotales.audit.Sink.memory()], [], config)?
+let report = pipe.emit(move record)
+assert report.is_ok()
+```
+
+**Query and verify the chain.** `AuditQuery` builders filter by tenant, user, outcome and time window with cursor pages. `HashChainSink` seals records before mirrors run.
+
+```blood
+let page = neotales.audit.query_records(
+    all_records,
+    neotales.audit.AuditQuery.new().with_tenant_id("t1").with_limit(50u64))?
+assert neotales.audit.verify_chain(stored, neotales.audit.GENESIS_CHAIN_HASH.clone())
+```
+
+Docs: [recipes](docs/recipes.md) and [reference](docs/reference.md).
+
 ## Licence
 
 [MIT](../../LICENSE.md)

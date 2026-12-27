@@ -41,6 +41,27 @@ assert c.get_str("url") == .Some("http://localhost:8080")
 
 Secret values remain in memory for the snapshot lifetime. `ConfigValue.Secret(str)` holds an ordinary string that cannot be zeroized on drop.
 
+
+**Add dotenv, env and vault sources.** ⚙️ The same merge rules apply to every source: maps merge, lists and scalars replace.
+
+```blood
+let b = neotales.config.ConfigBuilder.new()
+b.add_dotenv("app.name=demo\napp.port=8080\n")?
+b.add_env_entries([("APP_DEBUG", "true")], "APP_", "_")?
+let c = b.build()?
+assert c.get_str("app.name") == .Some("demo")
+```
+
+**Require values and read provenance.** `require_str` fails with `ConfigError.Missing`; `origin(path)` names the layer that supplied a value. JSONC, INI, properties, KeePass and vault sources are all builder methods.
+
+```blood
+assert c.require_str("app.name")? == "demo"
+assert c.origin("app.name").is_some()
+let redacted: str = c.to_json_redacted()
+```
+
+Docs: [recipes](docs/recipes.md) and [reference](docs/reference.md).
+
 ## Licence
 
 [MIT](../../LICENSE.md)

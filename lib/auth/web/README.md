@@ -41,10 +41,20 @@ provide {
 **Guard a principal.** API-key principals carry their key scopes and `require_admin` denies them.
 
 ```blood
-pub fn check_scope(principal: neotales.auth.web.AuthPrincipal) fails { neotales.auth.web.AuthError } {
+pub fn check_scope(principal: neotales.auth.web.AuthPrincipal) fails { neotales.web.WebError } {
     neotales.auth.web.require_scope(principal, "reports:read")?
 }
 ```
+
+
+**Resolve and check in one call.** 🔐 Cookie, Bearer and API-key credentials resolve in a fixed precedence order. API-key principals carry scopes and never pass `require_admin`.
+
+```blood
+let principal = neotales.auth.web.require_scope_ctx(ctx, cfg, "reports:read")?
+assert principal.has_permission("reports:read")
+```
+
+Docs: [recipes](docs/recipes.md) covers mounting, route masks, cookie CSRF and the audit bridge. [Reference](docs/reference.md) lists every route offset constant and the not yet supported list (no OIDC routes here: use `neotales.auth.oidc`).
 
 ## Licence
 
