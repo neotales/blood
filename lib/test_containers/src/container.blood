@@ -57,10 +57,10 @@ priv fn container_fingerprint(req: ContainerRequest, seed: u64) -> u64 {
     for entry in req.env_entries {
         material.push_str("${entry.0.len()}:${entry.0};")
     }
-    for a in req.command_args.clone() {
+    for a in req.command_args {
         material.push_str("${a.len()}:${a};")
     }
-    for a in req.entrypoint_args.clone() {
+    for a in req.entrypoint_args {
         material.push_str("${a.len()}:${a};")
     }
     std.hash.xxh64(material.view_of(), seed)
@@ -250,8 +250,9 @@ priv fn valid_mount_target(target: str) -> bool {
 /// starting alphanumeric; env/label keys that are empty or carry
 /// `=`/whitespace/controls; NUL in env/label values; zero or
 /// duplicate ports (container side across ephemeral+fixed, host
-/// side across fixed); negative `shm_size`; mount smuggling
-/// (`:`/NUL in source/target/options, empty source, empty or
+/// side across fixed); negative `shm_size`; NUL in command/
+/// entrypoint args; mount smuggling
+/// (`:`/controls in source/target/options, empty source, empty or
 /// relative target); copy targets that are empty, NUL/control
 /// bearing, carry a `..` segment, or modes beyond `0o7777777`;
 /// whitespace/control in network/user; degenerate waits (empty
@@ -335,13 +336,23 @@ priv fn validate_request(req: ContainerRequest, host: str) -> () fails { Testcon
     if !req.user_value.is_empty() && str_has_low_byte(req.user_value, 32u8) {
         fail TestcontainersError.InvalidConfig { message: "user must not contain whitespace or controls" }
     }
+    for a in req.command_args {
+        if str_has_nul(a) {
+            fail TestcontainersError.InvalidConfig { message: "command argument must not contain NUL" }
+        }
+    }
+    for a in req.entrypoint_args {
+        if str_has_nul(a) {
+            fail TestcontainersError.InvalidConfig { message: "entrypoint argument must not contain NUL" }
+        }
+    }
     for mount in req.mounts {
         if mount.is_tmpfs() {
             if !valid_mount_target(mount.target()) {
                 fail TestcontainersError.InvalidConfig { message: "tmpfs target must be a non-empty absolute path with no ':' or controls" }
             }
-            if str_has_nul(mount.options_value) {
-                fail TestcontainersError.InvalidConfig { message: "tmpfs options must not contain NUL" }
+            if str_has_low_byte(mount.options_value, 31u8) {
+                fail TestcontainersError.InvalidConfig { message: "tmpfs options must not contain NUL or control bytes" }
             }
         } else {
             let source = mount.source()
@@ -351,8 +362,8 @@ priv fn validate_request(req: ContainerRequest, host: str) -> () fails { Testcon
             if !valid_mount_target(mount.target()) {
                 fail TestcontainersError.InvalidConfig { message: "mount target must be a non-empty absolute path with no ':' or controls" }
             }
-            if str_has_byte(mount.options_value, 58u8) || str_has_nul(mount.options_value) {
-                fail TestcontainersError.InvalidConfig { message: "mount options must not contain ':' or NUL" }
+            if str_has_byte(mount.options_value, 58u8) || str_has_low_byte(mount.options_value, 31u8) {
+                fail TestcontainersError.InvalidConfig { message: "mount options must not contain ':' or control bytes" }
             }
         }
     }
@@ -446,7 +457,8 @@ pub fn start_with_host(move req: ContainerRequest, host: str) -> Container needs
     // An empty name gets a globally unique generated one here (in
     // `start`, never in the pure `to_create_request`); an explicit
     // name is preserved exactly as the caller set it.
-    if req.name_value.is_empty() {
+    let generated_name = req.name_value.is_empty()
+    if generated_name {
         req.name_value = unique_container_name(req)
     }
     // Ownership label for reaper/orphan sweeps (unless the caller
@@ -464,7 +476,27 @@ pub fn start_with_host(move req: ContainerRequest, host: str) -> Container needs
     if !has_owner_label {
         req.label_entries.push(("neotales.test_containers", "true"))
     }
-    let container_id = create_or_fail(client, req.to_create_request())?
+    let created: Result<str, TestcontainersError> = try {
+        .Ok(create_or_fail(client, req.to_create_request())?)
+    } catch {
+        e => .Err(e),
+    }
+    let container_id = match created {
+        .Ok(id) => id,
+        .Err(e) => {
+            // A create that times out after the daemon starts
+            // creating can leak a container under the name we just
+            // generated. Best-effort remove by that generated name
+            // (unique to this start, so it can never yank another
+            // test's container; an explicit caller name is NOT
+            // removed — a name conflict there means the name belongs
+            // to someone else's live container).
+            if generated_name {
+                cleanup_container(req.name_value)
+            }
+            fail e
+        }
+    }
     // From here on a failure must not leak the container.
     for copy in req.copies.clone() {
         let step: Result<(), TestcontainersError> = try {
@@ -740,18 +772,59 @@ pub fn Container.get_host_port_ipv4(c: Container, container_port: u16) -> u16 fa
     }
 }
 
-/// Fetches the container logs demultiplexed into `(stdout, stderr)`.
-priv fn log_parts(c: Container) -> (Vec<u8>, Vec<u8>) needs { neotales.docker.DockerTransport } fails { TestcontainersError } {
+/// Hard cap on the total log bytes one fetch materialises
+/// (stdout + stderr combined): 2 MiB. A chatty container spewing
+/// unbounded logs must not OOM the test process on every poll.
+/// The daemon-side `tail` bound (see `log_parts_bounded`) keeps
+/// the wire payload small too; this cap is the belt-and-braces
+/// for the decode/accumulation side.
+priv const MAX_LOG_BYTES: u64 = 2097152u64
+
+/// Pure cap helper: the prefix of `bytes` of at most `remaining`
+/// bytes (all of `bytes` when it fits).
+priv fn capped_prefix_len(bytes_len: u64, remaining: u64) -> u64 {
+    if bytes_len <= remaining {
+        bytes_len
+    } else {
+        remaining
+    }
+}
+
+/// Fetches the container logs demultiplexed into `(stdout, stderr)`,
+/// bounded to `MAX_LOG_BYTES` total and to the streams the caller
+/// actually wants. `tail_lines` (`"500"`-style daemon line count,
+/// empty for all lines) and `since` (RFC3339/Unix timestamp, empty
+/// for unbounded) are forwarded to the daemon as `tail`/`since`
+/// query parameters so huge logs are never shipped in full just
+/// to be sliced client-side. Accumulation stops at `max_bytes`
+/// even if the daemon ignores the bounds.
+priv fn log_parts_bounded(c: Container, want_stdout: bool, want_stderr: bool, max_bytes: u64, tail_lines: str, since: str) -> (Vec<u8>, Vec<u8>) needs { neotales.docker.DockerTransport } fails { TestcontainersError } {
     let client = neotales.docker.DockerClient.new()
-    let options = neotales.docker.ContainerLogsOptions { stdout: true, stderr: true }
+    let options = neotales.docker.LogsOptions { tail: tail_lines.clone(), since: since.clone(), until: "", timestamps: false, stdout: want_stdout, stderr: want_stderr }
     let outcome: Result<(Vec<u8>, Vec<u8>), TestcontainersError> = try {
-        let frames = client.container_logs(c.container_id, options)?
+        let frames = client.container_logs_with_options(c.container_id, options)?
         let stdout = std.bytes.Bytes.new()
         let stderr = std.bytes.Bytes.new()
+        let total = 0u64
         for frame in frames {
+            if total >= max_bytes {
+                break
+            }
             match frame.stream {
-                .Stdout => stdout.push_bytes(frame.payload.view_of()),
-                .Stderr => stderr.push_bytes(frame.payload.view_of()),
+                .Stdout => {
+                    if want_stdout {
+                        let take = capped_prefix_len(frame.payload.len(), max_bytes - total)
+                        stdout.push_bytes(frame.payload.view_of()[0u64..take])
+                        total = total + take
+                    }
+                }
+                .Stderr => {
+                    if want_stderr {
+                        let take = capped_prefix_len(frame.payload.len(), max_bytes - total)
+                        stderr.push_bytes(frame.payload.view_of()[0u64..take])
+                        total = total + take
+                    }
+                }
                 .Stdin => (),
             }
         }
@@ -765,14 +838,22 @@ priv fn log_parts(c: Container) -> (Vec<u8>, Vec<u8>) needs { neotales.docker.Do
     }
 }
 
+/// Fetches the container logs demultiplexed into `(stdout, stderr)`.
+/// Bounded to `MAX_LOG_BYTES` total (see `log_parts_bounded`); the
+/// public `stdout_to_vec`/`stderr_to_vec`/`logs_text` helpers keep
+/// their signatures and read through this cap.
+priv fn log_parts(c: Container) -> (Vec<u8>, Vec<u8>) needs { neotales.docker.DockerTransport } fails { TestcontainersError } {
+    log_parts_bounded(c, true, true, MAX_LOG_BYTES, "", "")?
+}
+
 /// Returns everything the container wrote to stdout.
 pub fn Container.stdout_to_vec(c: Container) -> Vec<u8> needs { neotales.docker.DockerTransport } fails { TestcontainersError } {
-    log_parts(c)?.0
+    log_parts_bounded(c, true, false, MAX_LOG_BYTES, "", "")?.0
 }
 
 /// Returns everything the container wrote to stderr.
 pub fn Container.stderr_to_vec(c: Container) -> Vec<u8> needs { neotales.docker.DockerTransport } fails { TestcontainersError } {
-    log_parts(c)?.1
+    log_parts_bounded(c, false, true, MAX_LOG_BYTES, "", "")?.1
 }
 
 /// Returns the combined log text (stdout, then stderr, as lossy
@@ -807,10 +888,16 @@ priv fn tail_text(text: str) -> str {
 }
 
 /// The combined-log tail for a failed wait, scrubbed of configured
-/// env secrets and registry-auth material.
+/// env secrets and registry-auth material. Fetches only the last
+/// 100 lines from the daemon (`tail`), so a container with more
+/// than `MAX_LOG_BYTES` of logs still returns its real tail instead
+/// of the (capped) head `logs_text` would materialise.
 priv fn logs_tail(c: Container) -> str needs { neotales.docker.DockerTransport } {
     let outcome: Result<str, TestcontainersError> = try {
-        .Ok(c.logs_text()?)
+        let parts = log_parts_bounded(c, true, true, MAX_LOG_BYTES, "100", "")?
+        let text = std.text.from_utf8_lossy(parts.0.view_of())
+        text.push(std.text.from_utf8_lossy(parts.1.view_of()))
+        .Ok(text)
     } catch {
         e => .Err(e),
     }
@@ -854,6 +941,17 @@ pub fn Container.exit_code(c: Container) -> Option<i64> needs { neotales.docker.
 pub fn Container.exec(c: Container, cmd: ExecCommand) -> ExecResult needs { neotales.docker.DockerTransport } fails { TestcontainersError } {
     if cmd.cmd_args.is_empty() {
         fail TestcontainersError.InvalidConfig { message: "exec needs at least one command argument" }
+    }
+    for a in cmd.cmd_args {
+        if str_has_nul(a) {
+            fail TestcontainersError.InvalidConfig { message: "exec argument must not contain NUL" }
+        }
+    }
+    if str_has_low_byte(cmd.user_value, 31u8) {
+        fail TestcontainersError.InvalidConfig { message: "exec user must not contain NUL or control bytes" }
+    }
+    if str_has_low_byte(cmd.working_dir_value, 31u8) {
+        fail TestcontainersError.InvalidConfig { message: "exec working_dir must not contain NUL or control bytes" }
     }
     let client = neotales.docker.DockerClient.new()
     let cfg = neotales.docker.ExecConfig.new(cmd.cmd_args)
@@ -990,20 +1088,26 @@ priv fn duration_sleep_millis(millis: u64) -> u64 {
 
 /// Polls the logs for `message` (`kind`: 0 stdout, 1 stderr,
 /// 2 either); the strategy name follows `kind` for timeouts.
-/// The container is inspected only every 10th tick (the first
-/// tick always inspects): inspecting + refetching the full log
-/// on every 100 ms tick was two connections and a full re-decode
-/// per tick. An exit is therefore noticed within ~1 s.
+/// Logs are checked BEFORE the exit check on every tick: a fast
+/// container can print the ready line and exit immediately (a
+/// one-shot that proves readiness by exiting), and failing
+/// `ContainerExited` before reading its final logs would report
+/// a successful readiness as a crash. Only the requested
+/// stream(s) are fetched/decoded, the fetch is bounded
+/// (daemon-side `tail` plus a byte cap, see `log_parts_bounded`)
+/// so a huge log cannot OOM the poll loop, and the container is
+/// inspected only every 10th tick (after a log miss). An exit is
+/// therefore noticed within ~1 s — but a ready line already in
+/// the logs always wins.
 priv fn Container.wait_message(c: Container, message: str, timeout_ms: u64, kind: u64) -> () needs { neotales.docker.DockerTransport, std.sys.Clock } fails { TestcontainersError } {
     let strategy = if kind == 0u64 { "message-stdout" } else if kind == 1u64 { "message-stderr" } else { "message-either-std" }
+    let want_stdout = kind == 0u64 || kind == 2u64
+    let want_stderr = kind == 1u64 || kind == 2u64
     let started = std.sys.Clock.now()
     loop (tick: u64 = 0u64) {
-        if tick % 10u64 == 0u64 {
-            fail_if_exited(c, inspect_container(c)?)?
-        }
-        let parts = log_parts(c)?
-        let stdout_text = std.text.from_utf8_lossy(parts.0.view_of())
-        let stderr_text = std.text.from_utf8_lossy(parts.1.view_of())
+        let parts = log_parts_bounded(c, want_stdout, want_stderr, MAX_LOG_BYTES, "1000", "")?
+        let stdout_text = if want_stdout { std.text.from_utf8_lossy(parts.0.view_of()) } else { "" }
+        let stderr_text = if want_stderr { std.text.from_utf8_lossy(parts.1.view_of()) } else { "" }
         let hit = if kind == 0u64 {
             stdout_text.contains(message)
         } else if kind == 1u64 {
@@ -1013,6 +1117,9 @@ priv fn Container.wait_message(c: Container, message: str, timeout_ms: u64, kind
         }
         if hit {
             return ()
+        }
+        if tick % 10u64 == 0u64 {
+            fail_if_exited(c, inspect_container(c)?)?
         }
         if elapsed_ms(started) >= timeout_ms {
             fail TestcontainersError.WaitTimeout { strategy: strategy.clone(), timeout_ms, logs_tail: scrub_log_secrets(tail_text("${stdout_text}\n${stderr_text}"), c.log_secrets) }
@@ -1039,12 +1146,18 @@ priv fn Container.wait_health(c: Container, timeout_ms: u64) -> () needs { neota
 }
 
 /// Polls TCP connects to the mapped host port. An unmapped port
-/// fails `PortNotMapped` before the first probe.
+/// fails `PortNotMapped` before the first probe. The liveness
+/// inspect runs only every 10th tick (the first tick always
+/// inspects, matching `wait_message`): an Engine API inspect on
+/// every 100 ms tick was pure connection churn — an exit is
+/// still noticed within ~1 s.
 priv fn Container.wait_tcp(c: Container, port: u16, timeout_ms: u64, host: str) -> () needs { neotales.docker.DockerTransport, std.sys.Net, std.sys.Clock } fails { TestcontainersError } {
     let host_port = c.get_host_port_ipv4(port)?
     let started = std.sys.Clock.now()
-    loop {
-        fail_if_exited(c, inspect_container(c)?)?
+    loop (tick: u64 = 0u64) {
+        if tick % 10u64 == 0u64 {
+            fail_if_exited(c, inspect_container(c)?)?
+        }
         if tcp_connectable(host, host_port, remaining_ms(started, timeout_ms)) {
             return ()
         }
@@ -1052,15 +1165,20 @@ priv fn Container.wait_tcp(c: Container, port: u16, timeout_ms: u64, host: str) 
             fail TestcontainersError.WaitTimeout { strategy: "tcp", timeout_ms, logs_tail: logs_tail(c) }
         }
         sleep_poll()
+        continue(tick + 1u64)
     }
 }
 
-/// Polls `GET path` until it answers `expected_status`.
+/// Polls `GET path` until it answers `expected_status`. Like
+/// `wait_tcp`, the liveness inspect is throttled to every 10th
+/// tick (first tick always inspects).
 priv fn Container.wait_http(c: Container, port: u16, path: str, expected_status: u16, timeout_ms: u64, host: str) -> () needs { neotales.docker.DockerTransport, std.sys.Net, std.sys.Clock } fails { TestcontainersError } {
     let host_port = c.get_host_port_ipv4(port)?
     let started = std.sys.Clock.now()
-    loop {
-        fail_if_exited(c, inspect_container(c)?)?
+    loop (tick: u64 = 0u64) {
+        if tick % 10u64 == 0u64 {
+            fail_if_exited(c, inspect_container(c)?)?
+        }
         match http_status_once(host, host_port, path, remaining_ms(started, timeout_ms)) {
             .Some(status) => {
                 if status == expected_status.to_u64() {
@@ -1073,6 +1191,7 @@ priv fn Container.wait_http(c: Container, port: u16, path: str, expected_status:
             fail TestcontainersError.WaitTimeout { strategy: "http", timeout_ms, logs_tail: logs_tail(c) }
         }
         sleep_poll()
+        continue(tick + 1u64)
     }
 }
 
@@ -1229,6 +1348,9 @@ priv fn http_status_code_of(bytes: [u8]) -> Option<u64> {
         let j = at + 1u64
         let digits = 0u64
         while j < line.len() && line_bytes[j] >= 48u8 && line_bytes[j] <= 57u8 {
+            if digits >= 5u64 {
+                return .None
+            }
             value = value * 10u64 + (line_bytes[j] - 48u8).to_u64()
             digits = digits + 1u64
             j = j + 1u64
