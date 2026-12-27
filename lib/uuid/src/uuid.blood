@@ -199,52 +199,114 @@ priv fn apply_version_variant(mut bytes: [u8; 16], version: u8) -> Uuid {
     Uuid { bytes }
 }
 
-/// The numeric value of an ASCII hex digit of either case, or
-/// `InvalidHex`.
-priv fn hex_value(b: u8) -> u8 fails { UuidError } {
-    match std.enc.hex_nibble(b) {
-        .Some(v) => v,
-        .None => fail .InvalidHex,
+/// The 4-bit values of the 16 ASCII hex digits in `v`, validated in
+/// parallel, or `InvalidHex`.
+///
+/// Digits are recognised with `in_range` against `'0'..='9'` and, after
+/// `to_ascii_lower` (which lowers only `'A'..'Z'`, so e.g. `'@'` cannot
+/// be folded into the `a..f` range), against `'a'..='f'`. The range
+/// checks are wrapping-subtraction comparisons, so bytes below `'0'`
+/// and bytes at or above `0x80` all fail every range. Nibble values
+/// are computed for every lane before the failing check can discard
+/// them, hence the wrapping subtraction: for a letter lane the digit
+/// branch wraps, and for a digit lane the letter branch wraps, and
+/// `select` then keeps the meaningful branch per lane.
+priv fn hex_nibbles_simd(v: simd<u8, 16>) -> simd<u8, 16> fails { UuidError } {
+    let lowered = std.simd.u8x16.to_ascii_lower(v)
+    let is_digit = std.simd.u8x16.in_range(v, 48u8, 57u8)
+    let is_alpha = std.simd.u8x16.in_range(lowered, 97u8, 102u8)
+    if !std.simd.boolx16.all(is_digit | is_alpha) {
+        fail .InvalidHex
     }
+    std.simd.u8x16.select(
+        is_digit,
+        std.simd.u8x16.wrapping_sub(v, std.simd.u8x16.splat(48u8)),
+        std.simd.u8x16.wrapping_sub(lowered, std.simd.u8x16.splat(87u8)),
+    )
 }
 
-/// Decode the hex pair at `src[at]`/`src[at + 1]` into one octet.
-priv fn hex_pair(src: [u8], at: u64) -> u8 fails { UuidError } requires at + 2u64 <= src.len {
-    (hex_value(src[at])? << 4u8) | hex_value(src[at + 1u64])?
+/// Pack 16 validated nibbles (lanes `0, 1, 2, ...` are the hex digits
+/// in text order) into the 8 octets in lanes `0..8`: lane `i` is
+/// `(nibbles[2 * i] << 4) | nibbles[2 * i + 1]`. The swizzle indices
+/// at or above 16 read as zero, compacting the even (high) and odd
+/// (low) nibbles into the low lanes.
+priv fn pack_hex_nibbles_simd(nibbles: simd<u8, 16>) -> simd<u8, 16> {
+    let evens = std.simd.u8x16.swizzle(
+        nibbles,
+        std.simd.u8x16.from_array([0u8, 2u8, 4u8, 6u8, 8u8, 10u8, 12u8, 14u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8]),
+    )
+    let odds = std.simd.u8x16.swizzle(
+        nibbles,
+        std.simd.u8x16.from_array([1u8, 3u8, 5u8, 7u8, 9u8, 11u8, 13u8, 15u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8]),
+    )
+    (evens << 4u8) | odds
+}
+
+/// Decode 32 hex digits held as two 16-byte vectors (the first 16
+/// digits, then the last 16) into the 16 octets they name, or
+/// `InvalidHex` if any digit of either half is not hexadecimal.
+priv fn decode_hex32_simd(first16: simd<u8, 16>, second16: simd<u8, 16>) -> [u8; 16] fails { UuidError } {
+    let first_packed = pack_hex_nibbles_simd(hex_nibbles_simd(first16)?)
+    let second_packed = pack_hex_nibbles_simd(hex_nibbles_simd(second16)?)
+    // Each packed vector carries its octets in lanes 0..8, so the
+    // stores land in an 8-byte-padded scratch; lanes 0..16 of the
+    // scratch are exactly the decoded octets.
+    let scratch: [u8; 24] = [0u8; 24]
+    std.simd.u8x16.store(first_packed, mut scratch, 0u64)
+    std.simd.u8x16.store(second_packed, mut scratch, 8u64)
+    std.simd.u8x16.to_array(std.simd.u8x16.load(scratch, 0u64))
 }
 
 /// Parse 32 hex digits starting at `offset` in `src` (the simple form).
 priv fn parse_simple_at(src: [u8], offset: u64) -> Uuid fails { UuidError } requires offset + 32u64 <= src.len {
-    let arr: [u8; 16] = [0u8; 16]
-    let i: u64 = 0u64
-    while i < 16u64 {
-        arr[i] = hex_pair(src, offset + i * 2u64)?
-        i = i + 1u64
-    }
-    Uuid { bytes: arr }
+    let first16 = std.simd.u8x16.load(src, offset)
+    let second16 = std.simd.u8x16.load(src, offset + 16u64)
+    Uuid { bytes: decode_hex32_simd(first16, second16)? }
 }
 
 /// Parse the 36-character hyphenated form starting at `offset` in
 /// `src`; hyphens must sit at relative positions 8, 13, 18 and 23.
+///
+/// Framing is checked first, so a misplaced hyphen is `InvalidFormat`
+/// even when a hex digit is also wrong (the historical error
+/// precedence). The 32 hex digits are then gathered into two vectors
+/// with `compress` (drop the hyphen lanes) plus swizzled lanes for
+/// the digits that cross the load boundaries, and decoded by
+/// `decode_hex32_simd`; no heap allocation is involved.
 priv fn parse_hyphenated_at(src: [u8], offset: u64) -> Uuid fails { UuidError } requires offset + 36u64 <= src.len {
     if src[offset + 8u64] != 0x2Du8 || src[offset + 13u64] != 0x2Du8 || src[offset + 18u64] != 0x2Du8 || src[offset + 23u64] != 0x2Du8 {
         fail .InvalidFormat
     }
-    let arr: [u8; 16] = [0u8; 16]
-    let octet: u64 = 0u64
-    let at: u64 = 0u64
-    while octet < 16u64 {
-        if at == 8u64 || at == 13u64 || at == 18u64 || at == 23u64 {
-            // `at` points at a hyphen; the next hex pair follows it.
-            arr[octet] = hex_pair(src, offset + at + 1u64)?
-            at = at + 3u64
-        } else {
-            arr[octet] = hex_pair(src, offset + at)?
-            at = at + 2u64
-        }
-        octet = octet + 1u64
-    }
-    Uuid { bytes: arr }
+    // First 16 digits: bytes 0..16 hold digits 0..13 except the
+    // hyphens at lanes 8 and 13; digits 14 and 15 are bytes 16 and 17,
+    // lanes 0 and 1 of the load at offset + 16.
+    let first_raw = std.simd.u8x16.load(src, offset)
+    let first_tail = std.simd.u8x16.load(src, offset + 16u64)
+    let first_masked = std.simd.u8x16.compress(
+        first_raw,
+        std.simd.boolx16.from_array([true, true, true, true, true, true, true, true, false, true, true, true, true, false, true, true]),
+    )
+    let first_pick = std.simd.u8x16.swizzle(
+        first_tail,
+        std.simd.u8x16.from_array([16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 0u8, 1u8]),
+    )
+    let first16 = first_masked | first_pick
+    // Last 16 digits: bytes 19..35 hold digits 16..31 except the hyphen
+    // at lane 4 of the load at offset + 19 (digits 16..19 and 20..30
+    // after compression); digit 31 is byte 35, lane 15 of the load at
+    // offset + 20.
+    let second_raw = std.simd.u8x16.load(src, offset + 19u64)
+    let second_tail = std.simd.u8x16.load(src, offset + 20u64)
+    let second_masked = std.simd.u8x16.compress(
+        second_raw,
+        std.simd.boolx16.from_array([true, true, true, true, false, true, true, true, true, true, true, true, true, true, true, true]),
+    )
+    let second_pick = std.simd.u8x16.swizzle(
+        second_tail,
+        std.simd.u8x16.from_array([16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 15u8]),
+    )
+    let second16 = second_masked | second_pick
+    Uuid { bytes: decode_hex32_simd(first16, second16)? }
 }
 
 /// Whether the first nine bytes of `src` are `urn:uuid:`, in any case.
@@ -302,43 +364,71 @@ pub fn Uuid.parse(s: str) -> Uuid fails { UuidError } {
     fail .InvalidLength
 }
 
-/// The ASCII hex digit for the low four bits of `nibble`, in `upper`
-/// or lower case. Always below 128.
-priv fn hex_digit_of(nibble: u8, upper: bool) -> u8 {
+/// The 16-byte hex lookup table for `upper` (or lower) case:
+/// `0123456789abcdef` / `0123456789ABCDEF`.
+priv fn hex_lut_simd(upper: bool) -> simd<u8, 16> {
     if upper {
-        std.enc.hex_digit_upper(nibble.to_u64())
+        std.simd.u8x16.from_array([0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8, 0x39u8, 0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8])
     } else {
-        std.enc.hex_digit_lower(nibble.to_u64())
+        std.simd.u8x16.from_array([0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8, 0x39u8, 0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8])
     }
 }
 
-/// Append one octet as two hex digits to `out`.
-priv fn write_octet_hex(mut out: std.bytes.Bytes, b: u8, upper: bool) {
-    out.push_byte(hex_digit_of(b >> 4u8, upper))
-    out.push_byte(hex_digit_of(b & 0x0Fu8, upper))
+/// The ASCII hex digits of the high nibbles (first vector) and the low
+/// nibbles (second vector) of `bytes`, translated for all 16 octets
+/// in parallel by swizzling the hex lookup table.
+priv fn hex_ascii_simd(bytes: [u8; 16], upper: bool) -> (simd<u8, 16>, simd<u8, 16>) {
+    let v = std.simd.u8x16.from_array(bytes)
+    let lut = hex_lut_simd(upper)
+    let hi = std.simd.u8x16.swizzle(lut, v >> 4u8)
+    let lo = std.simd.u8x16.swizzle(lut, v & std.simd.u8x16.splat(0x0Fu8))
+    (hi, lo)
 }
 
-/// Append `u` in hyphenated 8-4-4-4-12 form to `out`.
-priv fn write_hyphenated(mut out: std.bytes.Bytes, u: Uuid, upper: bool) {
-    let i: u64 = 0u64
-    while i < 16u64 {
-        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
-            out.push_byte(0x2Du8)
-        }
-        write_octet_hex(mut out, u.bytes[i], upper)
-        i = i + 1u64
-    }
+/// The simple form of `bytes` as a fixed 32-byte stack buffer:
+/// high- and low-nibble digits interleaved octet by octet. The
+/// interleaving swizzles pick one nibble vector per lane parity and
+/// read zero in the other lanes (index 16), so a bitwise OR merges
+/// the two halves of each 16-byte store.
+priv fn format_simple_bytes(bytes: [u8; 16], upper: bool) -> [u8; 32] {
+    let (hi, lo) = hex_ascii_simd(bytes, upper)
+    let first = std.simd.u8x16.swizzle(hi, std.simd.u8x16.from_array([0u8, 16u8, 1u8, 16u8, 2u8, 16u8, 3u8, 16u8, 4u8, 16u8, 5u8, 16u8, 6u8, 16u8, 7u8, 16u8])) | std.simd.u8x16.swizzle(lo, std.simd.u8x16.from_array([16u8, 0u8, 16u8, 1u8, 16u8, 2u8, 16u8, 3u8, 16u8, 4u8, 16u8, 5u8, 16u8, 6u8, 16u8, 7u8]))
+    let second = std.simd.u8x16.swizzle(hi, std.simd.u8x16.from_array([8u8, 16u8, 9u8, 16u8, 10u8, 16u8, 11u8, 16u8, 12u8, 16u8, 13u8, 16u8, 14u8, 16u8, 15u8, 16u8])) | std.simd.u8x16.swizzle(lo, std.simd.u8x16.from_array([16u8, 8u8, 16u8, 9u8, 16u8, 10u8, 16u8, 11u8, 16u8, 12u8, 16u8, 13u8, 16u8, 14u8, 16u8, 15u8]))
+    let out: [u8; 32] = [0u8; 32]
+    std.simd.u8x16.store(first, mut out, 0u64)
+    std.simd.u8x16.store(second, mut out, 16u64)
+    out
 }
 
-/// Format `u` in hyphenated form, lowercase or uppercase, in a single
+/// The hyphenated form of `bytes` as a fixed 36-byte stack buffer,
+/// hyphens at offsets 8, 13, 18 and 23. Three 16-byte stores cover
+/// the buffer: at 0 (octets 0-6 and the first digit of octet 7), at
+/// 16 (the rest of octet 7 through octet 13), and at 20 (octet 8's
+/// low digit through octet 15, redrawing the last 12 bytes of the
+/// second store identically). In each store the swizzles pick the
+/// high- or low-nibble digit per lane (zero where the other nibble
+/// belongs) and a literal lane vector supplies the hyphens.
+priv fn format_hyphenated_bytes(bytes: [u8; 16], upper: bool) -> [u8; 36] {
+    let (hi, lo) = hex_ascii_simd(bytes, upper)
+    let first = std.simd.u8x16.swizzle(hi, std.simd.u8x16.from_array([0u8, 16u8, 1u8, 16u8, 2u8, 16u8, 3u8, 16u8, 16u8, 4u8, 16u8, 5u8, 16u8, 16u8, 6u8, 16u8])) | std.simd.u8x16.swizzle(lo, std.simd.u8x16.from_array([16u8, 0u8, 16u8, 1u8, 16u8, 2u8, 16u8, 3u8, 16u8, 16u8, 4u8, 16u8, 5u8, 16u8, 16u8, 6u8])) | std.simd.u8x16.from_array([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x2Du8, 0u8, 0u8, 0u8, 0u8, 0x2Du8, 0u8, 0u8])
+    let second = std.simd.u8x16.swizzle(hi, std.simd.u8x16.from_array([7u8, 16u8, 16u8, 8u8, 16u8, 9u8, 16u8, 16u8, 10u8, 16u8, 11u8, 16u8, 12u8, 16u8, 13u8, 16u8])) | std.simd.u8x16.swizzle(lo, std.simd.u8x16.from_array([16u8, 7u8, 16u8, 16u8, 8u8, 16u8, 9u8, 16u8, 16u8, 10u8, 16u8, 11u8, 16u8, 12u8, 16u8, 13u8])) | std.simd.u8x16.from_array([0u8, 0u8, 0x2Du8, 0u8, 0u8, 0u8, 0u8, 0x2Du8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    let third = std.simd.u8x16.swizzle(hi, std.simd.u8x16.from_array([16u8, 9u8, 16u8, 16u8, 10u8, 16u8, 11u8, 16u8, 12u8, 16u8, 13u8, 16u8, 14u8, 16u8, 15u8, 16u8])) | std.simd.u8x16.swizzle(lo, std.simd.u8x16.from_array([8u8, 16u8, 9u8, 16u8, 16u8, 10u8, 16u8, 11u8, 16u8, 12u8, 16u8, 13u8, 16u8, 14u8, 16u8, 15u8])) | std.simd.u8x16.from_array([0u8, 0u8, 0u8, 0x2Du8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    let out: [u8; 36] = [0u8; 36]
+    std.simd.u8x16.store(first, mut out, 0u64)
+    std.simd.u8x16.store(second, mut out, 16u64)
+    std.simd.u8x16.store(third, mut out, 20u64)
+    out
+}
+
+/// Format `u` hyphenated, lowercase or uppercase, in a single
 /// pre-sized allocation.
 priv fn format_hyphenated(u: Uuid, case: std.enc.Case) -> str {
-    let out = std.bytes.Bytes.with_capacity(36u64)
     let upper = match case {
         .Upper => true,
         .Lower => false,
     }
-    write_hyphenated(mut out, u, upper)
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    out.push_bytes(format_hyphenated_bytes(u.bytes, upper))
     out.into_str_lossy()
 }
 
@@ -346,16 +436,12 @@ impl std.Show for Uuid {
     /// Showing a `Uuid` writes its canonical lowercase hyphenated
     /// text, so `"id=${u}"` agrees with `u.to_string()`.
     fn show(x: Self, mut s: str) {
+        let buf = format_hyphenated_bytes(x.bytes, false)
         let i: u64 = 0u64
-        while i < 16u64 {
-            if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
-                s.push_byte(0x2Du8)
-            }
-            let b = x.bytes[i]
-            // Hex digits are ASCII by construction; the mask makes
-            // that proof visible to the linter.
-            s.push_byte(hex_digit_of(b >> 4u8, false) & 0x7Fu8)
-            s.push_byte(hex_digit_of(b & 0x0Fu8, false) & 0x7Fu8)
+        while i < 36u64 {
+            // Hex digits and hyphens are ASCII by construction; the
+            // mask makes that proof visible to the linter.
+            s.push_byte(buf[i] & 0x7Fu8)
             i = i + 1u64
         }
     }
@@ -379,7 +465,9 @@ pub fn Uuid.to_upper(u: Uuid) -> str {
 
 /// The simple form: 32 lowercase hex digits, no hyphens.
 pub fn Uuid.to_simple(u: Uuid) -> str {
-    std.enc.hex_str(u.bytes)
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_bytes(format_simple_bytes(u.bytes, false))
+    out.into_str_lossy()
 }
 
 /// The URN form: `urn:uuid:` followed by the hyphenated form
@@ -387,7 +475,7 @@ pub fn Uuid.to_simple(u: Uuid) -> str {
 pub fn Uuid.to_urn(u: Uuid) -> str {
     let out = std.bytes.Bytes.with_capacity(45u64)
     out.push_str("urn:uuid:")
-    write_hyphenated(mut out, u, false)
+    out.push_bytes(format_hyphenated_bytes(u.bytes, false))
     out.into_str_lossy()
 }
 
@@ -395,7 +483,7 @@ pub fn Uuid.to_urn(u: Uuid) -> str {
 pub fn Uuid.to_braced(u: Uuid) -> str {
     let out = std.bytes.Bytes.with_capacity(38u64)
     out.push_byte(0x7Bu8)
-    write_hyphenated(mut out, u, false)
+    out.push_bytes(format_hyphenated_bytes(u.bytes, false))
     out.push_byte(0x7Du8)
     out.into_str_lossy()
 }
@@ -481,18 +569,30 @@ impl std.Json for Uuid {
     /// Encodes as the canonical quoted 36-character lowercase
     /// hyphenated string; no escaping is ever needed.
     fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        json_put_byte(mut out, mut at, 0x22u8)
-        let i: u64 = 0u64
-        while i < 16u64 {
-            if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
-                json_put_byte(mut out, mut at, 0x2Du8)
+        // Build the quoted 38-byte text on the stack (SIMD hex), then
+        // copy it out: three overlapping vector stores when the whole
+        // text fits, otherwise the byte-wise truncated path that
+        // still counts every byte past the end of `out` (the
+        // `std.Json` contract).
+        let buf: [u8; 38] = [0u8; 38]
+        let hyph = format_hyphenated_bytes(x.bytes, false)
+        buf[0u64] = 0x22u8
+        std.simd.u8x16.store(std.simd.u8x16.load(hyph, 0u64), mut buf, 1u64)
+        std.simd.u8x16.store(std.simd.u8x16.load(hyph, 16u64), mut buf, 17u64)
+        std.simd.u8x16.store(std.simd.u8x16.load(hyph, 20u64), mut buf, 21u64)
+        buf[37u64] = 0x22u8
+        if at <= out.len() && 38u64 <= out.len() - at {
+            std.simd.u8x16.store(std.simd.u8x16.load(buf, 0u64), mut out, at)
+            std.simd.u8x16.store(std.simd.u8x16.load(buf, 16u64), mut out, at + 16u64)
+            std.simd.u8x16.store(std.simd.u8x16.load(buf, 22u64), mut out, at + 22u64)
+            at = at + 38u64
+        } else {
+            let i: u64 = 0u64
+            while i < 38u64 {
+                json_put_byte(mut out, mut at, buf[i])
+                i = i + 1u64
             }
-            let b = x.bytes[i]
-            json_put_byte(mut out, mut at, hex_digit_of(b >> 4u8, false))
-            json_put_byte(mut out, mut at, hex_digit_of(b & 0x0Fu8, false))
-            i = i + 1u64
         }
-        json_put_byte(mut out, mut at, 0x22u8)
     }
 
     /// Decodes the JSON string at `at` with `Uuid.parse`.
