@@ -1,6 +1,6 @@
 # neotales.amqp
 
-Encodes AMQP 0-9-1 frames and connects to brokers over TCP.
+AMQP 0-9-1 client: encodes frames over TCP, declares exchanges and queues, publishes, consumes, and confirms.
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/blood)
 
@@ -12,36 +12,31 @@ Encodes AMQP 0-9-1 frames and connects to brokers over TCP.
 blood pkg add github:neotales/blood@v0.0.3 --path lib/amqp --name neotales.amqp
 ```
 
+Hosts must be IP literals when dialing. `amqps://` URLs fail closed because TLS is not implemented. See [recipes](docs/recipes.md) and the [reference](docs/reference.md).
+
 ## What you can do
 
-**Parse a broker URL.** Passwords stay redacted in descriptions. 🔒
+**Parse a broker URL.** 🔒 Passwords stay redacted in descriptions and errors.
 
 ```blood
-let cfg = AmqpConfig.from_url("amqp://alice:secret@127.0.0.1:5672/myhost")?
+let cfg = neotales.amqp.AmqpConfig.from_url("amqp://alice:secret@127.0.0.1:5672/myhost")?
 assert cfg.describe() == "amqp://alice@127.0.0.1:5672/myhost (password redacted)"
 ```
 
-**Encode a frame.** `try_decode_frame` returns `.None` when it needs more bytes.
+**Declare, bind, publish.** 🐇 The channel API mirrors the AMQP methods.
 
 ```blood
-let frame = AmqpFrame.new(FRAME_METHOD, 1u16, encode_basic_publish("ex", "rk", BasicPublishOptions { mandatory: true, immediate: false })?)
-let bytes = frame.encode()?
-match try_decode_frame(bytes.clone(), 0u32)? {
-    .Some(pair) => assert pair.0.frame_type == 1u8,
-    .None => (),
-}
-```
-
-**Connect and publish.** Hosts must be IP literals. TLS URLs fail closed because TLS is not implemented.
-
-```blood
-let cfg = AmqpConfig.from_url("amqp://guest:guest@127.0.0.1:5672/")?
-let conn = AmqpConnection.connect(cfg)?
+let conn = neotales.amqp.AmqpConnection.connect(cfg)?
 defer conn.release()
 let ch = conn.open_channel()?
 defer ch.release()
-ch.basic_publish("blood.ex", "rk", BasicPublishOptions.new(), BasicProperties.new(), std.bytes.of_str("hello"))?
+ch.exchange_declare("blood.ex", "direct", neotales.amqp.ExchangeDeclareOptions.new())?
+let declared = ch.queue_declare("blood.q", neotales.amqp.QueueDeclareOptions.new().with_durable(true))?
+ch.queue_bind("blood.q", "blood.ex", "rk1", [])?
+ch.basic_publish("blood.ex", "rk1", neotales.amqp.BasicPublishOptions.new(), neotales.amqp.BasicProperties.new(), std.bytes.of_str("hello"))?
 ```
+
+**Encode frames without a broker.** `encode_basic_publish` builds a method payload and `try_decode_frame` returns `.None` when it needs more bytes, so buffered parsers can wait for the rest of a frame.
 
 ## Licence
 

@@ -1,6 +1,6 @@
 # neotales.docker.compose
 
-Parse and normalize a bounded Docker Compose model into a deterministic plan.
+Parses and normalizes a bounded Docker Compose model into a deterministic plan.
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/blood)
 
@@ -12,17 +12,14 @@ Parse and normalize a bounded Docker Compose model into a deterministic plan.
 blood pkg add github:neotales/blood@v0.0.3 --path lib/docker/compose --name neotales.docker.compose
 ```
 
-Manifest requires FFI access via neotales.os.env (`allow_ffi: true`).
+Depends on `neotales.os.env` for environment maps. See [recipes](docs/recipes.md) and the [reference](docs/reference.md).
 
 ## What you can do
 
-- 📦 Parse supported YAML and JSON Compose input.
-- 🧭 Resolve environment substitutions and startup ordering.
-
-## Examples
+**Parse YAML or JSON Compose input.** 📦 The bounded YAML reader supports the subset described in the reference, not anchors, aliases, tags, or merge keys.
 
 ```blood
-let doc = neotales.docker.compose.parse_yaml("""
+let doc = neotales.docker.compose.parse_yaml(r#"
 name: demo
 services:
   web:
@@ -32,16 +29,25 @@ services:
     depends_on: [db]
   db:
     image: postgres:16
-""")?
-let plan = neotales.docker.compose.plan(doc)?
+"#)?
 ```
+
+**Resolve variables and order services.** 🧭 Interpolation uses only the map you supply; the process environment is not consulted.
+
+```blood
+let resolved = neotales.docker.compose.resolve_with_pairs(doc, [("TAG", "2026.11"), ("PORT", "9090")])?
+let plan = resolved.plan()?
+let order = plan.startup_order()?
+```
+
+**Parse one port spec.** Short and long forms both parse through `parse_port_spec`.
 
 ```blood
 let port = neotales.docker.compose.parse_port_spec("127.0.0.1::80")?
 ```
 
-The YAML reader intentionally supports a bounded subset, not anchors, aliases, tags, or merge keys. Parsing creates a plan; this package does not run Docker.
+Parsing creates a plan only; this package does not run Docker.
 
 ## Licence
 
-Licensed under [MIT](../../../LICENSE.md).
+[MIT](../../../LICENSE.md)

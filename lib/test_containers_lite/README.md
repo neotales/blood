@@ -1,6 +1,6 @@
 # neotales.test_containers_lite
 
-Run ephemeral Docker containers from Blood integration tests using the Docker CLI.
+Runs ephemeral Docker containers from Blood integration tests using the Docker CLI.
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/blood)
 
@@ -12,14 +12,11 @@ Run ephemeral Docker containers from Blood integration tests using the Docker CL
 blood pkg add github:neotales/blood@v0.0.3 --path lib/test_containers_lite --name neotales.test_containers_lite
 ```
 
-No FFI; depends on neotales.exec.
+No FFI; depends on `neotales.exec`. See [recipes](docs/recipes.md) and the [reference](docs/reference.md).
 
 ## What you can do
 
-- 🐳 Start containers with service recipes and readiness checks.
-- 🧹 Resolve ephemeral ports and clean up containers with defer.
-
-## Examples
+**Start a container with a recipe.** 🐳 Recipes publish an ephemeral loopback port and wait for readiness.
 
 ```blood
 test "alpine echo" {
@@ -35,18 +32,20 @@ test "alpine echo" {
 }
 ```
 
+**Build your own request.** 🧹 Fluent builders produce the exact `docker run` argv, inspectable with `run_command()` before anything starts.
+
 ```blood
-let cmd = neotales.test_containers_lite.ContainerRequest.new("alpine:3.21")
+let req = neotales.test_containers_lite.ContainerRequest.new("alpine:3.21")
     .name_prefix("tcl-demo")
     .env("GREETING", "hi")
     .publish(8080u16)
     .args(["sleep", "30"])
-    .run_command()?
+let cmd = req.run_command()?
 assert cmd.program() == "docker"
 ```
 
-`is_available()` allows tests to skip live work when Docker is unavailable. `start()` removes failed starts; always `defer c.stop()` for successful starts. Published ports bind to loopback and receive an ephemeral host port.
+`is_available()` lets tests skip live work when Docker is unavailable. Always `defer c.stop()` after a successful `start()`.
 
 ## Licence
 
-Licensed under [MIT](../../LICENSE.md).
+[MIT](../../LICENSE.md)

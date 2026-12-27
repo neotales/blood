@@ -1,6 +1,6 @@
 # neotales.resilience
 
-Compose circuit breakers, bulkheads, rate limiting, and time-bounded execution.
+Composes circuit breakers, bulkheads, rate limiting, retry budgets, and time-bounded execution into one pipeline.
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/blood)
 
@@ -12,32 +12,39 @@ Compose circuit breakers, bulkheads, rate limiting, and time-bounded execution.
 blood pkg add github:neotales/blood@v0.0.3 --path lib/resilience --name neotales.resilience
 ```
 
-No FFI; depends on neotales.retry.
+No FFI; depends on `neotales.retry`. See [recipes](docs/recipes.md) and the [reference](docs/reference.md).
 
 ## What you can do
 
-- 🚦 Bound concurrency and request rates.
-- 🔁 Retry eligible failures with breaker and budget controls.
-
-## Example
+**Bound concurrency and request rates.** 🚦 Bulkheads cap in-flight work and queued tickets; limiters shape request rates by token bucket or fixed window.
 
 ```blood
-pub fn breaker_flow() -> bool fails { neotales.resilience.BreakerError } {
-    let b = neotales.resilience.CircuitBreaker.with_threshold(2u64, 1000u64)?
-    let _one = b.execute_at(0u64, { () -> Result<str, str> => .Err("down") })
-    let _two = b.execute_at(0u64, { () -> Result<str, str> => .Err("down") })
-    match b.try_acquire(1000u64) {
-        .Some(permit) => {
-            b.record_success(1000u64, permit)
-            b.state_at(1000u64) == neotales.resilience.BreakerState.Closed
-        }
-        .None => false,
+let bulkhead = neotales.resilience.Bulkhead.new(4u64, 16u64)
+match bulkhead.try_acquire() {
+    .Some(permit) => bulkhead.release(permit),
+    .None => (),
+}
+let limiter = neotales.resilience.RateLimiter.token_bucket(100u64, 10u64)
+let admitted = limiter.try_acquire(0u64)
+```
+
+**Trip a breaker on failures.** 🔁 Consecutive failures or a failure rate open the circuit; half-open probes close it again.
+
+```blood
+let b = neotales.resilience.CircuitBreaker.with_threshold(2u64, 1000u64)?
+let _one = b.execute_at(0u64, { () -> Result<str, str> => .Err("down") })
+let _two = b.execute_at(0u64, { () -> Result<str, str> => .Err("down") })
+match b.try_acquire(1000u64) {
+    .Some(permit) => {
+        b.record_success(1000u64, permit)
+        assert b.state_at(1000u64) == neotales.resilience.BreakerState.Closed
     }
+    .None => assert false,
 }
 ```
 
-`execute_simple` retries every error; use it only for idempotent work. Prefer a decision-based execution method when only selected failures are retryable.
+**Compose it all in a pipeline.** `Pipeline.new().with_retry(policy).with_breaker(...)` runs one operation through every stage and reports an `Outcome`.
 
 ## Licence
 
-Licensed under [MIT](../../LICENSE.md).
+[MIT](../../LICENSE.md)

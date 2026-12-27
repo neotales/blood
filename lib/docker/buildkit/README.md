@@ -1,6 +1,6 @@
 # neotales.docker.buildkit
 
-Builds and validates explicit BuildKit solve requests with a deterministic fixture service.
+Builds and validates explicit BuildKit solve requests against a deterministic fixture service.
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/blood)
 
@@ -12,9 +12,11 @@ Builds and validates explicit BuildKit solve requests with a deterministic fixtu
 blood pkg add github:neotales/blood@v0.0.3 --path lib/docker/buildkit --name neotales.docker.buildkit
 ```
 
+There is no daemon adapter in this package; `BuildKit.Fixture` records requests and replays scripted responses. See [recipes](docs/recipes.md) and the [reference](docs/reference.md).
+
 ## What you can do
 
-**Create a validated solve request.** The package does not connect to a daemon. ✨
+**Create a validated solve request.** 🚀 The package records the selection and checks it; it does not connect to a daemon.
 
 ```blood
 let builder = neotales.docker.buildkit.BuilderSelection.new(
@@ -27,7 +29,16 @@ let request = neotales.docker.buildkit.SolveRequest.new(
 request.check()?
 ```
 
-Use `BuildKit.Fixture` to exercise solve calls. This package has no daemon adapter.
+**Exercise solve calls with the fixture.** ✨ Script responses with `FixtureConfig`, provide `BuildKit.Fixture(config)`, then read back `recorded_requests()` and `last_events()`.
+
+```blood
+let config = neotales.docker.buildkit.FixtureConfig.for_builder(builder)
+    .with_response(neotales.docker.buildkit.SolveResponse.completed("ok-id", ["example/app:latest"]))
+provide { neotales.docker.buildkit.BuildKit.Fixture(config) } {
+    let response = neotales.docker.buildkit.solve(request)?
+    assert response.is_terminal()
+}
+```
 
 ## Licence
 
