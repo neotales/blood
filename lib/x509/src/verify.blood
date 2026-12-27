@@ -30,11 +30,12 @@ priv fn utc_to_unix(t: UtcTime) -> i64 {
     days * 86400i64 + t.hour.to_i64() * 3600i64 + t.minute.to_i64() * 60i64 + t.second.to_i64()
 }
 
-/// Convert unsigned Unix seconds to `i64`, saturating at `i64.MAX`
-/// (any real certificate validity is far below that).
+/// Convert unsigned Unix seconds to `i64`. Values above `i64.MAX`
+/// overflow and return `.None` (never saturate: a saturated `now`
+/// would wrongly validate open-ended CRLs/certificates).
 priv fn unix_secs_checked(secs: u64) -> Option<i64> {
     if secs > 9223372036854775807u64 {
-        .Some(9223372036854775807i64)
+        .None
     } else {
         .Some(secs.to_i64())
     }
@@ -59,11 +60,53 @@ priv fn ascii_lower_eq(a: str, b: str) -> bool {
     true
 }
 
+/// Whether `name` is a dotted-quad IPv4 literal (four decimal labels,
+/// each 0..=255). Wildcard DNS matching must never apply to IP
+/// literals (RFC 6125 section 6.4): `*.0.0.1` must not match
+/// `127.0.0.1`.
+priv fn is_ipv4_literal(name: str) -> bool {
+    let bytes: [u8] = name
+    let labels: u64 = 0
+    let value: u64 = 0
+    let digits: u64 = 0
+    let at: u64 = 0
+    while at <= bytes.len() {
+        let done = at == bytes.len()
+        if done || bytes[at] == 0x2Eu8 {
+            if digits == 0u64 || digits > 3u64 || value > 255u64 {
+                return false
+            }
+            labels += 1
+            value = 0
+            digits = 0
+        } else {
+            let b = bytes[at]
+            if b < 0x30u8 || b > 0x39u8 {
+                return false
+            }
+            value = value * 10u64 + (b - 0x30u8).to_u64()
+            digits += 1
+        }
+        at += 1
+    }
+    labels == 4u64
+}
+
 /// Whether DNS `pattern` (which may be a single-label leftmost
 /// wildcard such as `*.example.com`, per RFC 6125) matches `name`.
 priv fn dns_pattern_matches(pattern: str, name: str) -> bool {
     if ascii_lower_eq(pattern, name) {
         return true
+    }
+    // Only a well-formed pattern may wildcard-match: this rejects
+    // partial wildcards (`f*.example.com`), a second wildcard label
+    // (`*.*.example.com`), and single-label suffixes (`*.com`).
+    if !dns_name_ok(pattern, true) {
+        return false
+    }
+    // An IPv4 literal never wildcard-matches (RFC 6125).
+    if is_ipv4_literal(name) {
+        return false
     }
     if pattern.len() < 2u64 {
         return false
@@ -93,9 +136,12 @@ priv fn dns_pattern_matches(pattern: str, name: str) -> bool {
 
 /// Whether `oid` is a critical extension this verifier understands
 /// and enforces. Any other critical extension rejects the chain
-/// (RFC 5280 section 6.1.4).
+/// (RFC 5280 section 6.1.4). CRL Distribution Points and Authority
+/// Information Access are deliberately absent: `verify_chain` does
+/// not fetch or enforce CRLs or AIA/OCSP, so a critical occurrence
+/// must reject rather than be silently ignored.
 priv fn verify_known_critical(oid: [u32]) -> bool {
-    oid_eq(oid, OID_BASIC_CONSTRAINTS) || oid_eq(oid, OID_KEY_USAGE) || oid_eq(oid, OID_EXT_KEY_USAGE) || oid_eq(oid, OID_SUBJECT_ALT_NAME) || oid_eq(oid, OID_SUBJECT_KEY_IDENTIFIER) || oid_eq(oid, OID_AUTHORITY_KEY_IDENTIFIER) || oid_eq(oid, OID_AUTHORITY_INFO_ACCESS) || oid_eq(oid, OID_CRL_DISTRIBUTION_POINTS)
+    oid_eq(oid, OID_BASIC_CONSTRAINTS) || oid_eq(oid, OID_KEY_USAGE) || oid_eq(oid, OID_EXT_KEY_USAGE) || oid_eq(oid, OID_SUBJECT_ALT_NAME) || oid_eq(oid, OID_SUBJECT_KEY_IDENTIFIER) || oid_eq(oid, OID_AUTHORITY_KEY_IDENTIFIER)
 }
 
 /// A pool of trusted root or intermediate certificates for path
@@ -214,8 +260,10 @@ pub fn VerifyOptions.email(move o: VerifyOptions, mail: str) -> VerifyOptions {
     o
 }
 
-/// Require the leaf EKU to permit `eku`; an absent EKU extension or
-/// `ExtendedKeyUsage.Any` permits every purpose.
+/// Require the EKU of the leaf and of every intermediate CA to
+/// permit `eku`; an absent EKU extension or `ExtendedKeyUsage.Any`
+/// permits every purpose, but a present EKU extension listing
+/// neither `eku` nor `Any` rejects.
 pub fn VerifyOptions.required_eku(move o: VerifyOptions, eku: ExtendedKeyUsage) -> VerifyOptions {
     o.required_eku = .Some(eku)
     o
@@ -228,14 +276,13 @@ pub fn VerifyOptions.max_chain_depth(move o: VerifyOptions, depth: u64) -> Verif
     o
 }
 
-/// Whether `anchor` is the same certificate (by DER) or the same
-/// subject/key (subject DER and SPKI DER) as any pool entry.
+/// Whether `cert` is byte-identical (by DER) to any pool entry.
+/// Matching on subject/SPKI alone is a trust-anchor bypass: a forged
+/// certificate can copy a root's subject and public key while being
+/// signed by an attacker's private key. Trust requires exact DER.
 priv fn pool_contains_same(pool: CertPool, cert: Certificate) -> bool {
     for entry in pool.certs.clone() {
         if entry.der == cert.der {
-            return true
-        }
-        if entry.subject_der == cert.subject_der && entry.spki_der == cert.spki_der {
             return true
         }
     }
@@ -257,6 +304,24 @@ priv fn find_issuer_in(pool: CertPool, child: Certificate) -> Option<Certificate
         }
     }
     .None
+}
+
+/// Whether `cert`'s Extended Key Usage permits `req`: an absent EKU
+/// extension permits every purpose; a present extension permits
+/// `req` only when it lists `req` or `Any`. Presence is tested with
+/// `find_ext`, not by whether any *recognized* purpose parsed, so an
+/// EKU extension carrying only unrecognized OIDs (which parse to an
+/// empty list) still fails.
+priv fn eku_permits(cert: Certificate, req: ExtendedKeyUsage) -> bool {
+    if find_ext(cert.extensions, OID_EXT_KEY_USAGE).is_none() {
+        return true
+    }
+    for purpose in cert.extended_key_usage() {
+        if purpose == req || purpose == ExtendedKeyUsage.Any {
+            return true
+        }
+    }
+    false
 }
 
 /// Whether the leaf DNS SAN of `cert` matches `want`.
@@ -326,7 +391,10 @@ priv fn leaf_email_matches(cert: Certificate, want: str) -> bool {
 /// issuer (`is_ca`, plus its `path_len` budget over the CA
 /// certificates below it); KeyUsage `keyCertSign` on every issuer
 /// that carries a KeyUsage extension; Extended Key Usage against
-/// `opts.required_eku` on the leaf (absent EKU permits all);
+/// `opts.required_eku` on the leaf and every intermediate CA
+/// (absent EKU permits all, but a present EKU extension listing
+/// neither the required purpose nor `Any` — including one whose
+/// OIDs are all unrecognized — rejects);
 /// rejection of unknown critical extensions on every certificate
 /// (RFC 5280 section 6.1.4); and DNS (RFC 6125, single-label leftmost
 /// wildcard), IP, or email SAN matching when the corresponding
@@ -366,7 +434,17 @@ pub fn Certificate.verify_chain(cert: Certificate, opts: VerifyOptions) -> Certi
                 }
             }
         }
-        if issuer.der == current.der {
+        // Reject cycles through any certificate already in the path,
+        // not just a self-issued immediate repeat.
+        for seen in chain_certs.clone() {
+            if seen.der == issuer.der {
+                fail X509Error.InvalidCertificate
+            }
+        }
+        // `limit` is the exact inclusive maximum chain length: refuse
+        // to push past it (checked before the push, so limit 1
+        // rejects [leaf, root]).
+        if chain_certs.len() >= limit {
             fail X509Error.InvalidCertificate
         }
         chain_certs.push(issuer.clone())
@@ -443,20 +521,23 @@ pub fn Certificate.verify_chain(cert: Certificate, opts: VerifyOptions) -> Certi
     if anchor.subject_der == anchor.issuer_der {
         anchor.verify_signature_with(anchor.public_key()?)?;
     }
-    // Leaf EKU requirement.
+    // EKU requirement on the leaf and on every intermediate CA
+    // (`chain_certs[1..len-1]`; the trust anchor at the tail is not
+    // constrained). Absent EKU permits the purpose; a present EKU
+    // extension (even one whose OIDs are all unrecognized) must list
+    // the required purpose or `Any`.
     match opts.required_eku {
         .Some(req) => {
-            let ekus = cert.extended_key_usage()
-            if !ekus.is_empty() {
-                let ok = false
-                for purpose in ekus.clone() {
-                    if purpose == req || purpose == ExtendedKeyUsage.Any {
-                        ok = true
-                    }
-                }
-                if !ok {
+            if !eku_permits(cert, req) {
+                fail X509Error.InvalidCertificate
+            }
+            let ci: u64 = 1
+            while ci + 1u64 < chain_certs.len() {
+                let inter = chain_certs[ci].clone()
+                if !eku_permits(inter, req) {
                     fail X509Error.InvalidCertificate
                 }
+                ci = ci + 1
             }
         }
         .None => {}
