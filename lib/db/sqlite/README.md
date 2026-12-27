@@ -22,7 +22,7 @@ The `bsqlite` dependency declares caps `[.Clock, .Fs, .Stdio]`. `WITH RECURSIVE`
 
 ## What you can do
 
-**Build a config and read its pragmas.** ⚙️ `pragma_statements` returns the statements a connection applies on open.
+**Build a config and read its pragmas.** ⚙️ `SqliteConfig.new(path)` defaults to WAL journaling, foreign keys on, and a 5 second busy timeout. `pragma_statements` returns the statements a connection applies on open. `JournalMode` variants are `Delete`, `Wal`, and `Memory` (memory is valid only for `:memory:` configs).
 
 ```blood
 let cfg = neotales.db.sqlite.SqliteConfig.new("app.db")
@@ -32,11 +32,11 @@ let cfg = neotales.db.sqlite.SqliteConfig.new("app.db")
 let pragmas = neotales.db.sqlite.pragma_statements(cfg.clone())
 ```
 
-**Open a file database and run parameterized statements.** 💾 Writes with `RETURNING` return rows through `query_params`.
+**Open a file database and run parameterized statements.** 💾 Writes with `RETURNING` return rows through `query_params`. Placeholders are `?`.
 
 ```blood
 provide { std.sys.Host } {
-    let conn = neotales.db.sqlite.SqliteConnection.open_file("app.db")?
+    var conn = neotales.db.sqlite.SqliteConnection.open_file("app.db")?
     defer neotales.db.sqlite.SqliteConnection.close(move conn)
 
     conn.execute("CREATE TABLE \"users\" (\"id\" INTEGER PRIMARY KEY, \"email\" TEXT UNIQUE)")?
@@ -53,15 +53,15 @@ provide { std.sys.Host } {
         "SELECT \"id\", \"email\" FROM \"users\" WHERE \"email\" = ?",
         [neotales.db.Value.text("a@x.io")],
     )?
-    assert rows[0].clone().get_str("email")? == "a@x.io"
+    assert rows[0u64].clone().get_str("email")? == "a@x.io"
 }
 ```
 
-**Open an in-memory database.** 🧠 Use `open_memory()` for tests and short-lived stores.
+**Open an in-memory database.** 🧠 Use `open_memory()` for tests and short-lived stores. Each in-memory connection is a private volume.
 
 ```blood
 provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-    let conn = neotales.db.sqlite.SqliteConnection.open_memory()?
+    var conn = neotales.db.sqlite.SqliteConnection.open_memory()?
     defer neotales.db.sqlite.SqliteConnection.close(move conn)
     conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")?
     conn.execute_params("INSERT INTO t (v) VALUES (?)", [neotales.db.Value.text("hi")])?
@@ -69,7 +69,7 @@ provide { std.sys.MemFs, std.sys.Clock.Fixed } {
 }
 ```
 
-**Provide SQLite as the `Db` service.** 🔌 `SqliteDb` adapts one connection to `neotales.db.Db`. A `:memory:` pool stays capped at one connection.
+**Provide SQLite as the `Db` service.** 🔌 `SqliteDb` adapts one connection to `neotales.db.Db`. A `:memory:` pool stays capped at one connection, because each memory connection is a separate private database.
 
 ```blood
 provide { std.sys.MemFs, std.sys.Clock.Fixed, neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()) } {
@@ -77,6 +77,26 @@ provide { std.sys.MemFs, std.sys.Clock.Fixed, neotales.db.sqlite.SqliteDb(neotal
     let rows = neotales.db.Db.query("SELECT v FROM t", [])?
 }
 ```
+
+**Pool file connections and use savepoints.** 🏊 `SqlitePool` reuses verified idle connections and rolls back leftovers on release. Connections also expose `savepoint`, `rollback_to_savepoint`, and `release_savepoint` inside a transaction.
+
+```blood
+provide { std.sys.Host } {
+    let pool = neotales.db.sqlite.SqlitePool.new(
+        neotales.db.sqlite.SqlitePoolConfig.new(
+            neotales.db.sqlite.SqliteConfig.new("app.db")).with_max_size(2u64))?
+    defer neotales.db.sqlite.SqlitePool.close_all(move pool)
+    var conn = pool.acquire()?
+    conn.begin()?
+    conn.savepoint("sp1")?
+    conn.execute_params("INSERT INTO t (v) VALUES (?)", [neotales.db.Value.text("x")])?
+    conn.rollback_to_savepoint("sp1")?
+    conn.commit()?
+    pool.release(move conn)
+}
+```
+
+See the [recipes](docs/recipes.md) and the [reference](docs/reference.md) for error handling, type mapping, and the supported vs not yet supported table.
 
 ## Licence
 
