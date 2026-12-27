@@ -12,14 +12,11 @@ Query ClickHouse over HTTP with a Blood client, transport seam, and JSON codecs.
 blood pkg add github:neotales/blood@v0.0.3 --path lib/clickhouse --name neotales.clickhouse
 ```
 
-No FFI; the package has no runtime dependencies.
+No FFI; the package has no runtime dependencies. `tls == true` fails closed: there is no TLS termination yet, and a TLS config never silently downgrades to plaintext HTTP.
 
 ## What you can do
 
-- 📊 Execute queries and inserts with typed parameters.
-- 🔌 Use direct networking or a provided transport.
-
-## Examples
+**Parse a URL and keep the password out of logs.** 📊 `ClickhouseUrl.parse` reads `http://user:pass@host:port/database` plus settings, and both `describe()` forms redact the password. `to_config()` converts to a `ClickhouseConfig`.
 
 ```blood
 let url = neotales.clickhouse.ClickhouseUrl.parse(
@@ -29,7 +26,7 @@ cfg.describe()
 // http://alice@db.internal:8123/shop (password redacted)
 ```
 
-Use the transport path for hostname resolution; direct client methods accept IP-literal hosts and localhost.
+**Ping and execute over direct networking.** 🔌 Direct methods need `std.sys.Net` and accept IP-literal hosts and localhost. Positional `?` parameters are rewritten to typed `{pN:Type}` parameters before sending.
 
 ```blood
 provide { std.sys.Host } {
@@ -41,10 +38,45 @@ provide { std.sys.Host } {
     let client = neotales.clickhouse.ClickhouseClient.new(cfg)?
     assert client.ping()?
     client.execute("INSERT INTO items VALUES (?, ?)",
-        [neotales.clickhouse.ClickhouseValue.Int(1i64), neotales.clickhouse.ClickhouseValue.Str("widget")])?
+        [neotales.clickhouse.ClickhouseValue.int(1i64), neotales.clickhouse.ClickhouseValue.text("widget")])?
 }
 ```
 
+**Run the same calls through a transport.** 🌐 The `*_via` methods need a provided `ClickhouseTransport`. `ClickhouseTransport.Tcp(address)` resolves hostnames through `std.sys.Dns`; `ClickhouseTransport.Fixture([...])` scripts responses in tests and records every request.
+
+```blood
+provide { std.sys.Host, neotales.clickhouse.ClickhouseTransport.Fixture([
+    neotales.clickhouse.ClickhouseResponse.text(200, "Ok.\n"),
+]) } {
+    let client = neotales.clickhouse.ClickhouseClient.new(cfg)?
+    assert client.ping_via()?
+}
+```
+
+**Insert JSON rows in one call.** 📥 `insert_json_rows` encodes rows as JSONEachRow and returns the inserted row count. The `*_via` twin runs over a provided transport.
+
+```blood
+let inserted = client.insert_json_rows("items", [
+    [("id", neotales.clickhouse.ClickhouseValue.int(1i64)), ("name", neotales.clickhouse.ClickhouseValue.text("widget"))],
+    [("id", neotales.clickhouse.ClickhouseValue.int(2i64)), ("name", neotales.clickhouse.ClickhouseValue.text("gadget"))],
+])?
+```
+
+**Pool clients.** 🏊 `ClickhousePool` hands out validated clients up to `max_size` and reports idle and in-use counts. Exhaustion fails instead of dialing past the cap.
+
+```blood
+provide { std.sys.Host } {
+    let pool = neotales.clickhouse.ClickhousePool.new(
+        neotales.clickhouse.ClickhousePoolConfig.new(cfg).with_max_size(2u64))?
+    var client = pool.acquire()?
+    assert client.ping()?
+    pool.release(move client)
+    pool.close_all()
+}
+```
+
+See the [recipes](docs/recipes.md) and the [reference](docs/reference.md) for error handling, type mapping, and the supported vs not yet supported table.
+
 ## Licence
 
-Licensed under [MIT](../../LICENSE.md).
+[MIT](../../LICENSE.md)
