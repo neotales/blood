@@ -102,21 +102,20 @@ pub fn Transport.buffered(t: Transport) -> u64 {
 /// Drop the consumed prefix of the incoming buffer: always at the
 /// end of the buffer, otherwise once the read cursor has passed
 /// half the buffer (so a steady packet stream does not copy the
-/// remaining bytes on every packet). The consumed prefix is wiped
-/// before it is dropped.
-priv fn transport_compact(mut t: Transport) {
+/// remaining bytes on every packet), unless `force` is set — `feed`
+/// forces compaction when appending would grow the physical buffer
+/// past `MAX_TRANSPORT_INBUF_LEN`, so the physical length stays
+/// bounded by that cap rather than by total traffic. The consumed
+/// prefix is wiped (volatile stores) before it is dropped.
+priv fn transport_compact(mut t: Transport, force: bool) {
     if t.in_pos == 0u64 {
         return ()
     }
-    if t.in_pos < t.inbuf.len() && t.in_pos * 2u64 < t.inbuf.len() {
+    if !force && t.in_pos < t.inbuf.len() && t.in_pos * 2u64 < t.inbuf.len() {
         return ()
     }
     let wiped_to: u64 = t.in_pos
-    let wi: u64 = 0u64
-    while wi < wiped_to {
-        t.inbuf[wi] = 0u8
-        wi = wi + 1u64
-    }
+    std.mem.volatile_zero_slice(mut t.inbuf[0u64..wiped_to])
     if t.in_pos >= t.inbuf.len() {
         t.inbuf.clear()
     } else {
@@ -140,9 +139,14 @@ pub fn Transport.feed(mut t: Transport, data: [u8]) -> () fails { SshError } {
         fail .OutputLimitExceeded
     }
     // Reclaim a consumed prefix before growing the buffer so the
-    // physical buffer tracks the buffered amount, not total traffic.
+    // physical buffer tracks the buffered amount, not total traffic:
+    // normally only once the read cursor has passed halfway, but
+    // forced whenever the physical buffer would otherwise grow past
+    // `MAX_TRANSPORT_INBUF_LEN` (a peer sending many small packets
+    // must not be able to grow `inbuf` without bound).
     if t.in_pos > 0u64 {
-        transport_compact(mut t)
+        let force_compact: bool = t.inbuf.len() + data.len() > MAX_TRANSPORT_INBUF_LEN
+        transport_compact(mut t, force_compact)
     }
     append_bytes(mut t.inbuf, data)
     if t.banner_done {
@@ -182,7 +186,7 @@ pub fn Transport.feed(mut t: Transport, data: [u8]) -> () fails { SshError } {
             t.peer_banner = line.clone()
             t.banner_done = true
             t.in_pos = nl + 1u64
-            transport_compact(mut t)
+            transport_compact(mut t, false)
             break ()
         }
         if line.starts_with("SSH-") {
@@ -190,7 +194,7 @@ pub fn Transport.feed(mut t: Transport, data: [u8]) -> () fails { SshError } {
         }
         t.in_pos = nl + 1u64
         if t.in_pos >= t.inbuf.len() {
-            transport_compact(mut t)
+            transport_compact(mut t, false)
         }
         continue(round + 1u64)
     }
@@ -230,12 +234,23 @@ priv fn mac_compute(key: [u8], name: str, data: [u8]) -> Vec<u8> {
     }
 }
 
-/// Record the negotiated MAC algorithm names for both directions.
-/// Only the algorithms in `is_supported_mac_algorithm` are
-/// implemented; sending or receiving under any other negotiated
-/// name fails closed.
-pub fn Transport.set_mac_names(mut t: Transport, out_name: str, in_name: str) {
+/// Record the negotiated outgoing MAC algorithm name. Only the
+/// algorithms in `is_supported_mac_algorithm` are implemented;
+/// sending under any other negotiated name fails closed. Set this
+/// when our `NEWKEYS` goes out (after the packet itself is queued
+/// under the old keys), never earlier: packets still arriving under
+/// the old keys must keep being parsed with the old incoming name.
+pub fn Transport.set_mac_out_name(mut t: Transport, out_name: str) {
     t.mac_out_name = out_name.clone()
+}
+
+/// Record the negotiated incoming MAC algorithm name. Only the
+/// algorithms in `is_supported_mac_algorithm` are implemented;
+/// receiving under any other negotiated name fails closed. Set this
+/// only when the peer's `NEWKEYS` arrives (alongside
+/// `set_cipher_in`), so the peer's `NEWKEYS` packet itself is still
+/// parsed under the old keys and the old MAC name.
+pub fn Transport.set_mac_in_name(mut t: Transport, in_name: str) {
     t.mac_in_name = in_name.clone()
 }
 
@@ -356,14 +371,14 @@ pub fn Transport.set_cipher_in(mut t: Transport, cipher: str, key: [u8], iv: [u8
 
 /// Apply negotiated keys for a client endpoint.
 pub fn Transport.activate_client(mut t: Transport, keys: SessionKeys, cipher: str) {
-    t.set_cipher_out(cipher, keys.enc_client_to_server.clone(), keys.iv_client_to_server.clone(), keys.mac_client_to_server.clone())
-    t.set_cipher_in(cipher, keys.enc_server_to_client.clone(), keys.iv_server_to_client.clone(), keys.mac_server_to_client.clone())
+    t.set_cipher_out(cipher, keys.enc_client_to_server, keys.iv_client_to_server, keys.mac_client_to_server)
+    t.set_cipher_in(cipher, keys.enc_server_to_client, keys.iv_server_to_client, keys.mac_server_to_client)
 }
 
 /// Apply negotiated keys for a server endpoint.
 pub fn Transport.activate_server(mut t: Transport, keys: SessionKeys, cipher: str) {
-    t.set_cipher_out(cipher, keys.enc_server_to_client.clone(), keys.iv_server_to_client.clone(), keys.mac_server_to_client.clone())
-    t.set_cipher_in(cipher, keys.enc_client_to_server.clone(), keys.iv_client_to_server.clone(), keys.mac_client_to_server.clone())
+    t.set_cipher_out(cipher, keys.enc_server_to_client, keys.iv_server_to_client, keys.mac_server_to_client)
+    t.set_cipher_in(cipher, keys.enc_client_to_server, keys.iv_client_to_server, keys.mac_client_to_server)
 }
 
 /// Reset the outgoing sequence number to zero (strict-kex on NEWKEYS).
@@ -442,14 +457,15 @@ pub fn Transport.send_packet(mut t: Transport, payload: [u8]) -> () needs { std.
     if t.cipher_out == "aes256-ctr" && !is_supported_mac_algorithm(t.mac_out_name) {
         fail .KexFailed
     }
-    if mac_is_etm(t.mac_out_name) && t.cipher_out != "aes256-ctr" && t.cipher_out != "none" {
-        // EtM MACs are only defined here alongside aes256-ctr (the
-        // AEAD ciphers carry their own tags); this is checked after
-        // NEWKEYS activates the cipher, so pre-key-exchange packets
-        // under cipher "none" are unaffected.
-        if t.cipher_out != "none" {
-            fail .KexFailed
-        }
+    // The AEAD branches below run before any EtM handling and ignore
+    // the negotiated MAC entirely (they carry their own tag), so an
+    // EtM MAC name is allowed alongside them, matching OpenSSH. The
+    // EtM check therefore exempts AEAD (and pre-key-exchange "none")
+    // and only rejects an EtM name paired with a cipher that is
+    // neither AEAD nor aes256-ctr.
+    let aead_out: bool = t.cipher_out == "chacha20-poly1305@openssh.com" || t.cipher_out == "aes256-gcm@openssh.com"
+    if mac_is_etm(t.mac_out_name) && !aead_out && t.cipher_out != "aes256-ctr" && t.cipher_out != "none" {
+        fail .KexFailed
     }
     if t.cipher_out == "aes256-gcm@openssh.com" && t.gcm_out_count >= 4294967296u64 {
         fail .CryptoError
@@ -466,17 +482,17 @@ pub fn Transport.send_packet(mut t: Transport, payload: [u8]) -> () needs { std.
     if t.cipher_out == "none" {
         let frame: Vec<u8> = []
         write_u32_be(mut frame, body_plain.len())
-        append_bytes(mut frame, body_plain.clone())
+        append_bytes(mut frame, body_plain)
         append_bytes(mut t.out, frame)
     } else if t.cipher_out == "chacha20-poly1305@openssh.com" {
-        let sealed: Vec<u8> = openssh_chacha_seal(t.key_out.clone(), seq, body_plain.clone())?
+        let sealed: Vec<u8> = openssh_chacha_seal(t.key_out, seq, body_plain)?
         append_bytes(mut t.out, sealed)
     } else if t.cipher_out == "aes256-gcm@openssh.com" {
         let aad: Vec<u8> = []
         write_u32_be(mut aad, body_plain.len())
-        let nonce = match arr12_from(t.iv_out.clone()) { .Some(v) => v, .None => fail .CryptoError }
+        let nonce = match arr12_from(t.iv_out) { .Some(v) => v, .None => fail .CryptoError }
         let sealed = std.bytes.Bytes.new()
-        let res = try { std.crypto.aes_gcm_seal(t.key_out.clone(), nonce, aad.clone(), body_plain.clone(), mut sealed)? }
+        let res = try { std.crypto.aes_gcm_seal(t.key_out, nonce, aad, body_plain, mut sealed)? }
         match res {
             .Ok(_) => {},
             .Err(_) => fail .CryptoError,
@@ -492,18 +508,18 @@ pub fn Transport.send_packet(mut t: Transport, payload: [u8]) -> () needs { std.
         // Encrypt-then-MAC (OpenSSH PROTOCOL 1.5): packet_length
         // goes out in the clear, only the body is encrypted, and
         // the MAC covers seq || packet_length || encrypted_body.
-        let enc_res = try { neotales.crypto.aes256_ctr_apply(t.key_out.clone(), t.iv_out.clone(), body_plain.clone())? }
+        let enc_res = try { neotales.crypto.aes256_ctr_apply(t.key_out, t.iv_out, body_plain)? }
         let encrypted: Vec<u8> = match enc_res { .Ok(v) => v, .Err(_) => fail .CryptoError }
         defer wipe_bytes(mut encrypted)
         let mac_input: Vec<u8> = []
         defer wipe_bytes(mut mac_input)
         write_u32_be(mut mac_input, seq & 0xFFFFFFFFu64)
         write_u32_be(mut mac_input, body_plain.len())
-        append_bytes(mut mac_input, encrypted.clone())
-        let mac: Vec<u8> = mac_compute(t.mac_out.clone(), t.mac_out_name, mac_input.clone())
+        append_bytes(mut mac_input, encrypted)
+        let mac: Vec<u8> = mac_compute(t.mac_out, t.mac_out_name, mac_input)
         let frame: Vec<u8> = []
         write_u32_be(mut frame, body_plain.len())
-        append_bytes(mut frame, encrypted.clone())
+        append_bytes(mut frame, encrypted)
         append_bytes(mut frame, mac)
         append_bytes(mut t.out, frame)
         advance_ctr_iv(mut t.iv_out, encrypted.len() / 16u64)
@@ -511,14 +527,14 @@ pub fn Transport.send_packet(mut t: Transport, payload: [u8]) -> () needs { std.
         let frame_plain: Vec<u8> = []
         defer wipe_bytes(mut frame_plain)
         write_u32_be(mut frame_plain, body_plain.len())
-        append_bytes(mut frame_plain, body_plain.clone())
-        let enc_res = try { neotales.crypto.aes256_ctr_apply(t.key_out.clone(), t.iv_out.clone(), frame_plain.clone())? }
+        append_bytes(mut frame_plain, body_plain)
+        let enc_res = try { neotales.crypto.aes256_ctr_apply(t.key_out, t.iv_out, frame_plain)? }
         let encrypted: Vec<u8> = match enc_res { .Ok(v) => v, .Err(_) => fail .CryptoError }
         let mac_input: Vec<u8> = []
         defer wipe_bytes(mut mac_input)
         write_u32_be(mut mac_input, seq & 0xFFFFFFFFu64)
-        append_bytes(mut mac_input, frame_plain.clone())
-        let mac: Vec<u8> = mac_compute(t.mac_out.clone(), t.mac_out_name, mac_input.clone())
+        append_bytes(mut mac_input, frame_plain)
+        let mac: Vec<u8> = mac_compute(t.mac_out, t.mac_out_name, mac_input)
         let frame: Vec<u8> = []
         append_bytes(mut frame, encrypted)
         append_bytes(mut frame, mac)
@@ -538,7 +554,7 @@ pub fn Transport.send_packet(mut t: Transport, payload: [u8]) -> () needs { std.
 priv fn consume(mut t: Transport, n: u64) {
     t.in_pos = t.in_pos + n
     if t.in_pos >= t.inbuf.len() || t.in_pos * 2u64 >= t.inbuf.len() {
-        transport_compact(mut t)
+        transport_compact(mut t, false)
     }
 }
 
@@ -553,9 +569,9 @@ pub fn Transport.recv_packet(mut t: Transport) -> Option<Vec<u8>> fails { SshErr
     if t.cipher_in == "aes256-ctr" && !is_supported_mac_algorithm(t.mac_in_name) {
         fail .KexFailed
     }
-    if mac_is_etm(t.mac_in_name) && t.cipher_in != "aes256-ctr" && t.cipher_in != "none" {
-        fail .KexFailed
-    }
+    // The EtM check runs below, after the AEAD branches: AEAD
+    // ciphers ignore the negotiated MAC (own tag), so an EtM name
+    // alongside them is allowed, matching OpenSSH.
     let base: u64 = t.in_pos
     let avail: u64 = if base >= t.inbuf.len() { 0u64 } else { t.inbuf.len() - base }
     if avail < 4u64 {
@@ -605,7 +621,7 @@ pub fn Transport.recv_packet(mut t: Transport) -> Option<Vec<u8>> fails { SshErr
             return .None
         }
         let sealed: Vec<u8> = t.inbuf.slice(base, base + total)
-        let plain_vec: Vec<u8> = openssh_chacha_open(t.key_in.clone(), seq, sealed)?
+        let plain_vec: Vec<u8> = openssh_chacha_open(t.key_in, seq, sealed)?
         consume(mut t, total)
         t.seq_in = t.seq_in + 1u64
         return .Some(extract_payload(plain_vec)?)
@@ -626,15 +642,21 @@ pub fn Transport.recv_packet(mut t: Transport) -> Option<Vec<u8>> fails { SshErr
         }
         let aad: Vec<u8> = t.inbuf.slice(base, base + 4u64)
         let sealed: Vec<u8> = t.inbuf.slice(base + 4u64, base + total)
-        let nonce = match arr12_from(t.iv_in.clone()) { .Some(v) => v, .None => fail .CryptoError }
+        let nonce = match arr12_from(t.iv_in) { .Some(v) => v, .None => fail .CryptoError }
         let plain = std.bytes.Bytes.new()
-        let res = try { std.crypto.aes_gcm_open(t.key_in.clone(), nonce, aad, sealed, mut plain)? }
+        let res = try { std.crypto.aes_gcm_open(t.key_in, nonce, aad, sealed, mut plain)? }
         let plain_vec: Vec<u8> = match res { .Ok(_) => plain.view_of().to_vec(), .Err(_) => fail .CryptoError }
         consume(mut t, total)
         advance_gcm_iv(mut t.iv_in)
         t.gcm_in_count = t.gcm_in_count + 1u64
         t.seq_in = t.seq_in + 1u64
         return .Some(extract_payload(plain_vec)?)
+    }
+    // EtM check, now that the AEAD branches above have had their
+    // chance to run: an EtM MAC name with a cipher that is neither
+    // AEAD (handled, ignored the MAC) nor aes256-ctr is undefined.
+    if mac_is_etm(t.mac_in_name) && t.cipher_in != "aes256-ctr" && t.cipher_in != "none" {
+        fail .KexFailed
     }
     if etm_in {
         // Encrypt-then-MAC receive (OpenSSH PROTOCOL 1.5): the
@@ -656,12 +678,12 @@ pub fn Transport.recv_packet(mut t: Transport) -> Option<Vec<u8>> fails { SshErr
         defer wipe_bytes(mut mac_input)
         write_u32_be(mut mac_input, seq & 0xFFFFFFFFu64)
         write_u32_be(mut mac_input, body_len)
-        append_bytes(mut mac_input, encrypted.clone())
-        let mac_want: Vec<u8> = mac_compute(t.mac_in.clone(), t.mac_in_name, mac_input.clone())
+        append_bytes(mut mac_input, encrypted)
+        let mac_want: Vec<u8> = mac_compute(t.mac_in, t.mac_in_name, mac_input)
         if !std.crypto.ct_eq(mac_want, mac_got) {
             fail .CryptoError
         }
-        let dec_res = try { neotales.crypto.aes256_ctr_apply(t.key_in.clone(), t.iv_in.clone(), encrypted)? }
+        let dec_res = try { neotales.crypto.aes256_ctr_apply(t.key_in, t.iv_in, encrypted)? }
         let body_plain: Vec<u8> = match dec_res { .Ok(v) => v, .Err(_) => fail .CryptoError }
         defer wipe_bytes(mut body_plain)
         consume(mut t, total)
@@ -674,7 +696,7 @@ pub fn Transport.recv_packet(mut t: Transport) -> Option<Vec<u8>> fails { SshErr
             return .None
         }
         let first_block: Vec<u8> = t.inbuf.slice(base, base + 16u64)
-        let peek_res = try { neotales.crypto.aes256_ctr_apply(t.key_in.clone(), t.iv_in.clone(), first_block)? }
+        let peek_res = try { neotales.crypto.aes256_ctr_apply(t.key_in, t.iv_in, first_block)? }
         let peek_plain: Vec<u8> = match peek_res { .Ok(v) => v, .Err(_) => fail .CryptoError }
         defer wipe_bytes(mut peek_plain)
         let real_body_len: u64 = read_u32_be(peek_plain, 0u64)
@@ -693,14 +715,14 @@ pub fn Transport.recv_packet(mut t: Transport) -> Option<Vec<u8>> fails { SshErr
         }
         let encrypted: Vec<u8> = t.inbuf.slice(base, base + 4u64 + real_body_len)
         let mac_got: Vec<u8> = t.inbuf.slice(base + 4u64 + real_body_len, base + total)
-        let dec_res = try { neotales.crypto.aes256_ctr_apply(t.key_in.clone(), t.iv_in.clone(), encrypted)? }
+        let dec_res = try { neotales.crypto.aes256_ctr_apply(t.key_in, t.iv_in, encrypted)? }
         let frame_plain: Vec<u8> = match dec_res { .Ok(v) => v, .Err(_) => fail .CryptoError }
         defer wipe_bytes(mut frame_plain)
         let mac_input: Vec<u8> = []
         defer wipe_bytes(mut mac_input)
         write_u32_be(mut mac_input, seq & 0xFFFFFFFFu64)
-        append_bytes(mut mac_input, frame_plain.clone())
-        let mac_want: Vec<u8> = mac_compute(t.mac_in.clone(), t.mac_in_name, mac_input.clone())
+        append_bytes(mut mac_input, frame_plain)
+        let mac_want: Vec<u8> = mac_compute(t.mac_in, t.mac_in_name, mac_input)
         if !std.crypto.ct_eq(mac_want, mac_got) {
             fail .CryptoError
         }
