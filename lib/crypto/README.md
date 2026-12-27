@@ -1,6 +1,6 @@
 # neotales.crypto
 
-Pure Blood AES, PBKDF2, scrypt, bcrypt_pbkdf, SHAKE, ECDSA, RSA, ML-DSA, ML-KEM, X-Wing, HPKE, Shamir, and HOTP/TOTP primitives built only on Blood `std`.
+Pure Blood AES (including AES-KW and AES-KWP key wrapping), PBKDF2, scrypt, bcrypt_pbkdf, SHAKE, ECDSA and ECDH on P-256, P-384, and P-521, RSA, ML-DSA, ML-KEM-512, ML-KEM-768, and ML-KEM-1024, X-Wing, HPKE, Shamir, and HOTP/TOTP primitives built only on Blood `std`.
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/blood)
 
@@ -66,7 +66,28 @@ provide { std.sys.Random.Fixed } {
 }
 ```
 
-**Establish a shared secret with ML-KEM.** 🔐 FIPS 203 ML-KEM-768 and ML-KEM-1024 use `MlKemKeypair`, `MlKemEncapsulationKey`, `MlKemDecapsulationKey`, and `MlKemSharedSecret`. Pick the parameter set with `.MlKem768` or `.MlKem1024`.
+**Wrap key material with AES-KW or AES-KWP.** 🔐 RFC 3394 AES-KW wraps a multiple of 8 bytes with at least two blocks, and RFC 5649 AES-KWP wraps any non-empty plaintext length. Unwrap verifies the IV or AIV in constant time and returns no key material on an integrity failure.
+
+```blood
+let kek = [0u8; 16]
+let wrapped = neotales.crypto.aes128_kw_wrap(kek, [1u8; 16])?
+assert std.crypto.ct_eq(neotales.crypto.aes128_kw_unwrap(kek, wrapped)?, [1u8; 16])
+let wrapped_padded = neotales.crypto.aes128_kwp_wrap(kek, b"hello blood")?
+assert std.crypto.ct_eq(neotales.crypto.aes128_kwp_unwrap(kek, wrapped_padded)?, b"hello blood")
+```
+
+**Establish a shared secret with ECDH.** 🔐 `P256SecretKey`, `P384SecretKey`, and `P521SecretKey` each expose `diffie_hellman(peer)`, which rejects an off-curve peer and a wiped secret key. Both parties derive the same shared secret.
+
+```blood
+provide { std.sys.Random.Fixed } {
+    let alice = neotales.crypto.P256SecretKey.generate()?
+    let bob = neotales.crypto.P256SecretKey.generate()?
+    let shared = alice.diffie_hellman(bob.public_key())?
+    assert std.crypto.ct_eq(shared, bob.diffie_hellman(alice.public_key())?)
+}
+```
+
+**Establish a shared secret with ML-KEM.** 🔐 FIPS 203 ML-KEM-512, ML-KEM-768, and ML-KEM-1024 use `MlKemKeypair`, `MlKemEncapsulationKey`, `MlKemDecapsulationKey`, and `MlKemSharedSecret`. Pick the parameter set with `.MlKem512`, `.MlKem768`, or `.MlKem1024`.
 
 ```blood
 provide { std.sys.Random.Live } {
