@@ -153,6 +153,8 @@ assert neotales.crypto.OtpAuthUri.parse(neotales.crypto.OtpAuthUri.format(parsed
 
 **Seal a payload envelope with a companion package.** 📦 Wire-format envelopes live in [`neotales.crypto.aesgcm`](aesgcm/README.md) for single-shot PBKDF2 plus AES-GCM and [`neotales.crypto.aescbc`](aescbc/README.md) for single-shot PBKDF2 plus AES-CBC with encrypt-then-MAC. Both build on the primitives in this package.
 
+**Read the deep-dive docs.** 📚 [Algorithms](docs/algorithms.md) is the full primitive matrix with a supported vs not yet supported table. [Security and hygiene](docs/security-and-hygiene.md) states the wipe rules and the constant-time boundaries. [Recipes](docs/recipes.md) collects pasteable snippets for KEMs, HPKE, signing, KDFs, wrapping, Shamir, and OTPs.
+
 ## Licence
 
 [MIT](../../LICENSE.md)
