@@ -9,7 +9,7 @@ Builds `neotales.exec` commands for 28 script runtimes without inserting argumen
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/run_script
+blood pkg add github:neotales/blood@v0.0.3 --path lib/run_script --name neotales.run_script
 ```
 
 ## What you can do ▶️

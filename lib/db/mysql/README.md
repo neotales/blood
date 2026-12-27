@@ -9,7 +9,7 @@ Adapts the `neotales.mysql` client to the shared `neotales.db` service.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/db/mysql
+blood pkg add github:neotales/blood@v0.0.3 --path lib/db/mysql --name neotales.db.mysql
 ```
 
 ## What you can do

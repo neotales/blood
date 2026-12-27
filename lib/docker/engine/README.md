@@ -9,7 +9,7 @@ Models selected Docker Engine API v1.47 routes and sends them through a mockable
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/docker/engine
+blood pkg add github:neotales/blood@v0.0.3 --path lib/docker/engine --name neotales.docker
 ```
 
 The Unix-socket transport uses FFI. Declare `Dep { name: "neotales.docker", allow_ffi: true }` to use it.

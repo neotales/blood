@@ -9,7 +9,7 @@ Linux package manager CLI backends for apt, pacman, dnf, yum, apk, zypper, and f
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/ospm/linux
+blood pkg add github:neotales/blood@v0.0.3 --path lib/ospm/linux --name neotales.ospm.linux
 ```
 
 This package depends on `neotales.ospm.core` and `neotales.exec`. Every failure surfaces as a sanitized `neotales.ospm.core.OspmError`.

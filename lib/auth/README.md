@@ -9,7 +9,7 @@ Provides tenant-scoped sign-in, sessions, MFA, authorization, and offline JWT ve
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/auth
+blood pkg add github:neotales/blood@v0.0.3 --path lib/auth --name neotales.auth
 ```
 
 The package declares `caps: [.Random, .Clock]`.

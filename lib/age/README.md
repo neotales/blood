@@ -9,7 +9,7 @@ Encrypt and decrypt age v1 files using X25519, scrypt-passphrase, and supported 
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/age
+blood pkg add github:neotales/blood@v0.0.3 --path lib/age --name neotales.age
 ```
 
 No FFI; dependencies are declared by the package manifest.

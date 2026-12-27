@@ -9,7 +9,7 @@ Selects and dispatches to system and language package managers through one `Mana
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/ospm/facade
+blood pkg add github:neotales/blood@v0.0.3 --path lib/ospm/facade --name neotales.ospm
 ```
 
 ## What you can do

@@ -9,7 +9,7 @@ A standalone Hrana v2 and v3 HTTP client and codec for libSQL and Turso servers 
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/libsql
+blood pkg add github:neotales/blood@v0.0.3 --path lib/libsql --name neotales.libsql
 ```
 
 This package has no dependency on `neotales.db`. TLS endpoints such as `libsql://`, `https://`, and `wss://` fail closed with `LibsqlError.Connection` in `LibsqlClient.new`. A TLS endpoint never falls back to plaintext.

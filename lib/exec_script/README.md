@@ -9,7 +9,7 @@ Parses and runs portable command scripts without invoking a shell.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/exec_script
+blood pkg add github:neotales/blood@v0.0.3 --path lib/exec_script --name neotales.exec_script
 ```
 
 ## What you can do

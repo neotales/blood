@@ -9,7 +9,7 @@ Starts and cleans up ephemeral Docker containers through the Docker Engine API.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/test_containers
+blood pkg add github:neotales/blood@v0.0.3 --path lib/test_containers --name neotales.test_containers
 ```
 
 ## What you can do

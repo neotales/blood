@@ -9,7 +9,7 @@ Builds Windows package-manager commands and local installer plans.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/ospm/windows
+blood pkg add github:neotales/blood@v0.0.3 --path lib/ospm/windows --name neotales.ospm.windows
 ```
 
 ## What you can do

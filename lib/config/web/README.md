@@ -9,7 +9,7 @@ Loads `neotales.web.WebConfig` from a config snapshot and exposes a non-secret d
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/config/web
+blood pkg add github:neotales/blood@v0.0.3 --path lib/config/web --name neotales.config.web
 ```
 
 The `neotales.config` dependency uses `allow_ffi: true` with caps `[.Clock, .Fs, .Net, .Env, .Process, .Random, .Stdio]`. Blood and `pkg/http` are pre-alpha and unaudited.

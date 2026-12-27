@@ -9,7 +9,7 @@ Connects Cloudflare D1 to the shared `neotales.db` query and migration APIs.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/db/d1
+blood pkg add github:neotales/blood@v0.0.3 --path lib/db/d1 --name neotales.db.d1
 ```
 
 ## What you can do

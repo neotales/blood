@@ -9,7 +9,7 @@ Pure Blood AES, PBKDF2, bcrypt_pbkdf, SHAKE, ECDSA, RSA, and ML-DSA primitives b
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/crypto
+blood pkg add github:neotales/blood@v0.0.3 --path lib/crypto --name neotales.crypto
 ```
 
 Blood and this package are pre-alpha and unaudited. Do not use this package in production or for secrets exposed to timing or cache observers. Nothing here is constant-time, and CBC and CTR modes provide no integrity on their own.

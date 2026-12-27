@@ -9,7 +9,7 @@ Build, render, and manage macOS launchd jobs through a mockable Blood service.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/darwin/launchd
+blood pkg add github:neotales/blood@v0.0.3 --path lib/darwin/launchd --name neotales.darwin.launchd
 ```
 
 No FFI; the Live layer uses neotales.exec.

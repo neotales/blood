@@ -9,7 +9,7 @@ Connects to NATS for core pub/sub and request-reply messaging.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/nats
+blood pkg add github:neotales/blood@v0.0.3 --path lib/nats --name neotales.nats
 ```
 
 ## What you can do

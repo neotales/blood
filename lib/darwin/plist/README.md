@@ -9,7 +9,7 @@ Parses and writes XML and binary Apple property lists with bounded input and out
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/darwin/plist
+blood pkg add github:neotales/blood@v0.0.3 --path lib/darwin/plist --name neotales.darwin.plist
 ```
 
 ## What you can do

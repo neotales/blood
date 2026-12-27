@@ -9,7 +9,7 @@ Connects to MySQL with text and binary protocol support, authentication, and a c
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/mysql
+blood pkg add github:neotales/blood@v0.0.3 --path lib/mysql --name neotales.mysql
 ```
 
 ## What you can do

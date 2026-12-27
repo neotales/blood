@@ -9,7 +9,7 @@ Parse Linux mount tables and inspect entries through a mockable Blood service.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/linux/mounts
+blood pkg add github:neotales/blood@v0.0.3 --path lib/linux/mounts --name neotales.linux.mounts
 ```
 
 No FFI; the live layer uses std.sys.Fs.

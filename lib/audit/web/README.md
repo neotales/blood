@@ -9,7 +9,7 @@ Maps web events to audit records and mounts a tenant-scoped audit history endpoi
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/audit/web
+blood pkg add github:neotales/blood@v0.0.3 --path lib/audit/web --name neotales.audit.web
 ```
 
 ## What you can do

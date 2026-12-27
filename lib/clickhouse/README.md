@@ -9,7 +9,7 @@ Query ClickHouse over HTTP with a Blood client, transport seam, and JSON codecs.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/clickhouse
+blood pkg add github:neotales/blood@v0.0.3 --path lib/clickhouse --name neotales.clickhouse
 ```
 
 No FFI; the package has no runtime dependencies.

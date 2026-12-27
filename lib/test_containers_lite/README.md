@@ -9,7 +9,7 @@ Run ephemeral Docker containers from Blood integration tests using the Docker CL
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/test_containers_lite
+blood pkg add github:neotales/blood@v0.0.3 --path lib/test_containers_lite --name neotales.test_containers_lite
 ```
 
 No FFI; depends on neotales.exec.

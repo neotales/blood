@@ -9,7 +9,7 @@ ClickHouse support for the unified `neotales.db.Db` service, with value conversi
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/db/clickhouse
+blood pkg add github:neotales/blood@v0.0.3 --path lib/db/clickhouse --name neotales.db.clickhouse
 ```
 
 ## What you can do

@@ -9,7 +9,7 @@ Reads and updates Windows filesystem discretionary access control lists.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/win/acl
+blood pkg add github:neotales/blood@v0.0.3 --path lib/win/acl --name neotales.win.acl
 ```
 
 ## What you can do

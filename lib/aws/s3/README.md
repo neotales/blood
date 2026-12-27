@@ -9,7 +9,7 @@ Signs S3 requests with SigV4 and provides bucket, object, multipart, and presign
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/aws/s3
+blood pkg add github:neotales/blood@v0.0.3 --path lib/aws/s3 --name neotales.aws.s3
 ```
 
 ## What you can do

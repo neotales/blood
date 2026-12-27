@@ -9,7 +9,7 @@ Manages systemd services and timers through `systemctl` and parses unit files.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/linux/systemd
+blood pkg add github:neotales/blood@v0.0.3 --path lib/linux/systemd --name neotales.linux.systemd
 ```
 
 ## What you can do

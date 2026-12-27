@@ -9,7 +9,7 @@ Route events to configured notification sinks with bounded retries and queueing.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/notifications
+blood pkg add github:neotales/blood@v0.0.3 --path lib/notifications --name neotales.notifications
 ```
 
 Declare the required HTTP, logging, retry, resilience, and UUID capabilities in the dependency `caps` fields.

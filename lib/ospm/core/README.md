@@ -9,7 +9,7 @@ Provide shared validation and security primitives for ospm backends.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/ospm/core
+blood pkg add github:neotales/blood@v0.0.3 --path lib/ospm/core --name neotales.ospm.core
 ```
 
 No FFI; zero dependencies.

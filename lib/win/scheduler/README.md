@@ -9,7 +9,7 @@ Windows Task Scheduler access in pure Blood over Task Scheduler 2.0 XML and `sch
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/win/scheduler
+blood pkg add github:neotales/blood@v0.0.3 --path lib/win/scheduler --name neotales.win.scheduler
 ```
 
 The `Live` layer needs `std.sys.Host` wired alongside because it provides `Process`, `Env`, and `Fs`. Off Windows, `Live` reports `is_supported() == false` and other operations fail with `SchedulerError.UnsupportedPlatform` before any command runs.

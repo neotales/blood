@@ -9,7 +9,7 @@ Expands environment templates and builds environment edits, with separate APIs f
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/os/env
+blood pkg add github:neotales/blood@v0.0.3 --path lib/os/env --name neotales.os.env
 ```
 
 ## What you can do 🌱

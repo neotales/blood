@@ -9,7 +9,7 @@ Provides one secrets API over local encrypted stores, OS keyrings, and remote se
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/vaults
+blood pkg add github:neotales/blood@v0.0.3 --path lib/vaults --name neotales.vaults
 ```
 
 Dependencies on `neotales.os.keyring` and `neotales.os.env` require `allow_ffi: true`. Remote HTTPS operations fail closed because Blood does not yet provide TLS; plaintext HTTP is restricted to numeric loopback unless trusted code opts in.

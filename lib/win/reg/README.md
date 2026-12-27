@@ -9,7 +9,7 @@ Reads and changes Windows Registry values through a mockable service layer.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/win/reg
+blood pkg add github:neotales/blood@v0.0.3 --path lib/win/reg --name neotales.win.reg
 ```
 
 Add `Dep { name: "neotales.win.reg", allow_ffi: true }`. Native calls work on Windows; other platforms return `UnsupportedPlatform`. `delete_tree` is irreversible, so use the memory layer in tests.

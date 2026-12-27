@@ -9,7 +9,7 @@ Merges layered configuration sources into an immutable snapshot with typed reads
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/config
+blood pkg add github:neotales/blood@v0.0.3 --path lib/config --name neotales.config
 ```
 
 The package depends on `neotales.os.env` and `neotales.vaults` with FFI enabled; declare `allow_ffi: true` for those dependencies.

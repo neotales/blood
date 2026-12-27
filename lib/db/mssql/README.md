@@ -9,7 +9,7 @@ Adapt the MSSQL client to the shared neotales.db service API.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/db/mssql
+blood pkg add github:neotales/blood@v0.0.3 --path lib/db/mssql --name neotales.db.mssql
 ```
 
 No FFI; depends on neotales.db and neotales.mssql.

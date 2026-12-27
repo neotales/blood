@@ -9,7 +9,7 @@ One `(service, account)` secret API over the Windows Credential Manager, the Lin
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/os/keyring
+blood pkg add github:neotales/blood@v0.0.3 --path lib/os/keyring --name neotales.os.keyring
 ```
 
 External consumers need `allow_ffi: true` on `neotales.os.keyring` and on all three native dependencies: `neotales.win.cred`, `neotales.linux.libsecret`, and `neotales.darwin.keychain`.

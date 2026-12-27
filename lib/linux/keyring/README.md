@@ -9,7 +9,7 @@ Reads and changes Linux kernel keyrings through native syscalls.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/linux/keyring
+blood pkg add github:neotales/blood@v0.0.3 --path lib/linux/keyring --name neotales.linux.keyring
 ```
 
 Add `Dep { name: "neotales.linux.keyring", allow_ffi: true }` to enable the native C shim.

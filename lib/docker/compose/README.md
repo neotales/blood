@@ -9,7 +9,7 @@ Parse and normalize a bounded Docker Compose model into a deterministic plan.
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.0 --path lib/docker/compose
+blood pkg add github:neotales/blood@v0.0.3 --path lib/docker/compose --name neotales.docker.compose
 ```
 
 Manifest requires FFI access via neotales.os.env (`allow_ffi: true`).
