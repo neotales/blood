@@ -199,6 +199,7 @@ pub fn NatsClient.close(mut c: NatsClient) -> () needs { std.sys.Net } {
     c.inbox.clear()
     c.inbox_pos = 0u64
     c.pending = []
+    c.config_state.auth = NatsAuth.None
     let fd = std.os.from_raw(c.raw_fd_value)
     std.sys.Net.close_quiet(move fd)
     ()
@@ -216,9 +217,9 @@ pub fn NatsClient.publish(mut c: NatsClient, subject: str, payload: [u8]) -> () 
 /// is built.
 pub fn NatsClient.publish_with_headers(mut c: NatsClient, subject: str, headers: Vec<(str, str)>, payload: [u8]) -> () needs { std.sys.Net, std.sys.Clock } fails { NatsError } {
     check_open(c)?
-    let hdr_len = encode_headers(headers)?.len()
-    check_payload_size(c, hdr_len, payload.len())?
-    send_frame(mut c, encode_hpub(subject, .None, headers, payload)?, c.config_state.request_timeout_ms)?
+    let hdr_bytes = encode_headers(headers)?
+    check_payload_size(c, hdr_bytes.len(), payload.len())?
+    send_frame(mut c, encode_hpub_encoded(subject, .None, hdr_bytes, payload)?, c.config_state.request_timeout_ms)?
 }
 
 /// Publishes `payload` to `subject` with a `reply_to` subject.
@@ -231,9 +232,9 @@ pub fn NatsClient.publish_with_reply(mut c: NatsClient, subject: str, reply_to: 
 /// Publishes with headers and a reply subject (JetStream helpers).
 pub fn NatsClient.publish_with_headers_and_reply(mut c: NatsClient, subject: str, reply_to: str, headers: Vec<(str, str)>, payload: [u8]) -> () needs { std.sys.Net, std.sys.Clock } fails { NatsError } {
     check_open(c)?
-    let hdr_len = encode_headers(headers)?.len()
-    check_payload_size(c, hdr_len, payload.len())?
-    send_frame(mut c, encode_hpub(subject, .Some(reply_to.clone()), headers, payload)?, c.config_state.request_timeout_ms)?
+    let hdr_bytes = encode_headers(headers)?
+    check_payload_size(c, hdr_bytes.len(), payload.len())?
+    send_frame(mut c, encode_hpub_encoded(subject, .Some(reply_to.clone()), hdr_bytes, payload)?, c.config_state.request_timeout_ms)?
 }
 
 /// Subscribes to `subject` and returns the subscription.
@@ -376,7 +377,7 @@ priv fn past_deadline(deadline: u64) -> bool needs { std.sys.Clock } {
 /// Lower-cases ASCII letters.
 priv fn lower_ascii_nats(s: str) -> str {
     let bytes = std.bytes.of_str(s)
-    let out: Vec<u8> = []
+    let out = Vec.with_capacity<u8>(bytes.len())
     let i = 0u64
     while i < bytes.len() {
         let b = bytes[i]
@@ -414,7 +415,7 @@ pub fn sanitize_server_err(raw: str) -> NatsError {
 /// Upper-cases ASCII letters.
 priv fn upper_ascii_nats(s: str) -> str {
     let bytes = std.bytes.of_str(s)
-    let out: Vec<u8> = []
+    let out = Vec.with_capacity<u8>(bytes.len())
     let i = 0u64
     while i < bytes.len() {
         let b = bytes[i]
@@ -428,18 +429,30 @@ priv fn upper_ascii_nats(s: str) -> str {
     std.text.from_utf8_lossy(out)
 }
 
-/// Sets non-blocking mode on the client's socket, ignoring failure.
-priv fn set_nonblocking_quiet(mut c: NatsClient, on: bool) -> () needs { std.sys.Net } {
+/// Sets non-blocking mode on the client's socket, failing
+/// closed on any `IoError`: the client is closed and a
+/// `Connection` error propagates. A socket whose mode could
+/// not be set must never reach the deadline loops in
+/// `send_frame`/`recv_once`, where a silently blocking socket
+/// would hang past every timeout.
+priv fn set_nonblocking_checked(mut c: NatsClient, on: bool) -> () needs { std.sys.Net } fails { NatsError } {
     let fd = std.os.from_raw(c.raw_fd_value)
-    let done: bool = try {
+    let failed = false
+    let _ran: bool = try {
         std.sys.Net.set_nonblocking(fd, on)?
         true
     } catch {
-        std.sys.IoError { .. } => false,
+        err => {
+            let _ = err
+            failed = true
+            false
+        },
     }
     let raw = std.os.into_raw(fd)
     c.raw_fd_value = raw
-    let _ = done
+    if failed {
+        fail fail_close(mut c, NatsError.Connection { message: "could not set nats socket to non-blocking mode" })
+    }
     ()
 }
 
@@ -512,11 +525,7 @@ priv fn send_frame(mut c: NatsClient, move frame: Vec<u8>, timeout_ms: u64) -> (
     let raw = std.os.into_raw(fd)
     c.raw_fd_value = raw
     let wipe_view = tx.slice_mut(0u64, tx.len())
-    let wi = 0u64
-    while wi < wipe_view.len() {
-        wipe_view[wi] = 0u8
-        wi = wi + 1u64
-    }
+    std.mem.volatile_zero_slice(mut wipe_view)
     match failure {
         .Some(err) => fail fail_close(mut c, err),
         .None => (),
@@ -576,7 +585,7 @@ priv enum PumpOutcome {
 /// Approximate buffered size of `msg` (payload + header bytes).
 priv fn message_bytes(msg: NatsMessage) -> u64 {
     let total = msg.payload.len()
-    for pair in msg.headers.clone() {
+    for pair in msg.headers.view_of() {
         total = total + pair.0.len() + pair.1.len() + 4u64
     }
     total
@@ -794,7 +803,7 @@ priv fn take_pending_for(mut c: NatsClient, sid: u64) -> Option<NatsMessage> {
 /// Runs the INFO/CONNECT/PING handshake on a dialed client.
 /// Every failure path closes the socket first.
 priv fn handshake_nats(move c: NatsClient, cfg: NatsConfig) -> NatsClient needs { std.sys.Net, std.sys.Clock } fails { NatsError } {
-    set_nonblocking_quiet(mut c, true)
+    set_nonblocking_checked(mut c, true)?
     let deadline = deadline_ms(cfg.connect_timeout_ms)
     let info: Option<ServerInfo> = .None
     while info.is_none() && !past_deadline(deadline) {
@@ -915,17 +924,21 @@ priv fn request_inner(mut c: NatsClient, subject: str, headers_opt: Option<Vec<(
     if timeout_ms == 0u64 || timeout_ms > 300000u64 {
         fail NatsError.InvalidConfig { message: "request timeout must be between 1 and 300000 ms" }
     }
-    let hdr_len = match headers_opt.clone() {
-        .Some(hdrs) => encode_headers(hdrs)?.len(),
-        .None => 0u64,
+    // Headers are encoded ONCE here: the bytes size-check the
+    // request and are reused verbatim for the HPUB frame below.
+    let hdr_bytes: Vec<u8> = match headers_opt.clone() {
+        .Some(hdrs) => encode_headers(hdrs)?,
+        .None => [],
     }
-    check_payload_size(c, hdr_len, payload.len())?
+    let has_headers = headers_opt.is_some()
+    check_payload_size(c, hdr_bytes.len(), payload.len())?
     let inbox = make_inbox_subject()?
     let sub = NatsClient.subscribe_queue(mut c, inbox, "")?
     let published: Option<NatsError> = try {
-        match headers_opt.clone() {
-            .Some(hdrs) => c.publish_with_headers_and_reply(subject, inbox, hdrs, payload)?,
-            .None => c.publish_with_reply(subject, inbox, payload)?,
+        if has_headers {
+            send_frame(mut c, encode_hpub_encoded(subject, .Some(inbox.clone()), hdr_bytes, payload)?, c.config_state.request_timeout_ms)?
+        } else {
+            c.publish_with_reply(subject, inbox, payload)?
         }
         .None
     } catch {
