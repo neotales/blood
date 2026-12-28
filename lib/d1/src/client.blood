@@ -80,18 +80,18 @@ priv fn io_retryable(err: std.sys.IoError) -> bool {
     }
 }
 
-/// Number of non-blocking progress polls budgeted for
-/// `timeout_ms` milliseconds of waiting. Each poll is one
-/// `send_from`/`recv_upto` syscall pair (roughly a microsecond),
-/// so the budget approximates the timeout.
-priv fn timeout_poll_budget(timeout_ms: u64) -> u64 {
-    if timeout_ms == 0u64 {
-        DEFAULT_TIMEOUT_MS * 1000u64
-    } else if timeout_ms > 18446744073709551615u64 / 1000u64 {
+/// Saturating wall-clock deadline (`std.perf.now_ns()` reading)
+/// `timeout_ms` milliseconds from now. A zero timeout means the
+/// default; the millisecond-to-nanosecond conversion and the
+/// addition both saturate instead of wrapping.
+priv fn saturation_deadline_ns(timeout_ms: u64) -> u64 {
+    let effective_ms = if timeout_ms == 0u64 { DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    let budget_ns = if effective_ms > 18446744073709551615u64 / 1000000u64 {
         18446744073709551615u64
     } else {
-        timeout_ms * 1000u64
+        effective_ms * 1000000u64
     }
+    std.u64.saturating_add(std.perf.now_ns(), budget_ns)
 }
 
 /// Whether `[u8]` contains the CRLF head terminator (the early
@@ -113,20 +113,17 @@ priv fn head_terminated(bytes: [u8]) -> bool {
 ///
 /// `timeout_ms` is enforced on connect exactly (passed to
 /// `Net.connect` as a `Timespec`) and bounds the total
-/// non-blocking send/read waiting: the socket is switched to
-/// non-blocking and would-block polls share one budget of
-/// `timeout_ms * 1000` polls (see `timeout_poll_budget`), after
-/// which the call fails with `Connection` instead of hanging on
-/// a stalled peer. The poll-based design (rather than
-/// `std.sys.Poll`/`std.time.Timer`) keeps this function's
-/// `needs { std.sys.Net }` signature, which `neotales.db.d1`
-/// depends on; widening the service set would break that
-/// adapter. Reads are clamped to
+/// non-blocking send/read waiting against one saturating
+/// wall-clock deadline (`saturation_deadline_ns`): the socket
+/// is switched to non-blocking and each would-block poll
+/// sleeps 1 ms (`std.sys.Clock.sleep`) instead of busy-spinning,
+/// after which the call fails with `Connection` instead of
+/// hanging on a stalled peer. Reads are clamped to
 /// `min(64 KiB, MAX_RESPONSE_BYTES - received + 1)` so the
 /// response cap cannot be overshot by a full chunk, and a head
 /// that grows past `MAX_HEAD_BYTES` without its terminator
 /// fails immediately.
-priv fn tcp_round_trip(address: str, request: D1HttpRequest, timeout_ms: u64) -> D1HttpResponse needs { std.sys.Net } fails { D1Error } {
+priv fn tcp_round_trip(address: str, request: D1HttpRequest, timeout_ms: u64) -> D1HttpResponse needs { std.sys.Net, std.sys.Clock } fails { D1Error } {
     request.validate()?
     let addr = try { std.sys.SocketAddr.parse(address)? } catch { std.Malformed { .. } => fail D1Error.Connection { message: "invalid d1 tcp address" } }
     let timeout: Option<std.os.Timespec> = if timeout_ms == 0u64 {
@@ -149,10 +146,12 @@ priv fn tcp_round_trip(address: str, request: D1HttpRequest, timeout_ms: u64) ->
         .Some(_) => fail D1Error.Connection { message: "could not configure d1 tcp socket" },
         .None => (),
     }
-    let budget = timeout_poll_budget(timeout_ms)
-    let polls = 0u64
+    let deadline_ns = saturation_deadline_ns(timeout_ms)
     let sent = 0u64
     while sent < tx.len() {
+        if std.perf.now_ns() >= deadline_ns {
+            fail D1Error.Connection { message: "d1 tcp send timed out" }
+        }
         let step: Option<u64> = try { .Some(std.sys.Net.send_from(fd, tx, sent)?) } catch {
             err => {
                 if io_retryable(err) {
@@ -165,24 +164,19 @@ priv fn tcp_round_trip(address: str, request: D1HttpRequest, timeout_ms: u64) ->
         match step {
             .Some(n) => {
                 if n == 0u64 {
-                    polls += 1u64
-                    if polls > budget {
-                        fail D1Error.Connection { message: "d1 tcp send timed out" }
-                    }
+                    fail D1Error.Connection { message: "could not send d1 request" }
                 } else {
                     sent += n
                 }
             }
-            .None => {
-                polls += 1u64
-                if polls > budget {
-                    fail D1Error.Connection { message: "d1 tcp send timed out" }
-                }
-            }
+            .None => std.sys.Clock.sleep(std.time.millis(1)),
         }
     }
     let buf = std.bytes.Bytes.new()
     loop (total: u64 = 0u64) {
+        if std.perf.now_ns() >= deadline_ns {
+            fail D1Error.Connection { message: "d1 tcp read timed out" }
+        }
         let want: u64 = if total >= MAX_RESPONSE_BYTES {
             1u64
         } else {
@@ -200,10 +194,7 @@ priv fn tcp_round_trip(address: str, request: D1HttpRequest, timeout_ms: u64) ->
         }
         match step {
             .None => {
-                polls += 1u64
-                if polls > budget {
-                    fail D1Error.Connection { message: "d1 tcp read timed out" }
-                }
+                std.sys.Clock.sleep(std.time.millis(1))
                 continue(total)
             }
             .Some(0u64) => break total,
@@ -231,7 +222,7 @@ priv fn tcp_round_trip(address: str, request: D1HttpRequest, timeout_ms: u64) ->
 /// `address` — prefer `D1Transport.TcpForConfig` (which refuses
 /// `https://` configs) or an `http://` endpoint in front of a
 /// TLS-terminating proxy.
-pub layer D1Transport.Tcp(move address: str): D1Transport needs { std.sys.Net } {
+pub layer D1Transport.Tcp(move address: str): D1Transport needs { std.sys.Net, std.sys.Clock } {
     fn round_trip(request: D1HttpRequest) -> D1HttpResponse fails { D1Error } {
         tcp_round_trip(address, request, DEFAULT_TIMEOUT_MS)?
     }
@@ -244,7 +235,7 @@ pub layer D1Transport.Tcp(move address: str): D1Transport needs { std.sys.Net } 
 /// `timeout_ms` and fails closed with `Connection` on an
 /// `https://` endpoint (never sending the bearer token in
 /// plaintext), exactly like the `*_tcp` client methods.
-pub layer D1Transport.TcpForConfig(move address: str, config: D1Config): D1Transport needs { std.sys.Net } {
+pub layer D1Transport.TcpForConfig(move address: str, config: D1Config): D1Transport needs { std.sys.Net, std.sys.Clock } {
     fn round_trip(request: D1HttpRequest) -> D1HttpResponse fails { D1Error } {
         let ep = config.parsed_endpoint()?
         if ep.is_https() {
@@ -386,21 +377,115 @@ priv fn percent_encoded(token: str) -> str {
     buf.into_str_lossy()
 }
 
+/// Percent-encodes `token` with lowercase hex (`%xx`) — the
+/// other casing a server or proxy might echo it in.
+priv fn percent_encoded_lower(token: str) -> str {
+    let digits = "0123456789abcdef"
+    let buf = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < token.len() {
+        let b = token.byte(i)
+        let unreserved = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+        if unreserved {
+            buf.push_byte(b)
+        } else {
+            buf.push_byte(37u8)
+            buf.push_byte(digits.byte((b / 16u8).to_u64()))
+            buf.push_byte(digits.byte((b % 16u8).to_u64()))
+        }
+        i += 1u64
+    }
+    buf.into_str_lossy()
+}
+
+/// Whether `message` at `at` starts with `bearer ` (ASCII
+/// case-insensitive, the scheme word plus one space).
+priv fn bearer_at(message: str, at: u64) -> bool {
+    if at + 7u64 > message.len() {
+        return false
+    }
+    let want = "bearer "
+    let j = 0u64
+    while j < 7u64 {
+        let b = message.byte(at + j)
+        let lower = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if lower != want.byte(j) {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+/// Replaces every generic `Bearer <token>` run in `message`
+/// (any token, not just the configured one) with
+/// `Bearer <redacted>`.
+priv fn scrub_bearer_runs(message: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < message.len() {
+        if bearer_at(message, i) {
+            buf.push_str("Bearer <redacted>")
+            i += 7u64
+            while i < message.len() {
+                let b = message.byte(i)
+                if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                    break
+                }
+                i += 1u64
+            }
+        } else {
+            buf.push_byte(message.byte(i))
+            i += 1u64
+        }
+    }
+    buf.into_str_lossy()
+}
+
+/// Bounds an error message: strips control characters
+/// (CR/LF/NUL included) and caps the text at 2048 bytes on a
+/// character boundary.
+priv fn bound_error_message(message: str) -> str {
+    let bytes = std.bytes.of_str(message)
+    let clean: Vec<u8> = Vec.with_capacity(bytes.len())
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b >= 32u8 && b != 127u8 {
+            clean.push(b)
+        }
+        i += 1u64
+    }
+    let text = std.text.from_utf8_lossy(clean)
+    if text.len() > 2048u64 {
+        text[0u64..text.floor_char_boundary(2048u64)].clone()
+    } else {
+        text
+    }
+}
+
 /// Replaces any occurrence of the API token in `err`'s message
 /// with `<redacted>` (defense in depth: server text is never
 /// trusted to be credential-free), including the token's
-/// percent-encoded form.
+/// percent-encoded form in either hex casing and any generic
+/// `Bearer <token>` run; the result is then control-stripped
+/// and capped at 2048 bytes.
 priv fn scrub_error(err: D1Error, token: str) -> D1Error {
-    if token.is_empty() {
-        return err.clone()
-    }
     let message = err.message()
-    let clean = message.replace(token, "<redacted>")
-    let encoded = percent_encoded(token)
-    if encoded != token {
-        clean = clean.replace(encoded, "<redacted>")
+    let clean: str = message.clone()
+    if !token.is_empty() {
+        clean = clean.replace(token, "<redacted>")
+        let encoded = percent_encoded(token)
+        if encoded != token {
+            clean = clean.replace(encoded, "<redacted>")
+        }
+        let encoded_lower = percent_encoded_lower(token)
+        if encoded_lower != token && encoded_lower != encoded {
+            clean = clean.replace(encoded_lower, "<redacted>")
+        }
     }
-    rebuild_error(err, clean)
+    clean = scrub_bearer_runs(clean)
+    rebuild_error(err, bound_error_message(clean))
 }
 
 /// Builds the POST request for `path` with JSON `body`, attaching
@@ -433,27 +518,39 @@ priv fn exchange(c: D1Client, req: D1HttpRequest) -> D1HttpResponse needs { D1Tr
 /// The rows of the first query result. An empty `result` on a
 /// single-statement call is a protocol failure, not an empty
 /// success (zero rows still arrive as one result with `[]`).
-priv fn first_rows(results: Vec<D1QueryResult>) -> Vec<D1Row> fails { D1Error } {
+priv fn first_rows(mut results: Vec<D1QueryResult>) -> Vec<D1Row> fails { D1Error } {
     if results.is_empty() {
         fail D1Error.Protocol { message: "d1 response has no result" }
     }
-    results[0].rows.clone()
+    results.reverse()
+    match results.try_pop() {
+        .Some(first) => first.rows,
+        .None => fail D1Error.Protocol { message: "d1 response has no result" },
+    }
 }
 
 /// The first query result; fails with `Protocol` when there are none.
-priv fn first_result(results: Vec<D1QueryResult>) -> D1QueryResult fails { D1Error } {
+priv fn first_result(mut results: Vec<D1QueryResult>) -> D1QueryResult fails { D1Error } {
     if results.is_empty() {
         fail D1Error.Protocol { message: "d1 response has no result" }
     }
-    results[0].clone()
+    results.reverse()
+    match results.try_pop() {
+        .Some(first) => first,
+        .None => fail D1Error.Protocol { message: "d1 response has no result" },
+    }
 }
 
 /// The first raw result; fails with `Protocol` when there are none.
-priv fn first_raw_result(results: Vec<D1RawResult>) -> D1RawResult fails { D1Error } {
+priv fn first_raw_result(mut results: Vec<D1RawResult>) -> D1RawResult fails { D1Error } {
     if results.is_empty() {
         fail D1Error.Protocol { message: "d1 response has no result" }
     }
-    results[0].clone()
+    results.reverse()
+    match results.try_pop() {
+        .Some(first) => first,
+        .None => fail D1Error.Protocol { message: "d1 response has no result" },
+    }
 }
 
 /// The last query result's meta bookmark, if any result exists.
@@ -545,7 +642,7 @@ priv fn client_raw_results(mut c: D1Client, sql: str, params: Vec<D1Value>) -> V
 /// result (rows + meta), advancing the session bookmark.
 pub fn D1Client.execute_with_meta(mut c: D1Client, sql: str, params: Vec<D1Value>) -> D1QueryResult needs { D1Transport } fails { D1Error } {
     let results = client_query_results(mut c, sql, params)?
-    first_result(results)?
+    first_result(mut results)?
 }
 
 /// Runs a statement over the transport; returns rows affected
@@ -557,13 +654,15 @@ pub fn D1Client.execute(mut c: D1Client, sql: str, params: Vec<D1Value>) -> u64 
 
 /// Queries over the transport (`/query`); returns the rows.
 pub fn D1Client.query(mut c: D1Client, sql: str, params: Vec<D1Value>) -> Vec<D1Row> needs { D1Transport } fails { D1Error } {
-    first_rows(client_query_results(mut c, sql, params)?)?
+    let results = client_query_results(mut c, sql, params)?
+    first_rows(mut results)?
 }
 
 /// Queries over the transport (`/raw`); returns the raw result
 /// (`columns` + positional `rows`; call `.to_rows()` for `D1Row`s).
 pub fn D1Client.query_raw(mut c: D1Client, sql: str, params: Vec<D1Value>) -> D1RawResult needs { D1Transport } fails { D1Error } {
-    first_raw_result(client_raw_results(mut c, sql, params)?)?
+    let results = client_raw_results(mut c, sql, params)?
+    first_raw_result(mut results)?
 }
 
 /// Runs `statements` as one batch request over the transport;
@@ -593,7 +692,7 @@ priv fn require_plain_http(c: D1Client) -> () fails { D1Error } {
 
 /// One live-TCP round trip for `req`, failing closed on HTTPS and
 /// applying the config timeout.
-priv fn exchange_tcp(c: D1Client, req: D1HttpRequest) -> D1HttpResponse needs { std.sys.Net } fails { D1Error } {
+priv fn exchange_tcp(c: D1Client, req: D1HttpRequest) -> D1HttpResponse needs { std.sys.Net, std.sys.Clock } fails { D1Error } {
     require_plain_http(c)?
     let ep = c.config_state.parsed_endpoint()?
     let result: Result<D1HttpResponse, D1Error> = try {
@@ -608,7 +707,7 @@ priv fn exchange_tcp(c: D1Client, req: D1HttpRequest) -> D1HttpResponse needs { 
 }
 
 /// Shared live-TCP single-statement path (`/query`).
-priv fn client_query_results_tcp(mut c: D1Client, sql: str, params: Vec<D1Value>) -> Vec<D1QueryResult> needs { std.sys.Net } fails { D1Error } {
+priv fn client_query_results_tcp(mut c: D1Client, sql: str, params: Vec<D1Value>) -> Vec<D1QueryResult> needs { std.sys.Net, std.sys.Clock } fails { D1Error } {
     let path = c.config_state.query_path()?
     let body = encode_query(sql, params)?
     let req = build_request(c, path, body)?
@@ -617,7 +716,7 @@ priv fn client_query_results_tcp(mut c: D1Client, sql: str, params: Vec<D1Value>
 }
 
 /// Shared live-TCP single-statement path (`/raw`).
-priv fn client_raw_results_tcp(mut c: D1Client, sql: str, params: Vec<D1Value>) -> Vec<D1RawResult> needs { std.sys.Net } fails { D1Error } {
+priv fn client_raw_results_tcp(mut c: D1Client, sql: str, params: Vec<D1Value>) -> Vec<D1RawResult> needs { std.sys.Net, std.sys.Clock } fails { D1Error } {
     let path = c.config_state.raw_path()?
     let body = encode_query(sql, params)?
     let req = build_request(c, path, body)?
@@ -626,29 +725,31 @@ priv fn client_raw_results_tcp(mut c: D1Client, sql: str, params: Vec<D1Value>) 
 }
 
 /// Runs one statement over live TCP and returns its full result.
-pub fn D1Client.execute_with_meta_tcp(mut c: D1Client, sql: str, params: Vec<D1Value>) -> D1QueryResult needs { std.sys.Net } fails { D1Error } {
+pub fn D1Client.execute_with_meta_tcp(mut c: D1Client, sql: str, params: Vec<D1Value>) -> D1QueryResult needs { std.sys.Net, std.sys.Clock } fails { D1Error } {
     let results = client_query_results_tcp(mut c, sql, params)?
-    first_result(results)?
+    first_result(mut results)?
 }
 
 /// Runs a statement over live TCP; returns rows affected.
-pub fn D1Client.execute_tcp(mut c: D1Client, sql: str, params: Vec<D1Value>) -> u64 needs { std.sys.Net } fails { D1Error } {
+pub fn D1Client.execute_tcp(mut c: D1Client, sql: str, params: Vec<D1Value>) -> u64 needs { std.sys.Net, std.sys.Clock } fails { D1Error } {
     let result = c.execute_with_meta_tcp(sql, params)?
     result.meta.changes
 }
 
 /// Queries over live TCP (`/query`); returns the rows.
-pub fn D1Client.query_tcp(mut c: D1Client, sql: str, params: Vec<D1Value>) -> Vec<D1Row> needs { std.sys.Net } fails { D1Error } {
-    first_rows(client_query_results_tcp(mut c, sql, params)?)?
+pub fn D1Client.query_tcp(mut c: D1Client, sql: str, params: Vec<D1Value>) -> Vec<D1Row> needs { std.sys.Net, std.sys.Clock } fails { D1Error } {
+    let results = client_query_results_tcp(mut c, sql, params)?
+    first_rows(mut results)?
 }
 
 /// Queries over live TCP (`/raw`); returns the raw result.
-pub fn D1Client.query_raw_tcp(mut c: D1Client, sql: str, params: Vec<D1Value>) -> D1RawResult needs { std.sys.Net } fails { D1Error } {
-    first_raw_result(client_raw_results_tcp(mut c, sql, params)?)?
+pub fn D1Client.query_raw_tcp(mut c: D1Client, sql: str, params: Vec<D1Value>) -> D1RawResult needs { std.sys.Net, std.sys.Clock } fails { D1Error } {
+    let results = client_raw_results_tcp(mut c, sql, params)?
+    first_raw_result(mut results)?
 }
 
 /// Runs `statements` as one batch over live TCP.
-pub fn D1Client.batch_tcp(mut c: D1Client, statements: Vec<D1Statement>) -> Vec<D1QueryResult> needs { std.sys.Net } fails { D1Error } {
+pub fn D1Client.batch_tcp(mut c: D1Client, statements: Vec<D1Statement>) -> Vec<D1QueryResult> needs { std.sys.Net, std.sys.Clock } fails { D1Error } {
     if statements.is_empty() {
         fail D1Error.InvalidConfig { message: "d1 batch requires at least one statement" }
     }

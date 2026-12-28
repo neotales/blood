@@ -118,10 +118,10 @@ priv fn literal_authority(host: str, port_text: str) -> Option<str> {
 /// Resolves an authority to a numeric literal without DNS:
 /// IP literals pass through and `"localhost"` (any case) maps
 /// to `127.0.0.1`. Other hostnames fail — the direct-client
-/// path intentionally needs only `std.sys.Net`, so callers
-/// behind `neotales.db.clickhouse` keep their existing
-/// `needs { std.sys.Net }` wiring; use the `Tcp` transport
-/// layer (which also needs `std.sys.Dns`) for hostnames.
+/// path needs only `std.sys.Net`/`std.sys.Clock` (no DNS), so
+/// callers behind `neotales.db.clickhouse` keep simple wiring;
+/// use the `Tcp` transport layer (which also needs
+/// `std.sys.Dns`) for hostnames.
 priv fn resolve_authority(address: str) -> str fails { ClickhouseError } {
     let parts = parse_authority(address)?
     match literal_authority(parts.0, parts.1) {
@@ -185,17 +185,17 @@ priv fn check_deadline(deadline_ns: u64) -> () fails { ClickhouseError } {
 /// (`timeout_ms`, clamped): the blocking connect is bounded by
 /// the same budget, then the socket goes non-blocking and the
 /// send/read loops retry would-block results until the
-/// deadline — a peer that accepts and stalls, or drips one
-/// byte at a time, times out instead of hanging forever.
-/// (Poll-based waiting would force `std.sys.Poll` into every
-/// direct caller's `needs`, breaking `Net`-only wrappers such
-/// as `neotales.db.clickhouse`; the deadline here is enforced
-/// with the service-free monotonic clock.)
-priv fn tcp_exchange(literal: str, request: ClickhouseRequest, timeout_ms: u64) -> ClickhouseResponse needs { std.sys.Net } fails { ClickhouseError } {
+/// (saturating) deadline, sleeping 1 ms between would-block
+/// polls instead of busy-spinning — a peer that accepts and
+/// stalls, or drips one byte at a time, times out instead of
+/// hanging forever. Reads are clamped to the remaining
+/// response budget so the cap is never overshot by a full
+/// chunk, and a zero-progress send fails cleanly.
+priv fn tcp_exchange(literal: str, request: ClickhouseRequest, timeout_ms: u64) -> ClickhouseResponse needs { std.sys.Net, std.sys.Clock } fails { ClickhouseError } {
     let addr = try { std.sys.SocketAddr.parse(literal)? } catch { std.Malformed { .. } => fail ClickhouseError.Connection { message: "invalid clickhouse tcp address" } }
     let clamped_ms = if timeout_ms > 2147483647u64 { 2147483647u64 } else { timeout_ms }
     let budget_ns = clamped_ms * 1000000u64
-    let deadline_ns = std.perf.now_ns() + budget_ns
+    let deadline_ns = std.u64.saturating_add(std.perf.now_ns(), budget_ns)
     let fd = try { std.sys.Net.connect(addr, std.sys.poll_timespec(.Some(budget_ns)))? } catch {
         std.sys.IoError { .. } => fail ClickhouseError.Connection { message: "could not connect to clickhouse" },
     }
@@ -219,16 +219,26 @@ priv fn tcp_exchange(literal: str, request: ClickhouseRequest, timeout_ms: u64) 
             },
         }
         match step {
+            .Some(0u64) => fail ClickhouseError.Connection { message: "could not send clickhouse request" },
             .Some(n) => sent_at += n,
-            .None => (),
+            .None => std.sys.Clock.sleep(std.time.millis(1)),
         }
     }
     let buf = std.bytes.Bytes.new()
     let done = false
     while !done {
         check_deadline(deadline_ns)?
+        // Clamp the read to the remaining response budget (with
+        // a 1-byte probe at the cap to tell EOF from overshoot)
+        // so the cap is never overshot by a full 64 KiB chunk.
+        let want: u64 = if buf.len() >= DEFAULT_MAX_RESPONSE_BYTES {
+            1u64
+        } else {
+            let left = DEFAULT_MAX_RESPONSE_BYTES - buf.len()
+            if left > 65536u64 { 65536u64 } else { left }
+        }
         let got: Option<u64> = try {
-            .Some(std.sys.Net.recv_upto(fd, mut buf, 65536u64)?)
+            .Some(std.sys.Net.recv_upto(fd, mut buf, want)?)
         } catch {
             err => {
                 if is_retryable(err) {
@@ -246,7 +256,7 @@ priv fn tcp_exchange(literal: str, request: ClickhouseRequest, timeout_ms: u64) 
                     fail ClickhouseError.Protocol { message: "response exceeds maximum size" }
                 }
             },
-            .None => (),
+            .None => std.sys.Clock.sleep(std.time.millis(1)),
         }
     }
     parse_response(buf.view_of())?
@@ -258,7 +268,7 @@ priv fn tcp_exchange(literal: str, request: ClickhouseRequest, timeout_ms: u64) 
 /// `DEFAULT_MAX_RESPONSE_BYTES`), and parses one HTTP/1.1
 /// response. Connect, send, and read share the `timeout_ms`
 /// deadline (`0` means the 30s default, never unbounded).
-priv fn tcp_round_trip(address: str, request: ClickhouseRequest, timeout_ms: u64) -> ClickhouseResponse needs { std.sys.Net } fails { ClickhouseError } {
+priv fn tcp_round_trip(address: str, request: ClickhouseRequest, timeout_ms: u64) -> ClickhouseResponse needs { std.sys.Net, std.sys.Clock } fails { ClickhouseError } {
     request.validate()?
     let effective_ms = if timeout_ms == 0u64 { 30000u64 } else { timeout_ms }
     let literal = resolve_authority(address)?
@@ -270,7 +280,7 @@ priv fn tcp_round_trip(address: str, request: ClickhouseRequest, timeout_ms: u64
 /// encoder emits. Hostnames are resolved via `std.sys.Dns`. A
 /// 30 second overall timeout bounds connect, send, and read;
 /// use `ClickhouseTransport.TcpTimeout` for a different budget.
-pub layer ClickhouseTransport.Tcp(move address: str): ClickhouseTransport needs { std.sys.Net, std.sys.Dns } {
+pub layer ClickhouseTransport.Tcp(move address: str): ClickhouseTransport needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
     fn round_trip(request: ClickhouseRequest) -> ClickhouseResponse fails { ClickhouseError } {
         request.validate()?
         let literal = resolve_authority_dns(address)?
@@ -284,7 +294,7 @@ pub layer ClickhouseTransport.Tcp(move address: str): ClickhouseTransport needs 
 /// The plain-TCP layer with an explicit overall timeout in
 /// milliseconds (connect + send + read). `0` falls back to the
 /// 30 second default rather than waiting forever.
-pub layer ClickhouseTransport.TcpTimeout(move address: str, move timeout_ms: u64): ClickhouseTransport needs { std.sys.Net, std.sys.Dns } {
+pub layer ClickhouseTransport.TcpTimeout(move address: str, move timeout_ms: u64): ClickhouseTransport needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
     fn round_trip(request: ClickhouseRequest) -> ClickhouseResponse fails { ClickhouseError } {
         request.validate()?
         let effective_ms = if timeout_ms == 0u64 { 30000u64 } else { timeout_ms }
@@ -409,6 +419,10 @@ priv fn sanitized_error_message(text: str, password: str) -> str {
         if encoded != password && mut_line.contains(encoded) {
             mut_line = mut_line.replace(encoded, "<redacted>")
         }
+        let encoded_lower = percent_encoded_lower(password)
+        if encoded_lower != password && encoded_lower != encoded && mut_line.contains(encoded_lower) {
+            mut_line = mut_line.replace(encoded_lower, "<redacted>")
+        }
     }
     let bytes = std.bytes.of_str(mut_line)
     let clean: Vec<u8> = []
@@ -426,6 +440,27 @@ priv fn sanitized_error_message(text: str, password: str) -> str {
     } else {
         decoded
     }
+}
+
+/// Percent-encodes `password` with lowercase hex (`%xx`) — the
+/// other casing a proxy or URL echo might carry it in.
+priv fn percent_encoded_lower(password: str) -> str {
+    let digits = "0123456789abcdef"
+    let buf = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < password.len() {
+        let b = password.byte(i)
+        let unreserved = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+        if unreserved {
+            buf.push_byte(b)
+        } else {
+            buf.push_byte(37u8)
+            buf.push_byte(digits.byte((b / 16u8).to_u64()))
+            buf.push_byte(digits.byte((b % 16u8).to_u64()))
+        }
+        i += 1u64
+    }
+    buf.into_str_lossy()
 }
 
 /// Fails with `Server` on an HTTP error status, taking the code
@@ -446,14 +481,32 @@ priv fn check_ok(resp: ClickhouseResponse, password: str) -> () fails { Clickhou
 /// report rows merely scanned by an `INSERT ... SELECT` that
 /// wrote nothing as rows written.
 priv fn summary_rows(resp: ClickhouseResponse) -> u64 {
+    summary_statistics(resp).written_rows
+}
+
+/// The statistics reported in the `X-ClickHouse-Summary` header
+/// (JSON with stringified numbers): `read_rows`, `read_bytes`,
+/// `written_rows`, `written_bytes`, and `elapsed_ns`, each `0`
+/// when absent or unparseable.
+priv fn summary_statistics(resp: ClickhouseResponse) -> ClickhouseStatistics {
     let text = resp.header("X-ClickHouse-Summary")
+    let empty = ClickhouseStatistics.new()
     if text.is_empty() {
-        return 0u64
+        return empty
     }
     let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
     match parsed {
-        .Some(v) => json_summary_u64(v, "written_rows"),
-        .None => 0u64,
+        .Some(v) => ClickhouseStatistics {
+            elapsed: 0.0,
+            rows_read: json_summary_u64(v, "read_rows"),
+            bytes_read: json_summary_u64(v, "read_bytes"),
+            read_rows: json_summary_u64(v, "read_rows"),
+            read_bytes: json_summary_u64(v, "read_bytes"),
+            written_rows: json_summary_u64(v, "written_rows"),
+            written_bytes: json_summary_u64(v, "written_bytes"),
+            elapsed_ns: json_summary_u64(v, "elapsed_ns"),
+        },
+        .None => empty,
     }
 }
 
@@ -470,7 +523,7 @@ priv fn json_summary_u64(v: std.json.Value, key: str) -> u64 {
 }
 
 /// Runs one direct-TCP exchange for `cfg`.
-priv fn exchange(cfg: ClickhouseConfig, req: ClickhouseRequest) -> ClickhouseResponse needs { std.sys.Net } fails { ClickhouseError } {
+priv fn exchange(cfg: ClickhouseConfig, req: ClickhouseRequest) -> ClickhouseResponse needs { std.sys.Net, std.sys.Clock } fails { ClickhouseError } {
     tcp_round_trip(cfg.authority(), req, cfg.timeout_ms)?
 }
 
@@ -489,8 +542,9 @@ priv fn handle_ping(resp: ClickhouseResponse, password: str) -> bool fails { Cli
 /// body; `rows_count` comes from the summary header when present.
 priv fn handle_execute(resp: ClickhouseResponse, password: str) -> ClickhouseResult fails { ClickhouseError } {
     check_ok(resp, password)?
-    let written = summary_rows(resp)
-    ClickhouseResult { columns: [], rows: [], rows_count: written, statistics: ClickhouseStatistics.new() }
+    let statistics = summary_statistics(resp)
+    let written = statistics.written_rows
+    ClickhouseResult { columns: [], rows: [], rows_count: written, statistics }
 }
 
 /// Handles a `query` response by decoding its `JSONCompact` body
@@ -502,7 +556,10 @@ priv fn handle_query(resp: ClickhouseResponse, password: str) -> ClickhouseResul
     while bi < resp.body.len() {
         let b = resp.body[bi]
         if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            // First non-whitespace byte decides: stop here
+            // instead of scanning the rest of a large body.
             is_empty = false
+            break
         }
         bi += 1u64
     }
@@ -514,7 +571,7 @@ priv fn handle_query(resp: ClickhouseResponse, password: str) -> ClickhouseResul
 
 /// Pings the server (`GET /ping` over direct TCP). Returns
 /// `true` on the expected `200 "Ok.\n"` answer.
-pub fn ClickhouseClient.ping(client: ClickhouseClient) -> bool needs { std.sys.Net } fails { ClickhouseError } {
+pub fn ClickhouseClient.ping(client: ClickhouseClient) -> bool needs { std.sys.Net, std.sys.Clock } fails { ClickhouseError } {
     let req = build_request(client.config_state, "GET", "/ping")?
     handle_ping(exchange(client.config_state, req)?, client.config_state.password)?
 }
@@ -540,7 +597,7 @@ priv fn execute_request(cfg: ClickhouseConfig, sql: str, params: Vec<ClickhouseV
 
 /// Runs a statement that needs no rows back (DDL, INSERT,
 /// DELETE, ...) with positional `?` parameters, over direct TCP.
-pub fn ClickhouseClient.execute(client: ClickhouseClient, sql: str, params: Vec<ClickhouseValue>) -> ClickhouseResult needs { std.sys.Net } fails { ClickhouseError } {
+pub fn ClickhouseClient.execute(client: ClickhouseClient, sql: str, params: Vec<ClickhouseValue>) -> ClickhouseResult needs { std.sys.Net, std.sys.Clock } fails { ClickhouseError } {
     let req = execute_request(client.config_state, sql, params)?
     handle_execute(exchange(client.config_state, req)?, client.config_state.password)?
 }
@@ -564,7 +621,7 @@ priv fn query_request(cfg: ClickhouseConfig, sql: str, params: Vec<ClickhouseVal
 
 /// Runs a query with positional `?` parameters and decodes the
 /// `JSONCompact` result, over direct TCP.
-pub fn ClickhouseClient.query(client: ClickhouseClient, sql: str, params: Vec<ClickhouseValue>) -> ClickhouseResult needs { std.sys.Net } fails { ClickhouseError } {
+pub fn ClickhouseClient.query(client: ClickhouseClient, sql: str, params: Vec<ClickhouseValue>) -> ClickhouseResult needs { std.sys.Net, std.sys.Clock } fails { ClickhouseError } {
     let req = query_request(client.config_state, sql, params)?
     handle_query(exchange(client.config_state, req)?, client.config_state.password)?
 }
@@ -594,7 +651,7 @@ priv fn named_request(cfg: ClickhouseConfig, sql: str, params: Vec<(str, Clickho
 /// example `query_named("SELECT ... WHERE id = {p1:Int64}",
 /// [("p1", ClickhouseValue.Int(1i64))])` on the SQL side), over
 /// direct TCP.
-pub fn ClickhouseClient.query_named(client: ClickhouseClient, sql: str, params: Vec<(str, ClickhouseValue)>) -> ClickhouseResult needs { std.sys.Net } fails { ClickhouseError } {
+pub fn ClickhouseClient.query_named(client: ClickhouseClient, sql: str, params: Vec<(str, ClickhouseValue)>) -> ClickhouseResult needs { std.sys.Net, std.sys.Clock } fails { ClickhouseError } {
     let req = named_request(client.config_state, sql, params, true)?
     handle_query(exchange(client.config_state, req)?, client.config_state.password)?
 }
@@ -607,7 +664,7 @@ pub fn ClickhouseClient.query_named_via(client: ClickhouseClient, sql: str, para
 
 /// Runs a statement with named `{name:Type}` parameters and no
 /// rows expected, over direct TCP.
-pub fn ClickhouseClient.execute_named(client: ClickhouseClient, sql: str, params: Vec<(str, ClickhouseValue)>) -> ClickhouseResult needs { std.sys.Net } fails { ClickhouseError } {
+pub fn ClickhouseClient.execute_named(client: ClickhouseClient, sql: str, params: Vec<(str, ClickhouseValue)>) -> ClickhouseResult needs { std.sys.Net, std.sys.Clock } fails { ClickhouseError } {
     let req = named_request(client.config_state, sql, params, false)?
     handle_execute(exchange(client.config_state, req)?, client.config_state.password)?
 }
@@ -672,7 +729,7 @@ priv fn quote_table_name(table: str) -> str fails { ClickhouseError } {
 /// Inserts `rows` into `table` as `FORMAT JSONEachRow`, over
 /// direct TCP, returning how many rows were sent (or the
 /// server-reported written count when it answers with one).
-pub fn ClickhouseClient.insert_json_rows(client: ClickhouseClient, table: str, rows: Vec<Vec<(str, ClickhouseValue)>>) -> u64 needs { std.sys.Net } fails { ClickhouseError } {
+pub fn ClickhouseClient.insert_json_rows(client: ClickhouseClient, table: str, rows: Vec<Vec<(str, ClickhouseValue)>>) -> u64 needs { std.sys.Net, std.sys.Clock } fails { ClickhouseError } {
     let count = rows.len()
     let req = insert_request(client.config_state, table, rows)?
     let done = handle_execute(exchange(client.config_state, req)?, client.config_state.password)?
