@@ -34,6 +34,17 @@ pub fn MysqlPoolConfig.with_validate_on_acquire(move c: MysqlPoolConfig, validat
     c
 }
 
+/// `std.Show` for `MysqlPoolConfig` shows the redacted
+/// connection config (never the dial password) plus the pool
+/// bounds, so a pool config is safe to log or `dbg()`.
+impl std.Show for MysqlPoolConfig {
+    fn show(x: Self, mut s: str) {
+        s.push("MysqlPoolConfig { conn: ")
+        s.push(x.conn.describe())
+        s.push(", max_size: ${x.max_size}, validate_on_acquire: ${x.validate_on_acquire} }")
+    }
+}
+
 /// An owned pool of MySQL connections.
 ///
 /// `MysqlPool` is a plain owned struct holding its idle
@@ -60,6 +71,7 @@ pub struct MysqlPool {
     priv config_state: MysqlPoolConfig,
     priv idle: Vec<MysqlConnection>,
     priv in_use: u64,
+    priv checked_out: Vec<u32>,
 }
 
 /// Builds an empty pool for `config`. Fails with `InvalidConfig`
@@ -68,7 +80,7 @@ pub fn MysqlPool.new(config: MysqlPoolConfig) -> MysqlPool fails { MysqlError } 
     if config.max_size == 0u64 {
         fail MysqlError.InvalidConfig { message: "mysql pool max_size must be at least 1" }
     }
-    MysqlPool { config_state: config.clone(), idle: [], in_use: 0u64 }
+    MysqlPool { config_state: config.clone(), idle: [], in_use: 0u64, checked_out: [] }
 }
 
 /// The configuration this pool was built with.
@@ -103,7 +115,7 @@ pub fn MysqlPool.in_use_count(pool: MysqlPool) -> u64 {
 /// At capacity (no idle connection and `in_use == max_size`)
 /// this fails with `MysqlError.Connection("pool exhausted")`
 /// rather than blocking.
-pub fn MysqlPool.acquire(mut pool: MysqlPool) -> MysqlConnection needs { std.sys.Net, std.sys.Random } fails { MysqlError } {
+pub fn MysqlPool.acquire(mut pool: MysqlPool) -> MysqlConnection needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { MysqlError } {
     while !pool.idle.is_empty() {
         match pool.idle.try_pop() {
             .Some(conn) => {
@@ -126,6 +138,7 @@ pub fn MysqlPool.acquire(mut pool: MysqlPool) -> MysqlConnection needs { std.sys
                     }
                 }
                 pool.in_use += 1u64
+                pool.checked_out.push(conn.connection_id())
                 return conn
             }
             .None => break,
@@ -134,16 +147,47 @@ pub fn MysqlPool.acquire(mut pool: MysqlPool) -> MysqlConnection needs { std.sys
     if pool.in_use < pool.config_state.max_size {
         let conn = MysqlConnection.connect(pool.config_state.conn)?
         pool.in_use += 1u64
+        pool.checked_out.push(conn.connection_id())
         conn
     } else {
         fail MysqlError.Connection { message: "pool exhausted" }
     }
 }
 
+/// Whether `id` is currently checked out of `pool`, and (when
+/// `forget` takes it) removes a single matching entry. The
+/// checked-out connection ids are recorded at `acquire` time,
+/// so `release` can tell its own connections from foreign
+/// ones: releasing a connection this pool never handed out
+/// must not decrement `in_use` or enter the idle list.
+priv fn pool_forget_checked_out(mut pool: MysqlPool, id: u32) -> bool {
+    let kept: Vec<u32> = Vec.with_capacity(pool.checked_out.len())
+    let forgotten = false
+    let idx = 0u64
+    while idx < pool.checked_out.len() {
+        let entry = pool.checked_out[idx]
+        if !forgotten && entry == id {
+            forgotten = true
+        } else {
+            kept.push(entry)
+        }
+        idx += 1u64
+    }
+    if forgotten {
+        pool.checked_out = kept
+    }
+    forgotten
+}
+
 /// Returns `conn` to the pool for reuse by a later `acquire`.
 ///
-/// The pool's in-use count is decremented (guarded against
-/// underflow when handed a foreign connection). A connection
+/// Ownership is verified against the checked-out connection
+/// ids recorded by `acquire`: a foreign connection (never
+/// checked out of this pool, or already released once) is
+/// closed and rejected without decrementing `in_use`, pooling
+/// it, or violating `idle + in_use <= max_size` — its reset
+/// is never attempted either. For a connection this pool did
+/// hand out, the in-use count is decremented. A connection
 /// that is already closed, poisoned (`is_broken`), or still
 /// inside a transaction (`in_transaction`) is closed instead
 /// of being pooled, so neither a corrupt byte stream nor
@@ -153,9 +197,13 @@ pub fn MysqlPool.acquire(mut pool: MysqlPool) -> MysqlConnection needs { std.sys
 /// tables, `autocommit`, advisory locks cleared); if the
 /// reset fails the connection is closed instead. A
 /// connection that would exceed `max_size` idle connections
-/// (for example one not checked out from this pool) is
-/// closed instead of being pooled.
-pub fn MysqlPool.release(mut pool: MysqlPool, move conn: MysqlConnection) -> () needs { std.sys.Net } {
+/// is closed instead of being pooled.
+pub fn MysqlPool.release(mut pool: MysqlPool, move conn: MysqlConnection) -> () needs { std.sys.Net, std.sys.Clock } {
+    if !pool_forget_checked_out(mut pool, conn.connection_id()) {
+        let stray = conn
+        stray.close()
+        return ()
+    }
     if pool.in_use > 0u64 {
         pool.in_use -= 1u64
     }
@@ -187,10 +235,12 @@ pub fn MysqlPool.release(mut pool: MysqlPool, move conn: MysqlConnection) -> () 
     ()
 }
 
-/// Closes every idle connection in the pool. Connections still
-/// checked out are the caller's responsibility; release them
-/// (they will be pooled again) or close them directly.
-pub fn MysqlPool.close_all(mut pool: MysqlPool) -> () needs { std.sys.Net } {
+/// Closes every idle connection in the pool and zeroizes the
+/// retained dial password from the pool configuration.
+/// Connections still checked out are the caller's
+/// responsibility; release them (they will be pooled again)
+/// or close them directly.
+pub fn MysqlPool.close_all(mut pool: MysqlPool) -> () needs { std.sys.Net, std.sys.Clock } {
     while !pool.idle.is_empty() {
         match pool.idle.try_pop() {
             .Some(conn) => {
@@ -200,5 +250,6 @@ pub fn MysqlPool.close_all(mut pool: MysqlPool) -> () needs { std.sys.Net } {
             .None => break,
         }
     }
+    std.text.zeroize(mut pool.config_state.conn.password)
     ()
 }
