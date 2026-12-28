@@ -96,7 +96,7 @@ anything. Registry builders inject credentials:
 
 ```blood
 let hv = neotales.vaults.HashiCorpVault.new_v2(
-    "https://vault.example.com:8200", "vault-token", "kv")
+    "https://vault.example.com:8200", "vault-token", "kv")?
 let record = hv.get("api/key")?
 hv.set("api/key", neotales.vaults.SecretValue.from_text("hv-secret"))?
 ```
