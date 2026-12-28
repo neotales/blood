@@ -699,8 +699,17 @@ priv fn t_url_tag(url: str) -> str fails { MssqlError } {
 
 /// A checkout-free connection stand-in for pool tests (never dialed).
 priv fn t_fake_conn(poisoned: bool, descriptor: u64, closed: bool) -> MssqlConnection {
+    t_fake_conn_fd(-1i32, poisoned, descriptor, closed)
+}
+
+/// A checkout-free connection stand-in with an explicit raw fd
+/// (never dialed; the pool tracks checkouts by the provenance
+/// stamp below, not by this fd).
+priv fn t_fake_conn_fd(fd: i32, poisoned: bool, descriptor: u64, closed: bool) -> MssqlConnection {
     MssqlConnection {
-        raw_fd_value: -1i32,
+        raw_fd_value: fd,
+        pool_id: 0u64,
+        checkout_id: 0u64,
         config_state: MssqlConfig.new(),
         closed_flag: closed,
         poisoned_flag: poisoned,
@@ -712,6 +721,18 @@ priv fn t_fake_conn(poisoned: bool, descriptor: u64, closed: bool) -> MssqlConne
         stream: TokenStream.new(),
         spid_value: 0u16,
     }
+}
+
+/// A never-dialed stand-in carrying the provenance stamp a pool
+/// checkout would have: `pool_id`/`checkout_id` as `acquire`
+/// stamps them (the raw fd is still just a field; several tests
+/// deliberately give two different connections the same fd to
+/// model OS fd recycling).
+priv fn t_fake_conn_stamped(fd: i32, pool_id: u64, checkout_id: u64, poisoned: bool, descriptor: u64, closed: bool) -> MssqlConnection {
+    let conn = t_fake_conn_fd(fd, poisoned, descriptor, closed)
+    conn.pool_id = pool_id
+    conn.checkout_id = checkout_id
+    conn
 }
 
 test "prelogin encryption option is fail closed" {
@@ -946,11 +967,17 @@ test "row without colmetadata and truncated token bodies fail" {
     }
     assert tag5 == "protocol"
     // ENVCHANGE kind 12 (defect transaction) skips by length and
-    // kind 20 (routing) parses its string pair.
+    // kind 20 (routing, MS-TDS 2.2.7.9) parses RoutingData:
+    // USHORT length, BYTE protocol, USHORT port, US_VARCHAR server,
+    // then the two zero OldValue bytes.
     let payload = t_envchange([12u8, 8u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])
     let route_body: Vec<u8> = [20u8]
-    t_extend(mut route_body, t_bvarchar("srv2"))
-    t_extend(mut route_body, t_bvarchar("srv1"))
+    t_push_u16le(mut route_body, 13u16)
+    route_body.push(0u8)
+    t_push_u16le(mut route_body, 1433u16)
+    t_extend(mut route_body, t_usvarchar("srv2"))
+    route_body.push(0u8)
+    route_body.push(0u8)
     t_extend(mut payload, t_envchange(route_body))
     let tokens = parse_tokens(payload)?
     match tokens[0].clone() {
@@ -958,7 +985,7 @@ test "row without colmetadata and truncated token bodies fail" {
         _ => assert false,
     }
     match tokens[1].clone() {
-        .EnvChange { kind, new_value, old_value, .. } => assert kind == 20u8 && new_value == "srv2" && old_value == "srv1",
+        .EnvChange { kind, new_value, old_value, .. } => assert kind == 20u8 && new_value == "srv2" && old_value == "",
         _ => assert false,
     }
 }
@@ -1312,8 +1339,11 @@ test "encode bounds fail instead of trapping or truncating" {
 
 test "url parsing hardening" {
     assert MssqlUrl.parse("sqlserver://u:p@db.internal/app")?.user == "u"
-    assert MssqlUrl.parse("mssql://u:p@db.internal/shop#frag")?.database == "shop"
-    assert MssqlUrl.parse("mssql://u:p@db.internal/shop?x=1#frag")?.host == "db.internal"
+    // An unencoded fragment fails closed instead of being stripped
+    // (it could otherwise eat a trailing `?encrypt=strict`).
+    assert t_url_tag("mssql://u:p@db.internal/shop#frag")? == "invalid"
+    assert t_url_tag("mssql://u:p@db.internal/shop?encrypt=strict#frag")? == "invalid"
+    assert t_url_tag("mssql://u:p@db.internal/shop?x=1")? == "invalid"
     assert t_url_tag("mssql://u:p@[::1]garbage/app")? == "invalid"
     assert t_url_tag("mssql://u:p@::1/app")? == "invalid"
     assert t_url_tag("mssql://u:p@db.internal/app?host=")? == "invalid"
@@ -1386,7 +1416,16 @@ test "config validation loopback policy and zeroize" {
     assert is_loopback_host("127.5.0.9")
     assert is_loopback_host("::1")
     assert is_loopback_host("[::1]")
-    assert is_loopback_host("localhost")
+    // Brackets are IPv6-only: a bracketed IPv4 literal is not
+    // loopback (its brackets must not be stripped first).
+    assert !is_loopback_host("[127.0.0.1]")
+    assert !is_loopback_host("[127.5.0.9]")
+    // Strict numeric loopback only (mirrors neotales.mysql):
+    // hostnames, including "localhost" and 127-prefixed lookalikes,
+    // are never loopback.
+    assert !is_loopback_host("localhost")
+    assert !is_loopback_host("127.evil.com")
+    assert !is_loopback_host("127.0.0.1.evil.com")
     assert !is_loopback_host("128.0.0.1")
     assert !is_loopback_host("db.internal")
     assert !is_loopback_host("0.0.0.0")
@@ -1407,27 +1446,96 @@ test "pool release discards foreign poisoned and in-transaction connections" {
         let cfg = MssqlConfig.for_database("alice", "127.0.0.1", 1433u64, "shop").with_password("pw")
         let pool_cfg = MssqlPoolConfig.new(cfg).with_max_size(2u64)
         // Foreign release (in_use == 0): closed, never pooled, no underflow.
-        let foreign_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 0u64 }
+        let foreign_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 0u64, pool_id: 42u64, checked_out: [] }
         foreign_pool.release(t_fake_conn(false, 0u64, false))
         assert foreign_pool.idle_count() == 0u64
         assert foreign_pool.in_use_count() == 0u64
+        // Foreign release while another connection is legitimately
+        // checked out: the tracked checkout is not decremented and
+        // the foreign connection is not pooled.
+        let busy_foreign_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 1u64, pool_id: 42u64, checked_out: [7u64] }
+        busy_foreign_pool.release(t_fake_conn(false, 0u64, false))
+        assert busy_foreign_pool.idle_count() == 0u64
+        assert busy_foreign_pool.in_use_count() == 1u64
         // Poisoned checkout: closed instead of pooled.
-        let poisoned_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 1u64 }
-        poisoned_pool.release(t_fake_conn(true, 0u64, false))
+        let poisoned_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 1u64, pool_id: 42u64, checked_out: [7u64] }
+        poisoned_pool.release(t_fake_conn_stamped(-1i32, 42u64, 7u64, true, 0u64, false))
         assert poisoned_pool.idle_count() == 0u64
         assert poisoned_pool.in_use_count() == 0u64
         // Still in a transaction: closed instead of pooled.
-        let tx_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 1u64 }
-        tx_pool.release(t_fake_conn(false, 7u64, false))
+        let tx_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 1u64, pool_id: 42u64, checked_out: [7u64] }
+        tx_pool.release(t_fake_conn_stamped(-1i32, 42u64, 7u64, false, 7u64, false))
         assert tx_pool.idle_count() == 0u64
         assert tx_pool.in_use_count() == 0u64
         // Healthy checkout pools normally.
-        let healthy_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 1u64 }
-        healthy_pool.release(t_fake_conn(false, 0u64, false))
+        let healthy_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 1u64, pool_id: 42u64, checked_out: [7u64] }
+        healthy_pool.release(t_fake_conn_stamped(-1i32, 42u64, 7u64, false, 0u64, false))
+        assert healthy_pool.idle_count() == 1u64
+        assert healthy_pool.in_use_count() == 0u64
+        // Double release: presenting the same checkout again is
+        // rejected — not pooled again, no underflow.
+        healthy_pool.release(t_fake_conn_stamped(-1i32, 42u64, 7u64, false, 0u64, false))
         assert healthy_pool.idle_count() == 1u64
         assert healthy_pool.in_use_count() == 0u64
         healthy_pool.close_all()
         assert healthy_pool.idle_count() == 0u64
+    }
+}
+
+test "pool checkout stamp survives close and rejects double and recycled-fd releases" {
+    provide { std.sys.Host } {
+        let cfg = MssqlConfig.for_database("alice", "127.0.0.1", 1433u64, "shop").with_password("pw")
+        let pool_cfg = MssqlPoolConfig.new(cfg).with_max_size(2u64)
+        // (a) Close-before-release: `close()` resets the raw fd
+        // to -1 but leaves the provenance stamp untouched, so
+        // releasing the just-closed checkout is still recognised
+        // (in_use decrements) and the closed connection is not
+        // pooled. (fd -1 is the never-dialed stand-in's sentinel;
+        // `close()` on it is a no-op at the OS level.)
+        let close_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 1u64, pool_id: 1001u64, checked_out: [2001u64] }
+        let closing_conn = t_fake_conn_stamped(-1i32, 1001u64, 2001u64, false, 0u64, false)
+        closing_conn.close()
+        assert closing_conn.is_closed()
+        assert closing_conn.raw_fd_value == -1i32
+        assert closing_conn.pool_id == 1001u64
+        assert closing_conn.checkout_id == 2001u64
+        close_pool.release(move closing_conn)
+        assert close_pool.in_use_count() == 0u64
+        assert close_pool.idle_count() == 0u64
+        // (b) Double release: after a verified release the
+        // checkout id is untracked (and the pooled connection's
+        // stamp is cleared), so presenting it again is rejected:
+        // not pooled a second time, no underflow.
+        let double_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 1u64, pool_id: 5001u64, checked_out: [6001u64] }
+        double_pool.release(move t_fake_conn_stamped(-1i32, 5001u64, 6001u64, false, 0u64, false))
+        assert double_pool.in_use_count() == 0u64
+        assert double_pool.idle_count() == 1u64
+        assert double_pool.idle[0u64].pool_id == 0u64
+        assert double_pool.idle[0u64].checkout_id == 0u64
+        double_pool.release(move t_fake_conn_stamped(-1i32, 5001u64, 6001u64, false, 0u64, false))
+        assert double_pool.in_use_count() == 0u64
+        assert double_pool.idle_count() == 1u64
+        double_pool.close_all()
+        // (c) Foreign connection with a recycled fd: the OS
+        // handed the checked-out connection's fd number (4242,
+        // a never-open sentinel here, so the fake `close()` calls
+        // on it are harmless) to an unrelated directly-dialed
+        // connection. Sharing the fd must not adopt it: its
+        // missing stamp gets it rejected without touching the
+        // legitimate checkout, which then releases normally.
+        let recycled_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 1u64, pool_id: 3001u64, checked_out: [4001u64] }
+        recycled_pool.release(move t_fake_conn_stamped(4242i32, 0u64, 0u64, false, 0u64, false))
+        assert recycled_pool.in_use_count() == 1u64
+        assert recycled_pool.idle_count() == 0u64
+        // A stamp from a different pool sharing the fd is also
+        // foreign here.
+        recycled_pool.release(move t_fake_conn_stamped(4242i32, 9999u64, 4001u64, false, 0u64, false))
+        assert recycled_pool.in_use_count() == 1u64
+        assert recycled_pool.idle_count() == 0u64
+        recycled_pool.release(move t_fake_conn_stamped(4242i32, 3001u64, 4001u64, false, 0u64, false))
+        assert recycled_pool.in_use_count() == 0u64
+        assert recycled_pool.idle_count() == 1u64
+        recycled_pool.close_all()
     }
 }
 
@@ -1457,4 +1565,165 @@ test "row positional access and try_get" {
     // MssqlRow.new moves its inputs.
     let built = MssqlRow.new(["x"], [TdsValue.bool(true)])
     assert built.get_bool("x")?
+}
+
+test "url unknown query keys and fragments fail closed without echoing secrets" {
+    // A mistyped `encryp` must never silently fall back to plaintext.
+    assert t_url_tag("mssql://u:pw@db.internal/app?encryp=strict")? == "invalid"
+    assert t_url_tag("mssql://u:pw@db.internal/app?bogus=1&encrypt=strict")? == "invalid"
+    // A `#fragment` must never silently strip a trailing parameter.
+    assert t_url_tag("mssql://u:pw@db.internal/app?encrypt=strict#frag")? == "invalid"
+    assert t_url_tag("mssql://u:pw@db.internal/app#encrypt=strict")? == "invalid"
+    let tag = try {
+        MssqlUrl.parse("mssql://u:topsecretpw@db.internal/app?encryp=strict")?
+        "ran"
+    } catch {
+        MssqlError.InvalidConfig { message } => "invalid:${message.contains("topsecretpw")}",
+        _ => ?,
+    }
+    assert tag == "invalid:false"
+}
+
+test "show for config url and pool config is redacted" {
+    let cfg = MssqlConfig.for_database("alice", "db.internal", 1433u64, "shop").with_password("s3cr3t-pw-value")
+    let shown_cfg = std.text.show(cfg)
+    assert !shown_cfg.contains("s3cr3t-pw-value")
+    assert shown_cfg.contains("(password redacted)")
+    let url = MssqlUrl.parse("mssql://alice:s3cr3t-pw-value@db.internal/shop")?
+    let shown_url = std.text.show(url)
+    assert !shown_url.contains("s3cr3t-pw-value")
+    assert shown_url.contains("(password redacted)")
+    let shown_pool = std.text.show(MssqlPoolConfig.new(cfg))
+    assert !shown_pool.contains("s3cr3t-pw-value")
+    assert shown_pool.contains("max_size=4")
+}
+
+test "io deadline saturates at u64 max instead of overflowing" {
+    let conn = t_fake_conn(false, 0u64, false)
+    conn.config_state = MssqlConfig.new().with_io_timeout_ms(18446744073709551615u64)
+    assert io_deadline_ns(conn) == 18446744073709551615u64
+    let normal = t_fake_conn(false, 0u64, false)
+    assert io_deadline_ns(normal) > std.perf.now_ns()
+}
+
+test "envchange routing rejects bad protocol port and length" {
+    // Protocol 1 (not TCP/IP).
+    let bad_proto: Vec<u8> = [20u8]
+    t_push_u16le(mut bad_proto, 13u16)
+    bad_proto.push(1u8)
+    t_push_u16le(mut bad_proto, 1433u16)
+    t_extend(mut bad_proto, t_usvarchar("srv2"))
+    let tag = try { let _t = parse_tokens(t_envchange(bad_proto))?; "ran" } catch { MssqlError.Protocol { .. } => "protocol", _ => ? }
+    assert tag == "protocol"
+    // Port 0 is not allowed for TCP/IP routing.
+    let bad_port: Vec<u8> = [20u8]
+    t_push_u16le(mut bad_port, 13u16)
+    bad_port.push(0u8)
+    t_push_u16le(mut bad_port, 0u16)
+    t_extend(mut bad_port, t_usvarchar("srv2"))
+    let tag2 = try { let _t = parse_tokens(t_envchange(bad_port))?; "ran" } catch { MssqlError.Protocol { .. } => "protocol", _ => ? }
+    assert tag2 == "protocol"
+    // Declared routing length past the token body.
+    let bad_len: Vec<u8> = [20u8]
+    t_push_u16le(mut bad_len, 100u16)
+    bad_len.push(0u8)
+    t_push_u16le(mut bad_len, 1433u16)
+    t_extend(mut bad_len, t_usvarchar("srv2"))
+    let tag3 = try { let _t = parse_tokens(t_envchange(bad_len))?; "ran" } catch { MssqlError.Protocol { .. } => "protocol", _ => ? }
+    assert tag3 == "protocol"
+}
+
+test "prelogin option ranges inside the table or overlapping fail" {
+    // ENCRYPTION range points back into the option table itself.
+    let into_table: Vec<u8> = [1u8, 0u8, 2u8, 0u8, 1u8, 255u8, 2u8]
+    let tag = try { let _m = decode_prelogin(into_table)?; "ran" } catch { MssqlError.Protocol { .. } => "protocol", _ => ? }
+    assert tag == "protocol"
+    // VERSION [11,15) and ENCRYPTION [13,14) overlap each other.
+    let overlap: Vec<u8> = [0u8, 0u8, 11u8, 0u8, 4u8, 1u8, 0u8, 13u8, 0u8, 1u8, 255u8, 1u8, 2u8, 3u8, 4u8, 0u8]
+    let tag2 = try { let _m = decode_prelogin(overlap)?; "ran" } catch { MssqlError.Protocol { .. } => "protocol", _ => ? }
+    assert tag2 == "protocol"
+    // More than 64 option entries fails Protocol (MS-TDS
+    // defines < 10 options; the cap keeps the pairwise overlap
+    // checks from going quadratic on a hostile payload packed
+    // with zero-length entries).
+    let packed: Vec<u8> = []
+    let entry = 0u64
+    while entry < 100u64 {
+        packed.push(99u8)
+        packed.push(0u8)
+        packed.push(0u8)
+        packed.push(0u8)
+        packed.push(0u8)
+        entry += 1u64
+    }
+    packed.push(255u8)
+    let tag3 = try { let _m = decode_prelogin(packed)?; "ran" } catch { MssqlError.Protocol { .. } => "protocol", _ => ? }
+    assert tag3 == "protocol"
+}
+
+test "plp known total length is verified" {
+    let exact: Vec<u8> = []
+    t_push_u64le(mut exact, 3u64)
+    t_push_u32le(mut exact, 3u32)
+    t_extend(mut exact, [97u8, 98u8, 99u8])
+    t_push_u32le(mut exact, 0u32)
+    let ppos = 0u64
+    match read_length_prefixed(exact, mut ppos, 65535u32)? {
+        .Some(data) => assert data == [97u8, 98u8, 99u8],
+        .None => assert false,
+    }
+    // Declared total 10 but only 3 bytes arrive before the terminator.
+    let short: Vec<u8> = []
+    t_push_u64le(mut short, 10u64)
+    t_push_u32le(mut short, 3u32)
+    t_extend(mut short, [97u8, 98u8, 99u8])
+    t_push_u32le(mut short, 0u32)
+    let ppos2 = 0u64
+    let tag = try { let _v = read_length_prefixed(short, mut ppos2, 65535u32)?; "ran" } catch { MssqlError.Protocol { .. } => "protocol", _ => ? }
+    assert tag == "protocol"
+    // A chunk that overruns the declared total fails even though
+    // enough bytes are buffered.
+    let over: Vec<u8> = []
+    t_push_u64le(mut over, 2u64)
+    t_push_u32le(mut over, 3u32)
+    t_extend(mut over, [97u8, 98u8, 99u8])
+    t_push_u32le(mut over, 0u32)
+    let ppos3 = 0u64
+    let tag2 = try { let _v = read_length_prefixed(over, mut ppos3, 65535u32)?; "ran" } catch { MssqlError.Protocol { .. } => "protocol", _ => ? }
+    assert tag2 == "protocol"
+    // A tiny payload claiming a 128 MiB known total (with only
+    // the terminator chunk present) fails Protocol immediately
+    // on the buffered-length check, before any 128 MiB
+    // pre-allocation could happen.
+    let huge_claim: Vec<u8> = []
+    t_push_u64le(mut huge_claim, 134217728u64)
+    t_push_u32le(mut huge_claim, 0u32)
+    let ppos4 = 0u64
+    let tag3 = try { let _v = read_length_prefixed(huge_claim, mut ppos4, 65535u32)?; "ran" } catch { MssqlError.Protocol { .. } => "protocol", _ => ? }
+    assert tag3 == "protocol"
+}
+
+test "non-finite floats from the wire fail" {
+    for bits in [0x7FF8000000000000u64, 0x7FF0000000000000u64, 0xFFF0000000000000u64] {
+        let stream: Vec<u8> = [8u8]
+        t_push_u64le(mut stream, bits)
+        let pos = 0u64
+        let tag = try { let _v = decode_floatn(stream, mut pos)?; "ran" } catch { MssqlError.Protocol { .. } => "protocol", _ => ? }
+        assert tag == "protocol"
+    }
+    // Fixed-width FLOAT column (type 62) carrying NaN.
+    let float_col = MssqlColumn { name: "", user_type: 0u32, flags: 0u16, type_id: 62u8, max_len: 8u32, precision: 0u8, scale: 0u8 }
+    let nan_stream: Vec<u8> = []
+    t_push_u64le(mut nan_stream, 0x7FF8000000000000u64)
+    let pos2 = 0u64
+    let tag2 = try { let _v = decode_column_value(nan_stream, mut pos2, float_col)?; "ran" } catch { MssqlError.Protocol { .. } => "protocol", _ => ? }
+    assert tag2 == "protocol"
+    // Finite values still decode exactly.
+    let ok_stream: Vec<u8> = []
+    t_push_u64le(mut ok_stream, std.f64.to_bits(1.5))
+    let pos3 = 0u64
+    match decode_column_value(ok_stream, mut pos3, float_col)?.clone() {
+        .Float(x) => assert x == 1.5,
+        _ => assert false,
+    }
 }

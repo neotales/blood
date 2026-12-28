@@ -34,6 +34,22 @@ pub fn MssqlPoolConfig.with_validate_on_acquire(move c: MssqlPoolConfig, validat
     c
 }
 
+/// A log-safe description: pool bounds plus the redacted
+/// per-connection `describe()` (the password never appears).
+pub fn MssqlPoolConfig.describe(c: MssqlPoolConfig) -> str {
+    "mssql pool (max_size=${c.max_size}, validate_on_acquire=${c.validate_on_acquire}) ${c.conn.describe()}"
+}
+
+/// `std.Show` for `MssqlPoolConfig` is the redacted `describe()`
+/// text: the connection password never appears.
+impl std.Show for MssqlPoolConfig {
+    fn show(x: Self, mut s: str) {
+        s.push("MssqlPoolConfig { ")
+        s.push(x.describe())
+        s.push(" }")
+    }
+}
+
 /// An owned pool of SQL Server connections.
 ///
 /// `MssqlPool` is a plain owned struct holding its idle
@@ -53,6 +69,26 @@ pub struct MssqlPool {
     priv config_state: MssqlPoolConfig,
     priv idle: Vec<MssqlConnection>,
     priv in_use: u64,
+    /// Process-unique id of this pool (from
+    /// `std.sync.next_unique_id()`, never 0), stamped as
+    /// `pool_id` on every connection `acquire` checks out.
+    priv pool_id: u64,
+    /// Checkout ids currently handed out, keyed by the unique
+    /// per-checkout `checkout_id` stamped on each connection —
+    /// never by raw fd, which `close()` resets to -1 and the OS
+    /// may recycle onto an unrelated connection.
+    priv checked_out: Vec<u64>,
+}
+
+/// A fresh non-zero monotonic id from `std.sync.next_unique_id()`
+/// for pool/checkout provenance stamps (0 is reserved for "not
+/// pooled / not checked out").
+priv fn next_pool_unique_id() -> u64 {
+    let id: u64 = 0u64
+    while id == 0u64 {
+        id = std.sync.next_unique_id()
+    }
+    id
 }
 
 /// Builds an empty pool for `config`. Fails with `InvalidConfig`
@@ -61,7 +97,7 @@ pub fn MssqlPool.new(config: MssqlPoolConfig) -> MssqlPool fails { MssqlError } 
     if config.max_size == 0u64 {
         fail MssqlError.InvalidConfig { message: "mssql pool max_size must be at least 1" }
     }
-    MssqlPool { config_state: config.clone(), idle: [], in_use: 0u64 }
+    MssqlPool { config_state: config.clone(), idle: [], in_use: 0u64, pool_id: next_pool_unique_id(), checked_out: [] }
 }
 
 /// The configuration this pool was built with.
@@ -95,8 +131,10 @@ pub fn MssqlPool.in_use_count(pool: MssqlPool) -> u64 {
 /// connections are in use, a new `MssqlConnection` is opened. At
 /// capacity (no idle connection and `in_use == max_size`) this
 /// fails with `Connection("pool exhausted")` rather than
-/// blocking.
-pub fn MssqlPool.acquire(mut pool: MssqlPool) -> MssqlConnection needs { std.sys.Net } fails { MssqlError } {
+/// blocking. Every checkout is stamped with this pool's
+/// `pool_id` and a fresh unique `checkout_id`; the stamp
+/// survives `close()` and is cleared again by `release`.
+pub fn MssqlPool.acquire(mut pool: MssqlPool) -> MssqlConnection needs { std.sys.Net, std.sys.Clock } fails { MssqlError } {
     while !pool.idle.is_empty() {
         match pool.idle.try_pop() {
             .Some(conn) => {
@@ -116,7 +154,11 @@ pub fn MssqlPool.acquire(mut pool: MssqlPool) -> MssqlConnection needs { std.sys
                         continue
                     }
                 }
+                conn.pool_id = pool.pool_id
+                let checkout_id = next_pool_unique_id()
+                conn.checkout_id = checkout_id
                 pool.in_use += 1u64
+                pool.checked_out.push(checkout_id)
                 return conn
             }
             .None => break,
@@ -124,7 +166,11 @@ pub fn MssqlPool.acquire(mut pool: MssqlPool) -> MssqlConnection needs { std.sys
     }
     if pool.in_use < pool.config_state.max_size {
         let conn = MssqlConnection.connect(pool.config_state.conn)?
+        conn.pool_id = pool.pool_id
+        let checkout_id = next_pool_unique_id()
+        conn.checkout_id = checkout_id
         pool.in_use += 1u64
+        pool.checked_out.push(checkout_id)
         conn
     } else {
         fail MssqlError.Connection { message: "pool exhausted" }
@@ -133,15 +179,51 @@ pub fn MssqlPool.acquire(mut pool: MssqlPool) -> MssqlConnection needs { std.sys
 
 /// Returns `conn` to the pool for reuse by a later `acquire`.
 ///
-/// The pool's in-use count is decremented. A connection is
-/// closed instead of pooled when it was not checked out from
-/// this pool (`in_use == 0`: foreign release, never an underflow,
-/// never pooled), when it is closed or poisoned, when a
-/// transaction is still open on it (`transaction_descriptor()
-/// != 0` — the next caller must never silently inherit an
-/// uncommitted transaction), or when the pool is already at
-/// `max_size` idle connections.
+/// Ownership is verified by provenance stamp, never by raw fd:
+/// `conn.pool_id` must equal this pool's `pool_id` and
+/// `conn.checkout_id` must be among the pool's tracked
+/// checkouts. Because `close()` leaves the stamp untouched
+/// (even though it resets the fd to -1), closing a checkout
+/// before releasing it still decrements the in-use count (the
+/// closed connection is then discarded, not pooled); conversely
+/// a foreign or double-released connection is rejected even if
+/// the OS recycled a checked-out connection's fd number onto
+/// it. A rejected connection is closed without decrementing
+/// `in_use` or touching the idle list (never an underflow,
+/// never pooled). On a verified release the stamp is cleared
+/// before the connection is pooled or discarded. A verified
+/// connection is likewise closed instead of pooled when it is
+/// closed or poisoned, when a transaction is still open on it
+/// (`transaction_descriptor() != 0` — the next caller must never
+/// silently inherit an uncommitted transaction), or when the
+/// pool is already at `max_size` idle connections.
 pub fn MssqlPool.release(mut pool: MssqlPool, move conn: MssqlConnection) -> () needs { std.sys.Net } {
+    if pool.pool_id == 0u64 || conn.pool_id != pool.pool_id || conn.checkout_id == 0u64 {
+        conn.close()
+        return ()
+    }
+    let checkout_id = conn.checkout_id
+    let at: Option<u64> = .None
+    let i = 0u64
+    while i < pool.checked_out.len() {
+        if at.is_none() && pool.checked_out[i] == checkout_id {
+            at = .Some(i)
+        }
+        i += 1u64
+    }
+    match at {
+        .Some(idx) => {
+            let _removed: Option<u64> = try { .Some(pool.checked_out.remove(idx)?) } catch {
+                std.NotFound { .. } => .None,
+            }
+        }
+        .None => {
+            conn.close()
+            return ()
+        }
+    }
+    conn.pool_id = 0u64
+    conn.checkout_id = 0u64
     if pool.in_use == 0u64 {
         conn.close()
         return ()
@@ -159,10 +241,13 @@ pub fn MssqlPool.release(mut pool: MssqlPool, move conn: MssqlConnection) -> () 
     ()
 }
 
-/// Closes every idle connection in the pool. Connections still
-/// checked out are the caller's responsibility; release them
-/// (they will be pooled again) or close them directly.
+/// Closes every idle connection in the pool and zeroizes the
+/// pool's retained config password, so the pool must not be used
+/// to open new connections afterwards. Connections still checked
+/// out are the caller's responsibility; release them (they will
+/// be pooled again) or close them directly.
 pub fn MssqlPool.close_all(mut pool: MssqlPool) -> () needs { std.sys.Net } {
+    pool.config_state.conn.zeroize()
     while !pool.idle.is_empty() {
         match pool.idle.try_pop() {
             .Some(conn) => conn.close(),
