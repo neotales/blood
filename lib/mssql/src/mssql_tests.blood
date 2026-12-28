@@ -703,10 +703,13 @@ priv fn t_fake_conn(poisoned: bool, descriptor: u64, closed: bool) -> MssqlConne
 }
 
 /// A checkout-free connection stand-in with an explicit raw fd
-/// (the pool tracks checkouts by fd; never dialed).
+/// (never dialed; the pool tracks checkouts by the provenance
+/// stamp below, not by this fd).
 priv fn t_fake_conn_fd(fd: i32, poisoned: bool, descriptor: u64, closed: bool) -> MssqlConnection {
     MssqlConnection {
         raw_fd_value: fd,
+        pool_id: 0u64,
+        checkout_id: 0u64,
         config_state: MssqlConfig.new(),
         closed_flag: closed,
         poisoned_flag: poisoned,
@@ -718,6 +721,18 @@ priv fn t_fake_conn_fd(fd: i32, poisoned: bool, descriptor: u64, closed: bool) -
         stream: TokenStream.new(),
         spid_value: 0u16,
     }
+}
+
+/// A never-dialed stand-in carrying the provenance stamp a pool
+/// checkout would have: `pool_id`/`checkout_id` as `acquire`
+/// stamps them (the raw fd is still just a field; several tests
+/// deliberately give two different connections the same fd to
+/// model OS fd recycling).
+priv fn t_fake_conn_stamped(fd: i32, pool_id: u64, checkout_id: u64, poisoned: bool, descriptor: u64, closed: bool) -> MssqlConnection {
+    let conn = t_fake_conn_fd(fd, poisoned, descriptor, closed)
+    conn.pool_id = pool_id
+    conn.checkout_id = checkout_id
+    conn
 }
 
 test "prelogin encryption option is fail closed" {
@@ -1401,6 +1416,10 @@ test "config validation loopback policy and zeroize" {
     assert is_loopback_host("127.5.0.9")
     assert is_loopback_host("::1")
     assert is_loopback_host("[::1]")
+    // Brackets are IPv6-only: a bracketed IPv4 literal is not
+    // loopback (its brackets must not be stripped first).
+    assert !is_loopback_host("[127.0.0.1]")
+    assert !is_loopback_host("[127.5.0.9]")
     // Strict numeric loopback only (mirrors neotales.mysql):
     // hostnames, including "localhost" and 127-prefixed lookalikes,
     // are never loopback.
@@ -1427,39 +1446,96 @@ test "pool release discards foreign poisoned and in-transaction connections" {
         let cfg = MssqlConfig.for_database("alice", "127.0.0.1", 1433u64, "shop").with_password("pw")
         let pool_cfg = MssqlPoolConfig.new(cfg).with_max_size(2u64)
         // Foreign release (in_use == 0): closed, never pooled, no underflow.
-        let foreign_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 0u64, checked_out: [] }
+        let foreign_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 0u64, pool_id: 42u64, checked_out: [] }
         foreign_pool.release(t_fake_conn(false, 0u64, false))
         assert foreign_pool.idle_count() == 0u64
         assert foreign_pool.in_use_count() == 0u64
         // Foreign release while another connection is legitimately
         // checked out: the tracked checkout is not decremented and
         // the foreign connection is not pooled.
-        let busy_foreign_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 1u64, checked_out: [7i32] }
+        let busy_foreign_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 1u64, pool_id: 42u64, checked_out: [7u64] }
         busy_foreign_pool.release(t_fake_conn(false, 0u64, false))
         assert busy_foreign_pool.idle_count() == 0u64
         assert busy_foreign_pool.in_use_count() == 1u64
         // Poisoned checkout: closed instead of pooled.
-        let poisoned_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 1u64, checked_out: [-1i32] }
-        poisoned_pool.release(t_fake_conn(true, 0u64, false))
+        let poisoned_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 1u64, pool_id: 42u64, checked_out: [7u64] }
+        poisoned_pool.release(t_fake_conn_stamped(-1i32, 42u64, 7u64, true, 0u64, false))
         assert poisoned_pool.idle_count() == 0u64
         assert poisoned_pool.in_use_count() == 0u64
         // Still in a transaction: closed instead of pooled.
-        let tx_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 1u64, checked_out: [-1i32] }
-        tx_pool.release(t_fake_conn(false, 7u64, false))
+        let tx_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 1u64, pool_id: 42u64, checked_out: [7u64] }
+        tx_pool.release(t_fake_conn_stamped(-1i32, 42u64, 7u64, false, 7u64, false))
         assert tx_pool.idle_count() == 0u64
         assert tx_pool.in_use_count() == 0u64
         // Healthy checkout pools normally.
-        let healthy_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 1u64, checked_out: [-1i32] }
-        healthy_pool.release(t_fake_conn(false, 0u64, false))
+        let healthy_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 1u64, pool_id: 42u64, checked_out: [7u64] }
+        healthy_pool.release(t_fake_conn_stamped(-1i32, 42u64, 7u64, false, 0u64, false))
         assert healthy_pool.idle_count() == 1u64
         assert healthy_pool.in_use_count() == 0u64
-        // Double release: the second (now untracked) release is
+        // Double release: presenting the same checkout again is
         // rejected — not pooled again, no underflow.
-        healthy_pool.release(t_fake_conn(false, 0u64, false))
+        healthy_pool.release(t_fake_conn_stamped(-1i32, 42u64, 7u64, false, 0u64, false))
         assert healthy_pool.idle_count() == 1u64
         assert healthy_pool.in_use_count() == 0u64
         healthy_pool.close_all()
         assert healthy_pool.idle_count() == 0u64
+    }
+}
+
+test "pool checkout stamp survives close and rejects double and recycled-fd releases" {
+    provide { std.sys.Host } {
+        let cfg = MssqlConfig.for_database("alice", "127.0.0.1", 1433u64, "shop").with_password("pw")
+        let pool_cfg = MssqlPoolConfig.new(cfg).with_max_size(2u64)
+        // (a) Close-before-release: `close()` resets the raw fd
+        // to -1 but leaves the provenance stamp untouched, so
+        // releasing the just-closed checkout is still recognised
+        // (in_use decrements) and the closed connection is not
+        // pooled. (fd -1 is the never-dialed stand-in's sentinel;
+        // `close()` on it is a no-op at the OS level.)
+        let close_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 1u64, pool_id: 1001u64, checked_out: [2001u64] }
+        let closing_conn = t_fake_conn_stamped(-1i32, 1001u64, 2001u64, false, 0u64, false)
+        closing_conn.close()
+        assert closing_conn.is_closed()
+        assert closing_conn.raw_fd_value == -1i32
+        assert closing_conn.pool_id == 1001u64
+        assert closing_conn.checkout_id == 2001u64
+        close_pool.release(move closing_conn)
+        assert close_pool.in_use_count() == 0u64
+        assert close_pool.idle_count() == 0u64
+        // (b) Double release: after a verified release the
+        // checkout id is untracked (and the pooled connection's
+        // stamp is cleared), so presenting it again is rejected:
+        // not pooled a second time, no underflow.
+        let double_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 1u64, pool_id: 5001u64, checked_out: [6001u64] }
+        double_pool.release(move t_fake_conn_stamped(-1i32, 5001u64, 6001u64, false, 0u64, false))
+        assert double_pool.in_use_count() == 0u64
+        assert double_pool.idle_count() == 1u64
+        assert double_pool.idle[0u64].pool_id == 0u64
+        assert double_pool.idle[0u64].checkout_id == 0u64
+        double_pool.release(move t_fake_conn_stamped(-1i32, 5001u64, 6001u64, false, 0u64, false))
+        assert double_pool.in_use_count() == 0u64
+        assert double_pool.idle_count() == 1u64
+        double_pool.close_all()
+        // (c) Foreign connection with a recycled fd: the OS
+        // handed the checked-out connection's fd number (4242,
+        // a never-open sentinel here, so the fake `close()` calls
+        // on it are harmless) to an unrelated directly-dialed
+        // connection. Sharing the fd must not adopt it: its
+        // missing stamp gets it rejected without touching the
+        // legitimate checkout, which then releases normally.
+        let recycled_pool = MssqlPool { config_state: pool_cfg.clone(), idle: [], in_use: 1u64, pool_id: 3001u64, checked_out: [4001u64] }
+        recycled_pool.release(move t_fake_conn_stamped(4242i32, 0u64, 0u64, false, 0u64, false))
+        assert recycled_pool.in_use_count() == 1u64
+        assert recycled_pool.idle_count() == 0u64
+        // A stamp from a different pool sharing the fd is also
+        // foreign here.
+        recycled_pool.release(move t_fake_conn_stamped(4242i32, 9999u64, 4001u64, false, 0u64, false))
+        assert recycled_pool.in_use_count() == 1u64
+        assert recycled_pool.idle_count() == 0u64
+        recycled_pool.release(move t_fake_conn_stamped(4242i32, 3001u64, 4001u64, false, 0u64, false))
+        assert recycled_pool.in_use_count() == 0u64
+        assert recycled_pool.idle_count() == 1u64
+        recycled_pool.close_all()
     }
 }
 
@@ -1566,6 +1642,23 @@ test "prelogin option ranges inside the table or overlapping fail" {
     let overlap: Vec<u8> = [0u8, 0u8, 11u8, 0u8, 4u8, 1u8, 0u8, 13u8, 0u8, 1u8, 255u8, 1u8, 2u8, 3u8, 4u8, 0u8]
     let tag2 = try { let _m = decode_prelogin(overlap)?; "ran" } catch { MssqlError.Protocol { .. } => "protocol", _ => ? }
     assert tag2 == "protocol"
+    // More than 64 option entries fails Protocol (MS-TDS
+    // defines < 10 options; the cap keeps the pairwise overlap
+    // checks from going quadratic on a hostile payload packed
+    // with zero-length entries).
+    let packed: Vec<u8> = []
+    let entry = 0u64
+    while entry < 100u64 {
+        packed.push(99u8)
+        packed.push(0u8)
+        packed.push(0u8)
+        packed.push(0u8)
+        packed.push(0u8)
+        entry += 1u64
+    }
+    packed.push(255u8)
+    let tag3 = try { let _m = decode_prelogin(packed)?; "ran" } catch { MssqlError.Protocol { .. } => "protocol", _ => ? }
+    assert tag3 == "protocol"
 }
 
 test "plp known total length is verified" {
@@ -1598,6 +1691,16 @@ test "plp known total length is verified" {
     let ppos3 = 0u64
     let tag2 = try { let _v = read_length_prefixed(over, mut ppos3, 65535u32)?; "ran" } catch { MssqlError.Protocol { .. } => "protocol", _ => ? }
     assert tag2 == "protocol"
+    // A tiny payload claiming a 128 MiB known total (with only
+    // the terminator chunk present) fails Protocol immediately
+    // on the buffered-length check, before any 128 MiB
+    // pre-allocation could happen.
+    let huge_claim: Vec<u8> = []
+    t_push_u64le(mut huge_claim, 134217728u64)
+    t_push_u32le(mut huge_claim, 0u32)
+    let ppos4 = 0u64
+    let tag3 = try { let _v = read_length_prefixed(huge_claim, mut ppos4, 65535u32)?; "ran" } catch { MssqlError.Protocol { .. } => "protocol", _ => ? }
+    assert tag3 == "protocol"
 }
 
 test "non-finite floats from the wire fail" {
