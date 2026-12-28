@@ -170,6 +170,16 @@ pub fn ClickhouseRequest.try_to_bytes(req: ClickhouseRequest) -> Vec<u8> fails {
     encode_request_wire(req)
 }
 
+/// Checked twin of `to_bytes` (same validation as
+/// `try_to_bytes`): fails with `InvalidConfig` on an invalid
+/// request instead of encoding it. Prefer this for hand-built
+/// or untrusted requests; the infallible `to_bytes` stays for
+/// already-validated/internal use.
+pub fn ClickhouseRequest.to_bytes_checked(req: ClickhouseRequest) -> Vec<u8> fails { ClickhouseError } {
+    req.validate()?
+    encode_request_wire(req)
+}
+
 /// Encodes the request as HTTP/1.1 wire bytes: request line,
 /// `Host`, any caller headers (the ClickHouse key value is
 /// written to the wire — redaction is only for descriptions),
@@ -347,6 +357,9 @@ pub fn parse_response(bytes: [u8]) -> ClickhouseResponse fails { ClickhouseError
         .Some(at) => {
             let head_len = at.0
             let body_start = at.1
+            if head_len > MAX_HEAD_BYTES {
+                fail ClickhouseError.Protocol { message: "response head exceeds maximum size" }
+            }
             // Every CR/LF in the head must be part of a CRLF pair.
             let i = 0u64
             while i < head_len {
@@ -420,15 +433,28 @@ pub fn parse_response_text(text: str) -> ClickhouseResponse fails { ClickhouseEr
     parse_response(std.bytes.of_str(text))?
 }
 
+/// Maximum accepted response head size in bytes (64 KiB).
+pub const MAX_HEAD_BYTES: u64 = 65536u64
+
+/// Maximum accepted chunk count in a chunked body.
+pub const MAX_CHUNKS: u64 = 100000u64
+
 /// Decodes a chunked transfer body: hexadecimal size line, payload,
 /// trailing CRLF, repeated, ending in a zero-size chunk and trailers.
 ///
-/// Fails with `Protocol` on a bad size, a truncated payload, or a
-/// missing final chunk.
+/// Fails with `Protocol` on a bad size, a truncated payload, a
+/// missing final chunk, trailing bytes after the terminating
+/// chunk, more than `MAX_CHUNKS` chunks, or a decoded body over
+/// `DEFAULT_MAX_RESPONSE_BYTES`.
 pub fn decode_chunked(bytes: [u8]) -> Vec<u8> fails { ClickhouseError } {
     let out = std.bytes.Bytes.new()
     let at = 0u64
+    let chunks = 0u64
     while at < bytes.len() {
+        chunks += 1u64
+        if chunks > MAX_CHUNKS {
+            fail ClickhouseError.Protocol { message: "response has too many chunks" }
+        }
         let line_end = match find_crlf_strict(bytes, at) {
             .Some(at_crlf) => at_crlf,
             .None => fail ClickhouseError.Protocol { message: "bad chunk size" },
@@ -455,6 +481,9 @@ pub fn decode_chunked(bytes: [u8]) -> Vec<u8> fails { ClickhouseError } {
                     .None => fail ClickhouseError.Protocol { message: "unterminated chunked body" },
                 }
                 if trailer_end == t {
+                    if trailer_end + 2u64 != bytes.len() {
+                        fail ClickhouseError.Protocol { message: "trailing bytes after chunked body" }
+                    }
                     return out.into_vec()
                 }
                 let trailer = std.text.from_utf8_lossy(bytes[t..trailer_end])
@@ -466,6 +495,9 @@ pub fn decode_chunked(bytes: [u8]) -> Vec<u8> fails { ClickhouseError } {
         // Overflow-safe bounds: `size` may be up to u64::MAX, and
         // `data_start + size` would trap. `find_crlf_strict`
         // guarantees `data_start <= bytes.len()`.
+        if out.len() > DEFAULT_MAX_RESPONSE_BYTES || size > DEFAULT_MAX_RESPONSE_BYTES - out.len() {
+            fail ClickhouseError.Protocol { message: "response body exceeds maximum size" }
+        }
         if size > bytes.len() - data_start {
             fail ClickhouseError.Protocol { message: "truncated chunk payload" }
         }
@@ -541,7 +573,13 @@ priv fn decode_body(resp: ClickhouseResponse, rest: [u8]) -> Vec<u8> fails { Cli
         if length > rest.len() {
             fail ClickhouseError.Protocol { message: "truncated response body" }
         }
+        if length > DEFAULT_MAX_RESPONSE_BYTES {
+            fail ClickhouseError.Protocol { message: "response body exceeds maximum size" }
+        }
         return rest[0u64..length].to_vec()
+    }
+    if rest.len() > DEFAULT_MAX_RESPONSE_BYTES {
+        fail ClickhouseError.Protocol { message: "response body exceeds maximum size" }
     }
     rest.to_vec()
 }
@@ -668,8 +706,11 @@ priv fn lower_ascii(s: str) -> str {
 /// line comments, and nested `/*...*/` block comments never
 /// count as placeholders. Fails closed with `Query` on an
 /// unterminated quote/comment/dollar-string, an unquoted `$`
-/// that does not open a dollar-quoted string, NUL bytes, or a
-/// placeholder-count mismatch (values are never echoed).
+/// that neither opens a dollar-quoted string nor starts an
+/// identifier (`$` followed by `[A-Za-z_]`, so `$col` is an
+/// identifier while Postgres-style `$1`/`$0` fails closed),
+/// NUL bytes, or a placeholder-count mismatch (values are
+/// never echoed).
 pub fn rewrite_positional_params(sql: str, params: Vec<ClickhouseValue>) -> (str, Vec<(str, str)>) fails { ClickhouseError } {
     if sql.contains("\0") {
         fail ClickhouseError.Query { message: "sql must not contain NUL" }
@@ -683,13 +724,16 @@ pub fn rewrite_positional_params(sql: str, params: Vec<ClickhouseValue>) -> (str
         let b = sql.byte(i)
         if b == 39u8 || b == 34u8 || b == 96u8 {
             // '...' "..." `...`: backslash escapes (incl. \` in
-            // backticks) and doubled-quote escapes.
+            // backticks) and doubled-quote escapes. Inside a
+            // double-quoted identifier there is NO backslash
+            // escape (standard SQL doubles `""`), so `\"` is a
+            // backslash followed by the closing quote.
             let quote = b
             i += 1u64
             let closed = false
             while i < n && !closed {
                 let c = sql.byte(i)
-                if c == 92u8 {
+                if c == 92u8 && quote != 34u8 {
                     i += 1u64
                     if i < n && sql.byte(i) < 128u8 {
                         i += 1u64
@@ -751,25 +795,45 @@ pub fn rewrite_positional_params(sql: str, params: Vec<ClickhouseValue>) -> (str
             if depth > 0u64 {
                 fail ClickhouseError.Query { message: "unterminated block comment in sql" }
             }
+        } else if b == 36u8 && i > 0u64 && is_ident_byte(sql.byte(i - 1u64)) {
+            // `$` inside an identifier (`my$col`): ClickHouse
+            // identifiers may contain `$`, so it is an ordinary
+            // identifier byte here, not a dollar-quote opener.
+            i += 1u64
         } else if b == 36u8 {
             // Dollar-quoted string $$...$$ / $tag$...$tag$; any
-            // other unquoted '$' fails closed (it is not modelled).
-            let delim_end = scan_dollar_delim(sql, i)?
-            let delim_len = delim_end - i
-            let found = false
-            let k = delim_end
-            while k < n && !found {
-                if sql.byte(k) == 36u8 && k + delim_len <= n && ranges_equal(sql, k, i, delim_len) {
-                    k += delim_len
-                    found = true
-                } else {
-                    k += 1u64
-                }
+            // other unquoted '$' that does not start an identifier
+            // byte fails closed (it is not modelled).
+            match dollar_delim_end(sql, i) {
+                .Some(delim_end) => {
+                    let delim_len = delim_end - i
+                    let found = false
+                    let k = delim_end
+                    while k < n && !found {
+                        if sql.byte(k) == 36u8 && k + delim_len <= n && ranges_equal(sql, k, i, delim_len) {
+                            k += delim_len
+                            found = true
+                        } else {
+                            k += 1u64
+                        }
+                    }
+                    if !found {
+                        fail ClickhouseError.Query { message: "unterminated dollar-quoted string in sql" }
+                    }
+                    i = k
+                },
+                .None => {
+                    if i + 1u64 < n && is_ident_start_byte(sql.byte(i + 1u64)) {
+                        // `$` starting an identifier (`$col`): the
+                        // byte after `$` must be an identifier-START
+                        // (`[A-Za-z_]`), so Postgres-style `$1`/`$0`
+                        // still fails closed below.
+                        i += 1u64
+                    } else {
+                        fail ClickhouseError.Query { message: "unsupported unquoted dollar sign in sql" }
+                    }
+                },
             }
-            if !found {
-                fail ClickhouseError.Query { message: "unterminated dollar-quoted string in sql" }
-            }
-            i = k
         } else if b == 63u8 {
             out.push_str_range(sql, seg_start, i - seg_start)
             count += 1u64
@@ -807,22 +871,35 @@ priv fn ranges_equal(sql: str, a: u64, b: u64, len: u64) -> bool {
     true
 }
 
+/// Whether `b` is a ClickHouse identifier-START byte (letter
+/// or `_` — notably NOT a digit, so `$1` is not an identifier).
+priv fn is_ident_start_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+/// Whether `b` is a ClickHouse identifier byte (letter, digit,
+/// `_`, or `$`).
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 36u8
+}
+
 /// Scans a dollar-quote opening delimiter at `start` (`$$` or
 /// `$tag$`, tag = letter/underscore then alphanumerics) and
-/// returns the index just past it, failing `Query` otherwise.
-priv fn scan_dollar_delim(sql: str, start: u64) -> u64 fails { ClickhouseError } {
+/// returns the index just past it, or `.None` when `start`
+/// (`$`) does not open one.
+priv fn dollar_delim_end(sql: str, start: u64) -> Option<u64> {
     let n = sql.len()
     let j = start + 1u64
     if j < n && sql.byte(j) == 36u8 {
-        return j + 1u64
+        return .Some(j + 1u64)
     }
     if j >= n {
-        fail ClickhouseError.Query { message: "unsupported unquoted dollar sign in sql" }
+        return .None
     }
     let first = sql.byte(j)
     let first_ok = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || first == 95u8
     if !first_ok {
-        fail ClickhouseError.Query { message: "unsupported unquoted dollar sign in sql" }
+        return .None
     }
     let k = j
     while k < n {
@@ -834,9 +911,9 @@ priv fn scan_dollar_delim(sql: str, start: u64) -> u64 fails { ClickhouseError }
         k += 1u64
     }
     if k >= n || sql.byte(k) != 36u8 {
-        fail ClickhouseError.Query { message: "unsupported unquoted dollar sign in sql" }
+        return .None
     }
-    k + 1u64
+    .Some(k + 1u64)
 }
 
 /// Whether `name` is a valid ClickHouse parameter name
@@ -870,17 +947,22 @@ priv fn is_valid_param_name(name: str) -> bool {
 /// cross-checked against the value here — the server rejects a
 /// mismatched declared type.
 pub fn encode_named_params(params: Vec<(str, ClickhouseValue)>) -> Vec<(str, str)> fails { ClickhouseError } {
-    let out: Vec<(str, str)> = []
-    for pair in params.clone() {
+    let out: Vec<(str, str)> = Vec.with_capacity(params.len())
+    for pair in params {
         if !is_valid_param_name(pair.0) {
             fail ClickhouseError.Query { message: "invalid named parameter name" }
         }
-        for seen in out.clone() {
-            if seen.0 == "param_${pair.0}" {
+        // Duplicate check by index over `out` itself (no clone
+        // of the accumulator on every iteration).
+        let want = "param_${pair.0}"
+        let si = 0u64
+        while si < out.len() {
+            if out[si].0 == want {
                 fail ClickhouseError.Query { message: "duplicate named parameter" }
             }
+            si += 1u64
         }
-        out.push(("param_${pair.0}", pair.1.encode_param()?))
+        out.push((want, pair.1.encode_param()?))
     }
     out
 }
@@ -954,8 +1036,9 @@ priv fn decode_json_compact_value(root: std.json.Value) -> ClickhouseResult fail
     if !is_json_list(meta) {
         fail ClickhouseError.Protocol { message: "meta is not an array in JSONCompact response" }
     }
-    let columns: Vec<ClickhouseColumn> = []
-    for item in json_list(meta) {
+    let meta_items = json_list(meta)
+    let columns: Vec<ClickhouseColumn> = Vec.with_capacity(meta_items.len())
+    for item in meta_items {
         columns.push(ClickhouseColumn {
             name: json_required_str_field(item, "name")?,
             ch_type: json_required_str_field(item, "type")?,
@@ -969,7 +1052,7 @@ priv fn decode_json_compact_value(root: std.json.Value) -> ClickhouseResult fail
         fail ClickhouseError.Protocol { message: "data is not an array in JSONCompact response" }
     }
     let data = json_list(data_value)
-    let rows: Vec<ClickhouseRow> = []
+    let rows: Vec<ClickhouseRow> = Vec.with_capacity(data.len())
     for row_item in data {
         if !is_json_list(row_item) {
             fail ClickhouseError.Protocol { message: "row is not an array in JSONCompact response" }
@@ -978,11 +1061,11 @@ priv fn decode_json_compact_value(root: std.json.Value) -> ClickhouseResult fail
         if cells.len() != columns.len() {
             fail ClickhouseError.Protocol { message: "row length does not match meta in JSONCompact response" }
         }
-        let values: Vec<ClickhouseValue> = []
+        let values: Vec<ClickhouseValue> = Vec.with_capacity(columns.len())
         let idx = 0u64
-        while idx < columns.len() {
+        for cell in move cells {
             let cell_type = columns[idx].ch_type.clone()
-            values.push(convert_cell(cells[idx].clone(), cell_type))
+            values.push(convert_cell(cell, cell_type))
             idx += 1u64
         }
         rows.push(ClickhouseRow { columns: columns.clone(), values })

@@ -1175,3 +1175,187 @@ test "mustfix 12 data integrity floats rows meta summary check_ok settings named
         assert recorded[0u64].path.contains("async_insert=0")
     }
 }
+
+test "wave5 config rejects reserved auth routing settings" {
+    for name in ["user", "database", "password", "session_id", "quota_key", "USER", "Password"] {
+        let tag = try {
+            ClickhouseConfig.new().with_setting(name, "x").validate()?
+            "ran"
+        } catch {
+            ClickhouseError.InvalidConfig { .. } => "invalid",
+            _ => ?,
+        }
+        assert tag == "invalid"
+    }
+    ClickhouseConfig.new().with_setting("max_threads", "4").validate()?
+}
+
+test "wave5 url rejects multi-segment database path" {
+    for raw in ["http://localhost:8123/db/extra", "http://localhost/db%2Fextra", "http://user:pw@localhost/a/b?x=1"] {
+        let tag = try {
+            ClickhouseUrl.parse(raw)?
+            "ran"
+        } catch {
+            ClickhouseError.InvalidConfig { .. } => "invalid",
+            _ => ?,
+        }
+        assert tag == "invalid"
+    }
+    let ok = ClickhouseUrl.parse("http://user:pw@localhost:8123/mydb")?
+    assert ok.database == "mydb"
+}
+
+test "wave5 config and url Show are redacted and to_bytes_checked validates" {
+    let cfg = ClickhouseConfig.new().with_credentials("alice", "topsecretpw")
+    let shown = std.text.show(cfg)
+    assert !shown.contains("topsecretpw")
+    let url = ClickhouseUrl.parse("http://alice:topsecretpw@localhost:8123/db")?
+    let shown_url = std.text.show(url)
+    assert !shown_url.contains("topsecretpw")
+    let bad = ClickhouseRequest.post("/").with_header("Content-Length", "5")
+    assert try { bad.to_bytes_checked()?; false } catch { ClickhouseError.InvalidConfig { .. } => true, _ => ? }
+    let good = ClickhouseRequest.post("/").with_text("SELECT 1")
+    assert good.to_bytes_checked()? == good.to_bytes()
+}
+
+test "wave5 framing caps head chunks and body and rejects trailing bytes" {
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("HTTP/1.1 200 OK\r\nX-Pad: ")
+    let i = 0u64
+    while i < 70000u64 {
+        wire.push_byte(97u8)
+        i += 1u64
+    }
+    wire.push_str("\r\nContent-Length: 0\r\n\r\n")
+    assert try { parse_response(wire.view_of())?; false } catch { ClickhouseError.Protocol { .. } => true, _ => ? }
+    // Trailing bytes after the terminating chunk.
+    assert try { decode_chunked(std.bytes.of_str("3\r\nabc\r\n0\r\n\r\nEXTRA"))?; false } catch { ClickhouseError.Protocol { .. } => true, _ => ? }
+    assert try { parse_response_text("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\nzz")?; false } catch { ClickhouseError.Protocol { .. } => true, _ => ? }
+    // A single chunk larger than the response cap fails closed.
+    assert try { decode_chunked(std.bytes.of_str("2000001\r\nabc"))?; false } catch { ClickhouseError.Protocol { .. } => true, _ => ? }
+    // More than MAX_CHUNKS chunks fails closed.
+    let many = std.bytes.Bytes.new()
+    let c = 0u64
+    while c < MAX_CHUNKS + 1u64 {
+        many.push_str("1\r\na\r\n")
+        c += 1u64
+    }
+    many.push_str("0\r\n\r\n")
+    let tag = try {
+        decode_chunked(many.view_of())?
+        "ran"
+    } catch {
+        ClickhouseError.Protocol { message } => message.clone(),
+        _ => ?,
+    }
+    assert tag.contains("too many chunks")
+}
+
+test "wave5 sanitized error scrubs lowercase percent-encoded password" {
+    let cleaned = sanitized_error_message("connect failed p%25ss%2fword and p%25ss%2Fword end", "p%ss/word")
+    assert !cleaned.contains("p%25ss")
+    assert !cleaned.contains("%2fword")
+    assert cleaned.contains("<redacted>")
+}
+
+test "wave5 rewrite handles double-quote backslash and dollar identifiers" {
+    // Inside "..." a backslash does not escape: \" closes the
+    // identifier, so the ? after it is a placeholder.
+    let (sql, _) = rewrite_positional_params(r#"SELECT "a\" , ?"#, [ClickhouseValue.Int(1i64)])?
+    assert sql.contains("{p1:Int64}")
+    // Doubled "" remains an escaped quote inside the identifier.
+    let (sql2, pairs2) = rewrite_positional_params(r#"SELECT "a""?" , ?"#, [ClickhouseValue.Int(2i64)])?
+    assert pairs2.len() == 1u64
+    assert sql2.contains("{p1:Int64}")
+    // $ inside (and starting) an identifier is ordinary.
+    let (sql3, _) = rewrite_positional_params(r#"SELECT my$col, $other, ? FROM t"#, [ClickhouseValue.Int(3i64)])?
+    assert sql3.contains("my$$col")
+    assert sql3.contains("$$other")
+    assert sql3.contains("{p1:Int64}")
+    // A bare $ not starting an identifier still fails closed.
+    assert try { rewrite_positional_params("SELECT $ ?", [ClickhouseValue.Int(1i64)])?; false } catch { ClickhouseError.Query { .. } => true, _ => ? }
+}
+
+test "wave5 execute result parses summary header statistics" {
+    let resp = ClickhouseResponse.text(200, "")
+    resp.headers.push(("X-ClickHouse-Summary", r#"{"read_rows":"100","read_bytes":"2000","written_rows":"5","written_bytes":"300","elapsed_ns":"12345"}"#))
+    provide { ClickhouseTransport.Fixture([resp]) } {
+        let client = ClickhouseClient.new(ClickhouseConfig.new())?
+        let result = client.execute_via("INSERT INTO t VALUES (1)", [])?
+        assert result.rows_count == 5u64
+        assert result.statistics.written_rows == 5u64
+        assert result.statistics.written_bytes == 300u64
+        assert result.statistics.elapsed_ns == 12345u64
+        assert result.statistics.rows_read == 100u64
+        assert result.statistics.bytes_read == 2000u64
+        assert result.statistics.elapsed == 12345.0 / 1000000000.0
+    }
+}
+
+test "wave5 pool release never pools foreign tenant client" {
+    provide { std.sys.Host } {
+        let cfg = ClickhouseConfig.new().with_host("127.0.0.1").with_credentials("alice", "pw-one")
+        let pool = ClickhousePool.new(ClickhousePoolConfig.new(cfg).with_max_size(2u64).with_validate_on_acquire(false))?
+        let held = pool.acquire()?
+        assert pool.in_use_count() == 1u64
+        // Foreign clients differing in password, user, database,
+        // or endpoint must not be pooled nor touch accounting.
+        for foreign_cfg in [
+            ClickhouseConfig.new().with_host("127.0.0.1").with_credentials("alice", "pw-two"),
+            ClickhouseConfig.new().with_host("127.0.0.1").with_credentials("bob", "pw-one"),
+            ClickhouseConfig.new().with_host("127.0.0.1").with_database("other").with_credentials("alice", "pw-one"),
+            ClickhouseConfig.new().with_host("10.0.0.9").with_credentials("alice", "pw-one"),
+        ] {
+            let foreign = ClickhouseClient.new(foreign_cfg)?
+            pool.release(move foreign)
+            assert pool.in_use_count() == 1u64
+            assert pool.idle_count() == 0u64
+        }
+        pool.release(move held)
+        assert pool.in_use_count() == 0u64
+        assert pool.idle_count() == 1u64
+        pool.close_all()
+    }
+}
+
+test "wave5 pool release rejects client with different settings" {
+    provide { std.sys.Host } {
+        let cfg = ClickhouseConfig.new().with_host("127.0.0.1").with_credentials("alice", "pw-one").with_setting("readonly", "0")
+        let pool = ClickhousePool.new(ClickhousePoolConfig.new(cfg).with_max_size(2u64).with_validate_on_acquire(false))?
+        let held = pool.acquire()?
+        assert pool.in_use_count() == 1u64
+        // Same endpoint/credentials but readonly=1: a different
+        // settings list must never contaminate the pool.
+        let foreign = ClickhouseClient.new(ClickhouseConfig.new().with_host("127.0.0.1").with_credentials("alice", "pw-one").with_setting("readonly", "1"))?
+        pool.release(move foreign)
+        assert pool.in_use_count() == 1u64
+        assert pool.idle_count() == 0u64
+        // A differing timeout is likewise foreign.
+        let slow = ClickhouseClient.new(ClickhouseConfig.new().with_host("127.0.0.1").with_credentials("alice", "pw-one").with_setting("readonly", "0").with_timeout_ms(9999u64))?
+        pool.release(move slow)
+        assert pool.in_use_count() == 1u64
+        assert pool.idle_count() == 0u64
+        pool.release(move held)
+        assert pool.in_use_count() == 0u64
+        assert pool.idle_count() == 1u64
+        pool.close_all()
+    }
+}
+
+test "wave5 rewrite dollar identifier start rejects positional dollar params" {
+    // `$col` is a ClickHouse identifier and passes.
+    let (sql, _) = rewrite_positional_params(r#"SELECT $col, ?"#, [ClickhouseValue.Int(1i64)])?
+    assert sql.contains("$$col")
+    assert sql.contains("{p1:Int64}")
+    // Postgres-style `$1`/`$0` fail closed with Query.
+    for bad_sql in [r#"SELECT $1"#, r#"SELECT $0"#, r#"SELECT $1abc"#] {
+        let tag = try {
+            rewrite_positional_params(bad_sql, [])?
+            "ran"
+        } catch {
+            ClickhouseError.Query { .. } => "query",
+            _ => ?,
+        }
+        assert tag == "query"
+    }
+}
