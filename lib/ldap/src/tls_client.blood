@@ -1,0 +1,897 @@
+namespace neotales.ldap
+
+/// A TLS 1.3 LDAPv3 connection (LDAPS, or StartTLS upgrade).
+///
+/// `LdapTlsClient` is `linear`: it owns the linear `tls.Conn`
+/// handle plus a plaintext `LdapClient` used only as the socket/
+/// config shell (its plaintext send/recv helpers are not used
+/// for application data once TLS is established). Every frame is
+/// sealed with `tls.Tls.seal_pair` and every inbound record is
+/// opened with `tls.Tls.open_record`; the decrypted bytes land
+/// in the inner client's inbox and are parsed exactly like the
+/// plaintext path. Holding the handle here keeps `LdapClient`
+/// non-linear: plaintext callers never need a `tls.Tls` layer.
+///
+/// Create one with `connect_ldaps*` (TLS 1.3 immediately, port
+/// 636 by convention) or `connect_starttls*` (plaintext extended
+/// request `1.3.6.1.4.1.1466.20037`, verify success and an empty
+/// pre-TLS inbox, then upgrade the same socket) inside a
+/// `provide { tls.Tls }` scope (for example `tls.Unaudited` in
+/// tests). Blood's TLS stack is pre-alpha and unaudited; do not
+/// use it in production.
+///
+/// `close(move client)` consumes the client exactly once: on a
+/// clean connection it sends `UnbindRequest` inside the tunnel
+/// and then the TLS `close_notify`; a broken or never-established
+/// connection releases the handle via `tls.Tls.close` instead.
+pub linear struct LdapTlsClient {
+    priv inner_state: LdapClient,
+    priv tls_conn_state: Option<tls.Conn>,
+    priv tls_rx_state: Vec<u8>,
+    priv established_flag: bool,
+    priv broken_flag: bool,
+}
+
+/// A fresh 32-byte handshake seed from the CSPRNG.
+priv fn ldap_tls_seed() -> [u8; 32] needs { std.sys.Random } fails { LdapError } {
+    let bytes = try { std.sys.Random.bytes(32u64)? } catch {
+        std.os.Errno { .. } => fail LdapError.Connection { message: "random source unavailable" },
+    }
+    if bytes.len() != 32u64 {
+        bytes.zeroize()
+        fail LdapError.Connection { message: "random source unavailable" }
+    }
+    let arr: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 {
+        arr[i] = bytes[i]
+        i = i + 1u64
+    }
+    bytes.zeroize()
+    arr
+}
+
+/// Whether this TLS client can still be used for operations.
+priv fn ldap_tls_check_open(c: LdapTlsClient) -> () fails { LdapError } {
+    if c.inner_state.closed_flag {
+        fail LdapError.Closed { message: "ldap connection is closed" }
+    }
+    if c.broken_flag {
+        fail LdapError.Closed { message: "ldap connection is broken" }
+    }
+}
+
+/// Marks a TLS client broken (poisoned): every later operation
+/// fails `Closed`, and `close` releases the handle without a
+/// `close_notify`.
+priv fn ldap_tls_mark_broken(mut c: LdapTlsClient) -> () {
+    c.broken_flag = true
+    ()
+}
+
+/// Sends every byte of `bytes` (already-sealed ciphertext) on
+/// the socket, bounded by `timeout_ms`; returns false instead
+/// of failing so handshake/close paths can stay best-effort.
+priv fn ldap_send_raw_quiet(mut c: LdapClient, move bytes: Vec<u8>, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if bytes.is_empty() {
+        return true
+    }
+    if c.closed_flag || c.raw_fd_value < 0i32 {
+        return false
+    }
+    let clamped = if timeout_ms == 0u64 {
+        10000u64
+    } else if timeout_ms > 300000u64 {
+        300000u64
+    } else {
+        timeout_ms
+    }
+    let deadline = ldap_deadline_ms(clamped)
+    let tx = std.bytes.Bytes.from_vec(move bytes)
+    defer tx.zeroize()
+    let fd = std.os.from_raw(c.raw_fd_value)
+    let sent = 0u64
+    let failed = false
+    while sent < tx.len() && !failed {
+        if ldap_past_deadline(deadline) {
+            failed = true
+        } else {
+            let step: Option<u64> = try {
+                .Some(std.sys.Net.send_from(fd, tx, sent)?)
+            } catch {
+                err => {
+                    if ldap_io_retryable(err) {
+                        .None
+                    } else {
+                        failed = true
+                        .None
+                    }
+                },
+            }
+            match step {
+                .Some(n) => {
+                    if n == 0u64 {
+                        std.sys.Clock.sleep(std.time.millis(1))
+                    } else {
+                        sent = sent + n
+                    }
+                },
+                .None => std.sys.Clock.sleep(std.time.millis(1)),
+            }
+        }
+    }
+    let raw = std.os.into_raw(fd)
+    c.raw_fd_value = raw
+    !failed && sent >= tx.len()
+}
+
+/// Reads ciphertext from the socket into `tls_rx_state` (no
+/// decryption). Returns false on would-block. A peer EOF —
+/// including an unauthenticated one mid-handshake — fails
+/// `Closed`, and hard I/O errors fail `Connection`; the
+/// split-record case is handled by the `NeedMore` caller
+/// reading more ciphertext here instead of busy-spinning.
+priv fn ldap_tls_recv_cipher_once(mut c: LdapTlsClient) -> bool needs { std.sys.Net } fails { LdapError } {
+    ldap_tls_check_open(c)?
+    let fd = std.os.from_raw(c.inner_state.raw_fd_value)
+    let temp = std.bytes.Bytes.new()
+    let count_res: Option<u64> = .None
+    let fatal = false
+    let ok: bool = try {
+        count_res = .Some(std.sys.Net.recv_upto(fd, mut temp, 65536u64)?)
+        true
+    } catch {
+        err => {
+            if ldap_io_retryable(err) {
+                false
+            } else {
+                fatal = true
+                false
+            }
+        },
+    }
+    let raw = std.os.into_raw(fd)
+    c.inner_state.raw_fd_value = raw
+    let _ = ok
+    if fatal {
+        ldap_tls_mark_broken(mut c)
+        fail LdapError.Connection { message: "ldap tls receive failed" }
+    }
+    match count_res {
+        .None => false,
+        .Some(count) => {
+            if count == 0u64 {
+                ldap_tls_mark_broken(mut c)
+                fail LdapError.Closed { message: "ldap connection closed by peer" }
+            }
+            c.tls_rx_state.push_bytes(temp.view_of())
+            if c.tls_rx_state.len() > MAX_LDAP_MESSAGE_BYTES + 65536u64 {
+                ldap_tls_mark_broken(mut c)
+                fail LdapError.Limit { message: "ldap tls inbound buffer exceeds maximum size" }
+            }
+            true
+        },
+    }
+}
+
+/// Milliseconds left until `deadline` (0 once passed), so a
+/// nested send gets only the remaining handshake budget instead
+/// of a fresh full timeout.
+priv fn ldap_tls_remaining_ms(deadline: u64) -> u64 needs { std.sys.Clock } {
+    if ldap_past_deadline(deadline) {
+        0u64
+    } else {
+        deadline - ldap_now_ms()
+    }
+}
+
+/// Drives `tls.Tls.step` until `Established`, shuttling
+/// ciphertext between the socket and the engine. Outbound
+/// flights (including a fatal alert on failure) are flushed
+/// best-effort; an unauthenticated peer EOF fails `Closed`.
+priv fn ldap_tls_drive_handshake(mut c: LdapTlsClient, timeout_ms: u64) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { LdapError } {
+    let deadline = ldap_deadline_ms(timeout_ms)
+    let established = false
+    let attempts = 0u64
+    while !established && attempts < 10000u64 && !ldap_past_deadline(deadline) {
+        attempts = attempts + 1u64
+        let rx_local = std.mem.take(mut c.tls_rx_state)
+        let tx_local: Vec<u8> = []
+        let step_kind = 0i32
+        match c.tls_conn_state {
+            .Some(conn) => {
+                let step_res = try tls.Tls.step(conn, mut rx_local, mut tx_local)
+                match step_res {
+                    .Ok(.Established { .. }) => step_kind = 1i32,
+                    .Ok(.NeedMore) => step_kind = 0i32,
+                    .Err(_) => step_kind = 2i32,
+                }
+            },
+            .None => step_kind = 3i32,
+        }
+        c.tls_rx_state = rx_local
+        if step_kind == 3i32 {
+            ldap_tls_mark_broken(mut c)
+            fail LdapError.Tls { message: "ldap tls connection is not established" }
+        }
+        if step_kind == 2i32 {
+            if !tx_local.is_empty() {
+                let _sent = ldap_send_raw_quiet(mut c.inner_state, std.mem.take(mut tx_local), 2000u64)
+            }
+            ldap_tls_mark_broken(mut c)
+            fail LdapError.Tls { message: "ldap tls handshake failed" }
+        }
+        if step_kind == 1i32 {
+            if !tx_local.is_empty() {
+                let sent = ldap_send_raw_quiet(mut c.inner_state, tx_local, ldap_tls_remaining_ms(deadline))
+                if !sent {
+                    ldap_tls_mark_broken(mut c)
+                    fail LdapError.Connection { message: "ldap tls handshake send failed" }
+                }
+            }
+            // Only now — the final flight is on the wire — is the
+            // session established.
+            c.established_flag = true
+            established = true
+        } else {
+            if !tx_local.is_empty() {
+                let sent = ldap_send_raw_quiet(mut c.inner_state, tx_local, ldap_tls_remaining_ms(deadline))
+                if !sent {
+                    ldap_tls_mark_broken(mut c)
+                    fail LdapError.Connection { message: "ldap tls handshake send failed" }
+                }
+            }
+            let got = ldap_tls_recv_cipher_once(mut c)?
+            if !got {
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+    if !established {
+        ldap_tls_mark_broken(mut c)
+        fail LdapError.Timeout { message: "ldap tls handshake timed out" }
+    }
+    ()
+}
+
+/// Seals `frame` with `tls.Tls.seal_pair` and sends the
+/// ciphertext. The caller keeps ownership of `frame` plaintext
+/// (bind frames are volatile-zeroed by the caller).
+priv fn ldap_tls_send_frame(mut c: LdapTlsClient, frame: [u8], timeout_ms: u64) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { LdapError } {
+    ldap_tls_check_open(c)?
+    if !c.established_flag {
+        fail LdapError.Tls { message: "ldap tls connection is not established" }
+    }
+    if frame.is_empty() {
+        return ()
+    }
+    let tx: Vec<u8> = []
+    let seal_failed = false
+    match c.tls_conn_state {
+        .Some(conn) => {
+            let sealed = try tls.Tls.seal_pair(conn, frame, [], mut tx)
+            match sealed {
+                .Ok(()) => (),
+                .Err(_) => seal_failed = true,
+            }
+        },
+        .None => fail LdapError.Tls { message: "ldap tls connection is not established" },
+    }
+    if seal_failed {
+        if !tx.is_empty() {
+            let _sent = ldap_send_raw_quiet(mut c.inner_state, std.mem.take(mut tx), 2000u64)
+        }
+        ldap_tls_mark_broken(mut c)
+        fail LdapError.Tls { message: "ldap tls seal failed" }
+    }
+    let sent = ldap_send_raw_quiet(mut c.inner_state, tx, timeout_ms)
+    if !sent {
+        ldap_tls_mark_broken(mut c)
+        fail LdapError.Connection { message: "ldap tls send failed" }
+    }
+    ()
+}
+
+/// One TLS receive attempt: opens records from `tls_rx_state`
+/// into the plaintext inbox. On `NeedMore` it reads more
+/// ciphertext from the socket (never busy-spins on a record
+/// split across TCP segments); outbound replies and fatal
+/// alerts produced by `open_record` are flushed best-effort.
+/// Returns false when nothing was available (would-block).
+priv fn ldap_tls_recv_once(mut c: LdapTlsClient) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { LdapError } {
+    ldap_tls_check_open(c)?
+    let attempts = 0u64
+    while attempts < 1000u64 {
+        attempts = attempts + 1u64
+        let opened: Option<tls.Opened> = .None
+        let open_failed = false
+        let plain: Vec<u8> = []
+        let tx: Vec<u8> = []
+        let rx_local = std.mem.take(mut c.tls_rx_state)
+        match c.tls_conn_state {
+            .Some(conn) => {
+                let result = try tls.Tls.open_record(conn, mut rx_local, mut plain, mut tx)
+                match result {
+                    .Ok(found) => opened = .Some(found),
+                    .Err(_) => open_failed = true,
+                }
+            },
+            .None => {
+                c.tls_rx_state = rx_local
+                fail LdapError.Tls { message: "ldap tls connection is not established" }
+            },
+        }
+        c.tls_rx_state = rx_local
+        if !tx.is_empty() {
+            let _sent = ldap_send_raw_quiet(mut c.inner_state, std.mem.take(mut tx), 2000u64)
+        }
+        if open_failed {
+            ldap_tls_mark_broken(mut c)
+            fail LdapError.Tls { message: "ldap tls record open failed" }
+        }
+        match opened {
+            .Some(.Data) => {
+                c.inner_state.inbox.push_bytes(plain.view_of())
+                if c.inner_state.inbox.len() > MAX_LDAP_MESSAGE_BYTES + 65536u64 {
+                    ldap_tls_mark_broken(mut c)
+                    fail LdapError.Limit { message: "ldap tls inbound buffer exceeds maximum size" }
+                }
+                return true
+            },
+            .Some(.Handled) => {
+                if !plain.is_empty() {
+                    c.inner_state.inbox.push_bytes(plain.view_of())
+                    return true
+                }
+            },
+            .Some(.NeedMore) => {
+                let got = ldap_tls_recv_cipher_once(mut c)?
+                if !got {
+                    return false
+                }
+            },
+            .Some(.PeerClosed) => {
+                if !plain.is_empty() {
+                    c.inner_state.inbox.push_bytes(plain.view_of())
+                }
+                ldap_tls_mark_broken(mut c)
+                fail LdapError.Closed { message: "ldap tls peer sent close_notify" }
+            },
+            .None => return false,
+        }
+    }
+    false
+}
+
+/// Reads the next complete decrypted `LDAPMessage`, bounded by
+/// `deadline` (ms), with 1 ms backoff between would-blocks.
+priv fn ldap_tls_next_message(mut c: LdapTlsClient, deadline: u64) -> BerValue needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { LdapError } {
+    ldap_tls_check_open(c)?
+    while !ldap_past_deadline(deadline) {
+        let decoded_res: Result<Option<(BerValue, u64)>, LdapError> = try {
+            .Ok(try_decode_ber_value(c.inner_state.inbox.view_of())?)
+        } catch {
+            e => .Err(e),
+        }
+        match decoded_res {
+            .Err(err) => {
+                ldap_tls_mark_broken(mut c)
+                fail err
+            },
+            .Ok(found) => {
+                match found {
+                    .Some(pair) => {
+                        let value = pair.0
+                        c.inner_state.inbox.consume(pair.1)
+                        return value
+                    },
+                    .None => (),
+                }
+            },
+        }
+        let got = ldap_tls_recv_once(mut c)?
+        if !got {
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+    ldap_tls_mark_broken(mut c)
+    fail LdapError.Timeout { message: "ldap response timed out" }
+}
+
+/// Reads and splits the next decrypted `LDAPMessage`, marking
+/// the client broken on a malformed message.
+priv fn ldap_tls_next_parsed(mut c: LdapTlsClient, deadline: u64) -> (i64, BerValue) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { LdapError } {
+    let value = ldap_tls_next_message(mut c, deadline)?
+    let parsed_res: Result<(i64, BerValue), LdapError> = try { .Ok(parse_ldap_message(value)?) } catch {
+        e => .Err(e),
+    }
+    match parsed_res {
+        .Ok(pair) => pair,
+        .Err(err) => {
+            ldap_tls_mark_broken(mut c)
+            fail err
+        },
+    }
+}
+
+/// Builds the plaintext socket shell for a TLS client:
+/// dials `cfg`, sets the socket non-blocking, and wraps it in
+/// an `LdapClient` (message id 1, empty inbox).
+priv fn ldap_tls_dial_inner(cfg: LdapConfig) -> LdapClient needs { std.sys.Net, std.sys.Dns } fails { LdapError } {
+    let fd = dial_ldap(cfg)?
+    let inner = LdapClient {
+        raw_fd_value: std.os.into_raw(fd),
+        config_state: cfg.clone(),
+        closed_flag: false,
+        broken_flag: false,
+        bound_flag: false,
+        inbox: std.bytes.Bytes.new(),
+        next_id_state: 1i64,
+    }
+    let nb_res: Result<(), LdapError> = try { set_ldap_nonblocking(mut inner)?; .Ok(()) } catch {
+        e => .Err(e),
+    }
+    match nb_res {
+        .Ok(()) => inner,
+        .Err(e) => {
+            inner.close()
+            fail e
+        },
+    }
+}
+
+/// Starts a `tls.Tls` client handshake, mapping any failure
+/// onto a generic `Tls` error (no peer/credential material).
+priv fn ldap_tls_open_conn(roots: std.sync.Shared<tls.TrustStore>, server_name: tls.ServerName, seed: [u8; 32], now: std.time.Timestamp) -> tls.Conn needs { tls.Tls } fails { LdapError } {
+    let seed_copy = seed
+    defer std.mem.volatile_zero_slice(mut seed_copy)
+    let conn = try {
+        tls.Tls.open_client(server_name, roots, [], [], seed_copy, now)?
+    } catch {
+        _ => fail LdapError.Tls { message: "ldap tls handshake could not start" },
+    }
+    // Wipe our seed copy now that open_client has consumed its own.
+    std.mem.volatile_zero_slice(mut seed_copy)
+    conn
+}
+
+/// Connects with TLS 1.3 directly (LDAPS), trusting the system
+/// roots (`tls.TrustStore.system()`), with the server name
+/// derived from `cfg.host`, a fresh CSPRNG seed, and the wall
+/// clock as the validation time. `cfg.port` is used as-is
+/// (636 by convention for LDAPS).
+pub fn LdapTlsClient.connect_ldaps(cfg: LdapConfig) -> LdapTlsClient needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { LdapError } {
+    let store = try { tls.TrustStore.system()? } catch {
+        _ => fail LdapError.Tls { message: "could not load system trust roots for ldap tls" },
+    }
+    let roots = std.sync.Shared.new<tls.TrustStore>(move store)
+    let result: Result<LdapTlsClient, LdapError> = try {
+        let name = try { tls.ServerName.parse(cfg.host)? } catch {
+            _ => fail LdapError.Tls { message: "ldap host is not a valid tls server name" },
+        }
+        let seed = ldap_tls_seed()?
+        defer std.mem.volatile_zero_slice(mut seed)
+        let now = std.sys.Clock.wall()
+        .Ok(LdapTlsClient.connect_ldaps_with_roots_inner(cfg, roots, name, seed, now)?)
+    } catch {
+        e => .Err(e),
+    }
+    std.sync.Shared.release<tls.TrustStore>(move roots)
+    match result {
+        .Ok(found) => found,
+        .Err(e) => fail e,
+    }
+}
+
+/// Connects with TLS 1.3 directly (LDAPS), trusting exactly
+/// `roots`, verifying the peer as `server_name`, and using
+/// `seed`/`now` for the handshake. On any failure the socket
+/// and TLS handle are closed before the error propagates.
+pub fn LdapTlsClient.connect_ldaps_with_roots(cfg: LdapConfig, roots: std.sync.Shared<tls.TrustStore>, server_name: tls.ServerName, seed: [u8; 32], now: std.time.Timestamp) -> LdapTlsClient needs { std.sys.Net, std.sys.Clock, std.sys.Dns, tls.Tls } fails { LdapError } {
+    LdapTlsClient.connect_ldaps_with_roots_inner(cfg, roots, server_name, seed, now)?
+}
+
+/// Shared LDAPS connect implementation.
+priv fn LdapTlsClient.connect_ldaps_with_roots_inner(cfg: LdapConfig, roots: std.sync.Shared<tls.TrustStore>, server_name: tls.ServerName, seed: [u8; 32], now: std.time.Timestamp) -> LdapTlsClient needs { std.sys.Net, std.sys.Clock, std.sys.Dns, tls.Tls } fails { LdapError } {
+    cfg.validate()?
+    let inner = ldap_tls_dial_inner(cfg)?
+    let conn_res: Result<tls.Conn, LdapError> = try { .Ok(ldap_tls_open_conn(roots, server_name, seed, now)?) } catch {
+        e => .Err(e),
+    }
+    let conn = match conn_res {
+        .Ok(found) => found,
+        .Err(e) => {
+            inner.close()
+            fail e
+        },
+    }
+    let wrapped = LdapTlsClient {
+        inner_state: inner,
+        tls_conn_state: .Some(conn),
+        tls_rx_state: [],
+        established_flag: false,
+        broken_flag: false,
+    }
+    let hs_res: Result<(), LdapError> = try { ldap_tls_drive_handshake(mut wrapped, cfg.connect_timeout_ms)?; .Ok(()) } catch {
+        e => .Err(e),
+    }
+    match hs_res {
+        .Ok(()) => wrapped,
+        .Err(e) => {
+            wrapped.close()
+            fail e
+        },
+    }
+}
+
+/// Connects via STARTTLS: plaintext `ExtendedRequest` for OID
+/// `1.3.6.1.4.1.1466.20037` on `cfg.port` (389 by convention),
+/// trusting the system roots. See `connect_ldaps` for the
+/// derived seed/name/time; see `connect_starttls_with_roots`
+/// for the full upgrade contract.
+pub fn LdapTlsClient.connect_starttls(cfg: LdapConfig) -> LdapTlsClient needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { LdapError } {
+    let store = try { tls.TrustStore.system()? } catch {
+        _ => fail LdapError.Tls { message: "could not load system trust roots for ldap tls" },
+    }
+    let roots = std.sync.Shared.new<tls.TrustStore>(move store)
+    let result: Result<LdapTlsClient, LdapError> = try {
+        let name = try { tls.ServerName.parse(cfg.host)? } catch {
+            _ => fail LdapError.Tls { message: "ldap host is not a valid tls server name" },
+        }
+        let seed = ldap_tls_seed()?
+        defer std.mem.volatile_zero_slice(mut seed)
+        let now = std.sys.Clock.wall()
+        .Ok(LdapTlsClient.connect_starttls_with_roots_inner(cfg, roots, name, seed, now)?)
+    } catch {
+        e => .Err(e),
+    }
+    std.sync.Shared.release<tls.TrustStore>(move roots)
+    match result {
+        .Ok(found) => found,
+        .Err(e) => fail e,
+    }
+}
+
+/// Connects via STARTTLS, trusting exactly `roots` and
+/// verifying the peer as `server_name`.
+///
+/// Sends the StartTLS `ExtendedRequest` in plaintext and
+/// requires an `ExtendedResponse` with the matching message id
+/// and `resultCode == 0`, plus an empty pre-TLS inbox (any
+/// extra plaintext bytes fail `Protocol` — they would be
+/// interpreted as ciphertext). Only then is the same socket
+/// upgraded via `tls.Tls.open_client` + `step` to
+/// `Established`. Unsolicited (id 0) notifications received
+/// before the response are skipped. On any failure the socket
+/// and TLS handle are closed before the error propagates.
+pub fn LdapTlsClient.connect_starttls_with_roots(cfg: LdapConfig, roots: std.sync.Shared<tls.TrustStore>, server_name: tls.ServerName, seed: [u8; 32], now: std.time.Timestamp) -> LdapTlsClient needs { std.sys.Net, std.sys.Clock, std.sys.Dns, tls.Tls } fails { LdapError } {
+    LdapTlsClient.connect_starttls_with_roots_inner(cfg, roots, server_name, seed, now)?
+}
+
+/// Shared STARTTLS connect implementation.
+priv fn LdapTlsClient.connect_starttls_with_roots_inner(cfg: LdapConfig, roots: std.sync.Shared<tls.TrustStore>, server_name: tls.ServerName, seed: [u8; 32], now: std.time.Timestamp) -> LdapTlsClient needs { std.sys.Net, std.sys.Clock, std.sys.Dns, tls.Tls } fails { LdapError } {
+    cfg.validate()?
+    let inner = ldap_tls_dial_inner(cfg)?
+    let ext_id = inner.next_id_state
+    inner.next_id_state = ext_id + 1i64
+    let frame_res: Result<Vec<u8>, LdapError> = try { .Ok(encode_starttls_frame(ext_id)?) } catch {
+        e => .Err(e),
+    }
+    let frame = match frame_res {
+        .Ok(found) => found,
+        .Err(e) => {
+            inner.close()
+            fail e
+        },
+    }
+    let sent_res: Result<(), LdapError> = try { ldap_send_all(mut inner, frame, cfg.connect_timeout_ms)?; .Ok(()) } catch {
+        e => .Err(e),
+    }
+    match sent_res {
+        .Ok(()) => (),
+        .Err(e) => {
+            inner.close()
+            fail e
+        },
+    }
+    let deadline = ldap_deadline_ms(cfg.connect_timeout_ms)
+    let upgraded = false
+    while !upgraded {
+        let msg_res: Result<(i64, BerValue), LdapError> = try { .Ok(ldap_next_parsed(mut inner, deadline)?) } catch {
+            e => .Err(e),
+        }
+        let pair = match msg_res {
+            .Ok(found) => found,
+            .Err(e) => {
+                inner.close()
+                fail e
+            },
+        }
+        if pair.0 == 0i64 {
+            continue
+        }
+        if pair.0 != ext_id {
+            inner.close()
+            fail LdapError.Protocol { message: "ldap starttls response message id mismatch" }
+        }
+        if !pair.1.is_application(LDAP_TAG_EXTENDED_RESPONSE) {
+            inner.close()
+            fail LdapError.Protocol { message: "ldap starttls response has unexpected operation" }
+        }
+        let code_res: Result<i64, LdapError> = try { .Ok(parse_ldap_result(pair.1)?.0) } catch {
+            e => .Err(e),
+        }
+        let code = match code_res {
+            .Ok(found) => found,
+            .Err(e) => {
+                inner.close()
+                fail e
+            },
+        }
+        if code != 0i64 {
+            inner.close()
+            fail ldap_result_error(code, "starttls")
+        }
+        if !inner.inbox.is_empty() {
+            inner.close()
+            fail LdapError.Protocol { message: "ldap server sent extra data before the STARTTLS upgrade" }
+        }
+        upgraded = true
+    }
+    let conn_res: Result<tls.Conn, LdapError> = try { .Ok(ldap_tls_open_conn(roots, server_name, seed, now)?) } catch {
+        e => .Err(e),
+    }
+    let conn = match conn_res {
+        .Ok(found) => found,
+        .Err(e) => {
+            inner.close()
+            fail e
+        },
+    }
+    let wrapped = LdapTlsClient {
+        inner_state: inner,
+        tls_conn_state: .Some(conn),
+        tls_rx_state: [],
+        established_flag: false,
+        broken_flag: false,
+    }
+    let hs_res: Result<(), LdapError> = try { ldap_tls_drive_handshake(mut wrapped, cfg.connect_timeout_ms)?; .Ok(()) } catch {
+        e => .Err(e),
+    }
+    match hs_res {
+        .Ok(()) => wrapped,
+        .Err(e) => {
+            wrapped.close()
+            fail e
+        },
+    }
+}
+
+/// Alias entry point on [`LdapClient`]: see `LdapTlsClient.connect_ldaps`.
+pub fn LdapClient.connect_ldaps(cfg: LdapConfig) -> LdapTlsClient needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { LdapError } {
+    LdapTlsClient.connect_ldaps(cfg)?
+}
+
+/// Alias entry point on [`LdapClient`]: see `LdapTlsClient.connect_ldaps_with_roots`.
+pub fn LdapClient.connect_ldaps_with_roots(cfg: LdapConfig, roots: std.sync.Shared<tls.TrustStore>, server_name: tls.ServerName, seed: [u8; 32], now: std.time.Timestamp) -> LdapTlsClient needs { std.sys.Net, std.sys.Clock, std.sys.Dns, tls.Tls } fails { LdapError } {
+    LdapTlsClient.connect_ldaps_with_roots(cfg, roots, server_name, seed, now)?
+}
+
+/// Alias entry point on [`LdapClient`]: see `LdapTlsClient.connect_starttls`.
+pub fn LdapClient.connect_starttls(cfg: LdapConfig) -> LdapTlsClient needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { LdapError } {
+    LdapTlsClient.connect_starttls(cfg)?
+}
+
+/// Alias entry point on [`LdapClient`]: see `LdapTlsClient.connect_starttls_with_roots`.
+pub fn LdapClient.connect_starttls_with_roots(cfg: LdapConfig, roots: std.sync.Shared<tls.TrustStore>, server_name: tls.ServerName, seed: [u8; 32], now: std.time.Timestamp) -> LdapTlsClient needs { std.sys.Net, std.sys.Clock, std.sys.Dns, tls.Tls } fails { LdapError } {
+    LdapTlsClient.connect_starttls_with_roots(cfg, roots, server_name, seed, now)?
+}
+
+/// The config this TLS client was opened with.
+pub fn LdapTlsClient.config(c: LdapTlsClient) -> LdapConfig {
+    c.inner_state.config_state.clone()
+}
+
+/// Whether the inner socket has been closed.
+pub fn LdapTlsClient.is_closed(c: LdapTlsClient) -> bool {
+    c.inner_state.closed_flag
+}
+
+/// Whether a fatal transport/TLS/protocol failure poisoned
+/// this connection (it must not be reused).
+pub fn LdapTlsClient.is_broken(c: LdapTlsClient) -> bool {
+    c.broken_flag
+}
+
+/// Whether a simple bind has succeeded on this connection.
+pub fn LdapTlsClient.is_bound(c: LdapTlsClient) -> bool {
+    c.inner_state.bound_flag
+}
+
+/// Whether the TLS session is established and alive.
+pub fn LdapTlsClient.is_tls_alive(c: LdapTlsClient) -> bool needs { tls.Tls } {
+    match c.tls_conn_state {
+        .Some(conn) => tls.Tls.is_alive(conn),
+        .None => false,
+    }
+}
+
+/// Authenticates with a simple bind inside the TLS tunnel.
+///
+/// The framed bind buffer (which contains the password) is
+/// volatile-zeroed on every exit path; the `BindResponse`
+/// message id and `resultCode == 0` are verified. A rejected
+/// bind fails `Auth`/`Server` (numeric code only) and leaves
+/// the connection usable.
+pub fn LdapTlsClient.bind_simple(mut c: LdapTlsClient, dn: str, password: str) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { LdapError } {
+    ldap_tls_check_open(c)?
+    // A (re)bind attempt invalidates any earlier bound state until
+    // the server confirms success below.
+    c.inner_state.bound_flag = false
+    if dn.len() > 65536u64 || password.len() > 65536u64 {
+        fail LdapError.InvalidConfig { message: "ldap bind credentials are too long" }
+    }
+    let id = ldap_alloc_id(mut c.inner_state)?
+    let frame = encode_bind_frame(id, dn, password)?
+    defer std.mem.volatile_zero_slice(mut frame)
+    ldap_tls_send_frame(mut c, frame, c.inner_state.config_state.request_timeout_ms)?
+    std.mem.volatile_zero_slice(mut frame)
+    let deadline = ldap_deadline_ms(c.inner_state.config_state.request_timeout_ms)
+    let mid_holder = 0i64
+    let op_holder = ldap_dummy_op()
+    let done_waiting = false
+    while !done_waiting {
+        let (next_mid, next_op) = ldap_tls_next_parsed(mut c, deadline)?
+        if next_mid == 0i64 {
+            continue
+        }
+        mid_holder = next_mid
+        op_holder = next_op
+        done_waiting = true
+    }
+    let mid = mid_holder
+    let op = op_holder
+    if mid != id {
+        ldap_tls_mark_broken(mut c)
+        fail LdapError.Protocol { message: "ldap bind response message id mismatch" }
+    }
+    if !op.is_application(LDAP_TAG_BIND_RESPONSE) {
+        ldap_tls_mark_broken(mut c)
+        fail LdapError.Protocol { message: "ldap bind response has unexpected operation" }
+    }
+    let code_res: Result<i64, LdapError> = try { .Ok(parse_ldap_result(op)?.0) } catch {
+        e => .Err(e),
+    }
+    let code = match code_res {
+        .Ok(found) => found,
+        .Err(err) => {
+            ldap_tls_mark_broken(mut c)
+            fail err
+        },
+    }
+    if code != 0i64 {
+        c.inner_state.bound_flag = false
+    }
+    ldap_check_result(code, "bind")?
+    c.inner_state.bound_flag = true
+    ()
+}
+
+/// Runs a search inside the TLS tunnel and returns every
+/// matching entry. See `LdapClient.search` for the streaming
+/// and result-code contract.
+pub fn LdapTlsClient.search(mut c: LdapTlsClient, opts: SearchOptions) -> Vec<LdapEntry> needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { LdapError } {
+    ldap_tls_check_open(c)?
+    opts.validate()?
+    let filter = parse_search_filter(opts.filter)?
+    let id = ldap_alloc_id(mut c.inner_state)?
+    let frame = encode_search_frame(id, opts, filter)?
+    defer std.mem.volatile_zero_slice(mut frame)
+    ldap_tls_send_frame(mut c, frame, c.inner_state.config_state.request_timeout_ms)?
+    let deadline = ldap_deadline_ms(c.inner_state.config_state.request_timeout_ms)
+    let entries: Vec<LdapEntry> = []
+    let done = false
+    while !done {
+        let (mid, op) = ldap_tls_next_parsed(mut c, deadline)?
+        if mid == 0i64 {
+            continue
+        }
+        if mid != id {
+            ldap_tls_mark_broken(mut c)
+            fail LdapError.Protocol { message: "ldap search response message id mismatch" }
+        }
+        if op.is_application(LDAP_TAG_SEARCH_RESULT_ENTRY) {
+            let entry_res: Result<LdapEntry, LdapError> = try { .Ok(parse_search_entry(op)?) } catch {
+                e => .Err(e),
+            }
+            match entry_res {
+                .Ok(entry) => entries.push(entry),
+                .Err(err) => {
+                    ldap_tls_mark_broken(mut c)
+                    fail err
+                },
+            }
+        } else if op.is_application(LDAP_TAG_SEARCH_RESULT_DONE) {
+            let code_res: Result<i64, LdapError> = try { .Ok(parse_ldap_result(op)?.0) } catch {
+                e => .Err(e),
+            }
+            let code = match code_res {
+                .Ok(found) => found,
+                .Err(err) => {
+                    ldap_tls_mark_broken(mut c)
+                    fail err
+                },
+            }
+            ldap_check_result(code, "search")?
+            done = true
+        } else if op.is_application(LDAP_TAG_SEARCH_RESULT_REFERENCE) {
+            ()
+        } else {
+            ldap_tls_mark_broken(mut c)
+            fail LdapError.Protocol { message: "ldap search response has unexpected operation" }
+        }
+    }
+    entries
+}
+
+/// Seals `frame` under the connection in `conn_opt` when one
+/// is present (borrowed, so the caller keeps the handle for a
+/// later `close_notify`/`close`); false when absent or on error.
+priv fn ldap_tls_try_seal(conn_opt: Option<tls.Conn>, frame: [u8], mut tx: Vec<u8>) -> bool needs { tls.Tls } {
+    match conn_opt {
+        .Some(conn) => {
+            let sealed = try tls.Tls.seal_pair(conn, frame, [], mut tx)
+            match sealed {
+                .Ok(()) => true,
+                .Err(_) => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Closes the TLS connection, consuming the client by move.
+///
+/// On a clean (established, unbroken) connection: best-effort
+/// `UnbindRequest` sealed inside the tunnel, then
+/// `close_notify` (best-effort send), then the socket. A broken
+/// or never-established connection releases the handle via
+/// `tls.Tls.close` without a notify.
+pub fn LdapTlsClient.close(move c: LdapTlsClient) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    let LdapTlsClient { inner_state: inner, tls_conn_state: conn_opt, tls_rx_state: _, established_flag: established, broken_flag: broken } = move c
+    let clean = established && !broken && !inner.closed_flag
+    if clean {
+        let frame_res: Result<Vec<u8>, LdapError> = try { .Ok(encode_unbind_frame(inner.next_id_state)?) } catch {
+            e => .Err(e),
+        }
+        match frame_res {
+            .Ok(frame) => {
+                defer std.mem.volatile_zero_slice(mut frame)
+                let tx: Vec<u8> = []
+                let sealed_ok = ldap_tls_try_seal(conn_opt, frame, mut tx)
+                if sealed_ok {
+                    let _sent = ldap_send_raw_quiet(mut inner, tx, 2000u64)
+                } else {
+                    clean = false
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    match move conn_opt {
+        .Some(conn) => {
+            if clean {
+                let tx: Vec<u8> = []
+                let queued = tls.Tls.close_notify(move conn, mut tx)
+                if queued && !tx.is_empty() && !inner.closed_flag {
+                    let _sent = ldap_send_raw_quiet(mut inner, tx, 2000u64)
+                }
+            } else {
+                tls.Tls.close(move conn)
+            }
+        },
+        .None => (),
+    }
+    inner.close()
+    ()
+}
