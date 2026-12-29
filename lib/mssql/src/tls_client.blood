@@ -1,0 +1,770 @@
+namespace neotales.mssql
+
+/// A live SQL Server connection upgraded to TLS 1.3 (TDS 8.0
+/// strict TLS) over a `tls.Tls` stream.
+///
+/// `MssqlTlsConnection` is `linear`: it owns the linear
+/// `tls.Conn` handle plus the raw socket descriptor, every
+/// operation borrows it mutably (`mut conn`), and
+/// `MssqlTlsConnection.close(move conn)` consumes it exactly
+/// once (queuing the TLS `close_notify`, then closing the
+/// socket). Create one with `connect_tls` /
+/// `connect_tls_with_roots` / `connect_tls_named` inside a
+/// `provide { tls.Tls }` scope. The plaintext
+/// `MssqlConnection` API is unchanged and never requires
+/// `tls.Tls`.
+///
+/// Strict mode (TDS 8.0): the TLS handshake runs immediately
+/// after dialing, before any `PRELOGIN`; `PRELOGIN`,
+/// `LOGIN7`, and every later packet then travel sealed
+/// inside the TLS tunnel. Only `EncryptMode.Strict`
+/// configurations are accepted here — `On` (the TDS 7.4
+/// login-packet upgrade, where only `LOGIN7` is encrypted)
+/// and the plaintext modes fail closed at entry rather
+/// than being silently reinterpreted.
+pub linear struct MssqlTlsConnection {
+    priv tls_conn: tls.Conn,
+    priv raw_fd_value: i32,
+    priv config_state: MssqlConfig,
+    priv established_flag: bool,
+    priv poisoned_flag: bool,
+    priv packet_id_value: u8,
+    priv packet_size_value: u16,
+    priv descriptor_value: u64,
+    priv database_value: str,
+    priv assembler: PacketAssembler,
+    priv stream: TokenStream,
+    priv spid_value: u16,
+    priv tls_rx: Vec<u8>,
+}
+
+/// Fresh 32-byte seed for `tls.Tls.open_client` from the OS
+/// CSPRNG (`std.sys.Random`).
+priv fn tls_seed32_mssql() -> [u8; 32] needs { std.sys.Random } fails { MssqlError } {
+    let bytes = try { std.sys.Random.bytes(32u64)? } catch {
+        std.os.Errno { .. } => fail MssqlError.Connection { message: "random source unavailable for mssql TLS handshake" },
+    }
+    if bytes.len() != 32u64 {
+        bytes.zeroize()
+        fail MssqlError.Connection { message: "random source unavailable for mssql TLS handshake" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 {
+        out[i] = bytes[i]
+        i += 1u64
+    }
+    bytes.zeroize()
+    out
+}
+
+/// Parses `name` as a TLS server name (SNI / certificate
+/// name); a malformed name fails with a generic `Connection`
+/// error (the name is never echoed).
+priv fn tls_server_name_mssql(name: str) -> tls.ServerName fails { MssqlError } {
+    try { tls.ServerName.parse(name)? } catch {
+        _ => fail MssqlError.Connection { message: "invalid mssql TLS server name" },
+    }
+}
+
+/// Opens a `tls.Tls` client handshake for `name` against
+/// `roots`, mapping any TLS failure onto a generic
+/// `Connection` error.
+priv fn tls_open_client_mssql(name: str, roots: std.sync.Shared<tls.TrustStore>) -> tls.Conn needs { tls.Tls, std.sys.Random, std.sys.Clock } fails { MssqlError } {
+    let server_name = tls_server_name_mssql(name)?
+    let seed = tls_seed32_mssql()?
+    defer std.mem.volatile_zero_slice(mut seed)
+    let now = std.sys.Clock.wall()
+    try { tls.Tls.open_client(server_name, roots, [], [], seed, now)? } catch {
+        _ => fail MssqlError.Connection { message: "mssql TLS handshake could not start" },
+    }
+}
+
+/// Whether a server `PRELOGIN` encryption byte confirms
+/// encryption under strict TLS: `ENCRYPT_REQ` (0x03),
+/// `ENCRYPT_ON` (0x01), or their client-certificate
+/// combination forms (0x83 / 0x81). Plaintext answers
+/// (0x00 / 0x02) and unknown bytes fail closed.
+pub fn tls_prelogin_encryption_ok(byte: u8) -> bool {
+    byte == 1u8 || byte == 3u8 || byte == 129u8 || byte == 131u8
+}
+
+/// Dials `config`, runs TDS 8.0 strict TLS (handshake
+/// before `PRELOGIN`) against the system trust store
+/// (`tls.TrustStore.system()`), and completes the encrypted
+/// `PRELOGIN` + `LOGIN7` exchange. The TLS server name is
+/// `config.host`; `config.host` must be an IP literal for
+/// the dial, so use `connect_tls_named` when the certificate
+/// name differs from the dialed address.
+///
+/// Requires a `tls.Tls` provider in scope (the caller's
+/// `provide`): this function `needs { tls.Tls }`, unlike
+/// plaintext `MssqlConnection.connect`, whose signature is
+/// unchanged. Only `EncryptMode.Strict` is accepted.
+/// Certificate verification is always full (chain + name);
+/// `trust_server_certificate` never weakens it (there is no
+/// skip-verify mode in `tls.Tls`). Any handshake failure
+/// closes the socket and releases the TLS handle. On
+/// success the retained password is zeroized.
+pub fn MssqlTlsConnection.connect_tls(config: MssqlConfig) -> MssqlTlsConnection needs { tls.Tls, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } fails { MssqlError } {
+    let store = try { tls.TrustStore.system()? } catch {
+        _ => fail MssqlError.Connection { message: "mssql TLS system trust store unavailable" },
+    }
+    let roots = std.sync.Shared.new<tls.TrustStore>(move store)
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+    let name = config.host.clone()
+    MssqlTlsConnection.connect_tls_named(config, roots, name)?
+}
+
+/// Dials `config`, runs TDS 8.0 strict TLS against `roots`
+/// (borrowed for the handshake), and completes the
+/// encrypted `PRELOGIN` + `LOGIN7` exchange. The TLS server
+/// name is `config.host`. See `connect_tls` for the full
+/// contract.
+pub fn MssqlTlsConnection.connect_tls_with_roots(config: MssqlConfig, roots: std.sync.Shared<tls.TrustStore>) -> MssqlTlsConnection needs { tls.Tls, std.sys.Net, std.sys.Random, std.sys.Clock } fails { MssqlError } {
+    let name = config.host.clone()
+    MssqlTlsConnection.connect_tls_named(config, roots, name)?
+}
+
+/// Alias of `MssqlTlsConnection.connect_tls_named` kept on
+/// the plaintext type for call-site symmetry; it returns
+/// the linear `MssqlTlsConnection`, never a plaintext
+/// `MssqlConnection`.
+pub fn MssqlConnection.connect_tls(config: MssqlConfig, roots: std.sync.Shared<tls.TrustStore>) -> MssqlTlsConnection needs { tls.Tls, std.sys.Net, std.sys.Random, std.sys.Clock } fails { MssqlError } {
+    MssqlTlsConnection.connect_tls_with_roots(config, roots)?
+}
+
+/// Dials `config` (by IP literal), runs the TLS 1.3
+/// handshake with SNI / certificate name `server_name`
+/// verified against `roots` before any TDS packet, then
+/// sends `PRELOGIN` and `LOGIN7` inside the tunnel.
+pub fn MssqlTlsConnection.connect_tls_named(config: MssqlConfig, roots: std.sync.Shared<tls.TrustStore>, server_name: str) -> MssqlTlsConnection needs { tls.Tls, std.sys.Net, std.sys.Random, std.sys.Clock } fails { MssqlError } {
+    config.validate()?
+    if config.encrypt != .Strict {
+        fail MssqlError.Connection { message: "mssql TLS connection requires EncryptMode.Strict (TDS 8.0 strict TLS)" }
+    }
+    let fd = dial_conn(config)?
+    let opened: Result<tls.Conn, MssqlError> = try {
+        .Ok(tls_open_client_mssql(server_name, roots)?)
+    } catch {
+        e => .Err(e.clone()),
+    }
+    let tls_conn = match opened {
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        }
+        .Ok(opened_conn) => opened_conn,
+    }
+    let conn: MssqlTlsConnection = MssqlTlsConnection {
+        tls_conn: move tls_conn,
+        raw_fd_value: std.os.into_raw(fd),
+        config_state: config.clone(),
+        established_flag: false,
+        poisoned_flag: false,
+        packet_id_value: 1u8,
+        packet_size_value: config.packet_size,
+        descriptor_value: 0u64,
+        database_value: config.database.clone(),
+        assembler: PacketAssembler.new_with_cap(config.max_message_bytes),
+        stream: TokenStream.new(),
+        spid_value: 0u16,
+        tls_rx: [],
+    }
+    let ready = try tls_handshake_inner_mssql(mut conn)
+    match ready {
+        .Ok(()) => conn,
+        .Err(err) => {
+            conn.close()
+            fail err
+        }
+    }
+}
+
+/// Alias of `connect_tls_named` on the plaintext type; see
+/// `MssqlConnection.connect_tls`.
+pub fn MssqlConnection.connect_tls_named(config: MssqlConfig, roots: std.sync.Shared<tls.TrustStore>, server_name: str) -> MssqlTlsConnection needs { tls.Tls, std.sys.Net, std.sys.Random, std.sys.Clock } fails { MssqlError } {
+    MssqlTlsConnection.connect_tls_named(config, roots, server_name)?
+}
+
+/// The monotonic I/O deadline (ns) for the next operation on
+/// a TLS connection.
+priv fn tls_io_deadline_ns(c: MssqlTlsConnection) -> u64 {
+    std.perf.now_ns().saturating_add(c.config_state.io_timeout_ms.saturating_mul(1000000u64))
+}
+
+/// Runs the strict-TLS handshake, then the encrypted
+/// `PRELOGIN` + `LOGIN7` exchange. The caller closes the
+/// connection on failure.
+priv fn tls_handshake_inner_mssql(mut c: MssqlTlsConnection) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MssqlError } {
+    tls_drive_handshake_mssql(mut c)?
+    c.established_flag = true
+    tls_send_message(mut c, PACKET_PRELOGIN, encode_prelogin(PreloginMessage.new(EncryptMode.Strict.wire_byte()))?)?
+    let response = tls_recv_message(mut c)?
+    let prelogin = decode_prelogin(response)?
+    if !tls_prelogin_encryption_ok(prelogin.encryption) {
+        fail MssqlError.Connection { message: "mssql server did not confirm encryption under strict TLS" }
+    }
+    let login_payload = encode_login(c.config_state)?
+    c.config_state.zeroize()
+    tls_send_message(mut c, PACKET_LOGIN7, move login_payload)?
+    let login_response = tls_recv_message(mut c)?
+    let tokens = c.stream.parse(login_response)?
+    let acked: bool = false
+    for token in move tokens {
+        match token {
+            .LoginAck { .. } => acked = true,
+            .EnvChange { kind, new_value, transaction_descriptor, .. } => tls_apply_envchange(mut c, kind, new_value, transaction_descriptor),
+            .Error(info) => fail MssqlError.Server { number: info.number, state: info.state, severity: info.class, message: info.message },
+            _ => (),
+        }
+    }
+    if !acked {
+        fail MssqlError.Connection { message: "mssql login did not produce a LOGINACK" }
+    }
+    c.spid_value = c.assembler.spid()
+    ()
+}
+
+/// Applies one `ENVCHANGE` to a TLS connection (mirrors the
+/// plaintext connection's state machine).
+priv fn tls_apply_envchange(mut c: MssqlTlsConnection, kind: u8, new_value: str, descriptor: u64) -> () {
+    if kind == 8u8 || kind == 11u8 {
+        c.descriptor_value = descriptor
+    } else if kind == 9u8 || kind == 10u8 || kind == 12u8 || kind == 17u8 {
+        c.descriptor_value = 0u64
+    } else if kind == 20u8 {
+        c.poisoned_flag = true
+    } else if kind == 1u8 {
+        if !new_value.is_empty() {
+            c.database_value = new_value.clone()
+        }
+    } else if kind == 4u8 {
+        let parsed: u64 = try { std.num.parse_u64(new_value)? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => 0u64,
+        }
+        if parsed == 512u64 || parsed == 1024u64 || parsed == 2048u64 || parsed == 4096u64 || parsed == 8192u64 || parsed == 16384u64 || parsed == 32768u64 {
+            c.packet_size_value = parsed.to_u16()
+        }
+    }
+}
+
+/// Drives `tls.Tls.step` until `Established`, shuttling
+/// ciphertext between the socket and the sans-I/O engine.
+priv fn tls_drive_handshake_mssql(mut c: MssqlTlsConnection) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MssqlError } {
+    let deadline = tls_io_deadline_ns(c)
+    let out: Vec<u8> = []
+    let done = false
+    let attempts = 0u64
+    while !done && attempts < 1000u64 {
+        attempts += 1u64
+        let step_result: Result<tls.Step, tls.Error> = try {
+            .Ok(tls.Tls.step(c.tls_conn, mut c.tls_rx, mut out)?)
+        } catch {
+            err => .Err(err),
+        }
+        match step_result {
+            .Err(_) => {
+                if !out.is_empty() {
+                    let alert = std.mem.take(mut out)
+                    let _sent = try tls_send_raw_mssql(mut c, move alert)
+                }
+                fail MssqlError.Connection { message: "mssql TLS handshake failed" }
+            }
+            .Ok(.Established { .. }) => {
+                if !out.is_empty() {
+                    let flight = std.mem.take(mut out)
+                    tls_send_raw_mssql(mut c, move flight)?
+                }
+                done = true
+            }
+            .Ok(.NeedMore) => {
+                if !out.is_empty() {
+                    let flight = std.mem.take(mut out)
+                    tls_send_raw_mssql(mut c, move flight)?
+                }
+                if std.perf.now_ns() >= deadline {
+                    fail MssqlError.Connection { message: "mssql TLS handshake timed out" }
+                }
+                let got = tls_recv_ciphertext_mssql(mut c, deadline)?
+                if !got {
+                    fail MssqlError.Connection { message: "mssql closed the connection during TLS handshake" }
+                }
+            }
+        }
+    }
+    if !done {
+        fail MssqlError.Connection { message: "mssql TLS handshake did not complete" }
+    }
+    ()
+}
+
+/// Sends every byte of `bytes` on the raw socket under the
+/// I/O deadline (non-blocking socket, 1 ms backoff).
+priv fn tls_send_raw_mssql(mut c: MssqlTlsConnection, move bytes: Vec<u8>) -> () needs { std.sys.Net, std.sys.Clock } fails { MssqlError } {
+    if c.raw_fd_value < 0i32 {
+        fail MssqlError.Connection { message: "mssql connection is closed" }
+    }
+    let tx = std.bytes.Bytes.from_vec(move bytes)
+    let deadline = tls_io_deadline_ns(c)
+    let sent_at: u64 = 0u64
+    let failed = false
+    while sent_at < tx.len() && !failed {
+        if std.perf.now_ns() >= deadline {
+            failed = true
+        } else {
+            let fd = std.os.from_raw(c.raw_fd_value)
+            let step: Option<u64> = try { .Some(std.sys.Net.send_from(fd, tx, sent_at)?) } catch {
+                err => {
+                    if io_retryable(err) {
+                        .None
+                    } else {
+                        failed = true
+                        .Some(0u64)
+                    }
+                }
+            }
+            let raw = std.os.into_raw(fd)
+            c.raw_fd_value = raw
+            match step {
+                .Some(n) => {
+                    if n == 0u64 && !failed {
+                        std.sys.Clock.sleep(std.time.millis(1))
+                    } else if !failed {
+                        sent_at += n
+                    }
+                }
+                .None => std.sys.Clock.sleep(std.time.millis(1)),
+            }
+        }
+    }
+    if failed {
+        c.poisoned_flag = true
+        fail MssqlError.Connection { message: "mssql send failed" }
+    }
+}
+
+/// Best-effort raw send on a bare descriptor value (used by
+/// `close` after the TLS handle is consumed).
+priv fn tls_send_raw_fd_mssql(raw_fd: i32, move bytes: Vec<u8>, timeout_ms: u64) -> () needs { std.sys.Net, std.sys.Clock } {
+    if raw_fd < 0i32 || bytes.is_empty() {
+        return ()
+    }
+    let tx = std.bytes.Bytes.from_vec(move bytes)
+    let deadline = std.perf.now_ns().saturating_add(timeout_ms.saturating_mul(1000000u64))
+    let fd = std.os.from_raw(raw_fd)
+    let sent_at: u64 = 0u64
+    let failed = false
+    while sent_at < tx.len() && !failed {
+        if std.perf.now_ns() >= deadline {
+            failed = true
+        } else {
+            let step: Option<u64> = try { .Some(std.sys.Net.send_from(fd, tx, sent_at)?) } catch {
+                err => {
+                    if io_retryable(err) {
+                        .None
+                    } else {
+                        failed = true
+                        .Some(0u64)
+                    }
+                }
+            }
+            match step {
+                .Some(n) => {
+                    if n == 0u64 && !failed {
+                        std.sys.Clock.sleep(std.time.millis(1))
+                    } else if !failed {
+                        sent_at += n
+                    }
+                }
+                .None => std.sys.Clock.sleep(std.time.millis(1)),
+            }
+        }
+    }
+    let raw = std.os.into_raw(fd)
+    let _ = raw
+    ()
+}
+
+/// Reads one socket chunk into the ciphertext buffer.
+/// Returns `false` when the peer closed the connection.
+priv fn tls_recv_ciphertext_mssql(mut c: MssqlTlsConnection, deadline_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { MssqlError } {
+    if c.raw_fd_value < 0i32 {
+        fail MssqlError.Connection { message: "mssql connection is closed" }
+    }
+    loop {
+        if std.perf.now_ns() >= deadline_ns {
+            c.poisoned_flag = true
+            fail MssqlError.Connection { message: "mssql receive timed out" }
+        }
+        let buf = std.bytes.Bytes.new()
+        let fd = std.os.from_raw(c.raw_fd_value)
+        let step: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut buf, 16384u64)?) } catch {
+            err => {
+                if io_retryable(err) {
+                    .None
+                } else {
+                    .Some(0u64)
+                }
+            }
+        }
+        let raw = std.os.into_raw(fd)
+        c.raw_fd_value = raw
+        match step {
+            .Some(0u64) => return false,
+            .Some(_) => {
+                c.tls_rx.append_move(std.bytes.Bytes.into_vec(move buf))
+                return true
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(1)),
+        }
+    }
+}
+
+/// Frames `payload` and seals it into the TLS tunnel.
+priv fn tls_send_message(mut c: MssqlTlsConnection, packet_type: u8, move payload: Vec<u8>) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MssqlError } {
+    if c.poisoned_flag {
+        fail MssqlError.Connection { message: "mssql connection is closed" }
+    }
+    if !c.established_flag {
+        fail MssqlError.Connection { message: "mssql TLS connection is not established" }
+    }
+    errdefer payload.zeroize()
+    let framed = encode_packets(packet_type, payload, c.packet_id_value, c.packet_size_value)?
+    defer std.mem.volatile_zero_slice(mut framed)
+    let advance = packet_count(payload.len(), c.packet_size_value)
+    c.packet_id_value = ((c.packet_id_value.to_u64() + advance) % 256u64).to_u8()
+    let tx: Vec<u8> = []
+    let sealed: Result<(), tls.Error> = try {
+        tls.Tls.seal_pair(c.tls_conn, framed, [], mut tx)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match sealed {
+        .Err(_) => {
+            c.poisoned_flag = true
+            if !tx.is_empty() {
+                let alert = std.mem.take(mut tx)
+                let _sent = try tls_send_raw_mssql(mut c, move alert)
+            }
+            fail MssqlError.Connection { message: "mssql TLS seal failed" }
+        }
+        .Ok(()) => (),
+    }
+    tls_send_raw_mssql(mut c, move tx)?
+    payload.zeroize()
+    ()
+}
+
+/// Receives one whole message payload from the TLS tunnel,
+/// decrypting records with `tls.Tls.open_record` as needed.
+priv fn tls_recv_message(mut c: MssqlTlsConnection) -> Vec<u8> needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MssqlError } {
+    let deadline = tls_io_deadline_ns(c)
+    let attempts: u64 = 0u64
+    while attempts < 100000u64 {
+        attempts += 1u64
+        let step: Result<Option<Vec<u8>>, MssqlError> = try {
+            .Ok(c.assembler.next_message()?)
+        } catch {
+            err => .Err(err),
+        }
+        match step {
+            .Err(e) => {
+                c.poisoned_flag = true
+                fail e
+            }
+            .Ok(.Some(payload)) => {
+                c.spid_value = c.assembler.spid()
+                return payload
+            }
+            .Ok(.None) => (),
+        }
+        if std.perf.now_ns() >= deadline {
+            c.poisoned_flag = true
+            fail MssqlError.Connection { message: "mssql receive timed out" }
+        }
+        if c.tls_rx.is_empty() {
+            let got = tls_recv_ciphertext_mssql(mut c, deadline)?
+            if !got {
+                c.poisoned_flag = true
+                fail MssqlError.Connection { message: "mssql closed the connection" }
+            }
+            continue
+        }
+        let plain: Vec<u8> = []
+        let tx: Vec<u8> = []
+        let opened_result: Result<tls.Opened, tls.Error> = try {
+            .Ok(tls.Tls.open_record(c.tls_conn, mut c.tls_rx, mut plain, mut tx)?)
+        } catch {
+            err => .Err(err),
+        }
+        match opened_result {
+            .Err(_) => {
+                if !tx.is_empty() {
+                    let bytes = std.mem.take(mut tx)
+                    let _sent = try tls_send_raw_mssql(mut c, move bytes)
+                }
+                c.poisoned_flag = true
+                fail MssqlError.Connection { message: "mssql TLS record open failed" }
+            }
+            .Ok(opened) => {
+                if !tx.is_empty() {
+                    let bytes = std.mem.take(mut tx)
+                    tls_send_raw_mssql(mut c, move bytes)?
+                }
+                match opened {
+                    .Data | .Handled => c.assembler.feed_vec(move plain),
+                    .NeedMore => {
+                        let got = tls_recv_ciphertext_mssql(mut c, deadline)?
+                        if !got {
+                            c.poisoned_flag = true
+                            fail MssqlError.Connection { message: "mssql closed the connection" }
+                        }
+                    }
+                    .PeerClosed => {
+                        c.poisoned_flag = true
+                        fail MssqlError.Connection { message: "mssql closed the connection" }
+                    }
+                }
+            }
+        }
+    }
+    c.poisoned_flag = true
+    fail MssqlError.Connection { message: "mssql message exceeded the receive budget" }
+}
+
+/// The configuration this connection was opened with. Its
+/// `password` is empty (zeroized after `LOGIN7`).
+pub fn MssqlTlsConnection.config(c: MssqlTlsConnection) -> MssqlConfig {
+    c.config_state.clone()
+}
+
+/// Whether a wire/protocol/timeout/TLS failure has poisoned
+/// this connection (it must be closed, never reused).
+pub fn MssqlTlsConnection.is_poisoned(c: MssqlTlsConnection) -> bool {
+    c.poisoned_flag
+}
+
+/// Alias of `is_poisoned` (the MySQL naming for the same
+/// poisoned-stream state).
+pub fn MssqlTlsConnection.is_broken(c: MssqlTlsConnection) -> bool {
+    c.poisoned_flag
+}
+
+/// Whether the TLS handshake completed.
+pub fn MssqlTlsConnection.is_established(c: MssqlTlsConnection) -> bool {
+    c.established_flag
+}
+
+/// The active transaction descriptor (0 when none).
+pub fn MssqlTlsConnection.transaction_descriptor(c: MssqlTlsConnection) -> u64 {
+    c.descriptor_value
+}
+
+/// The negotiated packet size.
+pub fn MssqlTlsConnection.packet_size(c: MssqlTlsConnection) -> u16 {
+    c.packet_size_value
+}
+
+/// The current database, from `ENVCHANGE` database tokens.
+pub fn MssqlTlsConnection.database(c: MssqlTlsConnection) -> str {
+    c.database_value.clone()
+}
+
+/// The server `spid` from the most recently received packet.
+pub fn MssqlTlsConnection.spid(c: MssqlTlsConnection) -> u16 {
+    c.spid_value
+}
+
+/// Queues the TLS `close_notify`, sends it, and closes the
+/// socket, wiping retained secret/buffer state. Consumes
+/// the connection exactly once (it is linear); a connection
+/// that never established or is poisoned releases its TLS
+/// handle via `tls.Tls.close` without a notify. TDS has no
+/// polite goodbye packet, so no TDS bytes precede the
+/// notify.
+pub fn MssqlTlsConnection.close(move c: MssqlTlsConnection) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } {
+    let clean_close = c.established_flag && !c.poisoned_flag
+    c.established_flag = false
+    c.config_state.zeroize()
+    c.assembler.buffer.zeroize()
+    c.assembler.reset()
+    let timeout_ms = c.config_state.io_timeout_ms
+    let raw_fd_saved = c.raw_fd_value
+    let MssqlTlsConnection { tls_conn, raw_fd_value: _, config_state: _, established_flag: _, poisoned_flag: _, packet_id_value: _, packet_size_value: _, descriptor_value: _, database_value: _, assembler: _, stream: _, spid_value: _, tls_rx: _ } = move c
+    if clean_close {
+        let tx: Vec<u8> = []
+        let queued = tls.Tls.close_notify(move tls_conn, mut tx)
+        if queued && raw_fd_saved >= 0i32 {
+            tls_send_raw_fd_mssql(raw_fd_saved, move tx, timeout_ms)
+        }
+    } else {
+        tls.Tls.close(move tls_conn)
+    }
+    if raw_fd_saved >= 0i32 {
+        let fd = std.os.from_raw(raw_fd_saved)
+        std.sys.Net.close_quiet(move fd)
+    }
+    ()
+}
+
+/// Runs `sql` with `params` inside the tunnel and returns
+/// the full outcome (mirrors `MssqlConnection.run`).
+pub fn MssqlTlsConnection.run(mut c: MssqlTlsConnection, sql: str, params: Vec<TdsValue>) -> MssqlResult needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MssqlError } {
+    if c.poisoned_flag {
+        fail MssqlError.Connection { message: "mssql connection is closed" }
+    }
+    let descriptor = c.descriptor_value
+    if params.is_empty() {
+        tls_send_message(mut c, PACKET_SQL_BATCH, encode_sql_batch(sql, descriptor))?
+    } else {
+        tls_send_message(mut c, PACKET_RPC_REQUEST, encode_rpc_executesql(sql, params, descriptor)?)?
+    }
+    let rows: Vec<MssqlRow> = []
+    let affected: u64 = 0u64
+    let error: Option<MssqlError> = .None
+    let done: bool = false
+    let attempts: u64 = 0u64
+    while !done && attempts < 1000000u64 {
+        attempts += 1u64
+        let payload = tls_recv_message(mut c)?
+        let parsed: Result<Vec<MssqlToken>, MssqlError> = try {
+            .Ok(c.stream.parse(payload)?)
+        } catch {
+            err => .Err(err),
+        }
+        let tokens = match parsed {
+            .Ok(found) => found,
+            .Err(e) => {
+                c.poisoned_flag = true
+                fail e
+            }
+        }
+        for token in move tokens {
+            match token {
+                .Row { columns, values } => {
+                    if rows.len() >= 1000000u64 {
+                        c.poisoned_flag = true
+                        fail MssqlError.Protocol { message: "mssql result exceeds maximum row count" }
+                    }
+                    rows.push(MssqlRow { columns, values })
+                }
+                .Done { status, row_count, .. } | .DoneProc { status, row_count, .. } | .DoneInProc { status, row_count, .. } => {
+                    if status & 16u16 != 0u16 {
+                        affected = affected.saturating_add(row_count)
+                    }
+                    if status & 32u16 != 0u16 || status & 256u16 != 0u16 {
+                        if error.is_none() {
+                            error = .Some(MssqlError.Server { number: 0i32, state: 0u8, severity: 0u8, message: "mssql server error without ERROR token" })
+                        }
+                    }
+                    if status & 64u16 != 0u16 {
+                        c.poisoned_flag = true
+                        if error.is_none() {
+                            error = .Some(MssqlError.Connection { message: "mssql attention received" })
+                        }
+                    }
+                    if status & 1u16 == 0u16 {
+                        done = true
+                    }
+                }
+                .Error(info) => {
+                    if error.is_none() {
+                        error = .Some(MssqlError.Server { number: info.number, state: info.state, severity: info.class, message: info.message })
+                    }
+                }
+                .EnvChange { kind, new_value, transaction_descriptor, .. } => tls_apply_envchange(mut c, kind, new_value, transaction_descriptor),
+                _ => (),
+            }
+        }
+    }
+    if !done {
+        c.poisoned_flag = true
+        fail MssqlError.Connection { message: "mssql statement did not finish" }
+    }
+    match error {
+        .Some(err) => fail err,
+        .None => MssqlResult { rows, rows_affected: affected },
+    }
+}
+
+/// Runs `sql` with `params` inside the tunnel and returns
+/// its rows.
+pub fn MssqlTlsConnection.query(mut c: MssqlTlsConnection, sql: str, params: Vec<TdsValue>) -> Vec<MssqlRow> needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MssqlError } {
+    let result = c.run(sql, params)?
+    result.rows
+}
+
+/// Runs `sql` with `params` inside the tunnel and returns
+/// how many rows it affected.
+pub fn MssqlTlsConnection.execute(mut c: MssqlTlsConnection, sql: str, params: Vec<TdsValue>) -> u64 needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MssqlError } {
+    c.run(sql, params)?.rows_affected
+}
+
+/// Runs a parameterless `sql` (via `SQL_BATCH`) inside the
+/// tunnel and returns its rows.
+pub fn MssqlTlsConnection.query_simple(mut c: MssqlTlsConnection, sql: str) -> Vec<MssqlRow> needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MssqlError } {
+    let result = c.run(sql, [])?
+    result.rows
+}
+
+/// Runs a parameterless `sql` (via `SQL_BATCH`) inside the
+/// tunnel and returns how many rows it affected.
+pub fn MssqlTlsConnection.execute_simple(mut c: MssqlTlsConnection, sql: str) -> u64 needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MssqlError } {
+    c.run(sql, [])?.rows_affected
+}
+
+/// Probes the connection with `SELECT 1` inside the tunnel.
+pub fn MssqlTlsConnection.ping(mut c: MssqlTlsConnection) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MssqlError } {
+    let _ = c.query_simple("SELECT 1")?
+    ()
+}
+
+/// Opens a transaction (`BEGIN TRANSACTION`) inside the tunnel.
+pub fn MssqlTlsConnection.begin(mut c: MssqlTlsConnection) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MssqlError } {
+    let outcome: Result<u64, MssqlError> = try {
+        .Ok(c.execute_simple("BEGIN TRANSACTION")?)
+    } catch {
+        err => .Err(err),
+    }
+    match outcome {
+        .Ok(_) => (),
+        .Err(e) => {
+            c.poisoned_flag = true
+            fail e
+        }
+    }
+}
+
+/// Commits the current transaction (`COMMIT TRANSACTION`).
+pub fn MssqlTlsConnection.commit(mut c: MssqlTlsConnection) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MssqlError } {
+    let outcome: Result<u64, MssqlError> = try {
+        .Ok(c.execute_simple("COMMIT TRANSACTION")?)
+    } catch {
+        err => .Err(err),
+    }
+    match outcome {
+        .Ok(_) => (),
+        .Err(e) => {
+            c.poisoned_flag = true
+            fail e
+        }
+    }
+}
+
+/// Rolls back the current transaction (`ROLLBACK TRANSACTION`).
+pub fn MssqlTlsConnection.rollback(mut c: MssqlTlsConnection) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MssqlError } {
+    let outcome: Result<u64, MssqlError> = try {
+        .Ok(c.execute_simple("ROLLBACK TRANSACTION")?)
+    } catch {
+        err => .Err(err),
+    }
+    match outcome {
+        .Ok(_) => (),
+        .Err(e) => {
+            c.poisoned_flag = true
+            fail e
+        }
+    }
+}

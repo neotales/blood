@@ -1,0 +1,1038 @@
+namespace neotales.mysql
+
+/// A live MySQL connection upgraded to TLS 1.3 over a
+/// `tls.Tls` stream.
+///
+/// `MysqlTlsConnection` is `linear`: it owns the linear
+/// `tls.Conn` handle plus the raw socket descriptor, every
+/// operation borrows it mutably (`mut conn`), and
+/// `MysqlTlsConnection.close(move conn)` consumes it exactly
+/// once (sending `COM_QUIT` inside the tunnel and then the
+/// TLS `close_notify`). Create one with `connect_tls` /
+/// `connect_tls_with_roots` / `connect_tls_named` inside a
+/// `provide { tls.Tls }` scope (for example `tls.Unaudited`
+/// in tests, or a production TLS layer at the program root);
+/// the plaintext `MysqlConnection` API is unchanged and never
+/// requires `tls.Tls`.
+///
+/// Wire sequence: the server `InitialHandshake` is read in
+/// the clear, its `CLIENT_SSL` (`0x0800`) capability is
+/// verified, the 32-byte `SSLRequest` packet (sequence 1,
+/// `CLIENT_SSL` set) is sent in the clear, the TLS 1.3
+/// handshake is driven to `Established` through `tls.Tls`,
+/// and the `HandshakeResponse41` (sequence 2) plus every
+/// later packet travels sealed inside the TLS tunnel.
+pub linear struct MysqlTlsConnection {
+    priv tls_conn: tls.Conn,
+    priv raw_fd_value: i32,
+    priv config_state: MysqlConfig,
+    priv established_flag: bool,
+    priv closed_flag: bool,
+    priv broken_flag: bool,
+    priv inbox: std.bytes.Bytes,
+    priv tls_rx: Vec<u8>,
+    priv send_seq: u8,
+    priv recv_seq: u8,
+    priv deprecate_eof_flag: bool,
+    priv connection_id_state: u32,
+    priv server_version_state: str,
+    priv server_status: u16,
+}
+
+/// Fresh 32-byte seed for `tls.Tls.open_client` from the OS
+/// CSPRNG (`std.sys.Random`).
+priv fn tls_seed32() -> [u8; 32] needs { std.sys.Random } fails { MysqlError } {
+    let bytes = try { std.sys.Random.bytes(32u64)? } catch {
+        std.os.Errno { .. } => fail MysqlError.Connection { message: "random source unavailable for mysql TLS handshake" },
+    }
+    if bytes.len() != 32u64 {
+        bytes.zeroize()
+        fail MysqlError.Connection { message: "random source unavailable for mysql TLS handshake" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 {
+        out[i] = bytes[i]
+        i += 1u64
+    }
+    bytes.zeroize()
+    out
+}
+
+/// Parses `name` as a TLS server name (SNI / certificate
+/// name); a malformed name fails with a generic `Connection`
+/// error (the name is never echoed).
+priv fn tls_server_name(name: str) -> tls.ServerName fails { MysqlError } {
+    try { tls.ServerName.parse(name)? } catch {
+        _ => fail MysqlError.Connection { message: "invalid mysql TLS server name" },
+    }
+}
+
+/// Opens a `tls.Tls` client handshake for `name` against
+/// `roots`, mapping any TLS failure onto a generic
+/// `Connection` error.
+priv fn tls_open_client(name: str, roots: std.sync.Shared<tls.TrustStore>) -> tls.Conn needs { tls.Tls, std.sys.Random, std.sys.Clock } fails { MysqlError } {
+    let server_name = tls_server_name(name)?
+    let seed = tls_seed32()?
+    defer std.mem.volatile_zero_slice(mut seed)
+    let now = std.sys.Clock.wall()
+    try { tls.Tls.open_client(server_name, roots, [], [], seed, now)? } catch {
+        _ => fail MysqlError.Connection { message: "mysql TLS handshake could not start" },
+    }
+}
+
+/// Dials `config`, upgrades to TLS 1.3 against the trust
+/// roots loaded from the system store
+/// (`tls.TrustStore.system()`), and completes authentication
+/// inside the tunnel. The TLS server name is `config.host`.
+/// Certificate verification is always full (chain + name);
+/// there is no insecure skip-verify mode.
+///
+/// Requires a `tls.Tls` provider in scope (the caller's
+/// `provide`): this function `needs { tls.Tls }`, unlike the
+/// plaintext `MysqlConnection.connect`, whose signature is
+/// unchanged. `config.host` must be an IP literal for the
+/// dial (`std.sys.Net` connects by address); use
+/// `connect_tls_named` when the certificate name differs
+/// from the dialed address. Fails closed (`Connection`)
+/// when `config.ssl_mode` is `Disable`, when the server
+/// does not offer `CLIENT_SSL`, or on any handshake failure
+/// (the socket and TLS handle are released first). On
+/// success the retained password is zeroized, exactly as in
+/// plaintext `connect`.
+pub fn MysqlTlsConnection.connect_tls(config: MysqlConfig) -> MysqlTlsConnection needs { tls.Tls, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } fails { MysqlError } {
+    let store = try { tls.TrustStore.system()? } catch {
+        _ => fail MysqlError.Connection { message: "mysql TLS system trust store unavailable" },
+    }
+    let roots = std.sync.Shared.new<tls.TrustStore>(move store)
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+    let name = config.host.clone()
+    MysqlTlsConnection.connect_tls_named(config, roots, name)?
+}
+
+/// Dials `config`, upgrades to TLS 1.3 against `roots`
+/// (borrowed for the handshake; the caller retains or
+/// releases its `Shared` handle), and completes
+/// authentication inside the tunnel. The TLS server name
+/// is `config.host`. See `connect_tls` for the full
+/// contract.
+pub fn MysqlTlsConnection.connect_tls_with_roots(config: MysqlConfig, roots: std.sync.Shared<tls.TrustStore>) -> MysqlTlsConnection needs { tls.Tls, std.sys.Net, std.sys.Random, std.sys.Clock } fails { MysqlError } {
+    let name = config.host.clone()
+    MysqlTlsConnection.connect_tls_named(config, roots, name)?
+}
+
+/// Alias of `MysqlConnection.connect_tls_named` kept on the
+/// plaintext type for call-site symmetry; it returns the
+/// linear `MysqlTlsConnection`, never a plaintext
+/// `MysqlConnection`.
+pub fn MysqlConnection.connect_tls(config: MysqlConfig, roots: std.sync.Shared<tls.TrustStore>) -> MysqlTlsConnection needs { tls.Tls, std.sys.Net, std.sys.Random, std.sys.Clock } fails { MysqlError } {
+    MysqlTlsConnection.connect_tls_with_roots(config, roots)?
+}
+
+/// Dials `config` (by IP literal), upgrades to TLS 1.3 with
+/// SNI / certificate name `server_name` verified against
+/// `roots`, and completes authentication inside the tunnel.
+/// This is the entry point to use when dialing an IP
+/// literal whose certificate carries a DNS name (the usual
+/// loopback and container case).
+pub fn MysqlTlsConnection.connect_tls_named(config: MysqlConfig, roots: std.sync.Shared<tls.TrustStore>, server_name: str) -> MysqlTlsConnection needs { tls.Tls, std.sys.Net, std.sys.Random, std.sys.Clock } fails { MysqlError } {
+    config.validate()?
+    if config.ssl_mode == .Disable {
+        fail MysqlError.Connection { message: "mysql TLS connection requires an ssl_mode other than Disable" }
+    }
+    let fd = dial_mysql(config)?
+    let opened: Result<tls.Conn, MysqlError> = try {
+        .Ok(tls_open_client(server_name, roots)?)
+    } catch {
+        e => .Err(e.clone()),
+    }
+    let tls_conn = match opened {
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        }
+        .Ok(opened_conn) => opened_conn,
+    }
+    let conn: MysqlTlsConnection = MysqlTlsConnection {
+        tls_conn: move tls_conn,
+        raw_fd_value: std.os.into_raw(fd),
+        config_state: config.clone(),
+        established_flag: false,
+        closed_flag: false,
+        broken_flag: false,
+        inbox: std.bytes.Bytes.new(),
+        tls_rx: [],
+        send_seq: 0u8,
+        recv_seq: 0u8,
+        deprecate_eof_flag: false,
+        connection_id_state: 0u32,
+        server_version_state: "",
+        server_status: 0u16,
+    }
+    let ready = try tls_handshake_inner(mut conn)
+    match ready {
+        .Ok(()) => {
+            std.text.zeroize(mut conn.config_state.password)
+            conn
+        }
+        .Err(err) => {
+            conn.close()
+            fail err
+        }
+    }
+}
+
+/// Alias of `connect_tls_named` on the plaintext type; see
+/// `MysqlConnection.connect_tls`.
+pub fn MysqlConnection.connect_tls_named(config: MysqlConfig, roots: std.sync.Shared<tls.TrustStore>, server_name: str) -> MysqlTlsConnection needs { tls.Tls, std.sys.Net, std.sys.Random, std.sys.Clock } fails { MysqlError } {
+    MysqlTlsConnection.connect_tls_named(config, roots, server_name)?
+}
+
+/// Runs the cleartext greeting + `SSLRequest` exchange, the
+/// TLS 1.3 handshake, and the in-tunnel authentication
+/// exchange on a dialed connection. The caller closes the
+/// connection on failure.
+priv fn tls_handshake_inner(mut c: MysqlTlsConnection) -> () needs { tls.Tls, std.sys.Net, std.sys.Random, std.sys.Clock } fails { MysqlError } {
+    let greeting = tls_next_packet_plain(mut c, MAX_HANDSHAKE_PACKET_BYTES)?
+    if !c.inbox.is_empty() {
+        fail MysqlError.Protocol { message: "mysql server sent unexpected data before the TLS upgrade" }
+    }
+    let hs = parse_handshake_v10(greeting)?
+    c.server_version_state = hs.server_version.clone()
+    c.connection_id_state = hs.connection_id
+    c.deprecate_eof_flag = (hs.capability_flags & CLIENT_DEPRECATE_EOF) != 0u32
+    if (hs.capability_flags & CLIENT_SSL) == 0u32 {
+        fail MysqlError.Connection { message: "mysql server does not offer TLS (CLIENT_SSL)" }
+    }
+    // 32-byte SSLRequest at sequence 1, in the clear.
+    let request = encode_ssl_request(c.config_state, hs.capability_flags)
+    let framed = frame_packet(request, 1u8)
+    c.send_seq = framed.1
+    c.recv_seq = framed.1
+    tls_send_raw(mut c, framed.0)?
+    tls_drive_handshake(mut c)?
+    // HandshakeResponse41 (sequence 2) inside the tunnel.
+    let auth = tls_auth_response_for_plugin(hs.auth_plugin_name, c.config_state.password, hs.auth_plugin_data)?
+    defer std.mem.volatile_zero_slice(mut auth)
+    let resp = encode_handshake_response41_tls(c.config_state, auth, hs.auth_plugin_name, hs.capability_flags)
+    defer std.mem.volatile_zero_slice(mut resp)
+    auth.zeroize()
+    tls_send_packet(mut c, resp)?
+    let current_seed = hs.auth_plugin_data.clone()
+    defer std.mem.volatile_zero_slice(mut current_seed)
+    let done = false
+    let rsa_done = false
+    let attempts = 0u64
+    while !done && attempts < MAX_AUTH_ROUNDS {
+        attempts += 1u64
+        let pkt = tls_next_packet_capped(mut c, MAX_HANDSHAKE_PACKET_BYTES)?
+        if pkt.is_empty() {
+            fail MysqlError.Connection { message: "mysql closed the connection during authentication" }
+        }
+        let head = pkt[0]
+        if head == 255u8 {
+            fail parse_err_packet(pkt)?.to_mysql_error()
+        } else if head == 0u8 {
+            let ok = parse_ok_packet(pkt)?
+            c.server_status = ok.status_flags
+            done = true
+        } else if head == 254u8 {
+            let pair = parse_auth_switch_request(pkt)?
+            current_seed = pair.1.clone()
+            let answer = tls_auth_response_for_plugin(pair.0, c.config_state.password, current_seed)?
+            defer std.mem.volatile_zero_slice(mut answer)
+            tls_send_packet(mut c, answer)?
+            answer.zeroize()
+        } else if head == 1u8 {
+            let code = parse_auth_more_data(pkt)
+            match code {
+                .Some(3u8) => (),
+                .Some(4u8) => {
+                    if rsa_done {
+                        fail MysqlError.Protocol { message: "unexpected mysql auth more-data packet" }
+                    }
+                    rsa_done = true
+                    // The RSA exchange travels inside the TLS
+                    // tunnel, so the plaintext loopback gate
+                    // does not apply here.
+                    tls_send_packet(mut c, [2u8])?
+                    let pk = tls_next_packet_capped(mut c, MAX_HANDSHAKE_PACKET_BYTES)?
+                    if pk.is_empty() {
+                        fail MysqlError.Connection { message: "mysql closed the connection during authentication" }
+                    }
+                    if pk[0] == 255u8 {
+                        fail parse_err_packet(pk)?.to_mysql_error()
+                    }
+                    if pk[0] != 1u8 {
+                        fail MysqlError.Protocol { message: "unexpected mysql auth public key packet" }
+                    }
+                    let pem: Vec<u8> = pk[1u64..pk.len()].to_vec()
+                    defer std.mem.volatile_zero_slice(mut pem)
+                    let cipher = encrypt_caching_sha2_rsa(pem, c.config_state.password, current_seed)?
+                    defer std.mem.volatile_zero_slice(mut cipher)
+                    pem.zeroize()
+                    tls_send_packet(mut c, cipher)?
+                    cipher.zeroize()
+                }
+                _ => fail MysqlError.Protocol { message: "unexpected mysql auth more-data packet" },
+            }
+        } else {
+            fail MysqlError.Protocol { message: "unexpected mysql authentication packet" }
+        }
+    }
+    current_seed.zeroize()
+    if !done {
+        fail MysqlError.Connection { message: "mysql authentication did not complete" }
+    }
+    ()
+}
+
+/// The authentication response for `plugin` over TLS: like
+/// `auth_response_for_plugin`, except `mysql_clear_password`
+/// is allowed here — the password plus its NUL terminator
+/// travels inside the TLS tunnel, never in the clear.
+priv fn tls_auth_response_for_plugin(plugin: str, password: str, seed: [u8]) -> Vec<u8> fails { MysqlError } {
+    if plugin == "mysql_clear_password" {
+        if password.is_empty() {
+            return []
+        }
+        let out = std.bytes.of_str(password)
+        out.push(0u8)
+        out
+    } else {
+        auth_response_for_plugin(plugin, password, seed)?
+    }
+}
+
+/// Drives `tls.Tls.step` until `Established`, shuttling
+/// ciphertext between the socket and the sans-I/O engine.
+priv fn tls_drive_handshake(mut c: MysqlTlsConnection) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    let deadline = deadline_ns_from(c.config_state.read_timeout_ms)
+    let out: Vec<u8> = []
+    let done = false
+    let attempts = 0u64
+    while !done && attempts < 1000u64 {
+        attempts += 1u64
+        let step_result: Result<tls.Step, tls.Error> = try {
+            .Ok(tls.Tls.step(c.tls_conn, mut c.tls_rx, mut out)?)
+        } catch {
+            err => .Err(err),
+        }
+        match step_result {
+            .Err(_) => {
+                if !out.is_empty() {
+                    let alert = std.mem.take(mut out)
+                    let _sent = try tls_send_raw(mut c, move alert)
+                }
+                fail MysqlError.Connection { message: "mysql TLS handshake failed" }
+            }
+            .Ok(.Established { .. }) => {
+                if !out.is_empty() {
+                    let flight = std.mem.take(mut out)
+                    tls_send_raw(mut c, move flight)?
+                }
+                c.established_flag = true
+                done = true
+            }
+            .Ok(.NeedMore) => {
+                if !out.is_empty() {
+                    let flight = std.mem.take(mut out)
+                    tls_send_raw(mut c, move flight)?
+                }
+                check_deadline_mysql(deadline)?
+                let got = tls_recv_ciphertext(mut c, deadline)?
+                if !got {
+                    fail MysqlError.Connection { message: "mysql closed the connection during TLS handshake" }
+                }
+            }
+        }
+    }
+    if !done {
+        fail MysqlError.Connection { message: "mysql TLS handshake did not complete" }
+    }
+    ()
+}
+
+/// Sends every byte of `bytes` on the raw socket, bounded by
+/// the write timeout (non-blocking socket, 1 ms backoff).
+priv fn tls_send_raw(mut c: MysqlTlsConnection, move bytes: Vec<u8>) -> () needs { std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    if c.raw_fd_value < 0i32 {
+        fail MysqlError.Connection { message: "mysql connection is closed" }
+    }
+    let tx = std.bytes.Bytes.from_vec(move bytes)
+    let deadline = deadline_ns_from(c.config_state.write_timeout_ms)
+    let fd = std.os.from_raw(c.raw_fd_value)
+    let sent = 0u64
+    let failed = false
+    let timed_out = false
+    while sent < tx.len() && !failed && !timed_out {
+        if std.perf.now_ns() >= deadline {
+            timed_out = true
+        } else {
+            let step: Option<u64> = try { .Some(std.sys.Net.send_from(fd, tx, sent)?) } catch {
+                err => {
+                    if mysql_io_retryable(err) {
+                        .None
+                    } else {
+                        failed = true
+                        .Some(0u64)
+                    }
+                }
+            }
+            match step {
+                .Some(n) => {
+                    if n == 0u64 && !failed {
+                        std.sys.Clock.sleep(std.time.millis(1))
+                    } else if !failed {
+                        sent += n
+                    }
+                }
+                .None => std.sys.Clock.sleep(std.time.millis(1)),
+            }
+        }
+    }
+    let raw = std.os.into_raw(fd)
+    c.raw_fd_value = raw
+    if timed_out {
+        fail MysqlError.Connection { message: "mysql operation timed out" }
+    }
+    if failed {
+        fail MysqlError.Connection { message: "mysql send failed" }
+    }
+}
+
+/// Best-effort raw send on a bare descriptor value (used by
+/// `close` after the TLS handle is consumed).
+priv fn tls_send_raw_fd(raw_fd: i32, move bytes: Vec<u8>, timeout_ms: u64) -> () needs { std.sys.Net, std.sys.Clock } {
+    if raw_fd < 0i32 || bytes.is_empty() {
+        return ()
+    }
+    let tx = std.bytes.Bytes.from_vec(move bytes)
+    let deadline = deadline_ns_from(timeout_ms)
+    let fd = std.os.from_raw(raw_fd)
+    let sent = 0u64
+    let failed = false
+    while sent < tx.len() && !failed {
+        if std.perf.now_ns() >= deadline {
+            failed = true
+        } else {
+            let step: Option<u64> = try { .Some(std.sys.Net.send_from(fd, tx, sent)?) } catch {
+                err => {
+                    if mysql_io_retryable(err) {
+                        .None
+                    } else {
+                        failed = true
+                        .Some(0u64)
+                    }
+                }
+            }
+            match step {
+                .Some(n) => {
+                    if n == 0u64 && !failed {
+                        std.sys.Clock.sleep(std.time.millis(1))
+                    } else if !failed {
+                        sent += n
+                    }
+                }
+                .None => std.sys.Clock.sleep(std.time.millis(1)),
+            }
+        }
+    }
+    let raw = std.os.into_raw(fd)
+    let _ = raw
+    ()
+}
+
+/// Reads one socket chunk into the ciphertext buffer.
+/// Returns `false` when the peer closed the connection.
+priv fn tls_recv_ciphertext(mut c: MysqlTlsConnection, deadline_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    if c.raw_fd_value < 0i32 {
+        fail MysqlError.Connection { message: "mysql connection is closed" }
+    }
+    loop {
+        check_deadline_mysql(deadline_ns)?
+        let buf = std.bytes.Bytes.new()
+        let fd = std.os.from_raw(c.raw_fd_value)
+        let step: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut buf, 16384u64)?) } catch {
+            err => {
+                if mysql_io_retryable(err) {
+                    .None
+                } else {
+                    .Some(0u64)
+                }
+            }
+        }
+        let raw = std.os.into_raw(fd)
+        c.raw_fd_value = raw
+        match step {
+            // A hard socket error and an orderly EOF both end
+            // the stream; the caller reports the closure.
+            .Some(0u64) => return false,
+            .Some(_) => {
+                c.tls_rx.append_move(std.bytes.Bytes.into_vec(move buf))
+                return true
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(1)),
+        }
+    }
+}
+
+/// Receives the next logical packet in the clear (the
+/// greeting phase only), reassembling into the plaintext
+/// inbox.
+priv fn tls_next_packet_plain_inner(mut c: MysqlTlsConnection, cap: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    if c.raw_fd_value < 0i32 {
+        fail MysqlError.Connection { message: "mysql connection is closed" }
+    }
+    let deadline = deadline_ns_from(c.config_state.read_timeout_ms)
+    loop {
+        match try_decode_logical_packet_bounded(c.inbox.view_of(), c.recv_seq, cap)? {
+            .Some(triple) => {
+                let consumed = triple.2
+                c.inbox.consume(consumed)
+                c.recv_seq = triple.1
+                c.send_seq = triple.1
+                return triple.0
+            }
+            .None => (),
+        }
+        check_deadline_mysql(deadline)?
+        if c.inbox.len() > MAX_INBOX_BYTES {
+            fail MysqlError.Protocol { message: "mysql packet exceeds maximum size" }
+        }
+        let fd = std.os.from_raw(c.raw_fd_value)
+        let step: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut c.inbox, 16384u64)?) } catch {
+            err => {
+                if mysql_io_retryable(err) {
+                    .None
+                } else {
+                    .Some(0u64)
+                }
+            }
+        }
+        let raw = std.os.into_raw(fd)
+        c.raw_fd_value = raw
+        match step {
+            .Some(0u64) => fail MysqlError.Connection { message: "mysql closed the connection" },
+            .Some(_) => (),
+            .None => std.sys.Clock.sleep(std.time.millis(1)),
+        }
+    }
+}
+
+/// `tls_next_packet_plain_inner` with poison-on-failure.
+priv fn tls_next_packet_plain(mut c: MysqlTlsConnection, cap: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    let got = try tls_next_packet_plain_inner(mut c, cap)
+    match got {
+        .Ok(packet) => packet,
+        .Err(err) => {
+            mark_broken_tls(mut c)
+            fail err
+        }
+    }
+}
+
+/// Marks a TLS connection broken (poisoned).
+priv fn mark_broken_tls(mut c: MysqlTlsConnection) -> () {
+    c.broken_flag = true
+    ()
+}
+
+/// Frames and seals one logical packet payload into the TLS
+/// tunnel and sends the ciphertext.
+priv fn tls_send_packet(mut c: MysqlTlsConnection, payload: [u8]) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    if c.broken_flag {
+        fail MysqlError.Connection { message: "mysql connection is broken" }
+    }
+    if !c.established_flag {
+        fail MysqlError.Connection { message: "mysql TLS connection is not established" }
+    }
+    let framed = frame_packet(payload, c.send_seq)
+    defer std.mem.volatile_zero_slice(mut framed.0)
+    c.send_seq = framed.1
+    c.recv_seq = framed.1
+    let tx: Vec<u8> = []
+    let sealed: Result<(), tls.Error> = try {
+        tls.Tls.seal_pair(c.tls_conn, framed.0, [], mut tx)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match sealed {
+        .Err(_) => {
+            mark_broken_tls(mut c)
+            if !tx.is_empty() {
+                let alert = std.mem.take(mut tx)
+                let _sent = try tls_send_raw(mut c, move alert)
+            }
+            fail MysqlError.Connection { message: "mysql TLS seal failed" }
+        }
+        .Ok(()) => (),
+    }
+    let sent = try tls_send_raw(mut c, move tx)
+    match sent {
+        .Ok(()) => (),
+        .Err(err) => {
+            mark_broken_tls(mut c)
+            fail err
+        }
+    }
+}
+
+/// Receives the next logical packet from the TLS tunnel,
+/// decrypting records with `tls.Tls.open_record` as needed.
+priv fn tls_next_packet_capped(mut c: MysqlTlsConnection, cap: u64) -> Vec<u8> needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    let got = try tls_next_packet_inner(mut c, cap)
+    match got {
+        .Ok(packet) => packet,
+        .Err(err) => {
+            mark_broken_tls(mut c)
+            fail err
+        }
+    }
+}
+
+/// The capped TLS receive loop, bounded by the read timeout.
+priv fn tls_next_packet_inner(mut c: MysqlTlsConnection, cap: u64) -> Vec<u8> needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    if c.raw_fd_value < 0i32 {
+        fail MysqlError.Connection { message: "mysql connection is closed" }
+    }
+    let deadline = deadline_ns_from(c.config_state.read_timeout_ms)
+    loop {
+        match try_decode_logical_packet_bounded(c.inbox.view_of(), c.recv_seq, cap)? {
+            .Some(triple) => {
+                let consumed = triple.2
+                c.inbox.consume(consumed)
+                c.recv_seq = triple.1
+                c.send_seq = triple.1
+                return triple.0
+            }
+            .None => (),
+        }
+        check_deadline_mysql(deadline)?
+        if c.inbox.len() > MAX_INBOX_BYTES {
+            fail MysqlError.Protocol { message: "mysql packet exceeds maximum size" }
+        }
+        if c.tls_rx.is_empty() {
+            let got = tls_recv_ciphertext(mut c, deadline)?
+            if !got {
+                fail MysqlError.Connection { message: "mysql closed the connection" }
+            }
+            continue
+        }
+        let plain: Vec<u8> = []
+        let tx: Vec<u8> = []
+        let opened_result: Result<tls.Opened, tls.Error> = try {
+            .Ok(tls.Tls.open_record(c.tls_conn, mut c.tls_rx, mut plain, mut tx)?)
+        } catch {
+            err => .Err(err),
+        }
+        match opened_result {
+            .Err(_) => {
+                if !tx.is_empty() {
+                    let bytes = std.mem.take(mut tx)
+                    let _sent = try tls_send_raw(mut c, move bytes)
+                }
+                fail MysqlError.Connection { message: "mysql TLS record open failed" }
+            }
+            .Ok(opened) => {
+                if !tx.is_empty() {
+                    let bytes = std.mem.take(mut tx)
+                    tls_send_raw(mut c, move bytes)?
+                }
+                match opened {
+                    .Data | .Handled => {
+                        for b in plain {
+                            c.inbox.push_byte(b)
+                        }
+                    }
+                    .NeedMore => {
+                        let got = tls_recv_ciphertext(mut c, deadline)?
+                        if !got {
+                            fail MysqlError.Connection { message: "mysql closed the connection" }
+                        }
+                    }
+                    .PeerClosed => fail MysqlError.Connection { message: "mysql closed the connection" },
+                }
+            }
+        }
+    }
+}
+
+/// Receives the next logical packet with the default cap.
+priv fn tls_next_packet(mut c: MysqlTlsConnection) -> Vec<u8> needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    tls_next_packet_capped(mut c, MAX_INBOX_BYTES)?
+}
+
+/// Resets both sequence counters for a new command exchange.
+priv fn tls_reset_seq(mut c: MysqlTlsConnection) -> () {
+    c.send_seq = 0u8
+    c.recv_seq = 0u8
+    ()
+}
+
+/// The configuration this connection was opened with, with
+/// the password removed (zeroized at handshake completion).
+pub fn MysqlTlsConnection.config(c: MysqlTlsConnection) -> MysqlConfig {
+    c.config_state.clone()
+}
+
+/// The server-assigned connection id from the handshake.
+pub fn MysqlTlsConnection.connection_id(c: MysqlTlsConnection) -> u32 {
+    c.connection_id_state
+}
+
+/// The server version string from the handshake.
+pub fn MysqlTlsConnection.server_version(c: MysqlTlsConnection) -> str {
+    c.server_version_state.clone()
+}
+
+/// Whether the TLS handshake completed. (A live
+/// `MysqlTlsConnection` value is always established; this
+/// distinguishes a handshaking failure shell internally
+/// and is `true` for every returned connection.)
+pub fn MysqlTlsConnection.is_established(c: MysqlTlsConnection) -> bool {
+    c.established_flag
+}
+
+/// Whether this connection is poisoned: a transport, TLS,
+/// framing, or decode error left its byte stream unknowable.
+pub fn MysqlTlsConnection.is_broken(c: MysqlTlsConnection) -> bool {
+    c.broken_flag
+}
+
+/// Whether the server reports an open transaction.
+pub fn MysqlTlsConnection.in_transaction(c: MysqlTlsConnection) -> bool {
+    (c.server_status & SERVER_STATUS_IN_TRANS) != 0u16
+}
+
+/// Sends a best-effort `COM_QUIT` inside the tunnel, then
+/// the TLS `close_notify`, then closes the socket, wiping
+/// retained secret/buffer state. Consumes the connection
+/// exactly once (it is linear); a connection that never
+/// established or is broken releases its TLS handle via
+/// `tls.Tls.close` without a notify.
+pub fn MysqlTlsConnection.close(move c: MysqlTlsConnection) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } {
+    if c.established_flag && c.raw_fd_value >= 0i32 && !c.broken_flag {
+        tls_reset_seq(mut c)
+        let quit_result = try tls_send_packet(mut c, encode_com_quit())
+        let _ = quit_result
+    }
+    let clean_close = c.established_flag && !c.broken_flag
+    c.closed_flag = true
+    std.text.zeroize(mut c.config_state.password)
+    c.inbox.zeroize()
+    let timeout_ms = c.config_state.write_timeout_ms
+    let raw_fd_saved = c.raw_fd_value
+    let MysqlTlsConnection { tls_conn, raw_fd_value: _, config_state: _, established_flag: _, closed_flag: _, broken_flag: _, inbox: _, tls_rx: _, send_seq: _, recv_seq: _, deprecate_eof_flag: _, connection_id_state: _, server_version_state: _, server_status: _ } = move c
+    if clean_close {
+        let tx: Vec<u8> = []
+        let queued = tls.Tls.close_notify(move tls_conn, mut tx)
+        if queued && raw_fd_saved >= 0i32 {
+            tls_send_raw_fd(raw_fd_saved, move tx, timeout_ms)
+        }
+    } else {
+        tls.Tls.close(move tls_conn)
+    }
+    if raw_fd_saved >= 0i32 {
+        let fd = std.os.from_raw(raw_fd_saved)
+        std.sys.Net.close_quiet(move fd)
+    }
+    ()
+}
+
+/// Sends `COM_PING` inside the tunnel and waits for the
+/// server `OK`.
+pub fn MysqlTlsConnection.ping(mut c: MysqlTlsConnection) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    if c.broken_flag {
+        fail MysqlError.Connection { message: "mysql connection is broken" }
+    }
+    tls_reset_seq(mut c)
+    tls_send_packet(mut c, encode_com_ping())?
+    let pkt = tls_next_packet_capped(mut c, MAX_HANDSHAKE_PACKET_BYTES)?
+    if pkt.is_empty() {
+        mark_broken_tls(mut c)
+        fail MysqlError.Connection { message: "mysql closed the connection" }
+    }
+    if pkt[0] == 255u8 {
+        fail parse_err_packet(pkt)?.to_mysql_error()
+    }
+    if is_ok_packet(pkt, c.deprecate_eof_flag) {
+        c.server_status = parse_ok_packet(pkt)?.status_flags
+        ()
+    } else {
+        mark_broken_tls(mut c)
+        fail MysqlError.Protocol { message: "unexpected mysql ping response" }
+    }
+}
+
+/// Runs a text-protocol `sql` inside the tunnel and returns
+/// its full result.
+pub fn MysqlTlsConnection.query(mut c: MysqlTlsConnection, sql: str) -> MysqlResult needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    tls_run_text(mut c, sql)?
+}
+
+/// Runs a text-protocol `sql` inside the tunnel and returns
+/// its full result.
+pub fn MysqlTlsConnection.execute(mut c: MysqlTlsConnection, sql: str) -> MysqlResult needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    tls_run_text(mut c, sql)?
+}
+
+/// Runs `sql` with `params`: prepared (binary) inside the
+/// tunnel when parameters are present, text protocol when
+/// the list is empty.
+pub fn MysqlTlsConnection.query_params(mut c: MysqlTlsConnection, sql: str, params: Vec<MysqlValue>) -> MysqlResult needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    if params.is_empty() {
+        return tls_run_text(mut c, sql)?
+    }
+    tls_run_prepared(mut c, sql, params)?
+}
+
+/// Runs `sql` with `params` inside the tunnel and returns
+/// its full result.
+pub fn MysqlTlsConnection.execute_params(mut c: MysqlTlsConnection, sql: str, params: Vec<MysqlValue>) -> MysqlResult needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    if params.is_empty() {
+        return tls_run_text(mut c, sql)?
+    }
+    tls_run_prepared(mut c, sql, params)?
+}
+
+/// Opens a transaction (`BEGIN` via the text protocol).
+pub fn MysqlTlsConnection.begin(mut c: MysqlTlsConnection) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    let _ = c.execute("BEGIN")?
+    ()
+}
+
+/// Commits the current transaction (`COMMIT`).
+pub fn MysqlTlsConnection.commit(mut c: MysqlTlsConnection) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    let _ = c.execute("COMMIT")?
+    ()
+}
+
+/// Rolls back the current transaction (`ROLLBACK`).
+pub fn MysqlTlsConnection.rollback(mut c: MysqlTlsConnection) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    let _ = c.execute("ROLLBACK")?
+    ()
+}
+
+/// Resets the server-side session (`COM_RESET_CONNECTION`)
+/// inside the tunnel; see `MysqlConnection.reset_connection`.
+pub fn MysqlTlsConnection.reset_connection(mut c: MysqlTlsConnection) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    if c.broken_flag {
+        fail MysqlError.Connection { message: "mysql connection is broken" }
+    }
+    tls_reset_seq(mut c)
+    tls_send_packet(mut c, encode_com_reset_connection())?
+    let pkt = tls_next_packet_capped(mut c, MAX_HANDSHAKE_PACKET_BYTES)?
+    if pkt.is_empty() {
+        mark_broken_tls(mut c)
+        fail MysqlError.Connection { message: "mysql closed the connection" }
+    }
+    if pkt[0] == 255u8 {
+        fail parse_err_packet(pkt)?.to_mysql_error()
+    }
+    if is_ok_packet(pkt, c.deprecate_eof_flag) {
+        c.server_status = parse_ok_packet(pkt)?.status_flags
+        ()
+    } else {
+        mark_broken_tls(mut c)
+        fail MysqlError.Protocol { message: "unexpected mysql reset response" }
+    }
+}
+
+/// Runs one text-protocol statement to completion inside
+/// the tunnel.
+priv fn tls_run_text(mut c: MysqlTlsConnection, sql: str) -> MysqlResult needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    if c.broken_flag {
+        fail MysqlError.Connection { message: "mysql connection is broken" }
+    }
+    tls_reset_seq(mut c)
+    tls_send_packet(mut c, encode_com_query(sql))?
+    tls_collect_results_dispatch(mut c, false)?
+}
+
+/// Drives the TLS result-collection loop, poisoning the
+/// connection on any non-server error.
+priv fn tls_collect_results_dispatch(mut c: MysqlTlsConnection, binary: bool) -> MysqlResult needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    let got = try tls_collect_results_inner(mut c, binary)
+    match got {
+        .Ok(result) => result,
+        .Err(err) => {
+            match err.clone() {
+                .Server { .. } => (),
+                _ => mark_broken_tls(mut c),
+            }
+            fail err
+        }
+    }
+}
+
+priv fn tls_collect_results_inner(mut c: MysqlTlsConnection, binary: bool) -> MysqlResult needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    let rows: Vec<MysqlRow> = []
+    let affected: u64 = 0u64
+    let last_insert_id: u64 = 0u64
+    let done = false
+    let attempts = 0u64
+    while !done && attempts < 1000000u64 {
+        attempts += 1u64
+        let pkt = tls_next_packet(mut c)?
+        if pkt.is_empty() {
+            fail MysqlError.Connection { message: "mysql closed the connection" }
+        }
+        if pkt[0] == 255u8 {
+            fail parse_err_packet(pkt)?.to_mysql_error()
+        }
+        if is_ok_packet(pkt, c.deprecate_eof_flag) {
+            let ok = parse_ok_packet(pkt)?
+            c.server_status = ok.status_flags
+            affected = saturating_add_u64(affected, ok.affected_rows)
+            if ok.last_insert_id != 0u64 {
+                last_insert_id = ok.last_insert_id
+            }
+            if (ok.status_flags & SERVER_MORE_RESULTS_EXISTS) == 0u16 {
+                done = true
+            }
+        } else {
+            let count = read_column_count(pkt)?
+            if count > MAX_RESULT_COLUMNS {
+                fail MysqlError.Protocol { message: "mysql result has too many columns" }
+            }
+            let cols: Vec<ColumnDef> = []
+            let metadata_bytes = 0u64
+            let i = 0u64
+            while i < count {
+                let def = tls_next_packet_capped(mut c, MAX_HANDSHAKE_PACKET_BYTES)?
+                metadata_bytes = saturating_add_u64(metadata_bytes, def.len())
+                if metadata_bytes > MAX_METADATA_BYTES {
+                    fail MysqlError.Protocol { message: "mysql result metadata exceeds maximum size" }
+                }
+                cols.push(parse_column_definition(def)?)
+                i += 1u64
+            }
+            if !c.deprecate_eof_flag {
+                let eof = tls_next_packet_capped(mut c, MAX_HANDSHAKE_PACKET_BYTES)?
+                if !is_eof_packet(eof) {
+                    fail MysqlError.Protocol { message: "expected mysql EOF after column definitions" }
+                }
+            }
+            let status = tls_read_rows_into(mut c, binary, cols, mut rows)?
+            c.server_status = status
+            if (status & SERVER_MORE_RESULTS_EXISTS) == 0u16 {
+                done = true
+            }
+        }
+    }
+    if !done {
+        fail MysqlError.Connection { message: "mysql result did not terminate" }
+    }
+    MysqlResult { rows, rows_affected: affected, last_insert_id }
+}
+
+/// Reads row packets until the result-set terminator.
+priv fn tls_read_rows_into(mut c: MysqlTlsConnection, binary: bool, cols: Vec<ColumnDef>, mut rows: Vec<MysqlRow>) -> u16 needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    let status: u16 = 0u16
+    let done = false
+    let attempts = 0u64
+    while !done && attempts < MAX_RESULT_ROWS {
+        attempts += 1u64
+        let pkt = tls_next_packet(mut c)?
+        if pkt.is_empty() {
+            fail MysqlError.Connection { message: "mysql closed the connection" }
+        }
+        if pkt[0] == 255u8 {
+            fail parse_err_packet(pkt)?.to_mysql_error()
+        }
+        if c.deprecate_eof_flag && pkt[0] == 254u8 && pkt.len() >= 7u64 && pkt.len() < 16777215u64 {
+            status = parse_ok_packet(pkt)?.status_flags
+            done = true
+        } else if is_eof_packet(pkt) {
+            status = parse_eof_packet(pkt)?.status_flags
+            done = true
+        } else if binary {
+            rows.push(decode_binary_row(pkt, cols)?)
+        } else {
+            rows.push(decode_text_row(pkt, cols)?)
+        }
+    }
+    if !done {
+        fail MysqlError.Connection { message: "mysql result rows did not terminate" }
+    }
+    status
+}
+
+/// Runs a prepared statement inside the tunnel: prepare,
+/// execute (binary), and always close the statement.
+priv fn tls_run_prepared(mut c: MysqlTlsConnection, sql: str, params: Vec<MysqlValue>) -> MysqlResult needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    if c.broken_flag {
+        fail MysqlError.Connection { message: "mysql connection is broken" }
+    }
+    let prep = tls_stmt_prepare(mut c, sql)?
+    if prep.num_params != params.len() {
+        let _closed = try tls_stmt_close(mut c, prep.stmt_id)
+        fail MysqlError.Protocol { message: "mysql parameter count mismatch" }
+    }
+    let res = try tls_run_binary_execute(mut c, prep.stmt_id, params)
+    let _closed = try tls_stmt_close(mut c, prep.stmt_id)
+    match res {
+        .Ok(outcome) => outcome,
+        .Err(err) => fail err,
+    }
+}
+
+/// `COM_STMT_PREPARE` inside the tunnel.
+priv fn tls_stmt_prepare(mut c: MysqlTlsConnection, sql: str) -> PrepareOk needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    tls_reset_seq(mut c)
+    tls_send_packet(mut c, encode_com_stmt_prepare(sql))?
+    let pkt = tls_next_packet_capped(mut c, MAX_HANDSHAKE_PACKET_BYTES)?
+    if pkt.is_empty() {
+        mark_broken_tls(mut c)
+        fail MysqlError.Connection { message: "mysql closed the connection" }
+    }
+    if pkt[0] == 255u8 {
+        fail parse_err_packet(pkt)?.to_mysql_error()
+    }
+    let prep = try { parse_prepare_ok(pkt)? } catch {
+        e => {
+            mark_broken_tls(mut c)
+            fail e
+        }
+    }
+    tls_skip_prepare_defs(mut c, prep.num_params)?
+    tls_skip_prepare_defs(mut c, prep.num_columns)?
+    prep
+}
+
+/// Discards `count` definition packets plus their EOF packet
+/// (only sent without deprecate-EOF).
+priv fn tls_skip_prepare_defs(mut c: MysqlTlsConnection, count: u64) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    if count == 0u64 {
+        return ()
+    }
+    let i = 0u64
+    while i < count {
+        let _pkt = tls_next_packet_capped(mut c, MAX_HANDSHAKE_PACKET_BYTES)?
+        i += 1u64
+    }
+    if !c.deprecate_eof_flag {
+        let eof = tls_next_packet_capped(mut c, MAX_HANDSHAKE_PACKET_BYTES)?
+        if !is_eof_packet(eof) {
+            mark_broken_tls(mut c)
+            fail MysqlError.Protocol { message: "expected mysql EOF after prepare definitions" }
+        }
+    }
+    ()
+}
+
+/// `COM_STMT_EXECUTE` inside the tunnel, collecting the
+/// binary result.
+priv fn tls_run_binary_execute(mut c: MysqlTlsConnection, stmt_id: u32, params: Vec<MysqlValue>) -> MysqlResult needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    tls_reset_seq(mut c)
+    tls_send_packet(mut c, encode_com_stmt_execute(stmt_id, params)?)?
+    tls_collect_results_dispatch(mut c, true)?
+}
+
+/// Sends `COM_STMT_CLOSE` inside the tunnel (no reply).
+priv fn tls_stmt_close(mut c: MysqlTlsConnection, stmt_id: u32) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { MysqlError } {
+    tls_reset_seq(mut c)
+    tls_send_packet(mut c, encode_com_stmt_close(stmt_id))?
+}
