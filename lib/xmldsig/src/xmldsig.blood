@@ -129,6 +129,99 @@ priv fn key_matches_alg(key_alg: neotales.x509.KeyAlgorithm, sig_alg: SignatureA
     }
 }
 
+/// Read a DER length at `pos`, returning `(length, next_pos)`.
+/// Only the short form and long forms of up to four length bytes
+/// are accepted; anything malformed fails `UnsupportedAlgorithm`
+/// (the caller is measuring an RSA public key, and a key it cannot
+/// measure is a key it must not accept).
+priv fn der_read_len(der: [u8], pos: u64) -> (u64, u64) fails { XmlDsigError } {
+    if pos >= der.len() {
+        fail XmlDsigError.UnsupportedAlgorithm
+    }
+    let first: u64 = der[pos].to_u64()
+    let p: u64 = pos + 1u64
+    if first < 128u64 {
+        return (first, p)
+    }
+    let nbytes: u64 = first - 128u64
+    if nbytes == 0u64 || nbytes > 4u64 || p + nbytes > der.len() {
+        fail XmlDsigError.UnsupportedAlgorithm
+    }
+    let len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < nbytes {
+        len = len * 256u64 + der[p + i].to_u64()
+        i = i + 1u64
+    }
+    (len, p + nbytes)
+}
+
+/// Read one DER TLV with tag `expect_tag` at `pos`, returning
+/// `(content_start, content_end, next_pos)`.
+priv fn der_read_tlv(der: [u8], pos: u64, expect_tag: u8) -> (u64, u64, u64) fails { XmlDsigError } {
+    if pos >= der.len() || der[pos] != expect_tag {
+        fail XmlDsigError.UnsupportedAlgorithm
+    }
+    let r = der_read_len(der, pos + 1u64)?
+    let content_start: u64 = r.1
+    let content_end: u64 = content_start + r.0
+    if content_end > der.len() {
+        fail XmlDsigError.UnsupportedAlgorithm
+    }
+    (content_start, content_end, content_end)
+}
+
+/// The exact bit length of the RSA modulus in a SubjectPublicKeyInfo
+/// DER value: walk `SEQUENCE { SEQUENCE (algorithm), BIT STRING }`,
+/// then the inner `SEQUENCE { INTEGER n, INTEGER e }`, strip the
+/// leading `0x00` sign byte (and any further zero padding) from the
+/// modulus magnitude, and compute
+/// `(n_mag.len() - 1) * 8 + leading_bits`. Fails
+/// `UnsupportedAlgorithm` on any malformed structure.
+priv fn rsa_modulus_bits(spki: [u8]) -> u64 fails { XmlDsigError } {
+    let outer = der_read_tlv(spki, 0u64, 0x30u8)?
+    let alg = der_read_tlv(spki, outer.0, 0x30u8)?
+    let bit_string = der_read_tlv(spki, alg.2, 0x03u8)?
+    if bit_string.1 <= bit_string.0 || spki[bit_string.0] != 0u8 {
+        fail XmlDsigError.UnsupportedAlgorithm
+    }
+    let inner = der_read_tlv(spki, bit_string.0 + 1u64, 0x30u8)?
+    let modulus = der_read_tlv(spki, inner.0, 0x02u8)?
+    if modulus.1 <= modulus.0 {
+        fail XmlDsigError.UnsupportedAlgorithm
+    }
+    let m: u64 = modulus.0
+    while m < modulus.1 && spki[m] == 0u8 {
+        m = m + 1u64
+    }
+    if m >= modulus.1 {
+        fail XmlDsigError.UnsupportedAlgorithm
+    }
+    let mag_len: u64 = modulus.1 - m
+    let bits: u64 = 0u64
+    let v: u64 = spki[m].to_u64()
+    while v > 0u64 {
+        bits = bits + 1u64
+        v = v / 2u64
+    }
+    (mag_len - 1u64) * 8u64 + bits
+}
+
+/// Reject an RSA public key below `neotales.x509.MIN_RSA_SIGN_BITS`
+/// (2048 bits) with `UnsupportedAlgorithm`. The underlying crypto
+/// layer accepts 1024-bit moduli for legacy interop, so the 2048-bit
+/// floor for *signatures* must be enforced here, by measuring the
+/// modulus in the key's SPKI encoding.
+priv fn require_rsa_min_bits(pk: neotales.x509.PublicKey) -> () fails { XmlDsigError } {
+    if pk.algorithm() != neotales.x509.KeyAlgorithm.Rsa {
+        return ()
+    }
+    let bits: u64 = rsa_modulus_bits(pk.to_spki_der())?
+    if bits < neotales.x509.MIN_RSA_SIGN_BITS {
+        fail XmlDsigError.UnsupportedAlgorithm
+    }
+}
+
 /// The ECDSA coordinate length for `sig_alg` (0 for non-ECDSA).
 priv fn ecdsa_coord_len(sig_alg: SignatureAlgorithm) -> u64 {
     match sig_alg {
@@ -203,13 +296,16 @@ priv struct Found {
     elem: XmlElement,
 }
 
-/// Collect every element carrying an unprefixed ID attribute whose
-/// value equals `id` (each matching attribute counts separately,
-/// so an element carrying both `ID` and `id` with the same value
-/// is reported twice).
+/// Collect every element carrying an ID attribute whose value
+/// equals `id`. Any ASCII case folding of the local name `"id"`
+/// counts, with or without a prefix (`ID`, `iD`, `xml:id`,
+/// `wsu:Id`), so a smuggled prefixed/case-variant twin of the
+/// signed element is found too (each matching attribute counts
+/// separately, so an element carrying two ID attributes with the
+/// same value is reported twice).
 priv fn collect_by_id(el: XmlElement, parent_scope: Vec<NsBinding>, path: Vec<u64>, id: str, mut out: Vec<Found>) {
     for a in el.attributes {
-        if a.prefix.is_empty() && is_id_local_name(a.local_name) && a.value == id {
+        if is_id_local_name(a.local_name) && a.value == id {
             out.push(Found { path: path.clone(), ancestor_scope: parent_scope.clone(), elem: el.clone() })
         }
     }
@@ -248,10 +344,13 @@ priv fn collect_signatures(el: XmlElement, parent_scope: Vec<NsBinding>, path: V
     }
 }
 
-/// Collect every unprefixed ID attribute value in the tree.
+/// Collect every ID attribute value in the tree: any attribute
+/// whose local name case-folds to `"id"`, prefixed or not
+/// (`xml:id`, `wsu:Id`, `iD`, ...), so no spelling of an ID can
+/// smuggle a duplicate past the global uniqueness scan.
 priv fn collect_id_values(el: XmlElement, mut out: Vec<str>) {
     for a in el.attributes {
-        if a.prefix.is_empty() && is_id_local_name(a.local_name) {
+        if is_id_local_name(a.local_name) {
             out.push(a.value.clone())
         }
     }
@@ -400,16 +499,55 @@ priv fn split_ws(s: str) -> Vec<str> {
     out
 }
 
-/// The InclusiveNamespaces PrefixList tokens declared by an
-/// `ec:InclusiveNamespaces` child of `parent`, if any.
-priv fn inclusive_prefixes_of(parent: XmlElement) -> Vec<str> {
-    for child in direct_children(parent, "InclusiveNamespaces", EXC_C14N_URI) {
-        match child.attr_value("PrefixList") {
-            .Some(list) => return split_ws(list),
-            .None => {}
+/// The InclusiveNamespaces PrefixList tokens declared by `parent`,
+/// strictly validated: `parent` (a `ds:Transform` for exc-c14n, or
+/// the `ds:CanonicalizationMethod`) may carry at most ONE child
+/// element, which must be `<ec:InclusiveNamespaces>` in the
+/// exc-c14n namespace, must carry a `PrefixList` attribute, and
+/// must have no child elements of its own. Any other child element,
+/// a second `InclusiveNamespaces`, a missing `PrefixList`, or a
+/// nested element fails `UnsupportedTransform`.
+priv fn validated_inclusive_prefixes(parent: XmlElement) -> Vec<str> fails { XmlDsigError } {
+    let out: Vec<str> = []
+    let seen: bool = false
+    for child in parent.children {
+        match child {
+            .Element(ce) => {
+                if ce.namespace_uri != EXC_C14N_URI || ce.local_name != "InclusiveNamespaces" {
+                    fail XmlDsigError.UnsupportedTransform
+                }
+                if seen {
+                    fail XmlDsigError.UnsupportedTransform
+                }
+                seen = true
+                match ce.attr_value("PrefixList") {
+                    .Some(list) => {
+                        out = split_ws(list)
+                    }
+                    .None => fail XmlDsigError.UnsupportedTransform,
+                }
+                for sub in ce.children {
+                    match sub {
+                        .Element(_) => fail XmlDsigError.UnsupportedTransform,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    []
+    out
+}
+
+/// Whether `el` has any child element at all.
+priv fn has_child_element(el: XmlElement) -> bool {
+    for child in el.children {
+        match child {
+            .Element(_) => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Build the `<ds:SignedInfo>` element for a reference to
@@ -457,9 +595,24 @@ priv fn build_signed_info(target_ref: str, sig_alg: SignatureAlgorithm, digest_a
 /// requires. Returns the signed document in exclusive canonical
 /// form (comments stripped). Fails when the target ID is absent
 /// or ambiguous, the key does not match, or signing fails.
+///
+/// Preflight, before any signing work: `target_id` must be
+/// non-empty and contain no `#` (it becomes a plain `#id`
+/// reference); RSA keys below 2048 bits are refused; the document
+/// must not already contain a `Signature` element in the XMLDSig
+/// namespace under any prefix (including the default namespace),
+/// because signing an already-signed document invites wrapping
+/// confusion; and no ID value (any prefix, any case folding of
+/// `"id"`) may repeat anywhere in the document.
 pub fn sign_enveloped(xml: str, target_id: str, key: neotales.x509.PrivateKey, cert: Option<neotales.x509.Certificate>, sig_alg: SignatureAlgorithm, digest_alg: DigestAlgorithm) -> str fails { XmlDsigError } {
+    if target_id.is_empty() || target_id.contains("#") {
+        fail XmlDsigError.InvalidReference
+    }
     if !key_matches_alg(key.algorithm(), sig_alg) {
         fail XmlDsigError.UnsupportedAlgorithm
+    }
+    if sig_alg == .RsaSha256 {
+        require_rsa_min_bits(key.public_key())?
     }
     match cert {
         .Some(c) => {
@@ -471,6 +624,22 @@ pub fn sign_enveloped(xml: str, target_id: str, key: neotales.x509.PrivateKey, c
         .None => {}
     }
     let root = parse_xml(xml)?
+    // Preflight: no repeated ID value anywhere (any prefix, any
+    // case folding), and no pre-existing XMLDSig-namespace
+    // `Signature` element under any prefix/default binding.
+    let pre_ids: Vec<str> = []
+    collect_id_values(root, mut pre_ids)
+    let pre_seen: std.Set<str> = std.Set.new<str>()
+    for v in pre_ids {
+        if !pre_seen.insert(v.clone()) {
+            fail XmlDsigError.DuplicateId
+        }
+    }
+    let pre_sigs: Vec<Found> = []
+    collect_signatures(root, [], [], mut pre_sigs)
+    if !pre_sigs.is_empty() {
+        fail XmlDsigError.MultipleSignatures
+    }
     let found: Vec<Found> = []
     collect_by_id(root, [], [], target_id, mut found)
     if found.is_empty() {
@@ -527,24 +696,55 @@ pub fn sign_enveloped(xml: str, target_id: str, key: neotales.x509.PrivateKey, c
     canonicalize_exc_c14n(signed_doc, [], [], false)?
 }
 
-/// The text of the first `X509Certificate` element at or below
-/// `el`, or `.None`.
-priv fn find_cert_text(el: XmlElement) -> Option<str> {
-    if el.namespace_uri == XMLDSIG_NAMESPACE_URI && el.local_name == "X509Certificate" {
-        return .Some(text_content(el))
-    }
+/// Count every `ds:X509Certificate` element at or below `el`, at
+/// any depth. Verification rejects a signature carrying more than
+/// one, wherever the extras hide: taking the first match (the old
+/// behavior) let an attacker park a second, mismatched certificate
+/// beside the trusted one and have the parser vouch for whichever
+/// came first depending on the consumer.
+priv fn count_cert_elements(el: XmlElement) -> u64 {
+    let total: u64 = if el.namespace_uri == XMLDSIG_NAMESPACE_URI && el.local_name == "X509Certificate" { 1u64 } else { 0u64 }
     for child in el.children {
         match child {
             .Element(ce) => {
-                match find_cert_text(ce) {
-                    .Some(t) => return .Some(t),
-                    .None => {}
-                }
+                total = total + count_cert_elements(ce)
             }
             _ => {}
         }
     }
+    total
+}
+
+/// The text of the single properly placed `ds:X509Certificate`:
+/// a direct child of `ds:X509Data`, itself a direct child of
+/// `ds:KeyInfo`, itself a direct child of `sig_elem`. Returns
+/// `.None` when no certificate sits in that exact position (a
+/// certificate anywhere else under the signature is misplaced and
+/// is rejected by the caller via `count_cert_elements`).
+priv fn proper_cert_text(sig_elem: XmlElement) -> Option<str> {
+    for key_info in direct_children(sig_elem, "KeyInfo", XMLDSIG_NAMESPACE_URI) {
+        for x509_data in direct_children(key_info, "X509Data", XMLDSIG_NAMESPACE_URI) {
+            for cert_el in direct_children(x509_data, "X509Certificate", XMLDSIG_NAMESPACE_URI) {
+                return .Some(text_content(cert_el))
+            }
+        }
+    }
     .None
+}
+
+/// Whether the properly placed certificate element (if any) carries
+/// child elements; such a certificate is malformed.
+priv fn proper_cert_has_element_children(sig_elem: XmlElement) -> bool {
+    for key_info in direct_children(sig_elem, "KeyInfo", XMLDSIG_NAMESPACE_URI) {
+        for x509_data in direct_children(key_info, "X509Data", XMLDSIG_NAMESPACE_URI) {
+            for cert_el in direct_children(x509_data, "X509Certificate", XMLDSIG_NAMESPACE_URI) {
+                if has_child_element(cert_el) {
+                    return true
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Shared enveloped verification core. When `trusted_cert` is
@@ -591,7 +791,7 @@ priv fn verify_common(root: XmlElement, public_key: neotales.x509.PublicKey, tru
         .Some(_) => fail XmlDsigError.UnsupportedAlgorithm,
         .None => fail XmlDsigError.InvalidReference,
     }
-    let inclusive_si: Vec<str> = inclusive_prefixes_of(canon_methods[0])
+    let inclusive_si: Vec<str> = validated_inclusive_prefixes(canon_methods[0])?
     let sig_methods: Vec<XmlElement> = direct_children(signed_info, "SignatureMethod", XMLDSIG_NAMESPACE_URI)
     if sig_methods.len() != 1u64 {
         fail XmlDsigError.InvalidReference
@@ -623,31 +823,56 @@ priv fn verify_common(root: XmlElement, public_key: neotales.x509.PublicKey, tru
     if referenced_id.is_empty() || referenced_id.contains("#") {
         fail XmlDsigError.InvalidReference
     }
-    // Guard 5: only the enveloped + exc-c14n transforms.
+    // Guard 5: exactly one `Transforms` element holding exactly
+    // the enveloped-signature transform followed by exc-c14n, in
+    // that order, and nothing else anywhere.
     let inclusive_ref: Vec<str> = []
-    let seen_enveloped: bool = false
-    let seen_c14n: bool = false
-    for t_el in direct_children(reference, "Transforms", XMLDSIG_NAMESPACE_URI) {
-        for tr in direct_children(t_el, "Transform", XMLDSIG_NAMESPACE_URI) {
-            let tr_alg = tr.attr_value("Algorithm")
-            match tr_alg {
-                .Some(a) if a == ENVELOPED_SIGNATURE_URI => {
-                    if seen_enveloped {
-                        fail XmlDsigError.UnsupportedTransform
-                    }
-                    seen_enveloped = true
+    let transforms_list: Vec<XmlElement> = direct_children(reference, "Transforms", XMLDSIG_NAMESPACE_URI)
+    if transforms_list.len() != 1u64 {
+        fail XmlDsigError.UnsupportedTransform
+    }
+    let transforms_el: XmlElement = transforms_list[0].clone()
+    // Every child element of `Transforms` must be a `Transform`.
+    for child in transforms_el.children {
+        match child {
+            .Element(ce) => {
+                if ce.namespace_uri != XMLDSIG_NAMESPACE_URI || ce.local_name != "Transform" {
+                    fail XmlDsigError.UnsupportedTransform
                 }
-                .Some(a) if a == EXC_C14N_URI => {
-                    if seen_c14n {
-                        fail XmlDsigError.UnsupportedTransform
-                    }
-                    seen_c14n = true
-                    inclusive_ref = inclusive_prefixes_of(tr)
-                }
-                .Some(_) => fail XmlDsigError.UnsupportedTransform,
-                .None => fail XmlDsigError.InvalidReference,
             }
+            _ => {}
         }
+    }
+    let transform_els: Vec<XmlElement> = direct_children(transforms_el, "Transform", XMLDSIG_NAMESPACE_URI)
+    if transform_els.len() != 2u64 {
+        fail XmlDsigError.UnsupportedTransform
+    }
+    let idx: u64 = 0u64
+    while idx < transform_els.len() {
+        let tr: XmlElement = transform_els[idx].clone()
+        let tr_alg = tr.attr_value("Algorithm")
+        let tr_uri: str = match tr_alg {
+            .Some(a) => a,
+            .None => fail XmlDsigError.InvalidReference,
+        }
+        if idx == 0u64 {
+            // The enveloped-signature transform must come first and
+            // carry no child elements at all.
+            if tr_uri != ENVELOPED_SIGNATURE_URI {
+                fail XmlDsigError.UnsupportedTransform
+            }
+            if has_child_element(tr) {
+                fail XmlDsigError.UnsupportedTransform
+            }
+        } else {
+            // Exc-c14n second, with at most one validated
+            // `ec:InclusiveNamespaces` child.
+            if tr_uri != EXC_C14N_URI {
+                fail XmlDsigError.UnsupportedTransform
+            }
+            inclusive_ref = validated_inclusive_prefixes(tr)?
+        }
+        idx = idx + 1u64
     }
     let digest_methods: Vec<XmlElement> = direct_children(reference, "DigestMethod", XMLDSIG_NAMESPACE_URI)
     if digest_methods.len() != 1u64 {
@@ -701,6 +926,9 @@ priv fn verify_common(root: XmlElement, public_key: neotales.x509.PublicKey, tru
     if !key_matches_alg(public_key.algorithm(), sig_alg) {
         fail XmlDsigError.UnsupportedAlgorithm
     }
+    if sig_alg == .RsaSha256 {
+        require_rsa_min_bits(public_key)?
+    }
     let sig_scope: Vec<NsBinding> = overlay_ns_bindings(sig_found.ancestor_scope, sig_found.elem.ns_bindings)
     let si_apex: XmlElement = augment_apex(signed_info, sig_scope)
     let si_canon: str = canonicalize_exc_c14n(XmlNode.Element(si_apex), [], inclusive_si, false)?
@@ -719,9 +947,24 @@ priv fn verify_common(root: XmlElement, public_key: neotales.x509.PublicKey, tru
     if !ok {
         fail XmlDsigError.SignatureMismatch
     }
-    // Embedded certificate, when present.
+    // Embedded certificate, when present. At most one
+    // `ds:X509Certificate` may appear anywhere under the signature,
+    // and if one does it must sit in the exact
+    // `KeyInfo/X509Data/X509Certificate` position; a second one, or
+    // one stashed anywhere else, is rejected outright rather than
+    // silently ignored in favor of the first match.
     let embedded: Option<neotales.x509.Certificate> = .None
-    match find_cert_text(sig_elem) {
+    let cert_count: u64 = count_cert_elements(sig_elem)
+    if cert_count > 1u64 {
+        fail XmlDsigError.InvalidCertificate
+    }
+    if cert_count == 1u64 && proper_cert_text(sig_elem).is_none() {
+        fail XmlDsigError.InvalidCertificate
+    }
+    if proper_cert_has_element_children(sig_elem) {
+        fail XmlDsigError.InvalidCertificate
+    }
+    match proper_cert_text(sig_elem) {
         .Some(text) => {
             let der: Vec<u8> = decode_base64_ws(text)?
             let cert_r = try neotales.x509.Certificate.from_der(der)
