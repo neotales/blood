@@ -1,0 +1,633 @@
+namespace neotales.auth.webauthn
+
+// Registration (attestation) and authentication (assertion)
+// verification per W3C WebAuthn sections 7.1 and 7.2, for the four
+// attestation formats `none`, `packed` (self and x5c), `fido-u2f`,
+// and `apple`.
+//
+// This package performs the cryptographic and structural checks of
+// those procedures. It deliberately does not validate attestation
+// certificate chains against trust anchors (for example FIDO MDS):
+// `verify_registration` returns the parsed `x5c` certificates in
+// `VerifiedRegistration.attestation_certs` so the caller can apply
+// its own trust policy. When `now_unix` is supplied, every returned
+// attestation certificate must additionally be inside its validity
+// window at that time.
+//
+// Blood's crypto is pre-alpha and unaudited; do not use in
+// production.
+
+/// Maximum accepted `attestationObject` CBOR size in bytes (128 KiB).
+pub const MAX_ATTESTATION_OBJECT_BYTES: u64 = 131072u64
+
+/// Caller expectations for `verify_registration`.
+pub struct RegistrationVerifyOptions {
+    /// The relying-party id the ceremony was performed for.
+    pub rp_id: str,
+    /// The single expected `clientDataJSON.origin`.
+    pub expected_origin: str,
+    /// The expected challenge bytes (the raw bytes the
+    /// base64url-encoded `clientDataJSON.challenge` must decode to).
+    pub expected_challenge: Vec<u8>,
+    /// Require the UV flag (default false).
+    pub require_user_verification: bool = false,
+    /// Accept `crossOrigin: true` (default false).
+    pub allow_cross_origin: bool = false,
+    /// When set, attestation certificates must be valid at this
+    /// Unix time (seconds).
+    pub now_unix: Option<u64> = .None,
+}
+
+/// Caller expectations for `verify_assertion`.
+pub struct AssertionVerifyOptions {
+    /// The relying-party id the ceremony was performed for.
+    pub rp_id: str,
+    /// The single expected `clientDataJSON.origin`.
+    pub expected_origin: str,
+    /// The expected challenge bytes.
+    pub expected_challenge: Vec<u8>,
+    /// The stored signature counter from the previous assertion.
+    pub stored_sign_count: u32,
+    /// Require the UV flag (default false).
+    pub require_user_verification: bool = false,
+    /// Accept `crossOrigin: true` (default false).
+    pub allow_cross_origin: bool = false,
+}
+
+/// The outcome of a verified registration ceremony.
+pub struct VerifiedRegistration {
+    /// The new credential id.
+    pub credential_id: Vec<u8>,
+    /// The credential public key, converted from COSE.
+    pub public_key: neotales.x509.PublicKey,
+    /// The credential public key exactly as attested.
+    pub cose_key: neotales.cbor.CoseKey,
+    /// The authenticator signature counter at registration.
+    pub sign_count: u32,
+    /// The authenticator model id.
+    pub aaguid: [u8; 16],
+    /// Whether the credential is backup-eligible (`BE`).
+    pub backup_eligible: bool,
+    /// Whether the credential is currently backed up (`BS`).
+    pub backup_state: bool,
+    /// Whether the user was verified (`UV`).
+    pub user_verified: bool,
+    /// The attestation format that was verified.
+    pub attestation_format: str,
+    /// The parsed `x5c` attestation certificates, leaf first
+    /// (empty for `none` and packed self-attestation).
+    pub attestation_certs: Vec<neotales.x509.Certificate>,
+}
+
+/// The outcome of a verified authentication ceremony.
+@derive(Copy)
+pub struct VerifiedAssertion {
+    /// The new signature counter; persist it as the stored count.
+    pub new_sign_count: u32,
+    /// Whether the user was present (`UP`).
+    pub user_present: bool,
+    /// Whether the user was verified (`UV`).
+    pub user_verified: bool,
+    /// Whether the credential is backup-eligible (`BE`).
+    pub backup_eligible: bool,
+    /// Whether the credential is currently backed up (`BS`).
+    pub backup_state: bool,
+}
+
+/// Concatenate two byte strings.
+priv fn concat_bytes(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in a {
+        out.push(x)
+    }
+    for x in b {
+        out.push(x)
+    }
+    out
+}
+
+/// `SHA-256` of the UTF-8 bytes of `text`.
+priv fn sha256_of_str(text: str) -> [u8; 32] {
+    std.crypto.sha256(std.bytes.of_str(text))
+}
+
+/// Check `rp_id_hash == SHA-256(rp_id)` in constant time.
+priv fn check_rp_id_hash(rp_id: str, rp_id_hash: [u8; 32]) -> () fails { WebAuthnError } {
+    let expected = sha256_of_str(rp_id)
+    if !std.crypto.ct_eq(expected, rp_id_hash) {
+        fail WebAuthnError.RpIdHashMismatch
+    }
+    ()
+}
+
+/// Enforce the UP (and, when required, UV) flags.
+priv fn check_user_flags(auth: AuthenticatorData, require_uv: bool) -> () fails { WebAuthnError } {
+    if !auth.user_present() {
+        fail WebAuthnError.UserPresenceRequired
+    }
+    if require_uv && !auth.user_verified() {
+        fail WebAuthnError.UserVerificationRequired
+    }
+    ()
+}
+
+/// Convert a Unix timestamp to a UTC time for certificate validity
+/// checks, or fail when out of the representable range. Uses the
+/// Howard Hinnant civil-from-days algorithm (exact Gregorian rules).
+priv fn utc_time_from_unix(secs: u64) -> neotales.x509.UtcTime fails { WebAuthnError } {
+    if secs > 253402300799u64 {
+        fail WebAuthnError.InvalidAttestationCertificate
+    }
+    let days: i64 = (secs / 86400u64).to_i64()
+    let secs_of_day: i64 = (secs % 86400u64).to_i64()
+    let hour: i64 = secs_of_day / 3600i64
+    let minute: i64 = (secs_of_day % 3600i64) / 60i64
+    let second: i64 = secs_of_day % 60i64
+    let z: i64 = days + 719468i64
+    let era: i64 = z / 146097i64
+    let doe: i64 = z - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let day: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let month: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year: i64 = if month <= 2i64 { y + 1i64 } else { y }
+    let made = try neotales.x509.UtcTime.new(year.to_i32(), month.to_u8(), day.to_u8(), hour.to_u8(), minute.to_u8(), second.to_u8())
+    match move made {
+        .Ok(t) => t,
+        .Err(_) => fail WebAuthnError.InvalidAttestationCertificate,
+    }
+}
+
+/// When `now_unix` is set, require every certificate to be inside
+/// its validity window at that time.
+priv fn check_cert_validity(certs: Vec<neotales.x509.Certificate>, now_unix: Option<u64>) -> () fails { WebAuthnError } {
+    let now = match now_unix {
+        .Some(n) => n,
+        .None => return (),
+    }
+    let t = utc_time_from_unix(now)?
+    for cert in certs {
+        if !cert.validity().contains(t) {
+            fail WebAuthnError.InvalidAttestationCertificate
+        }
+    }
+    ()
+}
+
+/// The byte-string member `key` of an attestation statement map.
+priv fn att_stmt_bytes(stmt: neotales.cbor.CborValue, key: str) -> Vec<u8> fails { WebAuthnError } {
+    match stmt.map_get_text(key) {
+        .Some(.Bytes(b)) => b,
+        .Some(_) => fail WebAuthnError.InvalidAttestationStatement,
+        .None => fail WebAuthnError.InvalidAttestationStatement,
+    }
+}
+
+/// The integer member `key` of an attestation statement map.
+priv fn att_stmt_int(stmt: neotales.cbor.CborValue, key: str) -> i64 fails { WebAuthnError } {
+    match stmt.map_get_text(key) {
+        .Some(v) => {
+            match v.as_i64() {
+                .Some(n) => n,
+                .None => fail WebAuthnError.InvalidAttestationStatement,
+            }
+        }
+        .None => fail WebAuthnError.InvalidAttestationStatement,
+    }
+}
+
+/// Parse the `x5c` array member of an attestation statement into
+/// certificates, leaf first.
+priv fn att_stmt_certs(stmt: neotales.cbor.CborValue) -> Vec<neotales.x509.Certificate> fails { WebAuthnError } {
+    let items = match stmt.map_get_text("x5c") {
+        .Some(.Array(items)) => items,
+        .Some(_) => fail WebAuthnError.InvalidAttestationStatement,
+        .None => fail WebAuthnError.InvalidAttestationStatement,
+    }
+    if items.is_empty() || items.len() > neotales.x509.MAX_CHAIN_CERTIFICATES {
+        fail WebAuthnError.InvalidAttestationStatement
+    }
+    let certs: Vec<neotales.x509.Certificate> = []
+    for item in items {
+        let der = match item {
+            .Bytes(b) => b.clone(),
+            _ => fail WebAuthnError.InvalidAttestationStatement,
+        }
+        let made = try neotales.x509.Certificate.from_der(der)
+        let cert = match move made {
+            .Ok(c) => c,
+            .Err(_) => fail WebAuthnError.InvalidAttestationCertificate,
+        }
+        certs.push(cert)
+    }
+    certs
+}
+
+/// The leaf (`x5c[0]`) public key of parsed attestation certificates.
+priv fn leaf_public_key(certs: Vec<neotales.x509.Certificate>) -> neotales.x509.PublicKey fails { WebAuthnError } {
+    let leaf = certs[0].clone()
+    let made = try leaf.public_key()
+    match move made {
+        .Ok(pk) => pk,
+        .Err(_) => fail WebAuthnError.InvalidAttestationCertificate,
+    }
+}
+
+/// Whether COSE algorithm `alg` is the signature algorithm of
+/// public key `pk` under `neotales.x509.PublicKey.verify` (EdDSA
+/// -8, ES256 -7, ES384 -35, RS256 -257).
+priv fn alg_matches_public_key(alg: i64, pk: neotales.x509.PublicKey) -> bool {
+    match pk.algorithm() {
+        .Ed25519 => alg == -8i64,
+        .EcdsaP256 => alg == -7i64,
+        .EcdsaP384 => alg == -35i64,
+        .Rsa => alg == -257i64,
+        _ => false,
+    }
+}
+
+/// Verify `sig` over `msg` with `pk`, failing `InvalidSignature`.
+priv fn check_signature(pk: neotales.x509.PublicKey, msg: [u8], sig: [u8]) -> () fails { WebAuthnError } {
+    if !pk.verify(msg, sig) {
+        fail WebAuthnError.InvalidSignature
+    }
+    ()
+}
+
+/// Read one DER TLV header starting at `at` (bounded by `end`),
+/// returning `(tag, content_start, content_end, total_end)`.
+priv fn read_tlv(bytes: [u8], at: u64, end: u64) -> Option<(u8, u64, u64, u64)> {
+    if at >= end || at + 1u64 >= end {
+        return .None
+    }
+    let tag = bytes[at]
+    let pos: u64 = at + 1u64
+    let first = bytes[pos]
+    let len: u64 = 0u64
+    if first < 0x80u8 {
+        len = first.to_u64()
+        pos += 1u64
+    } else {
+        let count: u64 = (first & 0x7Fu8).to_u64()
+        if count == 0u64 || count > 4u64 {
+            return .None
+        }
+        if pos + 1u64 + count > end {
+            return .None
+        }
+        let i: u64 = 0u64
+        while i < count {
+            len = (len << 8u64) | bytes[pos + 1u64 + i].to_u64()
+            i = i + 1u64
+        }
+        pos += 1u64 + count
+    }
+    if len > end - pos {
+        return .None
+    }
+    .Some((tag, pos, pos + len, pos + len))
+}
+
+/// The bit length of the RSA modulus inside an SPKI DER value:
+/// `SEQ { alg SEQ, BIT STRING { SEQ { INTEGER n, INTEGER e } } }`.
+/// DER sign-pad zero bytes on `n` are skipped before counting
+/// bits, so a 2047-bit modulus (256 bytes, first byte `0x7F`)
+/// reports 2047. `.None` when the SPKI does not have that shape.
+priv fn rsa_modulus_bit_len(pk: neotales.x509.PublicKey) -> Option<u64> {
+    let der = pk.to_spki_der()
+    let (outer_tag, outer_at, outer_end, outer_total) = read_tlv(der, 0u64, der.len())?
+    if outer_tag != 0x30u8 || outer_total != der.len() {
+        return .None
+    }
+    let (_alg_tag, _alg_at, _alg_end, alg_total) = read_tlv(der, outer_at, outer_end)?
+    let (bits_tag, bits_at, bits_end, _bits_total) = read_tlv(der, alg_total, outer_end)?
+    if bits_tag != 0x03u8 || bits_at >= bits_end || der[bits_at] != 0u8 {
+        return .None
+    }
+    let (seq_tag, seq_at, seq_end, _seq_total) = read_tlv(der, bits_at + 1u64, bits_end)?
+    if seq_tag != 0x30u8 {
+        return .None
+    }
+    let (int_tag, int_at, int_end, _int_total) = read_tlv(der, seq_at, seq_end)?
+    if int_tag != 0x02u8 {
+        return .None
+    }
+    let first: u64 = int_at
+    while first < int_end && der[first] == 0u8 {
+        first += 1u64
+    }
+    if first >= int_end {
+        return .None
+    }
+    let leading: u64 = der[first].to_u64()
+    let bits: u64 = 0u64
+    while leading != 0u64 {
+        bits += 1u64
+        leading >>= 1u64
+    }
+    .Some((int_end - first - 1u64) * 8u64 + bits)
+}
+
+/// Whether RSA public key `pk` has a modulus of at least 2048 bits.
+priv fn rsa_modulus_at_least_2048(pk: neotales.x509.PublicKey) -> bool {
+    match rsa_modulus_bit_len(pk) {
+        .Some(bits) => bits >= 2048u64,
+        .None => false,
+    }
+}
+
+/// Require the stored key of an assertion to use one of the four
+/// WebAuthn algorithms `verify_assertion` supports: Ed25519,
+/// ECDSA P-256, ECDSA P-384, or RSA with a modulus of at least
+/// 2048 bits. Fails with `UnsupportedAlgorithm` otherwise.
+priv fn check_assertion_algorithm(pk: neotales.x509.PublicKey) -> () fails { WebAuthnError } {
+    match pk.algorithm() {
+        .Ed25519 => {}
+        .EcdsaP256 => {}
+        .EcdsaP384 => {}
+        .Rsa => {
+            if !rsa_modulus_at_least_2048(pk) {
+                fail WebAuthnError.UnsupportedAlgorithm
+            }
+        }
+        _ => fail WebAuthnError.UnsupportedAlgorithm,
+    }
+    ()
+}
+
+/// The packed-attestation AAGUID extension OID
+/// (`id-fido-gen-ce-aaguid`, 1.3.6.1.4.1.45724.1.1.4).
+priv const AAGUID_EXT_OID: [u32; 10] = [1u32, 3u32, 6u32, 1u32, 4u32, 1u32, 45724u32, 1u32, 1u32, 4u32]
+
+/// When the packed leaf `x5c[0]` carries the AAGUID extension, its
+/// DER `OCTET STRING` value (16 bytes) must equal `aaguid` under
+/// `std.crypto.ct_eq`. A malformed or mismatching extension fails
+/// with `InvalidAttestationCertificate`.
+priv fn check_aaguid_extension(leaf: neotales.x509.Certificate, aaguid: [u8; 16]) -> () fails { WebAuthnError } {
+    let ext = match leaf.extension_value(AAGUID_EXT_OID) {
+        .Some(v) => v,
+        .None => return (),
+    }
+    let parsed = read_tlv(ext, 0u64, ext.len())
+    let (tag, at, end, total) = match parsed {
+        .Some(t) => t,
+        .None => fail WebAuthnError.InvalidAttestationCertificate,
+    }
+    if tag != 0x04u8 || total != ext.len() || end - at != 16u64 {
+        fail WebAuthnError.InvalidAttestationCertificate
+    }
+    if !std.crypto.ct_eq(ext[at..end].to_vec(), aaguid) {
+        fail WebAuthnError.InvalidAttestationCertificate
+    }
+    ()
+}
+
+/// Extract the nonce from an Apple attestation leaf extension
+/// value: `SEQUENCE { [1] EXPLICIT OCTET STRING }`. Only the strict
+/// EXPLICIT form (`A1` wrapping an OCTET STRING, as Apple emits)
+/// is accepted; the IMPLICIT `81` form is rejected.
+priv fn apple_nonce_from_extension(ext: [u8]) -> Option<Vec<u8>> {
+    let (tag, content_at, content_end, total_end) = read_tlv(ext, 0u64, ext.len())?
+    if tag != 0x30u8 || total_end != ext.len() {
+        return .None
+    }
+    let (inner_tag, inner_at, inner_end, inner_total) = read_tlv(ext, content_at, content_end)?
+    if inner_total != content_end {
+        return .None
+    }
+    if inner_tag == 0xA1u8 {
+        let (octet_tag, octet_at, octet_end, octet_total) = read_tlv(ext, inner_at, inner_end)?
+        if octet_tag != 0x04u8 || octet_total != inner_end {
+            return .None
+        }
+        .Some(ext[octet_at..octet_end].to_vec())
+    } else {
+        .None
+    }
+}
+
+/// The Apple anonymous-attestation nonce extension OID
+/// (1.2.840.113635.100.8.2).
+priv const APPLE_NONCE_OID: [u32; 7] = [1u32, 2u32, 840u32, 113635u32, 100u32, 8u32, 2u32]
+
+/// Verify the attestation statement for `fmt` and return the
+/// parsed attestation certificates (empty for `none` and packed
+/// self-attestation).
+priv fn verify_attestation(
+    fmt: str,
+    stmt: neotales.cbor.CborValue,
+    cose_key: neotales.cbor.CoseKey,
+    credential_public_key: neotales.x509.PublicKey,
+    auth: AuthenticatorData,
+    signed_data: [u8],
+    client_data_hash: [u8; 32],
+    now_unix: Option<u64>,
+) -> Vec<neotales.x509.Certificate> fails { WebAuthnError } {
+    if fmt == "none" {
+        let pairs = match stmt {
+            .Map(pairs) => pairs,
+            _ => fail WebAuthnError.InvalidAttestationStatement,
+        }
+        if !pairs.is_empty() {
+            fail WebAuthnError.InvalidAttestationStatement
+        }
+        return []
+    }
+    if fmt == "packed" {
+        let alg = att_stmt_int(stmt, "alg")?
+        let sig = att_stmt_bytes(stmt, "sig")?
+        let has_x5c = stmt.map_get_text("x5c").is_some()
+        if has_x5c {
+            let certs = att_stmt_certs(stmt)?
+            let leaf_key = leaf_public_key(certs)?
+            if !alg_matches_public_key(alg, leaf_key) {
+                fail WebAuthnError.UnsupportedAlgorithm
+            }
+            let leaf = certs[0].clone()
+            if leaf.version() != 3u8 {
+                fail WebAuthnError.InvalidAttestationCertificate
+            }
+            match leaf.basic_constraints() {
+                .Some(bc) => {
+                    if bc.is_ca {
+                        fail WebAuthnError.InvalidAttestationCertificate
+                    }
+                }
+                .None => {}
+            }
+            check_aaguid_extension(leaf, auth.aaguid)?
+            match leaf_key.algorithm() {
+                .Rsa => {
+                    if !rsa_modulus_at_least_2048(leaf_key) {
+                        fail WebAuthnError.InvalidAttestationCertificate
+                    }
+                }
+                _ => {}
+            }
+            check_signature(leaf_key, signed_data, sig)?
+            check_cert_validity(certs, now_unix)?
+            return certs
+        }
+        // Self-attestation: the credential key signs for itself and
+        // `alg` must be the credential key's own algorithm. An
+        // `ecdaaKeyId` member is ECDAA attestation, which this
+        // package does not verify, and is rejected here.
+        if stmt.map_get_text("ecdaaKeyId").is_some() {
+            fail WebAuthnError.InvalidAttestationStatement
+        }
+        if alg != cose_key.alg().value() {
+            fail WebAuthnError.UnsupportedAlgorithm
+        }
+        check_signature(credential_public_key, signed_data, sig)?
+        return []
+    }
+    if fmt == "fido-u2f" {
+        let sig = att_stmt_bytes(stmt, "sig")?
+        let certs = att_stmt_certs(stmt)?
+        if certs.len() != 1u64 {
+            fail WebAuthnError.InvalidAttestationStatement
+        }
+        let (x_bytes, y_bytes) = match cose_key.clone() {
+            .Ec2P256 { x, y, .. } => (x, y),
+            _ => fail WebAuthnError.InvalidAttestationStatement,
+        }
+        let aaguid_ok = std.crypto.ct_eq(auth.aaguid, [0u8; 16])
+        if !aaguid_ok {
+            fail WebAuthnError.InvalidAttestationStatement
+        }
+        let leaf_key = leaf_public_key(certs)?
+        match leaf_key.algorithm() {
+            .EcdsaP256 => {}
+            _ => fail WebAuthnError.InvalidAttestationStatement,
+        }
+        let payload = std.bytes.Bytes.new()
+        payload.push_byte(0x00u8)
+        payload.push_bytes(auth.rp_id_hash)
+        payload.push_bytes(client_data_hash)
+        payload.push_bytes(auth.credential_id.clone())
+        payload.push_byte(0x04u8)
+        payload.push_bytes(x_bytes)
+        payload.push_bytes(y_bytes)
+        check_signature(leaf_key, payload.view_of(), sig)?
+        check_cert_validity(certs, now_unix)?
+        return certs
+    }
+    if fmt == "apple" {
+        let certs = att_stmt_certs(stmt)?
+        let leaf = certs[0].clone()
+        let leaf_key = leaf_public_key(certs)?
+        if !leaf_key.same_key(credential_public_key) {
+            fail WebAuthnError.InvalidAttestationStatement
+        }
+        let nonce = std.crypto.sha256(signed_data)
+        let ext = match leaf.extension_value(APPLE_NONCE_OID) {
+            .Some(v) => v,
+            .None => fail WebAuthnError.InvalidAttestationCertificate,
+        }
+        let presented = match apple_nonce_from_extension(ext) {
+            .Some(v) => v,
+            .None => fail WebAuthnError.InvalidAttestationCertificate,
+        }
+        if presented.len() != 32u64 || !std.crypto.ct_eq(presented, nonce) {
+            fail WebAuthnError.InvalidSignature
+        }
+        check_cert_validity(certs, now_unix)?
+        return certs
+    }
+    fail WebAuthnError.UnsupportedAttestationFormat
+}
+
+/// Verify a registration ceremony against `opts`.
+///
+/// `attestation_object_cbor` is the raw `attestationObject` CBOR
+/// map (`fmt`, `authData`, `attStmt`); `client_data_json` is the
+/// raw `clientDataJSON`. See `RegistrationVerifyOptions` and the
+/// module notes for exactly what is checked.
+pub fn verify_registration(attestation_object_cbor: [u8], client_data_json: [u8], opts: RegistrationVerifyOptions) -> VerifiedRegistration fails { WebAuthnError } {
+    let limits = neotales.cbor.CborLimits { max_bytes: MAX_ATTESTATION_OBJECT_BYTES, ..neotales.cbor.CborLimits.new() }
+    let decoded_result = try neotales.cbor.decode_with_limits(attestation_object_cbor, limits)
+    let att_object = match move decoded_result {
+        .Ok(v) => v,
+        .Err(_) => fail WebAuthnError.MalformedCbor,
+    }
+    let fmt = match att_object.map_get_text("fmt") {
+        .Some(.Text(s)) => s,
+        _ => fail WebAuthnError.InvalidAttestationObject,
+    }
+    let auth_data_bytes = match att_object.map_get_text("authData") {
+        .Some(.Bytes(b)) => b,
+        _ => fail WebAuthnError.InvalidAttestationObject,
+    }
+    let att_stmt = match att_object.map_get_text("attStmt") {
+        .Some(v) => v,
+        .None => fail WebAuthnError.InvalidAttestationObject,
+    }
+    match att_stmt.clone() {
+        .Map(_) => {}
+        _ => fail WebAuthnError.InvalidAttestationObject,
+    }
+    let _client = validate_client_data(client_data_json, "webauthn.create", opts.expected_challenge.clone(), opts.expected_origin, opts.allow_cross_origin)?
+    let auth = AuthenticatorData.parse(auth_data_bytes.clone())?
+    if !auth.attested_credential_data_included() {
+        fail WebAuthnError.AttestedCredentialDataRequired
+    }
+    let cose_key = match auth.cose_key.clone() {
+        .Some(k) => k,
+        .None => fail WebAuthnError.AttestedCredentialDataRequired,
+    }
+    check_rp_id_hash(opts.rp_id, auth.rp_id_hash)?
+    check_user_flags(auth, opts.require_user_verification)?
+    let public_key = cose_key_to_public_key(cose_key)?
+    let client_data_hash = std.crypto.sha256(client_data_json)
+    let signed_data = concat_bytes(auth_data_bytes.clone(), client_data_hash)
+    let certs = verify_attestation(fmt, att_stmt, cose_key, public_key, auth, signed_data, client_data_hash, opts.now_unix)?
+    VerifiedRegistration {
+        credential_id: auth.credential_id.clone(),
+        public_key: public_key,
+        cose_key: cose_key,
+        sign_count: auth.sign_count,
+        aaguid: auth.aaguid,
+        backup_eligible: auth.backup_eligible(),
+        backup_state: auth.backup_state(),
+        user_verified: auth.user_verified(),
+        attestation_format: fmt,
+        attestation_certs: certs,
+    }
+}
+
+/// Verify an authentication ceremony against `opts`.
+///
+/// `authenticator_data` and `client_data_json` are the raw ceremony
+/// outputs; `signature` is the authenticator's signature over
+/// `authenticator_data || SHA-256(client_data_json)` under
+/// `stored_public_key`, and `opts.stored_sign_count` is the counter
+/// persisted from the previous assertion. Only the four WebAuthn
+/// algorithms are accepted for `stored_public_key` (Ed25519, ES256,
+/// ES384, and RS256 with a modulus of at least 2048 bits); any other
+/// key fails with `UnsupportedAlgorithm`. A non-increasing counter
+/// (when either side is non-zero) fails with `SignCountRollback`;
+/// two zero counters pass, as many synced passkeys report 0.
+pub fn verify_assertion(authenticator_data: [u8], client_data_json: [u8], signature: [u8], stored_public_key: neotales.x509.PublicKey, opts: AssertionVerifyOptions) -> VerifiedAssertion fails { WebAuthnError } {
+    let _client = validate_client_data(client_data_json, "webauthn.get", opts.expected_challenge.clone(), opts.expected_origin, opts.allow_cross_origin)?
+    let auth = AuthenticatorData.parse(authenticator_data)?
+    check_rp_id_hash(opts.rp_id, auth.rp_id_hash)?
+    check_user_flags(auth, opts.require_user_verification)?
+    let client_data_hash = std.crypto.sha256(client_data_json)
+    let signed_data = concat_bytes(authenticator_data, client_data_hash)
+    check_assertion_algorithm(stored_public_key)?
+    check_signature(stored_public_key, signed_data, signature)?
+    if auth.sign_count > 0u32 || opts.stored_sign_count > 0u32 {
+        if auth.sign_count <= opts.stored_sign_count {
+            fail WebAuthnError.SignCountRollback
+        }
+    }
+    VerifiedAssertion {
+        new_sign_count: auth.sign_count,
+        user_present: auth.user_present(),
+        user_verified: auth.user_verified(),
+        backup_eligible: auth.backup_eligible(),
+        backup_state: auth.backup_state(),
+    }
+}
