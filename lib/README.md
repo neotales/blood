@@ -18,7 +18,7 @@ Replace `lib/args` with the path in the table. Packages that use FFI require `al
 
 ## What you can do
 
-**Choose a package.** Browse the 81 linked READMEs to find its API and a package-specific example. 🧭
+**Choose a package.** Browse the 85 linked READMEs to find its API and a package-specific example. 🧭
 
 ```sh
 blood pkg add github:neotales/blood@v0.0.3 --path lib/os/env --name neotales.os.env
@@ -37,9 +37,11 @@ blood pkg add github:neotales/blood@v0.0.3 --path lib/os/env --name neotales.os.
 | [`neotales.auth`](auth/README.md) | `auth` | Tenant-scoped auth (Argon2id/PBKDF2, BLAKE3 tokens/API keys, TOTP/HOTP MFA, RBAC, offline JWT/JWKS, multi-dialect DB store) |
 | [`neotales.auth.oidc`](auth/oidc/README.md) | `auth/oidc` | OIDC/OAuth2 IdP (PKCE S256, PAR, refresh rotation, device grant, DCR) and RP/social client with JWK/JWKS rotation |
 | [`neotales.auth.web`](auth/web/README.md) | `auth/web` | HTTP auth guards, cookie CSRF, RBAC middleware, `VaelxAuditHook` bridge, and relocatable auth/admin routes |
+| [`neotales.auth.webauthn`](auth/webauthn/README.md) | `auth/webauthn` | WebAuthn / Passkey registration (`none`, `packed`, `fido-u2f`, `apple`) and assertion verification with `signCount` anti-cloning |
 | [`neotales.aws.auth`](aws/auth/README.md) | `aws/auth` | AWS SigV4 signing, HTTP client, and credential providers and chain |
 | [`neotales.aws.s3`](aws/s3/README.md) | `aws/s3` | S3 buckets and objects, multipart upload, copy, batch delete, and presigned URLs |
 | [`neotales.azure.auth`](azure/auth/README.md) | `azure/auth` | Azure Entra ID token acquisition (client secret/certificate, workload and managed identity, Azure CLI) with caching |
+| [`neotales.cbor`](cbor/README.md) | `cbor` | Strict bounded RFC 8949 CBOR codec and RFC 9052/9053 `COSE_Key` decoder/encoder |
 | [`neotales.clickhouse`](clickhouse/README.md) | `clickhouse` | Standalone ClickHouse HTTP client (JSONCompact/JSONEachRow codec, TCP and pluggable transport) |
 | [`neotales.config`](config/README.md) | `config` | Layered configuration loader (JSON/JSONC, dotenv, INI, env, KeePass, Vaults) with interpolation and secret redaction |
 | [`neotales.config.web`](config/web/README.md) | `config/web` | Web config bridge (`neotales.config.Config` -> `neotales.web.WebConfig`), `AppConfig` layer, and non-secret `/config/snapshot` route |
@@ -69,6 +71,7 @@ blood pkg add github:neotales/blood@v0.0.3 --path lib/os/env --name neotales.os.
 | [`neotales.gcp.auth`](gcp/auth/README.md) | `gcp/auth` | Google Cloud auth (service-account and authorized-user, ADC, metadata server, `gcloud` CLI) with token caching |
 | [`neotales.gotmpl`](gotmpl/README.md) | `gotmpl` | Go template lexer, parser, and renderer |
 | [`neotales.keepass`](keepass/README.md) | `keepass` | KeePass KDBX 3/4 database read/write, XML, entry CRUD, and TOTP/HOTP |
+| [`neotales.ldap`](ldap/README.md) | `ldap` | Pure-Blood LDAPv3 BER wire client (Bind, Search, StartTLS, LDAPS) with RFC 4514/4515 escaping |
 | [`neotales.libsql`](libsql/README.md) | `libsql` | Standalone libSQL/Turso Hrana v2/v3 HTTP client and codec |
 | [`neotales.linux.keyring`](linux/keyring/README.md) | `linux/keyring` | Linux kernel key-retention service access |
 | [`neotales.linux.libsecret`](linux/libsecret/README.md) | `linux/libsecret` | Linux Secret Service access |
@@ -109,6 +112,7 @@ blood pkg add github:neotales/blood@v0.0.3 --path lib/os/env --name neotales.os.
 | [`neotales.win.scheduler`](win/scheduler/README.md) | `win/scheduler` | Windows Task Scheduler |
 | [`neotales.win.service`](win/service/README.md) | `win/service` | Windows Service Control Manager |
 | [`neotales.x509`](x509/README.md) | `x509` | Certificates, CSRs, CRLs, and key containers |
+| [`neotales.xmldsig`](xmldsig/README.md) | `xmldsig` | Hardened XML parser, Exclusive XML Canonicalization (exc-c14n), and XSW-guarded enveloped XMLDSig |
 
 ## Licence
 

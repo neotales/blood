@@ -46,9 +46,11 @@ packages nested under their platform group:
 | `lib/auth/` | `neotales.auth` |
 | `lib/auth/oidc/` | `neotales.auth.oidc` |
 | `lib/auth/web/` | `neotales.auth.web` |
+| `lib/auth/webauthn/` | `neotales.auth.webauthn` |
 | `lib/aws/auth/` | `neotales.aws.auth` |
 | `lib/aws/s3/` | `neotales.aws.s3` |
 | `lib/azure/auth/` | `neotales.azure.auth` |
+| `lib/cbor/` | `neotales.cbor` |
 | `lib/clickhouse/` | `neotales.clickhouse` |
 | `lib/config/` | `neotales.config` |
 | `lib/config/web/` | `neotales.config.web` |
@@ -75,6 +77,7 @@ packages nested under their platform group:
 | `lib/gotmpl/` | `neotales.gotmpl` |
 | `lib/gcp/auth/` | `neotales.gcp.auth` |
 | `lib/keepass/` | `neotales.keepass` |
+| `lib/ldap/` | `neotales.ldap` |
 | `lib/libsql/` | `neotales.libsql` |
 | `lib/mssql/` | `neotales.mssql` |
 | `lib/mysql/` | `neotales.mysql` |
@@ -86,6 +89,7 @@ packages nested under their platform group:
 | `lib/vaults/` | `neotales.vaults` |
 | `lib/web/` | `neotales.web` |
 | `lib/x509/` | `neotales.x509` |
+| `lib/xmldsig/` | `neotales.xmldsig` |
 | `lib/os/elevated/` | `neotales.os` |
 | `lib/os/env/` | `neotales.os.env` |
 | `lib/os/env_unsafe/` | `neotales.os.env.unsafe` |

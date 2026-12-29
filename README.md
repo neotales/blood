@@ -1,6 +1,6 @@
 # neotales/blood
 
-A Blood workspace containing 81 libraries for databases, operating systems, cloud services, and developer tools.
+A Blood workspace containing 85 libraries for databases, operating systems, cloud services, and developer tools.
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/blood)
 
@@ -35,7 +35,7 @@ blood lint
 
 ## Packages
 
-All 81 workspace packages are listed below. Each package name links to its README.
+All 85 workspace packages are listed below. Each package name links to its README.
 
 | Package | Path | Description |
 | --- | --- | --- |
@@ -48,9 +48,11 @@ All 81 workspace packages are listed below. Each package name links to its READM
 | [`neotales.auth`](lib/auth/README.md) | [`auth`](lib/auth/README.md) | Tenant-scoped auth (Argon2id/PBKDF2, BLAKE3 tokens/API keys, TOTP/HOTP MFA, RBAC, offline JWT/JWKS, multi-dialect DB store) |
 | [`neotales.auth.oidc`](lib/auth/oidc/README.md) | [`auth/oidc`](lib/auth/oidc/README.md) | OIDC/OAuth2 IdP (PKCE S256, PAR, refresh rotation, device grant, DCR) and RP/social client with JWK/JWKS rotation |
 | [`neotales.auth.web`](lib/auth/web/README.md) | [`auth/web`](lib/auth/web/README.md) | HTTP auth guards, cookie CSRF, RBAC middleware, `VaelxAuditHook` bridge, and relocatable auth/admin routes |
+| [`neotales.auth.webauthn`](lib/auth/webauthn/README.md) | [`auth/webauthn`](lib/auth/webauthn/README.md) | WebAuthn / Passkey registration (`none`, `packed`, `fido-u2f`, `apple`) and assertion verification with `signCount` anti-cloning |
 | [`neotales.aws.auth`](lib/aws/auth/README.md) | [`aws/auth`](lib/aws/auth/README.md) | AWS SigV4 signing, HTTP client, and credential providers and chain |
 | [`neotales.aws.s3`](lib/aws/s3/README.md) | [`aws/s3`](lib/aws/s3/README.md) | S3 buckets and objects, multipart upload, copy, batch delete, and presigned URLs |
 | [`neotales.azure.auth`](lib/azure/auth/README.md) | [`azure/auth`](lib/azure/auth/README.md) | Azure Entra ID token acquisition (client secret/certificate, workload and managed identity, Azure CLI) with caching |
+| [`neotales.cbor`](lib/cbor/README.md) | [`cbor`](lib/cbor/README.md) | Strict bounded RFC 8949 CBOR codec and RFC 9052/9053 `COSE_Key` decoder/encoder |
 | [`neotales.clickhouse`](lib/clickhouse/README.md) | [`clickhouse`](lib/clickhouse/README.md) | Standalone ClickHouse HTTP client (JSONCompact/JSONEachRow codec, TCP and pluggable transport) |
 | [`neotales.config`](lib/config/README.md) | [`config`](lib/config/README.md) | Layered configuration loader (JSON/JSONC, dotenv, INI, env, KeePass, Vaults) with interpolation and secret redaction |
 | [`neotales.config.web`](lib/config/web/README.md) | [`config/web`](lib/config/web/README.md) | Web config bridge (`neotales.config.Config` -> `neotales.web.WebConfig`), `AppConfig` layer, and non-secret `/config/snapshot` route |
@@ -80,6 +82,7 @@ All 81 workspace packages are listed below. Each package name links to its READM
 | [`neotales.gcp.auth`](lib/gcp/auth/README.md) | [`gcp/auth`](lib/gcp/auth/README.md) | Google Cloud auth (service-account and authorized-user, ADC, metadata server, `gcloud` CLI) with token caching |
 | [`neotales.gotmpl`](lib/gotmpl/README.md) | [`gotmpl`](lib/gotmpl/README.md) | Go template lexer, parser, and renderer |
 | [`neotales.keepass`](lib/keepass/README.md) | [`keepass`](lib/keepass/README.md) | KeePass KDBX 3/4 database read/write, XML, entry CRUD, and TOTP/HOTP |
+| [`neotales.ldap`](lib/ldap/README.md) | [`ldap`](lib/ldap/README.md) | Pure-Blood LDAPv3 BER wire client (Bind, Search, StartTLS, LDAPS) with RFC 4514/4515 escaping |
 | [`neotales.libsql`](lib/libsql/README.md) | [`libsql`](lib/libsql/README.md) | Standalone libSQL/Turso Hrana v2/v3 HTTP client and codec |
 | [`neotales.linux.keyring`](lib/linux/keyring/README.md) | [`linux/keyring`](lib/linux/keyring/README.md) | Linux kernel key-retention service access |
 | [`neotales.linux.libsecret`](lib/linux/libsecret/README.md) | [`linux/libsecret`](lib/linux/libsecret/README.md) | Linux Secret Service access |
@@ -120,6 +123,7 @@ All 81 workspace packages are listed below. Each package name links to its READM
 | [`neotales.win.scheduler`](lib/win/scheduler/README.md) | [`win/scheduler`](lib/win/scheduler/README.md) | Windows Task Scheduler |
 | [`neotales.win.service`](lib/win/service/README.md) | [`win/service`](lib/win/service/README.md) | Windows Service Control Manager |
 | [`neotales.x509`](lib/x509/README.md) | [`x509`](lib/x509/README.md) | Certificates, CSRs, CRLs, and key containers |
+| [`neotales.xmldsig`](lib/xmldsig/README.md) | [`xmldsig`](lib/xmldsig/README.md) | Hardened XML parser, Exclusive XML Canonicalization (exc-c14n), and XSW-guarded enveloped XMLDSig |
 
 ## Repository layout
 
