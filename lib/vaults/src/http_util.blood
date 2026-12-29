@@ -420,6 +420,395 @@ pub fn http_exchange_allow(endpoint: str, req: HttpRequest, allow_insecure_http:
     HttpResponse { status: resp.status, reason: resp.reason.clone(), headers: resp.headers.clone(), body: resp.body.clone() }
 }
 
+/// Whether an I/O error is transient (would-block or
+/// interrupted) and a non-blocking send/recv should retry.
+priv fn tls_io_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        std.sys.IoKind.WouldBlock => true,
+        std.sys.IoKind.Other { code } => code == std.os.EINTR,
+        _ => err.kind.is_interrupted(),
+    }
+}
+
+/// Sends all of `tx` on `fd` (non-blocking, 1 ms would-block
+/// backoff) under the `deadline_ns` budget.
+priv fn tls_flush(fd: std.os.Fd, deadline_ns: u64, tx: std.bytes.Bytes) -> Result<(), VaultError> needs { std.sys.Net, std.sys.Clock } {
+    let sent_at = 0u64
+    while sent_at < tx.len() {
+        if std.perf.now_ns() >= deadline_ns {
+            return .Err(.Network)
+        }
+        let step: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.send_from(fd, tx, sent_at)?) } catch { e => .Err(e) }
+        match step {
+            .Ok(0u64) => return .Err(.Network),
+            .Ok(n) => sent_at += n,
+            .Err(err) => {
+                if tls_io_retryable(err) {
+                    std.sys.Clock.sleep(std.time.millis(1))
+                } else {
+                    return .Err(.Network)
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+/// Reads once from `fd` (1 ms would-block backoff under
+/// `deadline_ns`) and appends ciphertext to `rx`; `false`
+/// means the peer closed the transport (EOF).
+priv fn tls_recv_into(fd: std.os.Fd, deadline_ns: u64, mut rx: Vec<u8>) -> Result<bool, VaultError> needs { std.sys.Net, std.sys.Clock } {
+    let tmp = std.bytes.Bytes.new()
+    loop {
+        if std.perf.now_ns() >= deadline_ns {
+            return .Err(.Network)
+        }
+        let step: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut tmp, 65536u64)?) } catch { e => .Err(e) }
+        match step {
+            .Ok(0u64) => return .Ok(false),
+            .Ok(_) => {
+                for b in tmp.view_of() {
+                    rx.push(b)
+                }
+                return .Ok(true)
+            }
+            .Err(err) => {
+                if tls_io_retryable(err) {
+                    std.sys.Clock.sleep(std.time.millis(1))
+                } else {
+                    return .Err(.Network)
+                }
+            },
+        }
+    }
+}
+
+/// Resolves `ep` to a numeric dial literal: IP literals pass
+/// through, `"localhost"` maps to `127.0.0.1`, and other
+/// hostnames resolve via `std.sys.Dns` (first address wins).
+priv fn tls_dial_literal(ep: neotales.aws.auth.AwsEndpoint) -> str needs { std.sys.Dns } fails { VaultError } {
+    let address = ep.address()
+    let ok: bool = try {
+        let _addr = std.sys.SocketAddr.parse(address)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    if ok {
+        return address.clone()
+    }
+    if ep.host == "localhost" {
+        return "127.0.0.1:${ep.port}"
+    }
+    let resolved = try { std.sys.Dns.resolve(ep.host)? } catch {
+        err => fail .Network
+    }
+    if resolved.is_empty() {
+        fail .Network
+    }
+    let first: str = resolved[0u64].clone()
+    if first.contains(":") {
+        "[${first}]:${ep.port}"
+    } else {
+        "${first}:${ep.port}"
+    }
+}
+
+/// Runs one HTTPS request against `endpoint` over TLS 1.3:
+/// handshake against the endpoint host as server name,
+/// verifying the peer against `roots`, seal the encoded
+/// request, and read one HTTP/1.1 response (decoded by the
+/// `neotales.aws.auth` parser, chunked framing removed),
+/// capped at `MAX_HTTP_RESPONSE_BYTES` plaintext. The
+/// sans-I/O `tls.Tls` engine is driven with non-blocking
+/// socket I/O and 1 ms would-block backoff under one
+/// saturating deadline; every failure path releases the
+/// linear `tls.Conn` and maps to a message-free `VaultError`
+/// (credential headers never appear in errors). Requires an
+/// `https://` endpoint — never downgrades to plaintext.
+/// Callers must `provide` a `tls.Tls` backend; `roots` may be
+/// a system store (`VaultHttpSystem`) or a custom/self-signed
+/// `tls.TrustStore` (`tls.TrustStore.from_pem`).
+pub fn http_round_trip_tls(endpoint: str, req: HttpRequest, roots: std.sync.Shared<tls.TrustStore>) -> HttpResponse needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { VaultError } {
+    http_validate_outbound(req)?
+    let ep = parse_http_endpoint(endpoint)?
+    if !ep.is_https() {
+        fail .InvalidInput
+    }
+    let name = try { tls.ServerName.parse(ep.host)? } catch {
+        tls.BadServerName { .. } => fail .InvalidInput
+    }
+    let literal = tls_dial_literal(ep)?
+    let addr = try { std.sys.SocketAddr.parse(literal)? } catch { std.Malformed { .. } => fail .Network }
+    let budget_ns = neotales.aws.auth.HTTP_IO_TIMEOUT_MS * 1000000u64
+    let deadline_ns = std.u64.saturating_add(std.perf.now_ns(), budget_ns)
+    let fd = try { std.sys.Net.connect(addr, std.sys.poll_timespec(.Some(budget_ns)))? } catch {
+        std.sys.IoError { .. } => fail .Network
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let configured: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    match configured {
+        .Some(_) => fail .Network,
+        .None => (),
+    }
+    let seed_bytes = try { std.sys.Random.bytes(32u64)? } catch {
+        err => fail .Network
+    }
+    let conn = try {
+        tls.Tls.open_client(name, roots, ["http/1.1"], [], tls.array32(seed_bytes.view_of()), std.sys.Clock.wall())?
+    } catch {
+        err => fail .Network
+    }
+    let rx: Vec<u8> = []
+    let tx: Vec<u8> = []
+    let established = false
+    while !established {
+        if std.perf.now_ns() >= deadline_ns {
+            tls.Tls.close(move conn)
+            fail .Network
+        }
+        let step_outcome: Result<tls.Step, tls.Error> = try { .Ok(tls.Tls.step(conn, mut rx, mut tx)?) } catch { e => .Err(e) }
+        match step_outcome {
+            .Err(_) => {
+                // Best-effort flush of any fatal alert the engine
+                // queued before failing, so the peer learns why.
+                if !tx.is_empty() {
+                    let _ = tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move tx))
+                }
+                tls.Tls.close(move conn)
+                fail .Network
+            }
+            .Ok(.Established { .. }) => established = true,
+            .Ok(.NeedMore) => (),
+        }
+        if established {
+            // Flush the client's Finished flight right away,
+            // before sealing any application data.
+            if !tx.is_empty() {
+                let flushed: Result<(), VaultError> = tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move tx))
+                tx = []
+                match flushed {
+                    .Ok(()) => (),
+                    .Err(err) => {
+                        tls.Tls.close(move conn)
+                        fail err
+                    },
+                }
+            }
+            break
+        }
+        match tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move tx)) {
+            .Ok(()) => (),
+            .Err(err) => {
+                tls.Tls.close(move conn)
+                fail err
+            },
+        }
+        tx = []
+        match tls_recv_into(fd, deadline_ns, mut rx) {
+            .Ok(true) => (),
+            .Ok(false) => {
+                tls.Tls.close(move conn)
+                fail .Network
+            }
+            .Err(err) => {
+                tls.Tls.close(move conn)
+                fail err
+            },
+        }
+    }
+    let wire_headers: Vec<(str, str)> = []
+    for header in req.headers.clone() {
+        let lower_name = lower_ascii(header.0)
+        if lower_name != "host" && lower_name != "content-length" {
+            wire_headers.push(header.clone())
+        }
+    }
+    let aws_req = neotales.aws.auth.AwsHttpRequest {
+        method: req.method.clone(),
+        path: join_endpoint_path(ep.base_path, req.path),
+        host: ep.host_header(),
+        headers: wire_headers.clone(),
+        body: req.body.clone(),
+    }
+    let wire = aws_req.to_bytes()
+    let seal_outcome: Result<(), tls.Error> = try {
+        tls.Tls.seal_pair(conn, wire.view_of(), [], mut tx)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match seal_outcome {
+        .Err(_) => {
+            tls.Tls.close(move conn)
+            fail .Network
+        }
+        .Ok(()) => (),
+    }
+    match tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move tx)) {
+        .Ok(()) => (),
+        .Err(err) => {
+            tls.Tls.close(move conn)
+            fail err
+        },
+    }
+    tx = []
+    let plain: Vec<u8> = []
+    let done = false
+    while !done {
+        if std.perf.now_ns() >= deadline_ns {
+            tls.Tls.close(move conn)
+            fail .Network
+        }
+        let opened_outcome: Result<tls.Opened, tls.Error> = try { .Ok(tls.Tls.open_record(conn, mut rx, mut plain, mut tx)?) } catch { e => .Err(e) }
+        match opened_outcome {
+            .Err(_) => {
+                // Best-effort flush of any fatal alert the engine
+                // queued before failing, so the peer learns why.
+                if !tx.is_empty() {
+                    let _ = tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move tx))
+                }
+                tls.Tls.close(move conn)
+                fail .Network
+            }
+            .Ok(.PeerClosed) => done = true,
+            .Ok(.Data) | .Ok(.Handled) => {
+                if !tx.is_empty() {
+                    match tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move tx)) {
+                        .Ok(()) => (),
+                        .Err(err) => {
+                            tls.Tls.close(move conn)
+                            fail err
+                        },
+                    }
+                    tx = []
+                }
+                if plain.len() > neotales.aws.auth.MAX_HTTP_RESPONSE_BYTES {
+                    tls.Tls.close(move conn)
+                    fail .Provider
+                }
+                if rx.is_empty() {
+                    match tls_recv_into(fd, deadline_ns, mut rx) {
+                        .Ok(true) => (),
+                        .Ok(false) => {
+                            // RFC 8446 §6.1 truncation protection:
+                            // unauthenticated TCP EOF without
+                            // close_notify must never end the
+                            // response cleanly.
+                            tls.Tls.close(move conn)
+                            fail .Network
+                        }
+                        .Err(err) => {
+                            tls.Tls.close(move conn)
+                            fail err
+                        },
+                    }
+                }
+            }
+            .Ok(.NeedMore) => {
+                if rx.len() > neotales.aws.auth.MAX_HTTP_RESPONSE_BYTES + 65536u64 {
+                    tls.Tls.close(move conn)
+                    fail .Provider
+                }
+                match tls_recv_into(fd, deadline_ns, mut rx) {
+                    .Ok(true) => (),
+                    .Ok(false) => {
+                        // RFC 8446 §6.1 truncation protection:
+                        // unauthenticated TCP EOF without
+                        // close_notify must never end the
+                        // response cleanly.
+                        tls.Tls.close(move conn)
+                        fail .Network
+                    }
+                    .Err(err) => {
+                        tls.Tls.close(move conn)
+                        fail err
+                    },
+                }
+            }
+        }
+    }
+    if plain.len() > neotales.aws.auth.MAX_HTTP_RESPONSE_BYTES {
+        tls.Tls.close(move conn)
+        fail .Provider
+    }
+    let close_tx: Vec<u8> = []
+    let _queued = tls.Tls.close_notify(move conn, mut close_tx)
+    if !close_tx.is_empty() {
+        let _ = tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move close_tx))
+    }
+    let resp = try { neotales.aws.auth.parse_response(plain.view_of())? } catch { e => fail from_aws_auth_error(e) }
+    HttpResponse { status: resp.status, reason: resp.reason.clone(), headers: resp.headers.clone(), body: resp.body.clone() }
+}
+
+/// Runs one request against `endpoint`: `https://` endpoints
+/// go over TLS 1.3 verifying against `roots`
+/// (`http_round_trip_tls`); `http://` endpoints use the
+/// existing plaintext policy (`http_exchange_allow` with no
+/// insecure opt-in, i.e. numeric-loopback only). This is the
+/// dispatch the `VaultHttpTls` layer provides, so every
+/// remote vault backend can be driven over real TLS by
+/// providing that layer and calling through `VaultHttp`.
+pub fn http_exchange_tls(endpoint: str, req: HttpRequest, roots: std.sync.Shared<tls.TrustStore>) -> HttpResponse needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { VaultError } {
+    if http_endpoint_is_https(endpoint) {
+        http_round_trip_tls(endpoint, req, roots)?
+    } else {
+        http_exchange_allow(endpoint, req, false)?
+    }
+}
+
+/// The vault HTTP wire service: one request/response exchange
+/// against an absolute endpoint URL. Provide `VaultHttpTls`
+/// (custom roots) or `VaultHttpSystem` (system roots) for
+/// real TLS 1.3 `https://` support; the existing direct
+/// `http_exchange` functions remain the plaintext path.
+pub service VaultHttp {
+    /// Sends one request to `endpoint` and returns the response.
+    fn exchange(endpoint: str, req: HttpRequest) -> HttpResponse fails { VaultError }
+}
+
+/// The TLS `VaultHttp` layer: `https://` endpoints verify
+/// against `roots` over TLS 1.3, `http://` endpoints use the
+/// plaintext loopback policy. Provide a `tls.Tls` backend
+/// beside it at the app/test root.
+pub layer VaultHttpTls(roots: std.sync.Shared<tls.TrustStore>): VaultHttp needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random } {
+    fn exchange(endpoint: str, req: HttpRequest) -> HttpResponse fails { VaultError } {
+        let owned = std.sync.Shared.share(roots)
+        let outcome: Result<HttpResponse, VaultError> = try { .Ok(http_exchange_tls(endpoint, req, owned)?) } catch { e => .Err(e) }
+        std.sync.Shared.release(move owned)
+        match outcome {
+            .Ok(resp) => resp,
+            .Err(err) => fail err,
+        }
+    }
+}
+
+/// The system-roots `VaultHttp` layer: `https://` endpoints
+/// verify against the machine trust roots
+/// (`tls.TrustStore.system()`, needing `std.sys.TlsRoots`)
+/// over TLS 1.3; `http://` endpoints use the plaintext
+/// loopback policy.
+pub layer VaultHttpSystem: VaultHttp needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn exchange(endpoint: str, req: HttpRequest) -> HttpResponse fails { VaultError } {
+        if !http_endpoint_is_https(endpoint) {
+            return http_exchange_allow(endpoint, req, false)?
+        }
+        let store = try { tls.TrustStore.system()? } catch {
+            err => fail .Network
+        }
+        let owned = std.sync.Shared.new<tls.TrustStore>(store)
+        let outcome: Result<HttpResponse, VaultError> = try { .Ok(http_round_trip_tls(endpoint, req, owned)?) } catch { e => .Err(e) }
+        std.sync.Shared.release(move owned)
+        match outcome {
+            .Ok(resp) => resp,
+            .Err(err) => fail err,
+        }
+    }
+}
+
 /// The unified-taxonomy error for a non-success HTTP `status`.
 pub fn vault_error_for_status(status: u64) -> VaultError {
     if status == 404u64 {

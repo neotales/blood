@@ -248,6 +248,420 @@ pub layer D1Transport.TcpForConfig(move address: str, config: D1Config): D1Trans
     }
 }
 
+/// Sends all of `tx` on `fd` (non-blocking, 1 ms would-block
+/// backoff) under the saturating `deadline_ns` wall-clock budget.
+/// Failures are `Connection` with fixed messages (never echoing
+/// request bytes, which carry the bearer token).
+priv fn tls_flush(fd: std.os.Fd, deadline_ns: u64, tx: std.bytes.Bytes) -> Result<(), D1Error> needs { std.sys.Net, std.sys.Clock } {
+    let sent = 0u64
+    while sent < tx.len() {
+        if std.perf.now_ns() >= deadline_ns {
+            return .Err(D1Error.Connection { message: "d1 tls send timed out" })
+        }
+        let step: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.send_from(fd, tx, sent)?) } catch { e => .Err(e) }
+        match step {
+            .Ok(0u64) => return .Err(D1Error.Connection { message: "could not send d1 request over tls" }),
+            .Ok(n) => sent += n,
+            .Err(err) => {
+                if io_retryable(err) {
+                    std.sys.Clock.sleep(std.time.millis(1))
+                } else {
+                    return .Err(D1Error.Connection { message: "could not send d1 request over tls" })
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+/// Reads once from `fd` (retrying would-block with 1 ms backoff
+/// under `deadline_ns`) and appends any ciphertext to `rx`.
+/// Returns `false` when the peer has closed the transport (EOF);
+/// a would-block stall past the deadline is a `Connection` error.
+priv fn tls_recv_into(fd: std.os.Fd, deadline_ns: u64, mut rx: Vec<u8>) -> Result<bool, D1Error> needs { std.sys.Net, std.sys.Clock } {
+    let tmp = std.bytes.Bytes.new()
+    loop {
+        if std.perf.now_ns() >= deadline_ns {
+            return .Err(D1Error.Connection { message: "d1 tls read timed out" })
+        }
+        let step: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut tmp, 65536u64)?) } catch { e => .Err(e) }
+        match step {
+            .Ok(0u64) => return .Ok(false),
+            .Ok(_) => {
+                for b in tmp.view_of() {
+                    rx.push(b)
+                }
+                return .Ok(true)
+            }
+            .Err(err) => {
+                if io_retryable(err) {
+                    std.sys.Clock.sleep(std.time.millis(1))
+                } else {
+                    return .Err(D1Error.Connection { message: "could not read d1 response over tls" })
+                }
+            },
+        }
+    }
+}
+
+/// The host part of an authority (`"host:port"` or `"[::1]:port"`,
+/// brackets stripped), for TLS server-name derivation.
+priv fn tls_host_of(address: str) -> str fails { D1Error } {
+    if address.starts_with("[") {
+        match find_byte_in(address, 93u8) {
+            .Some(close_at) => address[1u64..close_at].clone(),
+            .None => fail D1Error.Connection { message: "invalid d1 tls address" },
+        }
+    } else {
+        match find_last_byte(address, 58u8) {
+            .Some(at) => address[0u64..at].clone(),
+            .None => fail D1Error.Connection { message: "invalid d1 tls address" },
+        }
+    }
+}
+
+/// Resolves `address` to a numeric dial literal without DNS: IP
+/// literals pass through and `"localhost"` maps to `127.0.0.1`.
+/// Other hostnames fail with `Connection` (the `*_tls` client
+/// methods need no DNS service; use the `D1Transport.Https`
+/// layer, which resolves via `std.sys.Dns`, for hostnames).
+priv fn tls_dial_literal(address: str) -> str fails { D1Error } {
+    let ok: bool = try {
+        let _addr = std.sys.SocketAddr.parse(address)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    if ok {
+        return address.clone()
+    }
+    let host = tls_host_of(address)?
+    match find_last_byte(address, 58u8) {
+        .Some(at) => {
+            if host == "localhost" {
+                "127.0.0.1:${address[at + 1u64..]}"
+            } else {
+                fail D1Error.Connection { message: "d1 tls address is not an IP literal or localhost" }
+            }
+        }
+        .None => fail D1Error.Connection { message: "invalid d1 tls address" },
+    }
+}
+
+/// Resolves `address` like `tls_dial_literal`, falling back to
+/// `std.sys.Dns` for hostnames (first resolved address wins).
+priv fn tls_resolve_authority_dns(address: str) -> str needs { std.sys.Dns } fails { D1Error } {
+    let ok: bool = try {
+        let _addr = std.sys.SocketAddr.parse(address)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    if ok {
+        return address.clone()
+    }
+    let host = tls_host_of(address)?
+    match find_last_byte(address, 58u8) {
+        .Some(at) => {
+            let port_text: str = address[at + 1u64..].clone()
+            if host == "localhost" {
+                return "127.0.0.1:${port_text}"
+            }
+            let resolved = try { std.sys.Dns.resolve(host)? } catch {
+                err => fail D1Error.Connection { message: "could not resolve d1 tls host" },
+            }
+            if resolved.is_empty() {
+                fail D1Error.Connection { message: "could not resolve d1 tls host" }
+            }
+            let first: str = resolved[0u64].clone()
+            if first.contains(":") {
+                "[${first}]:${port_text}"
+            } else {
+                "${first}:${port_text}"
+            }
+        }
+        .None => fail D1Error.Connection { message: "invalid d1 tls address" },
+    }
+}
+
+/// Connects to `address` (an already-resolved numeric literal),
+/// runs a TLS 1.3 client handshake against `server_name` with
+/// trust anchors `roots`, seals `request`, and reads one
+/// HTTP/1.1 response until the peer's authenticated
+/// `close_notify` (unauthenticated TCP EOF without it fails),
+/// enforcing
+/// `MAX_RESPONSE_BYTES` on the plaintext and `MAX_HEAD_BYTES`
+/// on an unterminated head. The sans-I/O `tls.Tls` engine is
+/// driven with non-blocking socket writes/reads and 1 ms
+/// would-block backoff under one saturating deadline
+/// (`timeout_ms`, 0 = default). Every failure path releases the
+/// linear `tls.Conn` (`close`, or `close_notify` on success)
+/// and carries a fixed message — never the request, response,
+/// or token. Callers must `provide` a `tls.Tls` backend
+/// (`tls.Unaudited` in tests, a production backend at the app
+/// root); this function never dials plaintext.
+priv fn tcp_round_trip_tls(address: str, server_name: str, roots: std.sync.Shared<tls.TrustStore>, request: D1HttpRequest, timeout_ms: u64) -> D1HttpResponse needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random } fails { D1Error } {
+    request.validate()?
+    let name = try { tls.ServerName.parse(server_name)? } catch {
+        tls.BadServerName { .. } => fail D1Error.Connection { message: "invalid d1 tls server name" },
+    }
+    let addr = try { std.sys.SocketAddr.parse(address)? } catch { std.Malformed { .. } => fail D1Error.Connection { message: "invalid d1 tcp address" } }
+    // One connect+IO deadline budget: the connect timeout and
+    // every later poll share this single saturating deadline.
+    let effective_ms = if timeout_ms == 0u64 { DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    let budget_ns = if effective_ms > 18446744073709551615u64 / 1000000u64 {
+        18446744073709551615u64
+    } else {
+        effective_ms * 1000000u64
+    }
+    let deadline_ns = saturation_deadline_ns(effective_ms)
+    let fd = try { std.sys.Net.connect(addr, std.sys.poll_timespec(.Some(budget_ns)))? } catch { std.sys.IoError { .. } => fail D1Error.Connection { message: "could not connect to d1 endpoint within timeout" } }
+    defer std.sys.Net.close_quiet(move fd)
+    let configured: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    match configured {
+        .Some(_) => fail D1Error.Connection { message: "could not configure d1 tcp socket" },
+        .None => (),
+    }
+    let seed_bytes = try { std.sys.Random.bytes(32u64)? } catch {
+        err => fail D1Error.Connection { message: "could not seed d1 tls client" },
+    }
+    let conn = try {
+        tls.Tls.open_client(name, roots, ["http/1.1"], [], tls.array32(seed_bytes.view_of()), std.sys.Clock.wall())?
+    } catch {
+        err => fail D1Error.Connection { message: "could not start d1 tls handshake" },
+    }
+    let rx: Vec<u8> = []
+    let tx: Vec<u8> = []
+    // Client handshake: step until established, flushing each
+    // flight and reading more ciphertext as the engine asks.
+    let established = false
+    while !established {
+        if std.perf.now_ns() >= deadline_ns {
+            tls.Tls.close(move conn)
+            fail D1Error.Connection { message: "d1 tls handshake timed out" }
+        }
+        let step_outcome: Result<tls.Step, tls.Error> = try { .Ok(tls.Tls.step(conn, mut rx, mut tx)?) } catch { e => .Err(e) }
+        match step_outcome {
+            .Err(_) => {
+                // Best-effort flush of any fatal alert the engine
+                // queued before failing, so the peer learns why.
+                if !tx.is_empty() {
+                    let _ = tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move tx))
+                }
+                tls.Tls.close(move conn)
+                fail D1Error.Connection { message: "d1 tls handshake failed" }
+            }
+            .Ok(.Established { .. }) => established = true,
+            .Ok(.NeedMore) => (),
+        }
+        if established {
+            // Flush the client's Finished flight right away,
+            // before sealing any application data.
+            if !tx.is_empty() {
+                let flushed: Result<(), D1Error> = tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move tx))
+                tx = []
+                match flushed {
+                    .Ok(()) => (),
+                    .Err(err) => {
+                        tls.Tls.close(move conn)
+                        fail err.clone()
+                    },
+                }
+            }
+            break
+        }
+        match tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move tx)) {
+            .Ok(()) => (),
+            .Err(err) => {
+                tls.Tls.close(move conn)
+                fail err.clone()
+            },
+        }
+        tx = []
+        match tls_recv_into(fd, deadline_ns, mut rx) {
+            .Ok(true) => (),
+            .Ok(false) => {
+                tls.Tls.close(move conn)
+                fail D1Error.Connection { message: "d1 tls peer closed during handshake" }
+            }
+            .Err(err) => {
+                tls.Tls.close(move conn)
+                fail err.clone()
+            },
+        }
+    }
+    // Seal the whole request as application data and flush it.
+    let wire = request.to_bytes()
+    let seal_outcome: Result<(), tls.Error> = try {
+        tls.Tls.seal_pair(conn, wire.view_of(), [], mut tx)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match seal_outcome {
+        .Err(_) => {
+            tls.Tls.close(move conn)
+            fail D1Error.Connection { message: "could not seal d1 request over tls" }
+        }
+        .Ok(()) => (),
+    }
+    match tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move tx)) {
+        .Ok(()) => (),
+        .Err(err) => {
+            tls.Tls.close(move conn)
+            fail err
+        },
+    }
+    tx = []
+    // Read records until the peer's authenticated close_notify;
+    // a bare TCP EOF without it is a truncation error.
+    let plain: Vec<u8> = []
+    let done = false
+    while !done {
+        if std.perf.now_ns() >= deadline_ns {
+            tls.Tls.close(move conn)
+            fail D1Error.Connection { message: "d1 tls read timed out" }
+        }
+        let opened_outcome: Result<tls.Opened, tls.Error> = try { .Ok(tls.Tls.open_record(conn, mut rx, mut plain, mut tx)?) } catch { e => .Err(e) }
+        match opened_outcome {
+            .Err(_) => {
+                // Best-effort flush of any fatal alert the engine
+                // queued before failing, so the peer learns why.
+                if !tx.is_empty() {
+                    let _ = tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move tx))
+                }
+                tls.Tls.close(move conn)
+                fail D1Error.Connection { message: "d1 tls response failed" }
+            }
+            .Ok(.PeerClosed) => done = true,
+            .Ok(.Data) | .Ok(.Handled) => {
+                if !tx.is_empty() {
+                    match tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move tx)) {
+                        .Ok(()) => (),
+                        .Err(err) => {
+                            tls.Tls.close(move conn)
+                            fail err.clone()
+                        },
+                    }
+                    tx = []
+                }
+                if plain.len() > MAX_RESPONSE_BYTES {
+                    tls.Tls.close(move conn)
+                    fail D1Error.Protocol { message: "d1 response exceeds maximum size" }
+                }
+                if plain.len() > MAX_HEAD_BYTES && !head_terminated(plain.view_of()) {
+                    tls.Tls.close(move conn)
+                    fail D1Error.Protocol { message: "d1 response head exceeds maximum size" }
+                }
+                if rx.is_empty() {
+                    match tls_recv_into(fd, deadline_ns, mut rx) {
+                        .Ok(true) => (),
+                        .Ok(false) => {
+                            // RFC 8446 §6.1 truncation protection:
+                            // unauthenticated TCP EOF without
+                            // close_notify must never end the
+                            // response cleanly.
+                            tls.Tls.close(move conn)
+                            fail D1Error.Connection { message: "d1 tls peer closed without close_notify" }
+                        }
+                        .Err(err) => {
+                            tls.Tls.close(move conn)
+                            fail err.clone()
+                        },
+                    }
+                }
+            }
+            .Ok(.NeedMore) => {
+                if rx.len() > MAX_RESPONSE_BYTES + 65536u64 {
+                    tls.Tls.close(move conn)
+                    fail D1Error.Protocol { message: "d1 response exceeds maximum size" }
+                }
+                match tls_recv_into(fd, deadline_ns, mut rx) {
+                    .Ok(true) => (),
+                    .Ok(false) => {
+                        // RFC 8446 §6.1 truncation protection:
+                        // unauthenticated TCP EOF without
+                        // close_notify must never end the
+                        // response cleanly.
+                        tls.Tls.close(move conn)
+                        fail D1Error.Connection { message: "d1 tls peer closed without close_notify" }
+                    }
+                    .Err(err) => {
+                        tls.Tls.close(move conn)
+                        fail err.clone()
+                    },
+                }
+            }
+        }
+    }
+    if plain.len() > MAX_RESPONSE_BYTES {
+        tls.Tls.close(move conn)
+        fail D1Error.Protocol { message: "d1 response exceeds maximum size" }
+    }
+    if plain.len() > MAX_HEAD_BYTES && !head_terminated(plain.view_of()) {
+        tls.Tls.close(move conn)
+        fail D1Error.Protocol { message: "d1 response head exceeds maximum size" }
+    }
+    // Polite shutdown: queue close_notify and flush it best
+    // effort (the response is already complete; a failed flush
+    // must not turn a good response into an error).
+    let close_tx: Vec<u8> = []
+    let _queued = tls.Tls.close_notify(move conn, mut close_tx)
+    if !close_tx.is_empty() {
+        let _ = tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move close_tx))
+    }
+    parse_response(plain.view_of())?
+}
+
+/// The HTTPS layer: one short-lived TLS 1.3 connection per
+/// request to `address` (`"host:port"`, hostnames resolved via
+/// `std.sys.Dns`), verifying the peer against `roots` under the
+/// server name derived from `address`'s host. Provide a
+/// `tls.Tls` backend beside it (`tls.Unaudited` in tests). For
+/// system roots use `D1Transport.HttpsSystem`.
+pub layer D1Transport.Https(move address: str, roots: std.sync.Shared<tls.TrustStore>): D1Transport needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random } {
+    fn round_trip(request: D1HttpRequest) -> D1HttpResponse fails { D1Error } {
+        let literal = tls_resolve_authority_dns(address)?
+        let server_name = tls_host_of(address)?
+        let owned = std.sync.Shared.share(roots)
+        let outcome: Result<D1HttpResponse, D1Error> = try { .Ok(tcp_round_trip_tls(literal, server_name, owned, request, DEFAULT_TIMEOUT_MS)?) } catch { e => .Err(e) }
+        std.sync.Shared.release(move owned)
+        match outcome {
+            .Ok(resp) => resp,
+            .Err(err) => fail err.clone(),
+        }
+    }
+    fn recorded() -> Vec<D1HttpRequest> {
+        []
+    }
+}
+
+/// The HTTPS layer verifying against the system trust roots
+/// (`tls.TrustStore.system()`, needing `std.sys.TlsRoots`):
+/// one TLS 1.3 connection per request to `address`.
+pub layer D1Transport.HttpsSystem(move address: str): D1Transport needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn round_trip(request: D1HttpRequest) -> D1HttpResponse fails { D1Error } {
+        let store = try { tls.TrustStore.system()? } catch {
+            err => fail D1Error.Connection { message: "could not load system tls roots" },
+        }
+        let literal = tls_resolve_authority_dns(address)?
+        let server_name = tls_host_of(address)?
+        let owned = std.sync.Shared.new<tls.TrustStore>(store)
+        let outcome: Result<D1HttpResponse, D1Error> = try { .Ok(tcp_round_trip_tls(literal, server_name, owned, request, DEFAULT_TIMEOUT_MS)?) } catch { e => .Err(e) }
+        std.sync.Shared.release(move owned)
+        match outcome {
+            .Ok(resp) => resp,
+            .Err(err) => fail err.clone(),
+        }
+    }
+    fn recorded() -> Vec<D1HttpRequest> {
+        []
+    }
+}
+
 /// A Cloudflare D1 client: config plus optional session bookmark.
 ///
 /// Methods run over the provided `D1Transport` (`execute`, `query`,
@@ -767,4 +1181,116 @@ pub fn D1Client.batch_tcp(mut c: D1Client, statements: Vec<D1Statement>) -> Vec<
     let results = finish_query(mut c, resp)?
     require_batch_count(statements, results.len())?
     results
+}
+
+/// One live-TLS round trip for `req` against the config endpoint,
+/// verifying the peer against `roots` under the endpoint host as
+/// server name. Fails closed with `Connection` on an `http://`
+/// endpoint (the `*_tls` methods never speak plaintext) and when
+/// the endpoint host is neither an IP literal nor `localhost`
+/// (no DNS is required by these methods; use the
+/// `D1Transport.Https` layer for hostnames). Applies the config
+/// timeout.
+priv fn exchange_tls(c: D1Client, req: D1HttpRequest, roots: std.sync.Shared<tls.TrustStore>) -> D1HttpResponse needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random } fails { D1Error } {
+    let ep = c.config_state.parsed_endpoint()?
+    if !ep.is_https() {
+        fail D1Error.Connection { message: "d1 *_tls methods require an https:// endpoint; use the *_tcp methods for http://" }
+    }
+    let literal = tls_dial_literal(ep.address())?
+    let result: Result<D1HttpResponse, D1Error> = try {
+        .Ok(tcp_round_trip_tls(literal, ep.host, roots, req, c.config_state.timeout_ms)?)
+    } catch {
+        e => .Err(scrub_error(e, c.config_state.api_token)),
+    }
+    match result {
+        .Ok(resp) => resp,
+        .Err(err) => fail err,
+    }
+}
+
+/// Shared live-TLS single-statement path (`/query`).
+priv fn client_query_results_tls(mut c: D1Client, sql: str, params: Vec<D1Value>, roots: std.sync.Shared<tls.TrustStore>) -> Vec<D1QueryResult> needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random } fails { D1Error } {
+    let path = c.config_state.query_path()?
+    let body = encode_query(sql, params)?
+    let req = build_request(c, path, body)?
+    let resp = exchange_tls(c, req, roots)?
+    finish_query(mut c, resp)?
+}
+
+/// Shared live-TLS single-statement path (`/raw`).
+priv fn client_raw_results_tls(mut c: D1Client, sql: str, params: Vec<D1Value>, roots: std.sync.Shared<tls.TrustStore>) -> Vec<D1RawResult> needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random } fails { D1Error } {
+    let path = c.config_state.raw_path()?
+    let body = encode_query(sql, params)?
+    let req = build_request(c, path, body)?
+    let resp = exchange_tls(c, req, roots)?
+    finish_raw(mut c, resp)?
+}
+
+/// Runs one statement over live TLS 1.3 and returns its full
+/// result, verifying the peer against `roots`.
+pub fn D1Client.execute_with_meta_tls(mut c: D1Client, sql: str, params: Vec<D1Value>, roots: std.sync.Shared<tls.TrustStore>) -> D1QueryResult needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random } fails { D1Error } {
+    let results = client_query_results_tls(mut c, sql, params, roots)?
+    first_result(mut results)?
+}
+
+/// Runs a statement over live TLS 1.3; returns rows affected.
+pub fn D1Client.execute_tls(mut c: D1Client, sql: str, params: Vec<D1Value>, roots: std.sync.Shared<tls.TrustStore>) -> u64 needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random } fails { D1Error } {
+    let result = c.execute_with_meta_tls(sql, params, roots)?
+    result.meta.changes
+}
+
+/// Queries over live TLS 1.3 (`/query`); returns the rows.
+pub fn D1Client.query_tls(mut c: D1Client, sql: str, params: Vec<D1Value>, roots: std.sync.Shared<tls.TrustStore>) -> Vec<D1Row> needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random } fails { D1Error } {
+    let results = client_query_results_tls(mut c, sql, params, roots)?
+    first_rows(mut results)?
+}
+
+/// Queries over live TLS 1.3 (`/raw`); returns the raw result.
+pub fn D1Client.query_raw_tls(mut c: D1Client, sql: str, params: Vec<D1Value>, roots: std.sync.Shared<tls.TrustStore>) -> D1RawResult needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random } fails { D1Error } {
+    let results = client_raw_results_tls(mut c, sql, params, roots)?
+    first_raw_result(mut results)?
+}
+
+/// Runs `statements` as one batch over live TLS 1.3.
+pub fn D1Client.batch_tls(mut c: D1Client, statements: Vec<D1Statement>, roots: std.sync.Shared<tls.TrustStore>) -> Vec<D1QueryResult> needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random } fails { D1Error } {
+    if statements.is_empty() {
+        fail D1Error.InvalidConfig { message: "d1 batch requires at least one statement" }
+    }
+    let path = c.config_state.query_path()?
+    let body = encode_batch(statements)?
+    let req = build_request(c, path, body)?
+    let resp = exchange_tls(c, req, roots)?
+    let results = finish_query(mut c, resp)?
+    require_batch_count(statements, results.len())?
+    results
+}
+
+/// Loads the system trust roots and runs `query_tls` with them
+/// (needs `std.sys.TlsRoots` beside the TLS client services).
+pub fn D1Client.query_tls_system(mut c: D1Client, sql: str, params: Vec<D1Value>) -> Vec<D1Row> needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { D1Error } {
+    let store = try { tls.TrustStore.system()? } catch {
+        err => fail D1Error.Connection { message: "could not load system tls roots" },
+    }
+    let owned = std.sync.Shared.new<tls.TrustStore>(store)
+    let outcome: Result<Vec<D1Row>, D1Error> = try { .Ok(c.query_tls(sql, params, owned)?) } catch { e => .Err(e) }
+    std.sync.Shared.release(move owned)
+    match outcome {
+        .Ok(rows) => rows,
+        .Err(err) => fail err.clone(),
+    }
+}
+
+/// Loads the system trust roots and runs `execute_tls` with them
+/// (needs `std.sys.TlsRoots` beside the TLS client services).
+pub fn D1Client.execute_tls_system(mut c: D1Client, sql: str, params: Vec<D1Value>) -> u64 needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { D1Error } {
+    let store = try { tls.TrustStore.system()? } catch {
+        err => fail D1Error.Connection { message: "could not load system tls roots" },
+    }
+    let owned = std.sync.Shared.new<tls.TrustStore>(store)
+    let outcome: Result<u64, D1Error> = try { .Ok(c.execute_tls(sql, params, owned)?) } catch { e => .Err(e) }
+    std.sync.Shared.release(move owned)
+    match outcome {
+        .Ok(n) => n,
+        .Err(err) => fail err.clone(),
+    }
 }
