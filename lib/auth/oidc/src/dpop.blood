@@ -1,0 +1,518 @@
+namespace neotales.auth.oidc
+
+// DPoP (RFC 9449) proof signer and verifier.
+//
+// A DPoP proof is a short-lived JWT whose header carries the sender's
+// public key (`jwk`, no private material) and whose payload binds the
+// proof to one HTTP request (`htm`/`htu`), a freshness window
+// (`iat`/`jti`), and optionally the access token (`ath`) and a server
+// nonce (`nonce`). Verification here is deliberately strict:
+// `typ` must be exactly `dpop+jwt`, symmetric/`none` algorithms and
+// private key fields in the embedded `jwk` are refused, the signature
+// is checked against the embedded key, and every bound claim is
+// compared before the proof is accepted. The `jkt` returned in
+// `VerifiedDpopProof` (the RFC 7638 thumbprint of the embedded
+// key) is the key confirmation value a resource server binds to the
+// access token.
+//
+// Supported proof algorithms: `EdDSA` and `ES256` (plus `ES384` via
+// the same code path). RSA/symmetric DPoP keys are refused.
+
+/// Maximum DPoP proof size accepted before decoding.
+pub const MAX_DPOP_PROOF_BYTES: u64 = 16384u64
+
+/// `base64url(SHA-256(access_token))` (RFC 9449 §4.2 `ath` value), so
+/// callers never hand-roll the access-token hash.
+pub fn dpop_access_token_hash(access_token: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(access_token))
+    neotales.auth.b64url(digest)
+}
+
+/// Strips any `?query` / `#fragment` suffix from `htu` (RFC 9449
+/// §4.2: the DPoP `htu` value excludes query and fragment).
+priv fn strip_query_fragment(htu: str) -> str {
+    let cut = htu.len()
+    let i = 0u64
+    while i < htu.len() {
+        let b = htu.byte(i)
+        if b == 63u8 || b == 35u8 {
+            cut = i
+            break
+        }
+        i = i + 1u64
+    }
+    htu[0u64..cut].clone()
+}
+
+/// Normalizes an `htu` URI for comparison: lowercases scheme and host,
+/// drops a default port (leading zeros stripped first, so `:0443`
+/// equals `:443`), and keeps the path verbatim (an empty path
+/// normalizes to `"/"`). Query/fragment presence, backslash /
+/// whitespace / control characters in the authority, a malformed
+/// bracketed IPv6 literal, extra `:` in a non-bracketed host, or a
+/// non-digit port make the URL invalid (returns `.None`).
+priv fn normalize_htu(htu: str) -> Option<str> {
+    if htu.is_empty() || htu.contains("?") || htu.contains("#") {
+        return .None
+    }
+    let scheme_end: Option<u64> = try { .Some(htu.find("://")?) } catch { std.NotFound { .. } => .None }
+    let authority_start: u64 = match scheme_end {
+        .Some(n) => {
+            if n == 0u64 {
+                return .None
+            }
+            n + 3u64
+        }
+        .None => return .None,
+    }
+    let scheme: str = lower_ascii(htu[0u64..authority_start - 3u64].clone())
+    if scheme != "http" && scheme != "https" {
+        return .None
+    }
+    let authority_end: u64 = match (try { htu[authority_start..htu.len()].find("/")? } catch { std.NotFound { .. } => htu.len() - authority_start }) {
+        n => authority_start + n,
+    }
+    let authority: str = htu[authority_start..authority_end].clone()
+    if authority.is_empty() || authority.contains("@") {
+        return .None
+    }
+    // Reject backslash, whitespace, and control characters (incl. DEL)
+    // anywhere in the authority; a backslash must never be able to
+    // masquerade as a path separator.
+    let ai = 0u64
+    while ai < authority.len() {
+        let ab = authority.byte(ai)
+        if ab == 92u8 || ab <= 32u8 || ab == 127u8 {
+            return .None
+        }
+        ai = ai + 1u64
+    }
+    // Split host / optional port. Bracketed IPv6 (`[...]`) may contain
+    // `:` freely and must be followed only by an optional `:<digits>`;
+    // a non-bracketed host may contain at most one `:` (the port sep).
+    let (host, port): (str, Option<str>) = if authority.byte(0u64) == 91u8 {
+        let close: Option<u64> = try { .Some(authority.find("]")?) } catch { std.NotFound { .. } => .None }
+        let close_at: u64 = match close {
+            .Some(n) => n,
+            .None => return .None,
+        }
+        if close_at <= 1u64 {
+            return .None
+        }
+        let rest: str = authority[close_at + 1u64..authority.len()].clone()
+        if rest.is_empty() {
+            (authority[0u64..close_at + 1u64].clone(), .None)
+        } else if rest.byte(0u64) == 58u8 {
+            (authority[0u64..close_at + 1u64].clone(), .Some(rest[1u64..rest.len()].clone()))
+        } else {
+            return .None
+        }
+    } else {
+        if authority.contains("[") || authority.contains("]") {
+            return .None
+        }
+        let colon: Option<u64> = try { .Some(authority.find(":")?) } catch { std.NotFound { .. } => .None }
+        match colon {
+            .Some(at) => {
+                if at == 0u64 {
+                    return .None
+                }
+                let after: str = authority[at + 1u64..authority.len()].clone()
+                if after.contains(":") {
+                    return .None
+                }
+                (authority[0u64..at].clone(), .Some(after))
+            },
+            .None => (authority.clone(), .None),
+        }
+    }
+    if host.is_empty() {
+        return .None
+    }
+    let host_lc: str = lower_ascii(host)
+    let default_port: str = if scheme == "https" { "443" } else { "80" }
+    let port_part: str = match port {
+        .Some(p) => {
+            if p.is_empty() {
+                return .None
+            }
+            // Port must be ASCII digits only; strip leading zeros
+            // before the default-port comparison (`:0443` == `:443`).
+            let pi = 0u64
+            while pi < p.len() {
+                let pb = p.byte(pi)
+                if pb < 48u8 || pb > 57u8 {
+                    return .None
+                }
+                pi = pi + 1u64
+            }
+            let first_sig = 0u64
+            while first_sig < p.len() && p.byte(first_sig) == 48u8 {
+                first_sig = first_sig + 1u64
+            }
+            let norm_port: str = if first_sig >= p.len() { "0" } else { p[first_sig..p.len()].clone() }
+            if norm_port == default_port {
+                ""
+            } else {
+                ":${norm_port}"
+            }
+        }
+        .None => "",
+    }
+    let raw_path: str = htu[authority_end..htu.len()].clone()
+    let path: str = if raw_path.is_empty() { "/" } else { raw_path }
+    .Some("${scheme}://${host_lc}${port_part}${path}")
+}
+
+/// String field of a decoded JSON object value.
+priv fn obj_str(v: std.json.Value, name: str) -> Option<str> {
+    let field: Option<std.json.Value> = match (try v.get(name)) {
+        .Ok(x) => Option.Some(x),
+        .Err(_) => Option.None,
+    }
+    match field {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+}
+
+/// Raw field of a decoded JSON object value, or `.None` when absent.
+priv fn obj_field(v: std.json.Value, name: str) -> Option<std.json.Value> {
+    match (try v.get(name)) {
+        .Ok(x) => .Some(x),
+        .Err(_) => .None,
+    }
+}
+
+/// Compact JSON text of a decoded value (re-encoding a verified
+/// sub-document such as the embedded `jwk` header member).
+priv fn value_json(v: std.json.Value) -> str {
+    std.json.encode(v)
+}
+
+/// Splits a compact JWS into exactly three non-empty segments.
+priv fn split_proof(proof: str) -> Vec<str> fails { OidcError } {
+    let parts: Vec<str> = []
+    let start = 0u64
+    let i = 0u64
+    while i < proof.len() {
+        if proof.byte(i) == 46u8 {
+            parts.push(proof[start..i].clone())
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    parts.push(proof[start..proof.len()].clone())
+    if parts.len() != 3u64 || parts[0u64].is_empty() || parts[1u64].is_empty() || parts[2u64].is_empty() {
+        fail .Token
+    }
+    parts
+}
+
+/// Decodes one base64url segment (fail `.Token` on malformed input).
+priv fn decode_segment(seg: str) -> Vec<u8> fails { OidcError } {
+    let r = try { neotales.auth.b64url_decode(seg)? } catch { _ => fail .Token }
+    r
+}
+
+/// Copies `bytes` into a fixed `[u8; 32]` array.
+priv fn to_arr32_dpop(bytes: Vec<u8>) -> Option<[u8; 32]> {
+    if bytes.len() != 32u64 {
+        return .None
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 {
+        out[i] = bytes[i]
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+/// Copies `bytes` into a fixed `[u8; 64]` array.
+priv fn to_arr64_dpop(bytes: Vec<u8>) -> Option<[u8; 64]> {
+    if bytes.len() != 64u64 {
+        return .None
+    }
+    let out: [u8; 64] = [0u8; 64]
+    let i = 0u64
+    while i < 64u64 {
+        out[i] = bytes[i]
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+/// Whether `alg` may be used for a DPoP proof here.
+priv fn dpop_alg_ok(alg: neotales.auth.JwtAlg) -> bool {
+    alg == .EdDSA || alg == .ES256 || alg == .ES384
+}
+
+/// Signs a DPoP proof (RFC 9449 §4.2) for one HTTP request.
+///
+/// The header is `{"typ":"dpop+jwt","alg":...,"jwk":{public key}}`;
+/// the payload carries `jti`, `htm`, normalized `htu` (query and
+/// fragment stripped), `iat`, and the optional `ath`/`nonce` claims.
+/// Fails `.InvalidRequest` on empty `htm`/`htu`/`jti` and
+/// `.UnsupportedAlg` for a symmetric/RSA signing key.
+pub fn sign_dpop_proof(key: SigningKey, htm: str, htu: str, iat: u64, jti: str, ath: Option<str>, nonce: Option<str>) -> str fails { OidcError } {
+    if !dpop_alg_ok(key.jwk.alg) {
+        fail .UnsupportedAlg
+    }
+    if htm.is_empty() || jti.is_empty() {
+        fail .InvalidRequest
+    }
+    let norm_htu: str = strip_query_fragment(htu)
+    if norm_htu.is_empty() {
+        fail .InvalidRequest
+    }
+    let header: str = "{\"typ\":\"dpop+jwt\",\"alg\":${json_quote(key.jwk.alg.name())},\"jwk\":${key.jwk.to_json()}}"
+    let ath_claim: str = match ath {
+        .Some(v) => ",\"ath\":${json_quote(v)}",
+        .None => "",
+    }
+    let nonce_claim: str = match nonce {
+        .Some(v) => ",\"nonce\":${json_quote(v)}",
+        .None => "",
+    }
+    let payload: str = "{\"jti\":${json_quote(jti)},\"htm\":${json_quote(htm)},\"htu\":${json_quote(norm_htu)},\"iat\":${iat}${ath_claim}${nonce_claim}}"
+    key.sign_with_header(header, payload)?
+}
+
+/// Expectations for `verify_dpop_proof`. `max_age_secs` and
+/// `clock_skew_secs` bound the `iat` freshness window; `expected_ath`
+/// / `expected_nonce` are checked (constant-time) only when `Some`.
+pub struct DpopVerifyOptions {
+    /// Expected HTTP method (compared case-insensitively).
+    pub expected_htm: str,
+    /// Expected request URI (compared after scheme/host normalization;
+    /// must not carry a query or fragment).
+    pub expected_htu: str,
+    /// Verification time (Unix seconds), supplied by the caller.
+    pub now_unix: u64,
+    /// Maximum proof age in seconds (default-shaped value: 60).
+    pub max_age_secs: u64,
+    /// Clock-skew tolerance in seconds (default-shaped value: 5).
+    pub clock_skew_secs: u64,
+    /// Expected `ath` (`dpop_access_token_hash` of the access token).
+    pub expected_ath: Option<str>,
+    /// Expected server `nonce`.
+    pub expected_nonce: Option<str>,
+}
+
+/// A verified DPoP proof: bound request claims plus the embedded
+/// public key and its RFC 7638 thumbprint (`jkt`).
+pub struct VerifiedDpopProof {
+    /// RFC 7638 thumbprint (`jkt`) of the embedded public key.
+    pub jkt: str,
+    /// Proof unique identifier (`jti`).
+    pub jti: str,
+    /// HTTP method (`htm`), as presented.
+    pub htm: str,
+    /// Request URI (`htu`), as presented (already query-free).
+    pub htu: str,
+    /// Issued-at (Unix seconds).
+    pub iat: u64,
+    /// Access-token hash (`ath`), when presented.
+    pub ath: Option<str>,
+    /// Server nonce, when presented.
+    pub nonce: Option<str>,
+    /// The embedded public key the proof was verified against.
+    pub jwk: Jwk,
+}
+
+/// Verifies one DPoP proof. Strictly requires `typ == "dpop+jwt"`, an
+/// embedded public `jwk` matching the header `alg` (private fields,
+/// `alg: none`, and symmetric `HS*` algorithms are refused), a valid
+/// signature over the signing input, `htm`/`htu`/`iat` binding to the
+/// request and freshness window, a non-empty `jti`, and — when the
+/// corresponding expectation is `Some` — constant-time `ath`/`nonce`
+/// equality. Returns the proof claims with `jkt` set to the embedded
+/// key's thumbprint.
+pub fn verify_dpop_proof(proof_jwt: str, opts: DpopVerifyOptions) -> VerifiedDpopProof fails { OidcError } {
+    if proof_jwt.len() > MAX_DPOP_PROOF_BYTES {
+        fail .Token
+    }
+    let parts = split_proof(proof_jwt)?
+    let header_bytes = decode_segment(parts[0u64].clone())?
+    let payload_bytes = decode_segment(parts[1u64].clone())?
+    let sig = decode_segment(parts[2u64].clone())?
+    let header_text: str = try { std.bytes.to_str(header_bytes.view_of())? } catch { std.Malformed { .. } => fail .Token }
+    let payload_text: str = try { std.bytes.to_str(payload_bytes.view_of())? } catch { std.Malformed { .. } => fail .Token }
+    // Strict single-parse validation (`Pull.with_surrogates(..., .Reject)`,
+    // duplicate keys rejected at every object level); claims below are
+    // read from these validated values only.
+    let header: std.json.Value = strict_json_decode_value(header_text)?
+    let payload: std.json.Value = strict_json_decode_value(payload_text)?
+    // Header binding: typ, alg, embedded public jwk (no private fields).
+    let typ: str = match obj_str(header, "typ") {
+        .Some(v) => v,
+        .None => fail .Token,
+    }
+    if typ != "dpop+jwt" {
+        fail .Token
+    }
+    // Critical/extension header parameters are refused, mirroring
+    // `neotales.auth` JOSE-header strictness (RFC 7515 §4.1.11 / RFC 8725).
+    let banned_headers: Vec<str> = ["crit", "b64", "zip", "enc"]
+    for banned in banned_headers.view_of() {
+        if obj_field(header, banned).is_some() {
+            fail .Token
+        }
+    }
+    let alg_text: str = match obj_str(header, "alg") {
+        .Some(v) => v,
+        .None => fail .Token,
+    }
+    let alg: neotales.auth.JwtAlg = match neotales.auth.JwtAlg.parse(alg_text) {
+        .Some(a) => a,
+        .None => fail .UnsupportedAlg,
+    }
+    if !dpop_alg_ok(alg) {
+        fail .UnsupportedAlg
+    }
+    let jwk_value: std.json.Value = match obj_field(header, "jwk") {
+        .Some(v) => v,
+        .None => fail .Token,
+    }
+    // The embedded `jwk` object itself is strict-parsed (duplicate keys
+    // / lone surrogates at its level fail), never trusted raw.
+    let jwk_strict: std.json.Value = strict_json_decode_value(value_json(jwk_value))?
+    let private_names: Vec<str> = ["d", "p", "q", "dp", "dq", "qi", "k"]
+    for nm in private_names.view_of() {
+        if obj_field(jwk_strict, nm).is_some() {
+            fail .Token
+        }
+    }
+    let jwk: Jwk = Jwk.from_json(value_json(jwk_strict))?
+    if jwk.alg != alg {
+        fail .Token
+    }
+    // Signature over the compact signing input, against the embedded key.
+    let signing_input: str = "${parts[0u64]}.${parts[1u64]}"
+    let msg = std.bytes.of_str(signing_input)
+    let sig_ok: bool = match alg {
+        .EdDSA => {
+            let pk_arr: [u8; 32] = match to_arr32_dpop(jwk.material) {
+                .Some(a) => a,
+                .None => fail .Token,
+            }
+            let sig_arr: [u8; 64] = match to_arr64_dpop(sig) {
+                .Some(a) => a,
+                .None => fail .Token,
+            }
+            std.crypto.ed25519_verify_bytes(pk_arr, msg.clone(), sig_arr) == std.crypto.SignatureCheck.Valid
+        }
+        .ES256 => {
+            if sig.len() != 64u64 {
+                fail .Token
+            }
+            let sig_rec = try { neotales.crypto.P256Signature.from_bytes(sig.clone())? } catch { neotales.crypto.EcdsaError.InvalidSecretKey | neotales.crypto.EcdsaError.InvalidPublicKey | neotales.crypto.EcdsaError.PointNotOnCurve | neotales.crypto.EcdsaError.InvalidSignature | neotales.crypto.EcdsaError.RandomError => fail .Token }
+            let pk = try { neotales.crypto.P256PublicKey.from_sec1_bytes(jwk.material.clone())? } catch { neotales.crypto.EcdsaError.InvalidSecretKey | neotales.crypto.EcdsaError.InvalidPublicKey | neotales.crypto.EcdsaError.PointNotOnCurve | neotales.crypto.EcdsaError.InvalidSignature | neotales.crypto.EcdsaError.RandomError => fail .Token }
+            let digest: [u8; 32] = std.crypto.sha256(msg.clone())
+            pk.verify_prehash(digest, sig_rec)
+        }
+        .ES384 => {
+            if sig.len() != 96u64 {
+                fail .Token
+            }
+            let sig_rec = try { neotales.crypto.P384Signature.from_bytes(sig.clone())? } catch { neotales.crypto.EcdsaError.InvalidSecretKey | neotales.crypto.EcdsaError.InvalidPublicKey | neotales.crypto.EcdsaError.PointNotOnCurve | neotales.crypto.EcdsaError.InvalidSignature | neotales.crypto.EcdsaError.RandomError => fail .Token }
+            let pk = try { neotales.crypto.P384PublicKey.from_sec1_bytes(jwk.material.clone())? } catch { neotales.crypto.EcdsaError.InvalidSecretKey | neotales.crypto.EcdsaError.InvalidPublicKey | neotales.crypto.EcdsaError.PointNotOnCurve | neotales.crypto.EcdsaError.InvalidSignature | neotales.crypto.EcdsaError.RandomError => fail .Token }
+            let digest: [u8; 48] = std.crypto.sha384(msg.clone())
+            pk.verify_prehash(digest, sig_rec)
+        }
+        _ => fail .UnsupportedAlg,
+    }
+    if !sig_ok {
+        fail .Token
+    }
+    // Payload binding: jti / htm / htu / iat.
+    let jti: str = match obj_str(payload, "jti") {
+        .Some(v) => v,
+        .None => fail .Token,
+    }
+    if jti.is_empty() {
+        fail .Token
+    }
+    let htm: str = match obj_str(payload, "htm") {
+        .Some(v) => v,
+        .None => fail .Token,
+    }
+    if htm.is_empty() || lower_ascii(htm) != lower_ascii(opts.expected_htm) {
+        fail .Token
+    }
+    let htu: str = match obj_str(payload, "htu") {
+        .Some(v) => v,
+        .None => fail .Token,
+    }
+    let htu_norm: str = match normalize_htu(htu) {
+        .Some(v) => v,
+        .None => fail .Token,
+    }
+    let expected_norm: str = match normalize_htu(opts.expected_htu) {
+        .Some(v) => v,
+        .None => fail .InvalidRequest,
+    }
+    if htu_norm != expected_norm {
+        fail .Token
+    }
+    // `iat` comes from the same strict payload parse above (no second
+    // lenient `Cursor` pass); a missing / non-unsigned-integer value fails.
+    let iat: u64 = match obj_field(payload, "iat") {
+        .Some(f) => match f.as_u64() {
+            .Some(n) => n,
+            .None => fail .Token,
+        },
+        .None => fail .Token,
+    }
+    let not_before_ok: bool = iat <= saturating_add_u64(opts.now_unix, opts.clock_skew_secs)
+    let not_expired_ok: bool = saturating_add_u64(iat, saturating_add_u64(opts.max_age_secs, opts.clock_skew_secs)) >= opts.now_unix
+    if !not_before_ok || !not_expired_ok {
+        fail .Expired
+    }
+    // Optional ath / nonce binding (constant-time when expected). A
+    // present-but-non-string `ath`/`nonce` fails `.Token` even when no
+    // expectation is configured — mistyped claims are never skipped.
+    if obj_field(payload, "ath").is_some() && obj_str(payload, "ath").is_none() {
+        fail .Token
+    }
+    if obj_field(payload, "nonce").is_some() && obj_str(payload, "nonce").is_none() {
+        fail .Token
+    }
+    let ath: Option<str> = obj_str(payload, "ath")
+    match opts.expected_ath.clone() {
+        .Some(want) => {
+            let got: str = match ath.clone() {
+                .Some(v) => v,
+                .None => fail .Token,
+            }
+            if !std.crypto.ct_eq(std.bytes.of_str(got), std.bytes.of_str(want)) {
+                fail .Token
+            }
+        }
+        .None => (),
+    }
+    let nonce: Option<str> = obj_str(payload, "nonce")
+    match opts.expected_nonce.clone() {
+        .Some(want) => {
+            let got: str = match nonce.clone() {
+                .Some(v) => v,
+                .None => fail .NonceMismatch,
+            }
+            if !std.crypto.ct_eq(std.bytes.of_str(got), std.bytes.of_str(want)) {
+                fail .NonceMismatch
+            }
+        }
+        .None => (),
+    }
+    VerifiedDpopProof {
+        jkt: jwk.thumbprint(),
+        jti: jti.clone(),
+        htm: htm.clone(),
+        htu: htu.clone(),
+        iat,
+        ath: ath.clone(),
+        nonce: nonce.clone(),
+        jwk: jwk.clone(),
+    }
+}
