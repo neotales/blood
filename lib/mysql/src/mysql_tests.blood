@@ -1287,3 +1287,514 @@ test "stmt_prepare protocol errors poison the connection" {
         conn2.close()
     }
 }
+
+// ---------------------------------------------------------------------
+// TLS 1.3 loopback test: a fake MySQL server that reads the
+// cleartext greeting, verifies the 32-byte SSLRequest upgrade,
+// runs a real TLS 1.3 handshake with tls.TlsServer, and then
+// speaks the MySQL protocol inside the tunnel while the real
+// MysqlTlsConnection client drives it over a loopback socket.
+// ---------------------------------------------------------------------
+
+/// Leaf certificate (DNS `example.test`) for the TLS test server.
+priv const TLS_UNIT_LEAF: str = "308201443081f7a00302010202146445f627b57a94948f3c64131e6e214494fef625300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a30173115301306035504030c0c6578616d706c652e74657374302a300506032b65700321009da9a7e9e477a5c0f9dda42ba089c15e3c37b6d9fda81bf09f1aa0c904a2c073a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300506032b6570034100d0ca78eaf02afe051646863b2688b30a07a7f6f2eca414957ada67647d2260bea69e1ebbe157661ca9ee736e763d033e3cb9b9db3e589c14c8e47c54714b530a"
+/// Root certificate anchoring the TLS test leaf.
+priv const TLS_UNIT_ROOT: str = "3082013f3081f2a003020102021462cd07d49c852b7668efda18059855616aa4603d300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74302a300506032b657003210058c62fda4dfd055e3c2e597f4d5c9c6358c2eb6662cd0d73780363301e285f9aa3423040301d0603551d0e04160414076157fd2fba4741d3bb0cc313d07d5c6c430b4b300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300506032b65700341009bdf2f5288f5744bd3286f127905bed991649367463a4c28f7fb678aedd9bcfc786a69fbcffe4c786514a66b0145b191b19e6642e3830e57f5be43ab44421a0c"
+/// Ed25519 server key for the TLS test leaf (hex, 32 bytes).
+priv const TLS_UNIT_KEY: str = "fe342124635834258ddf04d2975d9b352672b8546cfa440f384eedfa1ea9c19a"
+
+/// Hex-decodes `s` (empty on malformed input, test-only helper).
+priv fn tls_unit_hex(s: str) -> Vec<u8> {
+    std.text.from_hex(s) ?? []
+}
+
+/// Hex-decodes a 32-byte value into a fixed array.
+priv fn tls_unit_hex32(s: str) -> [u8; 32] {
+    let bytes = tls_unit_hex(s)
+    let out: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 && i < bytes.len() {
+        out[i] = bytes[i]
+        i += 1u64
+    }
+    out
+}
+
+/// The trust store anchoring the TLS test server leaf.
+priv fn tls_unit_roots() -> std.sync.Shared<tls.TrustStore> fails { tls.CertRejected } {
+    let store = tls.TrustStore.new()
+    store.insert_der(tls_unit_hex(TLS_UNIT_ROOT).view_of())?
+    std.sync.Shared.new<tls.TrustStore>(move store)
+}
+
+/// The TLS test server (identity for `example.test`).
+priv fn tls_unit_server() -> tls.TlsServer fails { tls.ServerConfigError } {
+    let identity = tls.ServerIdentity {
+        chain: [tls_unit_hex(TLS_UNIT_LEAF)],
+        key: tls.ServerKey.ed25519(tls_unit_hex32(TLS_UNIT_KEY)),
+        names: ["example.test"],
+    }
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [move identity],
+        fallback: .Some(0u64),
+        alpn: [],
+    })?
+}
+
+/// A handshake greeting payload like `unit_handshake_payload`
+/// but with `CLIENT_SSL` advertised in the capability flags.
+priv fn tls_unit_greeting_payload() -> Vec<u8> {
+    let out: Vec<u8> = [10u8]
+    for b in std.bytes.of_str("8.4.0-tls-test") {
+        out.push(b)
+    }
+    out.push(0u8)
+    out.push(42u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    for b in std.bytes.of_str("12345678") {
+        out.push(b)
+    }
+    out.push(0u8)
+    let low: u32 = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_SSL
+    out.push(low.to_u8())
+    out.push((low >> 8u32).to_u8())
+    out.push(33u8)
+    out.push(2u8)
+    out.push(0u8)
+    let high: u32 = 8u32 | 256u32
+    out.push(high.to_u8())
+    out.push((high >> 8u32).to_u8())
+    out.push(21u8)
+    let r = 0u64
+    while r < 10u64 {
+        out.push(0u8)
+        r += 1u64
+    }
+    for b in std.bytes.of_str("901234567890") {
+        out.push(b)
+    }
+    out.push(0u8)
+    for b in std.bytes.of_str("caching_sha2_password") {
+        out.push(b)
+    }
+    out.push(0u8)
+    out
+}
+
+/// Sends all of `bytes` on the raw socket (1 = sent).
+priv fn tls_srv_send(raw_fd: i32, move bytes: Vec<u8>) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let tx = std.bytes.Bytes.from_vec(move bytes)
+    let sent_at: u64 = 0u64
+    let attempts: u64 = 0u64
+    while sent_at < tx.len() && attempts < 5000u64 {
+        attempts += 1u64
+        let fd = std.os.from_raw(raw_fd)
+        let step: Option<u64> = try { .Some(std.sys.Net.send_from(fd, tx, sent_at)?) } catch {
+            err => {
+                if mysql_io_retryable(err) {
+                    .None
+                } else {
+                    .Some(0u64)
+                }
+            }
+        }
+        let raw = std.os.into_raw(fd)
+        let _ = raw
+        match step {
+            .Some(n) => {
+                if n == 0u64 {
+                    return 0u64
+                }
+                sent_at += n
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(1)),
+        }
+    }
+    if sent_at >= tx.len() { 1u64 } else { 0u64 }
+}
+
+/// One non-blocking recv attempt into `buf`:
+/// 1 = data, 0 = closed/error, 2 = would-block.
+priv fn tls_srv_recv(raw_fd: i32, mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw_fd)
+    let step: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut buf, 16384u64)?) } catch {
+        err => {
+            if mysql_io_retryable(err) {
+                .None
+            } else {
+                .Some(0u64)
+            }
+        }
+    }
+    let raw = std.os.into_raw(fd)
+    let _ = raw
+    match step {
+        .Some(0u64) => 0u64,
+        .Some(_) => 1u64,
+        .None => 2u64,
+    }
+}
+
+/// Reads one cleartext logical packet from the socket into `buf`
+/// until `try_decode_logical_packet(buf, seq)` yields it.
+/// Returns `(1, payload)`, or `(0, [])` on EOF/timeout.
+priv fn tls_srv_next_plain_packet(raw_fd: i32, mut buf: std.bytes.Bytes, seq: u8) -> (u64, Vec<u8>) needs { std.sys.Net, std.sys.Clock } {
+    let attempts: u64 = 0u64
+    while attempts < 5000u64 {
+        attempts += 1u64
+        let decoded: Option<(Vec<u8>, u8, u64)> = try { try_decode_logical_packet(buf.view_of(), seq)? } catch {
+            MysqlError.InvalidConfig { .. } | MysqlError.Connection { .. } | MysqlError.Auth { .. } | MysqlError.Protocol { .. } | MysqlError.Server { .. } | MysqlError.TypeMismatch { .. } | MysqlError.ColumnNotFound { .. } => .None,
+        }
+        match decoded {
+            .Some(triple) => {
+                buf.consume(triple.2)
+                return (1u64, triple.0)
+            }
+            .None => (),
+        }
+        match tls_srv_recv(raw_fd, mut buf) {
+            1u64 => (),
+            2u64 => std.sys.Clock.sleep(std.time.millis(1)),
+            _ => return (0u64, []),
+        }
+    }
+    (0u64, [])
+}
+
+/// Reads one sealed logical packet from the established session.
+/// Returns `(1, payload)` for a packet, `(2, [])` for the peer's
+/// `close_notify`, `(0, [])` on failure/EOF.
+priv fn tls_srv_next_packet(raw_fd: i32, mut session: tls.Session, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes, seq: u8) -> (u64, Vec<u8>) needs { std.sys.Net, std.sys.Clock } {
+    let attempts: u64 = 0u64
+    while attempts < 5000u64 {
+        attempts += 1u64
+        let decoded: Option<(Vec<u8>, u8, u64)> = try { try_decode_logical_packet_bounded(plain.view_of(), seq, MAX_INBOX_BYTES)? } catch {
+            MysqlError.InvalidConfig { .. } | MysqlError.Connection { .. } | MysqlError.Auth { .. } | MysqlError.Protocol { .. } | MysqlError.Server { .. } | MysqlError.TypeMismatch { .. } | MysqlError.ColumnNotFound { .. } => .None,
+        }
+        match decoded {
+            .Some(triple) => {
+                plain.consume(triple.2)
+                return (1u64, triple.0)
+            }
+            .None => (),
+        }
+        let opened: Result<tls.Opened, tls.Error> = try {
+            .Ok(session.open(mut rx, mut plain, mut tx)?)
+        } catch {
+            err => .Err(err),
+        }
+        match opened {
+            .Err(_) => return (0u64, []),
+            .Ok(outcome) => {
+                if tx.len() > 0u64 {
+                    let out_bytes = std.bytes.Bytes.into_vec(move tx)
+                    tx = std.bytes.Bytes.new()
+                    if tls_srv_send(raw_fd, out_bytes) == 0u64 {
+                        return (0u64, [])
+                    }
+                }
+                match outcome {
+                    .Data | .Handled => (),
+                    .NeedMore => {
+                        match tls_srv_recv(raw_fd, mut rx) {
+                            1u64 => (),
+                            2u64 => std.sys.Clock.sleep(std.time.millis(1)),
+                            _ => return (0u64, []),
+                        }
+                    }
+                    .PeerClosed => return (2u64, []),
+                }
+            }
+        }
+    }
+    (0u64, [])
+}
+
+/// Seals `framed` under the session and sends the ciphertext.
+priv fn tls_srv_send_sealed(raw_fd: i32, mut session: tls.Session, framed: Vec<u8>) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let tx = std.bytes.Bytes.new()
+    tx.reserve(tls.sealed_len(framed.len()))
+    let result = session.seal(framed, mut tx)
+    match result {
+        .Ok(()) => tls_srv_send(raw_fd, std.bytes.Bytes.into_vec(move tx)),
+        .Err(_) => 0u64,
+    }
+}
+
+/// Runs the TLS server handshake over the raw socket,
+/// returning the established session (and leaving any
+/// unconsumed ciphertext in `rx`).
+priv fn tls_srv_establish(raw_peer: i32, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Option<tls.Session> needs { std.sys.Net, std.sys.Clock } {
+    let listener = try { tls_unit_server()? } catch {
+        tls.ServerConfigError.EmptyChain | tls.ServerConfigError.ChainTooLarge | tls.ServerConfigError.BadPem | tls.ServerConfigError.EncryptedKey | tls.ServerConfigError.UnsupportedKey | tls.ServerConfigError.KeyMismatch | tls.ServerConfigError.BadChain { .. } | tls.ServerConfigError.BadFallback | tls.ServerConfigError.BadName => return .None,
+    }
+    let hs = listener.handshake([7u8; 32])
+    tls.TlsServer.close(move listener)
+    let attempts: u64 = 0u64
+    let current = hs
+    let need_recv = rx.is_empty()
+    while attempts < 5000u64 {
+        attempts += 1u64
+        if need_recv {
+            match tls_srv_recv(raw_peer, mut rx) {
+                1u64 => {
+                    need_recv = false
+                }
+                2u64 => {
+                    std.sys.Clock.sleep(std.time.millis(1))
+                    continue
+                }
+                _ => {
+                    let _phase = current.abort()
+                    return .None
+                }
+            }
+        }
+        let before = rx.len()
+        let had_tx = tx.len() > 0u64
+        let step = try { current.step(mut rx, mut tx)? } catch {
+            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => return .None,
+        }
+        let send_ok: bool = if tx.len() > 0u64 {
+            let flight = std.bytes.Bytes.into_vec(move tx)
+            tx = std.bytes.Bytes.new()
+            tls_srv_send(raw_peer, flight) != 0u64
+        } else {
+            true
+        }
+        match step {
+            .NeedMore { hs } => {
+                if !send_ok {
+                    let _phase = hs.abort()
+                    return .None
+                }
+                current = hs
+                // Step again without receiving only when the
+                // step consumed bytes or produced a flight;
+                // otherwise the buffered record is partial.
+                need_recv = rx.len() == before && !had_tx
+            }
+            .Established { session, .. } => {
+                if !send_ok {
+                    session.abort()
+                    return .None
+                }
+                return .Some(move session)
+            }
+        }
+        if need_recv {
+            match tls_srv_recv(raw_peer, mut rx) {
+                1u64 => {
+                    need_recv = false
+                }
+                2u64 => std.sys.Clock.sleep(std.time.millis(1)),
+                _ => {
+                    let _phase = current.abort()
+                    return .None
+                }
+            }
+        }
+    }
+    let _phase = current.abort()
+    .None
+}
+
+/// The fake MySQL-over-TLS server for one accepted connection.
+/// Returns a bitmask of the phases verified (bit0 SSLRequest,
+/// bit1 TLS established + response41, bit2 ping, bit3 query,
+/// bit4 COM_QUIT, bit5 close_notify).
+priv fn tls_unit_handle_peer(peer: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let borrowed = peer.borrow()
+    let raw_peer = borrowed.raw_fd()
+    let ready: bool = try {
+        std.sys.Net.set_nonblocking(peer, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ready {
+        return 0u64
+    }
+    let mask: u64 = 0u64
+    let greeting = frame_packet(tls_unit_greeting_payload(), 0u8).0
+    if tls_srv_send(raw_peer, greeting) == 0u64 {
+        return 0u64
+    }
+    let plain_buf = std.bytes.Bytes.new()
+    let (code, ssl_req) = tls_srv_next_plain_packet(raw_peer, mut plain_buf, 1u8)
+    if code != 1u64 {
+        return 0u64
+    }
+    if ssl_req.len() == 32u64 && (unit_le32_at(ssl_req, 0u64) & CLIENT_SSL) != 0u32 {
+        mask |= 1u64
+    } else {
+        return mask
+    }
+    let rx_s = std.bytes.Bytes.new()
+    let tx_s = std.bytes.Bytes.new()
+    // Any ClientHello bytes the cleartext recv already
+    // coalesced past the SSLRequest packet belong to the TLS
+    // stream, not the discarded cleartext buffer.
+    if plain_buf.len() > 0u64 {
+        rx_s.push_bytes(plain_buf.view_of())
+    }
+    let live_session = match tls_srv_establish(raw_peer, mut rx_s, mut tx_s) {
+        .Some(s) => s,
+        .None => return mask,
+    }
+    mask |= 2u64
+    let plain = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let (code2, response) = tls_srv_next_packet(raw_peer, mut live_session, mut rx_s, mut plain, mut tx, 2u8)
+    if code2 != 1u64 {
+        live_session.abort()
+        return mask
+    }
+    if response.len() < 4u64 || (unit_le32_at(response, 0u64) & CLIENT_SSL) == 0u32 || !contains_bytes(response, std.bytes.of_str("alice")) {
+        live_session.abort()
+        return mask
+    }
+    mask |= 4u64
+    let ok_auth = frame_packet([0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8], 3u8).0
+    if tls_srv_send_sealed(raw_peer, mut live_session, ok_auth) == 0u64 {
+        live_session.abort()
+        return mask
+    }
+    let (code3, ping) = tls_srv_next_packet(raw_peer, mut live_session, mut rx_s, mut plain, mut tx, 0u8)
+    if code3 != 1u64 || ping != [14u8] {
+        live_session.abort()
+        return mask
+    }
+    mask |= 8u64
+    let ok_ping = frame_packet([0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8], 1u8).0
+    if tls_srv_send_sealed(raw_peer, mut live_session, ok_ping) == 0u64 {
+        live_session.abort()
+        return mask
+    }
+    let (code4, query_pkt) = tls_srv_next_packet(raw_peer, mut live_session, mut rx_s, mut plain, mut tx, 0u8)
+    if code4 != 1u64 || query_pkt.is_empty() || query_pkt[0] != 3u8 {
+        live_session.abort()
+        return mask
+    }
+    mask |= 16u64
+    let result_frames: Vec<u8> = []
+    let seq: u8 = 1u8
+    result_frames.append_move(move frame_packet([1u8], seq).0)
+    seq += 1u8
+    result_frames.append_move(move frame_packet(unit_column_def_payload("n", 253u8, 0u64, 45u64), seq).0)
+    seq += 1u8
+    let row_payload: Vec<u8> = []
+    write_lenenc_bytes(mut row_payload, std.bytes.of_str("hello"))
+    result_frames.append_move(move frame_packet(row_payload, seq).0)
+    seq += 1u8
+    result_frames.append_move(move frame_packet([254u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8], seq).0)
+    if tls_srv_send_sealed(raw_peer, mut live_session, result_frames) == 0u64 {
+        live_session.abort()
+        return mask
+    }
+    let (code5, quit_pkt) = tls_srv_next_packet(raw_peer, mut live_session, mut rx_s, mut plain, mut tx, 0u8)
+    if code5 != 1u64 || quit_pkt != [1u8] {
+        live_session.abort()
+        return mask
+    }
+    mask |= 32u64
+    let (code6, _rest) = tls_srv_next_packet(raw_peer, mut live_session, mut rx_s, mut plain, mut tx, 1u8)
+    if code6 == 2u64 {
+        mask |= 64u64
+    }
+    live_session.abort()
+    mask
+}
+
+/// Server entry run in the forked task: accepts one loopback
+/// connection and hands it to `tls_unit_handle_peer`.
+priv fn tls_unit_serve(listener: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let borrowed = listener.borrow()
+    let raw_listener = borrowed.raw_fd()
+    let ready: bool = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ready {
+        return 0u64
+    }
+    let attempts: u64 = 0u64
+    while attempts < 2500u64 && !std.tasks.scope_cancelled() {
+        attempts += 1u64
+        let lfd = std.os.from_raw(raw_listener)
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(lfd)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _raw_back = std.os.into_raw(lfd)
+        match next {
+            .Some(peer_fd) => {
+                let mask = tls_unit_handle_peer(peer_fd)
+                std.sys.Net.close_quiet(move peer_fd)
+                return mask
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(2)),
+        }
+    }
+    0u64
+}
+
+test "mysql TLS 1.3 SSLRequest upgrade encrypted handshake ping query and close" {
+    let cfg0 = MysqlConfig.for_database("alice", "127.0.0.1", 3306u64, "shop")
+    let req = encode_ssl_request(cfg0, CLIENT_SSL | CLIENT_PLUGIN_AUTH)
+    assert req.len() == 32u64
+    assert (unit_le32_at(req, 0u64) & CLIENT_SSL) != 0u32
+    assert req[9] == 0u8 && req[31] == 0u8
+    let resp_tls = encode_handshake_response41_tls(cfg0, [1u8], "caching_sha2_password", CLIENT_SSL)
+    assert (unit_le32_at(resp_tls, 0u64) & CLIENT_SSL) != 0u32
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
+        let roots = tls_unit_roots()?
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert port != 0u16
+        let mask: u64 = 0u64
+        scope {
+            let tok = std.tasks.scope_token()
+            let server = fork { tls_unit_serve(listener) }
+            let outcome: Result<(), MysqlError> = try {
+                let cfg = MysqlConfig.for_database("alice", "127.0.0.1", port.to_u64(), "shop")
+                    .with_password("pw")
+                    .with_ssl_mode(.Require)
+                    .with_connect_timeout_ms(10000u64)
+                    .with_read_timeout_ms(10000u64)
+                    .with_write_timeout_ms(10000u64)
+                let conn = MysqlTlsConnection.connect_tls_named(cfg, roots, "example.test")?
+                errdefer conn.close()
+                assert conn.is_established()
+                assert conn.connection_id() == 42u32
+                assert conn.server_version() == "8.4.0-tls-test"
+                conn.ping()?
+                let res = conn.query("SELECT 1")?
+                assert res.rows.len() == 1u64
+                assert res.rows[0u64].clone().get_str("n")? == "hello"
+                conn.close()
+                .Ok(())
+            } catch {
+                e => .Err(e.clone()),
+            }
+            mask = server.join_ok()
+            tok.cancel()
+            match outcome {
+                .Ok(()) => (),
+                .Err(err) => fail err,
+            }
+        }
+        assert mask & 1u64 != 0u64
+        assert mask & 2u64 != 0u64
+        assert mask & 4u64 != 0u64
+        assert mask & 8u64 != 0u64
+        assert mask & 16u64 != 0u64
+        assert mask & 32u64 != 0u64
+        assert mask & 64u64 != 0u64
+    }
+}
