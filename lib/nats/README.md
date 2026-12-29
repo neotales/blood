@@ -12,7 +12,7 @@ NATS core pub/sub and request-reply client with optional headers, queue groups, 
 blood pkg add github:neotales/blood@v0.0.3 --path lib/nats --name neotales.nats
 ```
 
-Provide `std.sys.Host` (Net, Clock, Random, Dns) at the root. TLS configurations fail closed because this package has no TLS transport. See [recipes](docs/recipes.md) and the [reference](docs/reference.md).
+Provide `std.sys.Host` (Net, Clock, Random, Dns) at the root. For TLS 1.3, additionally provide a `tls.Tls` backend and use `NatsTlsClient.connect_tls` / `connect_tls_with_roots` (STARTTLS upgrade after the plaintext `INFO`); the plaintext `NatsClient.connect` fails closed on TLS configs. See [recipes](docs/recipes.md) and the [reference](docs/reference.md).
 
 ## What you can do
 

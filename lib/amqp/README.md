@@ -12,7 +12,7 @@ AMQP 0-9-1 client: encodes frames over TCP, declares exchanges and queues, publi
 blood pkg add github:neotales/blood@v0.0.3 --path lib/amqp --name neotales.amqp
 ```
 
-Hosts must be IP literals when dialing. `amqps://` URLs fail closed because TLS is not implemented. See [recipes](docs/recipes.md) and the [reference](docs/reference.md).
+Hosts must be IP literals when dialing. For `amqps://`, additionally provide a `tls.Tls` backend and use `AmqpTlsConnection.connect_tls` / `connect_tls_with_roots` (direct TLS 1.3 over TCP before the AMQP header); the plaintext `AmqpConnection.connect` fails closed on TLS configs. See [recipes](docs/recipes.md) and the [reference](docs/reference.md).
 
 ## What you can do
 

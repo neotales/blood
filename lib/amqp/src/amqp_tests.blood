@@ -1265,6 +1265,8 @@ priv fn test_session_amqp() -> std.sync.Shared<std.sync.Mutex<AmqpSession>> {
         last_rx_ns: 0u64,
         last_tx_ns: 0u64,
         active_channels_state: [],
+        tls_conn_state: .None,
+        tls_rx_state: [],
     })
 }
 
@@ -1302,7 +1304,7 @@ priv fn test_channel_amqp() -> AmqpChannel {
 /// from the socket), for pump tests. Consumes the session share.
 priv fn test_seed_inbox_amqp(move s: std.sync.Shared<std.sync.Mutex<AmqpSession>>, framed: [u8]) {
     std.sync.Shared.with_mutex(s, { mut v => v.inbox.push_bytes(framed) })
-    std.sync.Shared.release_mutex(move s)
+    session_release_share_amqp(move s)
 }
 
 /// Builds a completed delivery with tag `tag` and body `[1, 2]`.
@@ -1438,7 +1440,7 @@ test "regression M3 shared session handle state" {
     assert is_closed_by_fd
     // The channel observes the shared session closing (no stale FD use).
     assert ch.is_closed()
-    std.sync.Shared.release_mutex(move shared)
+    session_release_share_amqp(move shared)
 }
 
 test "method parsers reject trailing bytes" {
@@ -1525,10 +1527,10 @@ priv fn test_blocked_pump_body_amqp() -> () needs { std.sys.Net, std.sys.Clock }
     let timeout = std.sys.poll_timespec(.Some(5000u64 * 1000000u64))
     let fd = std.sys.Net.connect(addr, timeout)?
     let session = test_session_amqp()
-    defer std.sync.Shared.release_mutex(move session)
+    defer session_release_share_amqp(move session)
     let raw_share = std.sync.Shared.share(session)
     std.sync.Shared.with_mutex(raw_share, { mut v => v.raw_fd_value = std.os.into_raw(fd) })
-    std.sync.Shared.release_mutex(move raw_share)
+    session_release_share_amqp(move raw_share)
     let ch = test_channel_on_session_amqp(move std.sync.Shared.share(session), 1u16)
     defer ch.release()
     let ch2 = test_channel_on_session_amqp(move std.sync.Shared.share(session), 2u16)
@@ -1593,5 +1595,505 @@ test "channel ids reclaimed only after clean close" {
     ch_release_id_if_clean_amqp(mut clean)
     assert session_alloc_channel_amqp(session) == 2u16
     clean.release()
-    std.sync.Shared.release_mutex(move session)
+    session_release_share_amqp(move session)
+}
+
+// -- TLS 1.3 loopback test (amqps:// direct TLS + encrypted frames) --
+
+/// Test leaf certificate (DNS `example.test`, ed25519, 2026-2036).
+priv const AMQP_TLS_LEAF: str = "308201443081f7a00302010202146445f627b57a94948f3c64131e6e214494fef625300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a30173115301306035504030c0c6578616d706c652e74657374302a300506032b65700321009da9a7e9e477a5c0f9dda42ba089c15e3c37b6d9fda81bf09f1aa0c904a2c073a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300506032b6570034100d0ca78eaf02afe051646863b2688b30a07a7f6f2eca414957ada67647d2260bea69e1ebbe157661ca9ee736e763d033e3cb9b9db3e589c14c8e47c54714b530a"
+
+/// Test root certificate anchoring the leaf above.
+priv const AMQP_TLS_ROOT: str = "3082013f3081f2a003020102021462cd07d49c852b7668efda18059855616aa4603d300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74302a300506032b657003210058c62fda4dfd055e3c2e597f4d5c9c6358c2eb6662cd0d73780363301e285f9aa3423040301d0603551d0e04160414076157fd2fba4741d3bb0cc313d07d5c6c430b4b300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300506032b65700341009bdf2f5288f5744bd3286f127905bed991649367463a4c28f7fb678aedd9bcfc786a69fbcffe4c786514a66b0145b191b19e6642e3830e57f5be43ab44421a0c"
+
+/// Test leaf ed25519 seed (32 bytes, hex).
+priv const AMQP_TLS_KEY: str = "fe342124635834258ddf04d2975d9b352672b8546cfa440f384eedfa1ea9c19a"
+
+/// Decodes an even-length hex string into bytes (0 on bad digits).
+priv fn amqp_tls_hex_decode(text: str) -> Vec<u8> {
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i + 1u64 < bytes.len() {
+        out.push((amqp_tls_hex_nib(bytes[i]) << 4u8) | amqp_tls_hex_nib(bytes[i + 1u64]))
+        i = i + 2u64
+    }
+    out
+}
+
+/// One hex digit byte to its value (0 when not a hex digit).
+priv fn amqp_tls_hex_nib(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 {
+        b - 48u8
+    } else if b >= 97u8 && b <= 102u8 {
+        b - 87u8
+    } else if b >= 65u8 && b <= 70u8 {
+        b - 55u8
+    } else {
+        0u8
+    }
+}
+
+/// Copies 32 bytes starting at `start` into a fixed array.
+priv fn amqp_tls_arr32(bytes: Vec<u8>, start: u64) -> [u8; 32] {
+    let arr: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 {
+        arr[i] = bytes[start + i]
+        i = i + 1u64
+    }
+    arr
+}
+
+/// Sends every byte on `fd` (non-blocking, bounded attempts).
+priv fn amqp_tls_send_all(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.from_vec(data.to_vec())
+    let sent = 0u64
+    let tries = 0u64
+    while sent < buf.len() && tries < 5000u64 {
+        tries += 1u64
+        let step: Option<u64> = try { .Some(std.sys.Net.send_from(fd, buf, sent)?) } catch {
+            err => {
+                let _ = err
+                .None
+            },
+        }
+        match step {
+            .Some(n) => {
+                if n == 0u64 {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                } else {
+                    sent = sent + n
+                }
+            },
+            .None => std.sys.Clock.sleep(std.time.millis(2)),
+        }
+    }
+    sent >= buf.len()
+}
+
+/// Reads into `rx` when bytes are available (bounded attempts);
+/// false on EOF, hard error, or timeout.
+priv fn amqp_tls_read_more(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let tries = 0u64
+    let got = false
+    while !got && tries < 5000u64 {
+        tries += 1u64
+        let count: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut rx, 65536u64)?) } catch {
+            std.sys.IoError { kind, .. } => {
+                if io_retryable_amqp(kind) {
+                    .None
+                } else {
+                    .Some(0u64)
+                }
+            },
+        }
+        match count {
+            .Some(n) => {
+                if n == 0u64 {
+                    return false
+                }
+                got = true
+            },
+            .None => std.sys.Clock.sleep(std.time.millis(2)),
+        }
+    }
+    got
+}
+
+/// Accepts one connection on the raw listener (bounded attempts).
+priv fn amqp_tls_accept(raw_listener: i32) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock } {
+    let tries = 0u64
+    while tries < 5000u64 && !std.tasks.scope_cancelled() {
+        tries += 1u64
+        let lfd = std.os.from_raw(raw_listener)
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(lfd)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move lfd)
+        match next {
+            .Some(found) => return .Some(found),
+            .None => std.sys.Clock.sleep(std.time.millis(2)),
+        }
+    }
+    .None
+}
+
+/// Loopback AMQPS broker script: TLS 1.3 handshake via
+/// `tls.TlsServer`, then encrypted AMQP 0-9-1 exchange
+/// (Start/Tune/Open, Channel.Open, Queue.Declare, one published
+/// message replayed by Basic.Get, clean closes). Returns 1 on
+/// clean TLS close, 0 on any failure.
+priv fn amqp_tls_server(raw_listener: i32) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let fd = match amqp_tls_accept(raw_listener) {
+        .Some(found) => found,
+        .None => return 0u64,
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let _nb: bool = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let leaf_key = amqp_tls_arr32(amqp_tls_hex_decode(AMQP_TLS_KEY), 0u64)
+    let identity = tls.ServerIdentity {
+        chain: [amqp_tls_hex_decode(AMQP_TLS_LEAF)],
+        key: tls.ServerKey.ed25519(leaf_key),
+        names: ["example.test"],
+    }
+    let listener_cfg = tls.ServerConfig {
+        identities: [move identity],
+        fallback: .Some(0),
+        alpn: [],
+    }
+    let listener_res: Result<tls.TlsServer, tls.ServerConfigError> = try { .Ok(tls.TlsServer.from_config(listener_cfg)?) } catch {
+        e => .Err(e),
+    }
+    let listener = match listener_res {
+        .Ok(found) => found,
+        .Err(_) => return 0u64,
+    }
+    let hs = listener.handshake([9u8; 32])
+    listener.close()
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    if !amqp_tls_read_more(fd, mut rx) {
+        let _phase = hs.abort()
+        return 0u64
+    }
+    let first_res: Result<tls.ServerProgress, tls.Error> = try { .Ok(hs.step(mut rx, mut tx)?) } catch {
+        e => .Err(e),
+    }
+    let first = match first_res {
+        .Ok(found) => found,
+        .Err(_) => return 0u64,
+    }
+    if !tx.is_empty() {
+        let _sent = amqp_tls_send_all(fd, tx.view_of())
+        tx.clear()
+    }
+    let session = match move first {
+        .NeedMore { hs: hs2 } => {
+            if !amqp_tls_read_more(fd, mut rx) {
+                let _phase = hs2.abort()
+                return 0u64
+            }
+            let second_res: Result<tls.ServerProgress, tls.Error> = try { .Ok(hs2.step(mut rx, mut tx)?) } catch {
+                e => .Err(e),
+            }
+            let second = match second_res {
+                .Ok(found) => found,
+                .Err(_) => return 0u64,
+            }
+            match move second {
+                .Established { session, .. } => session,
+                .NeedMore { hs: hs3 } => {
+                    let _phase = hs3.abort()
+                    return 0u64
+                },
+            }
+        },
+        .Established { session, .. } => session,
+    }
+    if !tx.is_empty() {
+        let _sent = amqp_tls_send_all(fd, tx.view_of())
+        tx.clear()
+    }
+    // Encrypted AMQP application loop.
+    let plain = std.bytes.Bytes.new()
+    let header_seen = false
+    let stored_body: Vec<u8> = []
+    let expect_body_size: u64 = 0u64
+    let have_header = false
+    let saw_close = false
+    let rounds = 0u64
+    while !saw_close && rounds < 20000u64 && !std.tasks.scope_cancelled() {
+        rounds += 1u64
+        let opened_res: Result<tls.Opened, tls.Error> = try { .Ok(session.open(mut rx, mut plain, mut tx)?) } catch {
+            e => .Err(e),
+        }
+        let opened: Option<tls.Opened> = match opened_res {
+            .Ok(found) => .Some(found),
+            .Err(_) => .None,
+        }
+        match opened {
+            .None => {
+                session.abort()
+                return 0u64
+            },
+            .Some(.PeerClosed) => {
+                saw_close = true
+            },
+            .Some(.Data) | .Some(.Handled) => (),
+            .Some(.NeedMore) => {
+                if rx.is_empty() && plain.is_empty() {
+                    let got = amqp_tls_read_more(fd, mut rx)
+                    if !got {
+                        session.abort()
+                        return 0u64
+                    }
+                }
+            },
+        }
+        if !tx.is_empty() {
+            let _sent = amqp_tls_send_all(fd, tx.view_of())
+            tx.clear()
+        }
+        if saw_close {
+            break
+        }
+        let replies: Vec<AmqpFrame> = []
+        if !header_seen && plain.len() >= 8u64 {
+            let head: Vec<u8> = plain.view_range(0u64, 8u64).to_vec()
+            if head != amqp_protocol_header() {
+                session.abort()
+                return 0u64
+            }
+            plain.consume(8u64)
+            header_seen = true
+            let start_payload: Vec<u8> = encode_method_header(10u16, 10u16)
+            start_payload.push(0u8)
+            start_payload.push(9u8)
+            start_payload.push(0u8)
+            start_payload.push(0u8)
+            start_payload.push(0u8)
+            start_payload.push(0u8)
+            push_be32(mut start_payload, 5u32)
+            for b in std.bytes.of_str("PLAIN") {
+                start_payload.push(b)
+            }
+            push_be32(mut start_payload, 5u32)
+            for b in std.bytes.of_str("en_US") {
+                start_payload.push(b)
+            }
+            replies.push(AmqpFrame.new(FRAME_METHOD, 0u16, start_payload))
+        }
+        let decode_failed = false
+        let consumed_any = true
+        while consumed_any && !plain.is_empty() {
+            consumed_any = false
+            let try_res: Result<Option<(AmqpFrame, u64)>, AmqpError> = try { .Ok(try_decode_frame(plain.view_of(), 0u32)?) } catch {
+                e => .Err(e),
+            }
+            match try_res {
+                .Err(_) => decode_failed = true,
+                .Ok(.None) => (),
+                .Ok(.Some(pair)) => {
+                    consumed_any = true
+                    let frame = pair.0
+                    let consumed = pair.1
+                    plain.consume(consumed)
+                    if frame.frame_type == FRAME_HEADER {
+                        let decoded_res: Result<(u64, BasicProperties), AmqpError> = try { .Ok(decode_basic_properties(frame.payload.clone())?) } catch {
+                            e => .Err(e),
+                        }
+                        match decoded_res {
+                            .Ok(decoded) => {
+                                expect_body_size = decoded.0
+                                have_header = true
+                                stored_body = []
+                            },
+                            .Err(_) => decode_failed = true,
+                        }
+                    } else if frame.frame_type == FRAME_BODY {
+                        for b in frame.payload.clone() {
+                            stored_body.push(b)
+                        }
+                        let _ = expect_body_size
+                        let _ = have_header
+                    } else if frame.frame_type == FRAME_METHOD {
+                        let ids_res: Result<(u16, u16), AmqpError> = try { .Ok(read_method_id(frame.payload.clone())?) } catch {
+                            e => .Err(e),
+                        }
+                        match ids_res {
+                            .Err(_) => decode_failed = true,
+                            .Ok(ids) => {
+                                if ids.0 == 10u16 && ids.1 == 11u16 {
+                                    let tune_payload: Vec<u8> = encode_method_header(10u16, 30u16)
+                                    push_be16(mut tune_payload, 2047u16)
+                                    push_be32(mut tune_payload, 131072u32)
+                                    push_be16(mut tune_payload, 0u16)
+                                    replies.push(AmqpFrame.new(FRAME_METHOD, 0u16, tune_payload))
+                                } else if ids.0 == 10u16 && ids.1 == 40u16 {
+                                    let open_ok: Vec<u8> = encode_method_header(10u16, 41u16)
+                                    open_ok.push(0u8)
+                                    replies.push(AmqpFrame.new(FRAME_METHOD, 0u16, open_ok))
+                                } else if ids.0 == 20u16 && ids.1 == 10u16 {
+                                    let open_ok: Vec<u8> = encode_method_header(20u16, 11u16)
+                                    open_ok.push(0u8)
+                                    open_ok.push(0u8)
+                                    open_ok.push(0u8)
+                                    open_ok.push(0u8)
+                                    replies.push(AmqpFrame.new(FRAME_METHOD, frame.channel, open_ok))
+                                } else if ids.0 == 50u16 && ids.1 == 10u16 {
+                                    let declare_ok: Vec<u8> = encode_method_header(50u16, 11u16)
+                                    declare_ok.push(5u8)
+                                    for b in std.bytes.of_str("tls.q") {
+                                        declare_ok.push(b)
+                                    }
+                                    push_be32(mut declare_ok, 0u32)
+                                    push_be32(mut declare_ok, 0u32)
+                                    replies.push(AmqpFrame.new(FRAME_METHOD, frame.channel, declare_ok))
+                                } else if ids.0 == 60u16 && ids.1 == 70u16 {
+                                    let get_ok: Vec<u8> = encode_method_header(60u16, 71u16)
+                                    push_be64(mut get_ok, 1u64)
+                                    get_ok.push(0u8)
+                                    get_ok.push(0u8)
+                                    get_ok.push(5u8)
+                                    for b in std.bytes.of_str("tls.q") {
+                                        get_ok.push(b)
+                                    }
+                                    push_be32(mut get_ok, 0u32)
+                                    replies.push(AmqpFrame.new(FRAME_METHOD, frame.channel, get_ok))
+                                    let hdr_res: Result<Vec<u8>, AmqpError> = try { .Ok(encode_basic_properties(BasicProperties.new(), stored_body.len())?) } catch {
+                                        e => .Err(e),
+                                    }
+                                    match hdr_res {
+                                        .Ok(hdr) => {
+                                            replies.push(AmqpFrame.new(FRAME_HEADER, frame.channel, hdr))
+                                            replies.push(AmqpFrame.new(FRAME_BODY, frame.channel, stored_body.clone()))
+                                        },
+                                        .Err(_) => decode_failed = true,
+                                    }
+                                } else if ids.0 == 20u16 && ids.1 == 40u16 {
+                                    replies.push(AmqpFrame.new(FRAME_METHOD, frame.channel, encode_channel_close_ok()))
+                                } else if ids.0 == 10u16 && ids.1 == 50u16 {
+                                    replies.push(AmqpFrame.new(FRAME_METHOD, 0u16, encode_connection_close_ok()))
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+        }
+        if decode_failed {
+            session.abort()
+            return 0u64
+        }
+        if !replies.is_empty() {
+            let wire: Vec<u8> = []
+            let encode_failed = false
+            for reply_frame in replies {
+                let enc_res: Result<Vec<u8>, AmqpError> = try { .Ok(reply_frame.encode()?) } catch {
+                    e => .Err(e),
+                }
+                match enc_res {
+                    .Ok(encoded) => wire.push_bytes(encoded.view_of()),
+                    .Err(_) => encode_failed = true,
+                }
+            }
+            if encode_failed {
+                session.abort()
+                return 0u64
+            }
+            let out = std.bytes.Bytes.new()
+            out.reserve(tls.sealed_len(wire.len()))
+            let sealed = session.seal(wire.view_of(), mut out)
+            match sealed {
+                .Ok(()) => {
+                    let _sent = amqp_tls_send_all(fd, out.view_of())
+                },
+                .Err(_) => {
+                    session.abort()
+                    return 0u64
+                },
+            }
+        }
+    }
+    session.abort()
+    if saw_close { 1u64 } else { 0u64 }
+}
+
+/// Client side of the AMQPS loopback test, returning 1 on
+/// success. The connection is always closed and released.
+priv fn amqp_tls_client(port: u16) -> u64 needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    let store = tls.TrustStore.new()
+    let inserted = try {
+        store.insert_der(amqp_tls_hex_decode(AMQP_TLS_ROOT))?
+        true
+    } catch {
+        _ => fail AmqpError.Tls { message: "test root rejected" },
+    }
+    assert inserted
+    let roots = std.sync.Shared.new<tls.TrustStore>(move store)
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+    let cfg = AmqpConfig.new()
+        .with_host("127.0.0.1")
+        .with_port(port)
+        .with_tls(true)
+        .with_heartbeat(0u16)
+    let now = std.time.Timestamp { ns: 1800000000i64 * 1000000000 }
+    let conn = AmqpTlsConnection.connect_tls_with_roots(
+        cfg,
+        roots,
+        tls.ServerName.Dns { name: "example.test" },
+        [42u8; 32],
+        now,
+    )?
+    let ch_res: Result<AmqpTlsChannel, AmqpError> = try { .Ok(conn.open_channel()?) } catch {
+        e => .Err(e),
+    }
+    let result: Result<u64, AmqpError> = match ch_res {
+        .Ok(ch) => {
+            let body_res: Result<u64, AmqpError> = try { .Ok(amqp_tls_client_body(mut ch)?) } catch {
+                e => .Err(e),
+            }
+            ch.close()
+            ch.release()
+            body_res
+        },
+        .Err(e) => .Err(e),
+    }
+    conn.close()
+    conn.release()
+    match result {
+        .Ok(n) => n,
+        .Err(e) => fail e,
+    }
+}
+
+/// Encrypted queue declare / publish / get round trip.
+priv fn amqp_tls_client_body(mut ch: AmqpTlsChannel) -> u64 needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    let declared = ch.queue_declare("tls.q", QueueDeclareOptions.new())?
+    assert declared.queue == "tls.q"
+    ch.basic_publish("", "tls.q", BasicPublishOptions.new(), BasicProperties.new(), std.bytes.of_str("hello-tls"))?
+    match ch.basic_get("tls.q", true)? {
+        .Some(delivery) => {
+            assert delivery.routing_key == "tls.q"
+            assert std.text.from_utf8_lossy(delivery.content.clone()) == "hello-tls"
+            ch.basic_ack(delivery.delivery_tag, false)?
+            1u64
+        },
+        .None => {
+            assert false
+            0u64
+        },
+    }
+}
+
+test "tls loopback amqps handshake encrypted frame exchange" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert port != 0u16
+        let borrowed = listener.borrow()
+        let raw_listener = borrowed.raw_fd()
+        scope {
+            let tok = std.tasks.scope_token()
+            let server = fork { amqp_tls_server(raw_listener) }
+            let outcome: Result<u64, AmqpError> = try {
+                .Ok(amqp_tls_client(port)?)
+            } catch {
+                e => .Err(e),
+            }
+            tok.cancel()
+            assert server.join().is_ok()
+            match outcome {
+                .Ok(n) => assert n == 1u64,
+                .Err(e) => fail e,
+            }
+        }
+    }
 }

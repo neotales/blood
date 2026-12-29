@@ -996,3 +996,384 @@ test "encode hpub encoded matches encode hpub" {
     let no_reply = encode_hpub_encoded("orders.new", .None, encode_headers([])?, [])?
     assert no_reply == encode_hpub("orders.new", .None, [], [])?
 }
+
+// -- TLS 1.3 loopback test (STARTTLS INFO -> handshake -> encrypted frames) --
+
+/// Test leaf certificate (DNS `example.test`, ed25519, 2026-2036).
+priv const TLS_TEST_LEAF: str = "308201443081f7a00302010202146445f627b57a94948f3c64131e6e214494fef625300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a30173115301306035504030c0c6578616d706c652e74657374302a300506032b65700321009da9a7e9e477a5c0f9dda42ba089c15e3c37b6d9fda81bf09f1aa0c904a2c073a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300506032b6570034100d0ca78eaf02afe051646863b2688b30a07a7f6f2eca414957ada67647d2260bea69e1ebbe157661ca9ee736e763d033e3cb9b9db3e589c14c8e47c54714b530a"
+
+/// Test root certificate anchoring the leaf above.
+priv const TLS_TEST_ROOT: str = "3082013f3081f2a003020102021462cd07d49c852b7668efda18059855616aa4603d300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74302a300506032b657003210058c62fda4dfd055e3c2e597f4d5c9c6358c2eb6662cd0d73780363301e285f9aa3423040301d0603551d0e04160414076157fd2fba4741d3bb0cc313d07d5c6c430b4b300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300506032b65700341009bdf2f5288f5744bd3286f127905bed991649367463a4c28f7fb678aedd9bcfc786a69fbcffe4c786514a66b0145b191b19e6642e3830e57f5be43ab44421a0c"
+
+/// Test leaf ed25519 seed (32 bytes, hex).
+priv const TLS_TEST_KEY: str = "fe342124635834258ddf04d2975d9b352672b8546cfa440f384eedfa1ea9c19a"
+
+/// Decodes an even-length hex string into bytes (0 on bad digits;
+/// test-only helper for the fixed vectors above).
+priv fn tls_hex_decode_nats(text: str) -> Vec<u8> {
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i + 1u64 < bytes.len() {
+        let hi = tls_hex_nib_nats(bytes[i])
+        let lo = tls_hex_nib_nats(bytes[i + 1u64])
+        out.push((hi << 4u8) | lo)
+        i = i + 2u64
+    }
+    out
+}
+
+/// One hex digit byte to its value (0 when not a hex digit).
+priv fn tls_hex_nib_nats(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 {
+        b - 48u8
+    } else if b >= 97u8 && b <= 102u8 {
+        b - 87u8
+    } else if b >= 65u8 && b <= 70u8 {
+        b - 55u8
+    } else {
+        0u8
+    }
+}
+
+/// Sends every byte on `fd` (non-blocking, bounded attempts).
+priv fn tls_server_send_nats(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.from_vec(data.to_vec())
+    let sent = 0u64
+    let failed = false
+    let tries = 0u64
+    while sent < buf.len() && !failed && tries < 5000u64 {
+        tries += 1u64
+        let step: Option<u64> = try { .Some(std.sys.Net.send_from(fd, buf, sent)?) } catch {
+            err => {
+                let _ = err
+                .None
+            },
+        }
+        match step {
+            .Some(n) => {
+                if n == 0u64 {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                } else {
+                    sent = sent + n
+                }
+            },
+            .None => std.sys.Clock.sleep(std.time.millis(2)),
+        }
+    }
+    !failed && sent >= buf.len()
+}
+
+/// Reads once into `rx` when bytes are available (bounded
+/// attempts); false on EOF, hard error, or timeout.
+priv fn tls_server_read_nats(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let tries = 0u64
+    let got = false
+    while !got && tries < 5000u64 {
+        tries += 1u64
+        let count: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut rx, 65536u64)?) } catch {
+            std.sys.IoError { kind, .. } => {
+                if io_retryable_nats_value(kind) {
+                    .None
+                } else {
+                    .Some(0u64)
+                }
+            },
+        }
+        match count {
+            .Some(n) => {
+                if n == 0u64 {
+                    return tries < 5000u64 && false
+                }
+                got = true
+            },
+            .None => std.sys.Clock.sleep(std.time.millis(2)),
+        }
+    }
+    got
+}
+
+/// Whether an I/O kind is transient (would-block/interrupted).
+priv fn io_retryable_nats_value(kind: std.sys.IoKind) -> bool {
+    match kind {
+        std.sys.IoKind.WouldBlock => true,
+        std.sys.IoKind.Other { code } => code == std.os.EINTR,
+        _ => kind.is_interrupted(),
+    }
+}
+
+/// Loopback NATS-over-TLS server: plaintext INFO, TLS 1.3
+/// handshake via `tls.TlsServer`, then encrypted frame exchange
+/// (PING->PONG, SUB remembered, PUB echoed as MSG to that sid).
+/// Returns 1 on a clean `close_notify`, 0 on any failure.
+priv fn tls_accept_nats(raw_listener: i32) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock } {
+    let tries = 0u64
+    while tries < 5000u64 && !std.tasks.scope_cancelled() {
+        tries += 1u64
+        let lfd = std.os.from_raw(raw_listener)
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(lfd)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move lfd)
+        match next {
+            .Some(found) => return .Some(found),
+            .None => std.sys.Clock.sleep(std.time.millis(2)),
+        }
+    }
+    .None
+}
+
+priv fn tls_test_server_nats(raw_listener: i32) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let fd = match tls_accept_nats(raw_listener) {
+        .Some(found) => found,
+        .None => return 0u64,
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let _nb: bool = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let info = "INFO {\"server_id\":\"TLSLOOP\",\"version\":\"2.10.0\",\"proto\":1,\"max_payload\":1048576,\"headers\":true,\"tls_required\":true,\"nonce\":\"tls-test-nonce\"}\r\n"
+    if !tls_server_send_nats(fd, std.bytes.of_str(info).view_of()) {
+        return 0u64
+    }
+    let leaf_key = arr32_from(tls_hex_decode_nats(TLS_TEST_KEY), 0u64)
+    let identity = tls.ServerIdentity {
+        chain: [tls_hex_decode_nats(TLS_TEST_LEAF)],
+        key: tls.ServerKey.ed25519(leaf_key),
+        names: ["example.test"],
+    }
+    let listener_cfg = tls.ServerConfig {
+        identities: [move identity],
+        fallback: .Some(0),
+        alpn: [],
+    }
+    let listener_res: Result<tls.TlsServer, tls.ServerConfigError> = try { .Ok(tls.TlsServer.from_config(listener_cfg)?) } catch {
+        e => .Err(e),
+    }
+    let listener = match listener_res {
+        .Ok(found) => found,
+        .Err(_) => return 0u64,
+    }
+    let hs = listener.handshake([7u8; 32])
+    listener.close()
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    if !tls_server_read_nats(fd, mut rx) {
+        let _phase = hs.abort()
+        return 0u64
+    }
+    let first_res: Result<tls.ServerProgress, tls.Error> = try { .Ok(hs.step(mut rx, mut tx)?) } catch {
+        e => .Err(e),
+    }
+    let first = match first_res {
+        .Ok(found) => found,
+        .Err(_) => return 0u64,
+    }
+    if !tx.is_empty() {
+        let _sent = tls_server_send_nats(fd, tx.view_of())
+        tx.clear()
+    }
+    let session = match move first {
+        .NeedMore { hs: hs2 } => {
+            if !tls_server_read_nats(fd, mut rx) {
+                let _phase = hs2.abort()
+                        return 0u64
+            }
+            let second_res: Result<tls.ServerProgress, tls.Error> = try { .Ok(hs2.step(mut rx, mut tx)?) } catch {
+                e => .Err(e),
+            }
+            let second = match second_res {
+                .Ok(found) => found,
+                .Err(_) => return 0u64,
+            }
+            match move second {
+                .Established { session, .. } => session,
+                .NeedMore { hs: hs3 } => {
+                    let _phase = hs3.abort()
+                                return 0u64
+                },
+            }
+        },
+        .Established { session, .. } => session,
+    }
+    if !tx.is_empty() {
+        let _sent = tls_server_send_nats(fd, tx.view_of())
+        tx.clear()
+    }
+    // Encrypted application loop.
+    let plain = std.bytes.Bytes.new()
+    let pending_text: str = ""
+    let sub_sid: u64 = 0u64
+    let pub_subject: str = ""
+    let pub_len_state: u64 = 0u64
+    let awaiting_payload = false
+    let saw_close = false
+    let rounds = 0u64
+    while !saw_close && rounds < 20000u64 && !std.tasks.scope_cancelled() {
+        rounds += 1u64
+        let opened_res: Result<tls.Opened, tls.Error> = try { .Ok(session.open(mut rx, mut plain, mut tx)?) } catch {
+            e => .Err(e),
+        }
+        let opened: Option<tls.Opened> = match opened_res {
+            .Ok(found) => .Some(found),
+            .Err(_) => .None,
+        }
+        match opened {
+            .None => {
+                        session.abort()
+                return 0u64
+            },
+            .Some(.PeerClosed) => {
+                saw_close = true
+            },
+            .Some(.Data) | .Some(.Handled) => (),
+            .Some(.NeedMore) => {
+                if rx.is_empty() {
+                    let got = tls_server_read_nats(fd, mut rx)
+                    if !got {
+                        session.abort()
+                                        return 0u64
+                    }
+                }
+            },
+        }
+        if !tx.is_empty() {
+            let _sent = tls_server_send_nats(fd, tx.view_of())
+            tx.clear()
+        }
+        if !plain.is_empty() {
+            pending_text.push(std.text.from_utf8_lossy(plain.view_of()))
+            plain.clear()
+            let replies: str = ""
+            while pending_text.contains("\r\n") {
+                let at = find_crlf(std.bytes.of_str(pending_text), 0u64) ?? pending_text.len()
+                let line: str = pending_text[0u64..at].clone()
+                pending_text = pending_text[(at + 2u64)..].clone()
+                if awaiting_payload {
+                    awaiting_payload = false
+                    if sub_sid != 0u64 {
+                        replies.push("MSG ${pub_subject} ${sub_sid} ${pub_len_state}\r\n${line}\r\n")
+                    }
+                } else if line == "PING" {
+                    replies.push("PONG\r\n")
+                } else if line.starts_with("SUB ") {
+                    let parts = line.split(" ")
+                    if parts.len() >= 3u64 {
+                        sub_sid = parse_u64_text(parts[parts.len() - 1u64].clone()) ?? sub_sid
+                    }
+                } else if line.starts_with("PUB ") {
+                    let parts = line.split(" ")
+                    if parts.len() >= 3u64 {
+                        pub_subject = parts[1u64].clone()
+                        pub_len_state = parse_u64_text(parts[parts.len() - 1u64].clone()) ?? 0u64
+                        awaiting_payload = true
+                    }
+                }
+            }
+            if !replies.is_empty() {
+                let out = std.bytes.Bytes.new()
+                out.reserve(tls.sealed_len(replies.len()))
+                let sealed = session.seal(std.bytes.of_str(replies).view_of(), mut out)
+                match sealed {
+                    .Ok(()) => {
+                        let _sent = tls_server_send_nats(fd, out.view_of())
+                    },
+                    .Err(_) => {
+                        session.abort()
+                                        return 0u64
+                    },
+                }
+            }
+        }
+    }
+    session.abort()
+    if saw_close { 1u64 } else { 0u64 }
+}
+
+/// Client side of the TLS loopback test, returning 1 on success.
+priv fn tls_test_client_nats(port: u16) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, tls.Tls } fails { NatsError } {
+    let store = tls.TrustStore.new()
+    let inserted = try {
+        store.insert_der(tls_hex_decode_nats(TLS_TEST_ROOT))?
+        true
+    } catch {
+        _ => fail NatsError.Tls { message: "test root rejected" },
+    }
+    assert inserted
+    let roots = std.sync.Shared.new<tls.TrustStore>(move store)
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+    let cfg = NatsConfig.new()
+        .with_host("127.0.0.1")
+        .with_port(port)
+        .with_tls(true)
+    let now = std.time.Timestamp { ns: 1800000000i64 * 1000000000 }
+    let client = NatsTlsClient.connect_tls_with_roots(
+        cfg,
+        roots,
+        tls.ServerName.Dns { name: "example.test" },
+        [42u8; 32],
+        now,
+    )?
+    let result: Result<u64, NatsError> = try { .Ok(tls_test_client_body(mut client)?) } catch {
+        e => .Err(e),
+    }
+    client.close()
+    tls_consume_tls_client_nats(move client)
+    match result {
+        .Ok(n) => n,
+        .Err(e) => fail e,
+    }
+}
+
+/// Encrypted PUB/SUB/MSG, PING/PONG and request-reply rounds.
+priv fn tls_test_client_body(mut client: NatsTlsClient) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } fails { NatsError } {
+    assert client.is_tls_alive()
+    let info = client.server_info()
+    assert info.server_id == "TLSLOOP"
+    assert info.tls_required
+    let sub = client.subscribe("tls.echo")?
+    client.flush()?
+    client.publish("tls.echo", std.bytes.of_str("hello-tls"))?
+    client.flush()?
+    match sub.next_message(mut client, 5000u64)? {
+        .Some(msg) => {
+            assert msg.subject == "tls.echo"
+            assert msg.payload_text() == "hello-tls"
+        },
+        .None => assert false,
+    }
+    let reply = client.request("tls.echo", std.bytes.of_str("req-tls"), 5000u64)?
+    assert reply.payload_text() == "req-tls"
+    sub.unsubscribe(mut client, .None)?
+    client.flush()?
+    1u64
+}
+
+test "tls loopback nats handshake encrypted pub sub ping and request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert port != 0u16
+        let borrowed = listener.borrow()
+        let raw_listener = borrowed.raw_fd()
+        scope {
+            let tok = std.tasks.scope_token()
+            let server = fork { tls_test_server_nats(raw_listener) }
+            let outcome: Result<u64, NatsError> = try {
+                .Ok(tls_test_client_nats(port)?)
+            } catch {
+                e => .Err(e),
+            }
+            tok.cancel()
+            assert server.join().is_ok()
+            match outcome {
+                .Ok(n) => assert n == 1u64,
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
