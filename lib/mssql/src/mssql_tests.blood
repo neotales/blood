@@ -1951,13 +1951,41 @@ priv fn tls_srv_next_message(raw_fd: i32, mut session: tls.Session, mut rx: std.
     (0u64, [])
 }
 
-/// Seals `framed` under the session and sends the ciphertext.
-priv fn tls_srv_send_sealed(raw_fd: i32, mut session: tls.Session, framed: Vec<u8>) -> u64 needs { std.sys.Net, std.sys.Clock } {
+/// Sends `bytes` in tiny 17-byte chunks with a brief yield
+/// between chunks, so a single TLS record arrives split
+/// across many TCP segments at the peer.
+priv fn tls_srv_send_fragmented(raw_fd: i32, move bytes: Vec<u8>) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let offset: u64 = 0u64
+    while offset < bytes.len() {
+        let remaining = bytes.len() - offset
+        let take = if remaining > 17u64 { 17u64 } else { remaining }
+        let chunk: Vec<u8> = bytes[offset..offset + take].to_vec()
+        if tls_srv_send(raw_fd, chunk) == 0u64 {
+            return 0u64
+        }
+        offset += take
+        if offset < bytes.len() {
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+    1u64
+}
+
+/// Seals `framed` under the session and sends the ciphertext,
+/// in 17-byte fragmented chunks when `fragmented` is set.
+priv fn tls_srv_send_sealed(raw_fd: i32, mut session: tls.Session, framed: Vec<u8>, fragmented: bool) -> u64 needs { std.sys.Net, std.sys.Clock } {
     let tx = std.bytes.Bytes.new()
     tx.reserve(tls.sealed_len(framed.len()))
     let result = session.seal(framed, mut tx)
     match result {
-        .Ok(()) => tls_srv_send(raw_fd, std.bytes.Bytes.into_vec(move tx)),
+        .Ok(()) => {
+            let ciphertext = std.bytes.Bytes.into_vec(move tx)
+            if fragmented {
+                tls_srv_send_fragmented(raw_fd, move ciphertext)
+            } else {
+                tls_srv_send(raw_fd, move ciphertext)
+            }
+        }
         .Err(_) => 0u64,
     }
 }
@@ -1989,7 +2017,7 @@ priv fn tls_unit_result_payload() -> Vec<u8> {
 /// connection. Returns a bitmask: bit0 TLS established,
 /// bit1 encrypted PRELOGIN, bit2 encrypted LOGIN7,
 /// bit3 encrypted query, bit4 close_notify.
-priv fn tls_unit_handle_peer(peer: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.Clock } {
+priv fn tls_unit_handle_peer(peer: std.os.Fd, fragmented: bool) -> u64 needs { std.sys.Net, std.sys.Clock } {
     let borrowed = peer.borrow()
     let raw_peer = borrowed.raw_fd()
     let ready: bool = try {
@@ -2035,7 +2063,7 @@ priv fn tls_unit_handle_peer(peer: std.os.Fd) -> u64 needs { std.sys.Net, std.sy
             return mask
         }
     }
-    if tls_srv_send_sealed(raw_peer, mut live_session, prelogin_reply) == 0u64 {
+    if tls_srv_send_sealed(raw_peer, mut live_session, prelogin_reply, fragmented) == 0u64 {
         live_session.abort()
         return mask
     }
@@ -2052,7 +2080,7 @@ priv fn tls_unit_handle_peer(peer: std.os.Fd) -> u64 needs { std.sys.Net, std.sy
             return mask
         }
     }
-    if tls_srv_send_sealed(raw_peer, mut live_session, login_reply) == 0u64 {
+    if tls_srv_send_sealed(raw_peer, mut live_session, login_reply, fragmented) == 0u64 {
         live_session.abort()
         return mask
     }
@@ -2073,7 +2101,7 @@ priv fn tls_unit_handle_peer(peer: std.os.Fd) -> u64 needs { std.sys.Net, std.sy
                 let reply: Vec<u8> = try { encode_packets(PACKET_TABULAR_RESULT, tls_unit_result_payload(), 1u8, 4096u16)? } catch {
                     MssqlError.InvalidConfig { .. } | MssqlError.Connection { .. } | MssqlError.Protocol { .. } | MssqlError.Server { .. } | MssqlError.TypeMismatch { .. } | MssqlError.NotFound { .. } => []
                 }
-                if reply.is_empty() || tls_srv_send_sealed(raw_peer, mut live_session, reply) == 0u64 {
+                if reply.is_empty() || tls_srv_send_sealed(raw_peer, mut live_session, reply, fragmented) == 0u64 {
                     break
                 }
             }
@@ -2089,7 +2117,7 @@ priv fn tls_unit_handle_peer(peer: std.os.Fd) -> u64 needs { std.sys.Net, std.sy
 
 /// Server entry run in the forked task: accepts one loopback
 /// connection and hands it to `tls_unit_handle_peer`.
-priv fn tls_unit_serve(listener: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.Clock } {
+priv fn tls_unit_serve(listener: std.os.Fd, fragmented: bool) -> u64 needs { std.sys.Net, std.sys.Clock } {
     let borrowed = listener.borrow()
     let raw_listener = borrowed.raw_fd()
     let ready: bool = try {
@@ -2111,7 +2139,7 @@ priv fn tls_unit_serve(listener: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.
         let _raw_back = std.os.into_raw(lfd)
         match next {
             .Some(peer_fd) => {
-                let mask = tls_unit_handle_peer(peer_fd)
+                let mask = tls_unit_handle_peer(peer_fd, fragmented)
                 std.sys.Net.close_quiet(move peer_fd)
                 return mask
             }
@@ -2136,7 +2164,53 @@ test "mssql TDS 8.0 strict TLS handshake encrypted prelogin login7 query and clo
         let mask: u64 = 0u64
         scope {
             let tok = std.tasks.scope_token()
-            let server = fork { tls_unit_serve(listener) }
+            let server = fork { tls_unit_serve(listener, false) }
+            let outcome: Result<(), MssqlError> = try {
+                let cfg = MssqlConfig.for_database("sa", "127.0.0.1", port.to_u64(), "master")
+                    .with_password("BloodTest123!")
+                    .with_encrypt(.Strict)
+                    .with_connect_timeout_ms(10000u64)
+                    .with_io_timeout_ms(10000u64)
+                let conn = MssqlTlsConnection.connect_tls_named(cfg, roots, "example.test")?
+                errdefer conn.close()
+                assert conn.is_established()
+                conn.ping()?
+                let rows = conn.query_simple("SELECT 1")?
+                assert rows.len() == 1u64
+                assert rows[0u64].clone().get_i64("id")? == 42i64
+                assert rows[0u64].clone().get_str("name")? == "hi"
+                conn.close()
+                .Ok(())
+            } catch {
+                e => .Err(e.clone()),
+            }
+            mask = server.join_ok()
+            tok.cancel()
+            match outcome {
+                .Ok(()) => (),
+                .Err(err) => fail err,
+            }
+        }
+        assert mask & 1u64 != 0u64
+        assert mask & 2u64 != 0u64
+        assert mask & 4u64 != 0u64
+        assert mask & 8u64 != 0u64
+        assert mask & 16u64 != 0u64
+    }
+}
+
+test "mssql TDS 8.0 strict TLS fragmented records split across TCP segments decode cleanly" {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
+        let roots = tls_unit_roots()?
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert port != 0u16
+        let mask: u64 = 0u64
+        scope {
+            let tok = std.tasks.scope_token()
+            let server = fork { tls_unit_serve(listener, true) }
             let outcome: Result<(), MssqlError> = try {
                 let cfg = MssqlConfig.for_database("sa", "127.0.0.1", port.to_u64(), "master")
                     .with_password("BloodTest123!")
