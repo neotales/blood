@@ -17,6 +17,9 @@ namespace neotales.auth.webauthn
 // Blood's crypto is pre-alpha and unaudited; do not use in
 // production.
 
+/// Maximum accepted `attestationObject` CBOR size in bytes (128 KiB).
+pub const MAX_ATTESTATION_OBJECT_BYTES: u64 = 131072u64
+
 /// Caller expectations for `verify_registration`.
 pub struct RegistrationVerifyOptions {
     /// The relying-party id the ceremony was performed for.
@@ -203,7 +206,7 @@ priv fn att_stmt_certs(stmt: neotales.cbor.CborValue) -> Vec<neotales.x509.Certi
         .Some(_) => fail WebAuthnError.InvalidAttestationStatement,
         .None => fail WebAuthnError.InvalidAttestationStatement,
     }
-    if items.is_empty() {
+    if items.is_empty() || items.len() > neotales.x509.MAX_CHAIN_CERTIFICATES {
         fail WebAuthnError.InvalidAttestationStatement
     }
     let certs: Vec<neotales.x509.Certificate> = []
@@ -287,10 +290,104 @@ priv fn read_tlv(bytes: [u8], at: u64, end: u64) -> Option<(u8, u64, u64, u64)> 
     .Some((tag, pos, pos + len, pos + len))
 }
 
+/// The bit length of the RSA modulus inside an SPKI DER value:
+/// `SEQ { alg SEQ, BIT STRING { SEQ { INTEGER n, INTEGER e } } }`.
+/// DER sign-pad zero bytes on `n` are skipped before counting
+/// bits, so a 2047-bit modulus (256 bytes, first byte `0x7F`)
+/// reports 2047. `.None` when the SPKI does not have that shape.
+priv fn rsa_modulus_bit_len(pk: neotales.x509.PublicKey) -> Option<u64> {
+    let der = pk.to_spki_der()
+    let (outer_tag, outer_at, outer_end, outer_total) = read_tlv(der, 0u64, der.len())?
+    if outer_tag != 0x30u8 || outer_total != der.len() {
+        return .None
+    }
+    let (_alg_tag, _alg_at, _alg_end, alg_total) = read_tlv(der, outer_at, outer_end)?
+    let (bits_tag, bits_at, bits_end, _bits_total) = read_tlv(der, alg_total, outer_end)?
+    if bits_tag != 0x03u8 || bits_at >= bits_end || der[bits_at] != 0u8 {
+        return .None
+    }
+    let (seq_tag, seq_at, seq_end, _seq_total) = read_tlv(der, bits_at + 1u64, bits_end)?
+    if seq_tag != 0x30u8 {
+        return .None
+    }
+    let (int_tag, int_at, int_end, _int_total) = read_tlv(der, seq_at, seq_end)?
+    if int_tag != 0x02u8 {
+        return .None
+    }
+    let first: u64 = int_at
+    while first < int_end && der[first] == 0u8 {
+        first += 1u64
+    }
+    if first >= int_end {
+        return .None
+    }
+    let leading: u64 = der[first].to_u64()
+    let bits: u64 = 0u64
+    while leading != 0u64 {
+        bits += 1u64
+        leading >>= 1u64
+    }
+    .Some((int_end - first - 1u64) * 8u64 + bits)
+}
+
+/// Whether RSA public key `pk` has a modulus of at least 2048 bits.
+priv fn rsa_modulus_at_least_2048(pk: neotales.x509.PublicKey) -> bool {
+    match rsa_modulus_bit_len(pk) {
+        .Some(bits) => bits >= 2048u64,
+        .None => false,
+    }
+}
+
+/// Require the stored key of an assertion to use one of the four
+/// WebAuthn algorithms `verify_assertion` supports: Ed25519,
+/// ECDSA P-256, ECDSA P-384, or RSA with a modulus of at least
+/// 2048 bits. Fails with `UnsupportedAlgorithm` otherwise.
+priv fn check_assertion_algorithm(pk: neotales.x509.PublicKey) -> () fails { WebAuthnError } {
+    match pk.algorithm() {
+        .Ed25519 => {}
+        .EcdsaP256 => {}
+        .EcdsaP384 => {}
+        .Rsa => {
+            if !rsa_modulus_at_least_2048(pk) {
+                fail WebAuthnError.UnsupportedAlgorithm
+            }
+        }
+        _ => fail WebAuthnError.UnsupportedAlgorithm,
+    }
+    ()
+}
+
+/// The packed-attestation AAGUID extension OID
+/// (`id-fido-gen-ce-aaguid`, 1.3.6.1.4.1.45724.1.1.4).
+priv const AAGUID_EXT_OID: [u32; 10] = [1u32, 3u32, 6u32, 1u32, 4u32, 1u32, 45724u32, 1u32, 1u32, 4u32]
+
+/// When the packed leaf `x5c[0]` carries the AAGUID extension, its
+/// DER `OCTET STRING` value (16 bytes) must equal `aaguid` under
+/// `std.crypto.ct_eq`. A malformed or mismatching extension fails
+/// with `InvalidAttestationCertificate`.
+priv fn check_aaguid_extension(leaf: neotales.x509.Certificate, aaguid: [u8; 16]) -> () fails { WebAuthnError } {
+    let ext = match leaf.extension_value(AAGUID_EXT_OID) {
+        .Some(v) => v,
+        .None => return (),
+    }
+    let parsed = read_tlv(ext, 0u64, ext.len())
+    let (tag, at, end, total) = match parsed {
+        .Some(t) => t,
+        .None => fail WebAuthnError.InvalidAttestationCertificate,
+    }
+    if tag != 0x04u8 || total != ext.len() || end - at != 16u64 {
+        fail WebAuthnError.InvalidAttestationCertificate
+    }
+    if !std.crypto.ct_eq(ext[at..end].to_vec(), aaguid) {
+        fail WebAuthnError.InvalidAttestationCertificate
+    }
+    ()
+}
+
 /// Extract the nonce from an Apple attestation leaf extension
-/// value: `SEQUENCE { [1] OCTET STRING }`, accepting both the
+/// value: `SEQUENCE { [1] EXPLICIT OCTET STRING }`. Only the strict
 /// EXPLICIT form (`A1` wrapping an OCTET STRING, as Apple emits)
-/// and the IMPLICIT form (`81` carrying the nonce bytes directly).
+/// is accepted; the IMPLICIT `81` form is rejected.
 priv fn apple_nonce_from_extension(ext: [u8]) -> Option<Vec<u8>> {
     let (tag, content_at, content_end, total_end) = read_tlv(ext, 0u64, ext.len())?
     if tag != 0x30u8 || total_end != ext.len() {
@@ -306,8 +403,6 @@ priv fn apple_nonce_from_extension(ext: [u8]) -> Option<Vec<u8>> {
             return .None
         }
         .Some(ext[octet_at..octet_end].to_vec())
-    } else if inner_tag == 0x81u8 {
-        .Some(ext[inner_at..inner_end].to_vec())
     } else {
         .None
     }
@@ -362,12 +457,26 @@ priv fn verify_attestation(
                 }
                 .None => {}
             }
+            check_aaguid_extension(leaf, auth.aaguid)?
+            match leaf_key.algorithm() {
+                .Rsa => {
+                    if !rsa_modulus_at_least_2048(leaf_key) {
+                        fail WebAuthnError.InvalidAttestationCertificate
+                    }
+                }
+                _ => {}
+            }
             check_signature(leaf_key, signed_data, sig)?
             check_cert_validity(certs, now_unix)?
             return certs
         }
         // Self-attestation: the credential key signs for itself and
-        // `alg` must be the credential key's own algorithm.
+        // `alg` must be the credential key's own algorithm. An
+        // `ecdaaKeyId` member is ECDAA attestation, which this
+        // package does not verify, and is rejected here.
+        if stmt.map_get_text("ecdaaKeyId").is_some() {
+            fail WebAuthnError.InvalidAttestationStatement
+        }
         if alg != cose_key.alg().value() {
             fail WebAuthnError.UnsupportedAlgorithm
         }
@@ -437,7 +546,8 @@ priv fn verify_attestation(
 /// raw `clientDataJSON`. See `RegistrationVerifyOptions` and the
 /// module notes for exactly what is checked.
 pub fn verify_registration(attestation_object_cbor: [u8], client_data_json: [u8], opts: RegistrationVerifyOptions) -> VerifiedRegistration fails { WebAuthnError } {
-    let decoded_result = try neotales.cbor.decode(attestation_object_cbor)
+    let limits = neotales.cbor.CborLimits { max_bytes: MAX_ATTESTATION_OBJECT_BYTES, ..neotales.cbor.CborLimits.new() }
+    let decoded_result = try neotales.cbor.decode_with_limits(attestation_object_cbor, limits)
     let att_object = match move decoded_result {
         .Ok(v) => v,
         .Err(_) => fail WebAuthnError.MalformedCbor,
@@ -493,7 +603,10 @@ pub fn verify_registration(attestation_object_cbor: [u8], client_data_json: [u8]
 /// outputs; `signature` is the authenticator's signature over
 /// `authenticator_data || SHA-256(client_data_json)` under
 /// `stored_public_key`, and `opts.stored_sign_count` is the counter
-/// persisted from the previous assertion. A non-increasing counter
+/// persisted from the previous assertion. Only the four WebAuthn
+/// algorithms are accepted for `stored_public_key` (Ed25519, ES256,
+/// ES384, and RS256 with a modulus of at least 2048 bits); any other
+/// key fails with `UnsupportedAlgorithm`. A non-increasing counter
 /// (when either side is non-zero) fails with `SignCountRollback`;
 /// two zero counters pass, as many synced passkeys report 0.
 pub fn verify_assertion(authenticator_data: [u8], client_data_json: [u8], signature: [u8], stored_public_key: neotales.x509.PublicKey, opts: AssertionVerifyOptions) -> VerifiedAssertion fails { WebAuthnError } {
@@ -503,6 +616,7 @@ pub fn verify_assertion(authenticator_data: [u8], client_data_json: [u8], signat
     check_user_flags(auth, opts.require_user_verification)?
     let client_data_hash = std.crypto.sha256(client_data_json)
     let signed_data = concat_bytes(authenticator_data, client_data_hash)
+    check_assertion_algorithm(stored_public_key)?
     check_signature(stored_public_key, signed_data, signature)?
     if auth.sign_count > 0u32 || opts.stored_sign_count > 0u32 {
         if auth.sign_count <= opts.stored_sign_count {
