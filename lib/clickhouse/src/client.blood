@@ -280,6 +280,13 @@ priv fn tcp_round_trip(address: str, request: ClickhouseRequest, timeout_ms: u64
 /// encoder emits. Hostnames are resolved via `std.sys.Dns`. A
 /// 30 second overall timeout bounds connect, send, and read;
 /// use `ClickhouseTransport.TcpTimeout` for a different budget.
+///
+/// Warning: this layer speaks plaintext HTTP and cannot see the
+/// client's configured `tls` flag. Pairing it (or `TcpTimeout`)
+/// with a `tls == true` config sends the password unencrypted
+/// to `address` — prefer `ClickhouseTransport.TcpForConfig`
+/// (which fails closed on `tls == true`), the `*_tls` client
+/// methods, or the `ClickhouseTransport.Https` layer.
 pub layer ClickhouseTransport.Tcp(move address: str): ClickhouseTransport needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
     fn round_trip(request: ClickhouseRequest) -> ClickhouseResponse fails { ClickhouseError } {
         request.validate()?
@@ -294,10 +301,37 @@ pub layer ClickhouseTransport.Tcp(move address: str): ClickhouseTransport needs 
 /// The plain-TCP layer with an explicit overall timeout in
 /// milliseconds (connect + send + read). `0` falls back to the
 /// 30 second default rather than waiting forever.
+///
+/// Warning: like `ClickhouseTransport.Tcp`, this layer speaks
+/// plaintext and cannot see a `tls == true` config — pairing
+/// the two sends credentials in clear. Prefer
+/// `ClickhouseTransport.TcpForConfig` (fails closed on
+/// `tls == true`), the `*_tls` methods, or the `Https` layer.
 pub layer ClickhouseTransport.TcpTimeout(move address: str, move timeout_ms: u64): ClickhouseTransport needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
     fn round_trip(request: ClickhouseRequest) -> ClickhouseResponse fails { ClickhouseError } {
         request.validate()?
         let effective_ms = if timeout_ms == 0u64 { 30000u64 } else { timeout_ms }
+        let literal = resolve_authority_dns(address)?
+        tcp_exchange(literal, request, effective_ms)?
+    }
+    fn recorded() -> Vec<ClickhouseRequest> {
+        []
+    }
+}
+
+/// The plain-TCP layer bound to a `ClickhouseConfig`: uses the
+/// config's `timeout_ms` and fails closed with `Connection` on
+/// a `tls == true` config (never sending the password in
+/// plaintext), exactly like the plaintext direct-client methods
+/// — use the `*_tls` methods or the
+/// `ClickhouseTransport.Https` layer for TLS configs.
+pub layer ClickhouseTransport.TcpForConfig(move address: str, config: ClickhouseConfig): ClickhouseTransport needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    fn round_trip(request: ClickhouseRequest) -> ClickhouseResponse fails { ClickhouseError } {
+        if config.tls {
+            fail ClickhouseError.Connection { message: "clickhouse tls config requires the *_tls methods or the Https transport; refusing plaintext downgrade" }
+        }
+        request.validate()?
+        let effective_ms = if config.timeout_ms == 0u64 { 30000u64 } else { config.timeout_ms }
         let literal = resolve_authority_dns(address)?
         tcp_exchange(literal, request, effective_ms)?
     }
@@ -372,8 +406,9 @@ priv fn tls_server_name_host(cfg: ClickhouseConfig) -> str {
 /// One TLS exchange with an already-resolved numeric `literal`
 /// address: TLS 1.3 client handshake against `server_name`
 /// verifying against `roots`, seal the request, read one
-/// HTTP/1.1 response until the peer's `close_notify` (or
-/// transport EOF), bounded by `DEFAULT_MAX_RESPONSE_BYTES` on
+/// HTTP/1.1 response until the peer's authenticated
+/// `close_notify` (unauthenticated TCP EOF without it fails),
+/// bounded by `DEFAULT_MAX_RESPONSE_BYTES` on
 /// the plaintext and one saturating deadline (`timeout_ms`,
 /// 0 = 30s default). The sans-I/O `tls.Tls` engine is driven
 /// with non-blocking socket I/O and 1 ms would-block backoff;
@@ -419,6 +454,11 @@ priv fn tcp_exchange_tls(literal: str, server_name: str, roots: std.sync.Shared<
         let step_outcome: Result<tls.Step, tls.Error> = try { .Ok(tls.Tls.step(conn, mut rx, mut tx)?) } catch { e => .Err(e) }
         match step_outcome {
             .Err(_) => {
+                // Best-effort flush of any fatal alert the engine
+                // queued before failing, so the peer learns why.
+                if !tx.is_empty() {
+                    let _ = tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move tx))
+                }
                 tls.Tls.close(move conn)
                 fail ClickhouseError.Connection { message: "clickhouse tls handshake failed" }
             }
@@ -426,6 +466,19 @@ priv fn tcp_exchange_tls(literal: str, server_name: str, roots: std.sync.Shared<
             .Ok(.NeedMore) => (),
         }
         if established {
+            // Flush the client's Finished flight right away,
+            // before sealing any application data.
+            if !tx.is_empty() {
+                let flushed: Result<(), ClickhouseError> = tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move tx))
+                tx = []
+                match flushed {
+                    .Ok(()) => (),
+                    .Err(err) => {
+                        tls.Tls.close(move conn)
+                        fail err.clone()
+                    },
+                }
+            }
             break
         }
         match tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move tx)) {
@@ -478,6 +531,11 @@ priv fn tcp_exchange_tls(literal: str, server_name: str, roots: std.sync.Shared<
         let opened_outcome: Result<tls.Opened, tls.Error> = try { .Ok(tls.Tls.open_record(conn, mut rx, mut plain, mut tx)?) } catch { e => .Err(e) }
         match opened_outcome {
             .Err(_) => {
+                // Best-effort flush of any fatal alert the engine
+                // queued before failing, so the peer learns why.
+                if !tx.is_empty() {
+                    let _ = tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move tx))
+                }
                 tls.Tls.close(move conn)
                 fail ClickhouseError.Connection { message: "clickhouse tls response failed" }
             }
@@ -500,7 +558,14 @@ priv fn tcp_exchange_tls(literal: str, server_name: str, roots: std.sync.Shared<
                 if rx.is_empty() {
                     match tls_recv_into(fd, deadline_ns, mut rx) {
                         .Ok(true) => (),
-                        .Ok(false) => done = true,
+                        .Ok(false) => {
+                            // RFC 8446 §6.1 truncation protection:
+                            // unauthenticated TCP EOF without
+                            // close_notify must never end the
+                            // response cleanly.
+                            tls.Tls.close(move conn)
+                            fail ClickhouseError.Connection { message: "clickhouse tls peer closed without close_notify" }
+                        }
                         .Err(err) => {
                             tls.Tls.close(move conn)
                             fail err.clone()
@@ -515,7 +580,14 @@ priv fn tcp_exchange_tls(literal: str, server_name: str, roots: std.sync.Shared<
                 }
                 match tls_recv_into(fd, deadline_ns, mut rx) {
                     .Ok(true) => (),
-                    .Ok(false) => done = true,
+                    .Ok(false) => {
+                        // RFC 8446 §6.1 truncation protection:
+                        // unauthenticated TCP EOF without
+                        // close_notify must never end the
+                        // response cleanly.
+                        tls.Tls.close(move conn)
+                        fail ClickhouseError.Connection { message: "clickhouse tls peer closed without close_notify" }
+                    }
                     .Err(err) => {
                         tls.Tls.close(move conn)
                         fail err.clone()
@@ -606,9 +678,15 @@ pub struct ClickhouseClient {
 /// Creates a client for `cfg`, validating it first. A
 /// `cfg.tls == true` config is accepted: the `*_tls` methods
 /// (and the `ClickhouseTransport.Https` layer) speak real TLS
-/// 1.3 over it. The plaintext direct methods and the `Tcp`
-/// transport never downgrade a TLS config — they fail closed
-/// with `Connection` instead of sending credentials in clear.
+/// 1.3 over it. The plaintext direct methods never downgrade
+/// a TLS config — they fail closed with `Connection` instead
+/// of sending credentials in clear. Warning: the plaintext
+/// `ClickhouseTransport.Tcp` / `TcpTimeout` layers cannot see
+/// `cfg.tls`, so pairing them with a `tls == true` client (via
+/// the `*_via` methods) would send the password in clear —
+/// never do that; use `ClickhouseTransport.TcpForConfig`
+/// (fails closed on `tls == true`), the `*_tls` methods, or
+/// the `Https` layer instead.
 pub fn ClickhouseClient.new(cfg: ClickhouseConfig) -> ClickhouseClient fails { ClickhouseError } {
     cfg.validate()?
     ClickhouseClient { config_state: cfg.clone() }
