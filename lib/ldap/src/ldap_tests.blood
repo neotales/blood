@@ -104,13 +104,16 @@ test "ber length encodings" {
 }
 
 test "ber integer round trips" {
-    for v in [0i64, 1i64, -1i64, 42i64, 127i64, 128i64, -128i64, -129i64, 255i64, 256i64, 32767i64, -32768i64, 65535i64, 2147483647i64, -2147483648i64, 9223372036854775807i64] {
+    for v in [0i64, 1i64, -1i64, 42i64, 127i64, 128i64, -128i64, -129i64, 255i64, 256i64, 32767i64, -32768i64, 65535i64, 2147483647i64, -2147483648i64, 9223372036854775807i64, i64.MIN] {
         let decoded = decode_ber_value(ber_integer(v))?
         assert decoded.is_universal(BER_TAG_INTEGER)
         assert decoded.as_i64()? == v
         let enum_decoded = decode_ber_value(ber_enumerated(v))?
         assert enum_decoded.as_i64()? == v
     }
+    // i64::MIN is the one value whose magnitude has no positive form.
+    assert ber_integer(i64.MIN) == [2u8, 8u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert decode_ber_value(ber_integer(i64.MIN))?.as_i64()? == i64.MIN
 }
 
 test "ber values round trip through nested structures" {
@@ -231,7 +234,11 @@ test "search filter ber encoding is exact and round trips" {
     assert encode_search_filter(SearchFilter.Present { attribute: "mail" })? == [135u8, 4u8, 109u8, 97u8, 105u8, 108u8]
     assert encode_search_filter(SearchFilter.EqualityMatch { attribute: "uid", value: "alice" })? == [163u8, 12u8, 4u8, 3u8, 117u8, 105u8, 100u8, 4u8, 5u8, 97u8, 108u8, 105u8, 99u8, 101u8]
     let substr = encode_search_filter(SearchFilter.Substrings { attribute: "cn", initial: .Some("foo"), any: [], last: .Some("bar") })?
-    assert substr == [164u8, 14u8, 4u8, 2u8, 99u8, 110u8, 128u8, 3u8, 102u8, 111u8, 111u8, 130u8, 3u8, 98u8, 97u8, 114u8]
+    // [4] { attr OCTET STRING, SEQUENCE { [0] "foo", [2] "bar" } }
+    assert substr == [164u8, 16u8, 4u8, 2u8, 99u8, 110u8, 48u8, 10u8, 128u8, 3u8, 102u8, 111u8, 111u8, 130u8, 3u8, 98u8, 97u8, 114u8]
+    // (cn=a*b*c*d): each `any` piece is its own primitive [1] (0x81).
+    let substr_any = encode_search_filter(SearchFilter.Substrings { attribute: "cn", initial: .Some("a"), any: ["b", "c"], last: .Some("d") })?
+    assert substr_any == [164u8, 18u8, 4u8, 2u8, 99u8, 110u8, 48u8, 12u8, 128u8, 1u8, 97u8, 129u8, 1u8, 98u8, 129u8, 1u8, 99u8, 130u8, 1u8, 100u8]
     let cases: Vec<SearchFilter> = [
         SearchFilter.Present { attribute: "objectClass" },
         SearchFilter.EqualityMatch { attribute: "uid", value: "alice" },
@@ -571,11 +578,12 @@ priv fn ldap_srv_next_plain(raw_fd: i32, mut buf: std.bytes.Bytes) -> Option<Ber
 /// Builds a result-response protocol op (`BindResponse`,
 /// `SearchResultDone`, `ExtendedResponse`) with `code`.
 priv fn ldap_test_result_op(tag: u8, code: i64) -> Vec<u8> fails { LdapError } {
+    // RFC 4511: COMPONENTS OF LDAPResult are inlined directly in
+    // the [APPLICATION n] value — no inner SEQUENCE wrapper.
     let content = ber_enumerated(code)
     content.push_bytes(ber_octet_string_str(""))
     content.push_bytes(ber_octet_string_str(""))
-    let seq = ber_sequence(content)
-    ber_application(tag, seq)?
+    ber_application(tag, content)?
 }
 
 /// Builds a `SearchResultEntry` protocol op.
@@ -695,10 +703,11 @@ priv fn ldap_check_search_msg(value: BerValue) -> (bool, i64) {
     (true, pair.0)
 }
 
-/// Whether `value` is an `UnbindRequest` (application tag 2).
+/// Whether `value` is an `UnbindRequest` (application tag 2,
+/// primitive per RFC 4511 §4.3 — `0x42`, not constructed `0x62`).
 priv fn ldap_check_unbind_msg(value: BerValue) -> (bool, i64) {
     match ldap_msg_pair(value) {
-        .Some(pair) => (pair.1.is_application(LDAP_TAG_UNBIND_REQUEST), pair.0),
+        .Some(pair) => (pair.1.is_application(LDAP_TAG_UNBIND_REQUEST) && !pair.1.constructed, pair.0),
         .None => (false, 0i64),
     }
 }
@@ -1005,18 +1014,40 @@ priv fn ldap_tls_srv_next(raw_fd: i32, mut session: tls.Session, mut rx: std.byt
 }
 
 /// Seals `msg` under the session and sends the ciphertext.
-priv fn ldap_tls_srv_send_msg(raw_fd: i32, mut session: tls.Session, msg: Vec<u8>) -> bool needs { std.sys.Net, std.sys.Clock } {
+/// With `frag`, the sealed record is dribbled out in 17-byte
+/// TCP fragments (with a pause between them) so the peer must
+/// reassemble it through the `.NeedMore` path.
+priv fn ldap_tls_srv_send_msg(raw_fd: i32, mut session: tls.Session, msg: Vec<u8>, frag: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
     let tx = std.bytes.Bytes.new()
     tx.reserve(tls.sealed_len(msg.len()))
     let result = session.seal(msg, mut tx)
     match result {
-        .Ok(()) => ldap_srv_send(raw_fd, std.bytes.Bytes.into_vec(move tx)),
         .Err(_) => false,
+        .Ok(()) => {
+            let ciphertext = std.bytes.Bytes.into_vec(move tx)
+            if !frag {
+                ldap_srv_send(raw_fd, ciphertext)
+            } else {
+                let offset = 0u64
+                let ok = true
+                while offset < ciphertext.len() && ok {
+                    let end = if offset + 17u64 > ciphertext.len() { ciphertext.len() } else { offset + 17u64 }
+                    let piece = ciphertext[offset..end].to_vec()
+                    if !ldap_srv_send(raw_fd, piece) {
+                        ok = false
+                    } else if end < ciphertext.len() {
+                        std.sys.Clock.sleep(std.time.millis(10))
+                    }
+                    offset = end
+                }
+                ok && offset >= ciphertext.len()
+            }
+        },
     }
 }
 
 /// Sends entries + done inside the TLS tunnel.
-priv fn ldap_tls_srv_send_entries(raw_fd: i32, mut session: tls.Session, search_id: i64) -> bool needs { std.sys.Net, std.sys.Clock } {
+priv fn ldap_tls_srv_send_entries(raw_fd: i32, mut session: tls.Session, search_id: i64, frag: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
     let entry1_res: Result<Vec<u8>, LdapError> = try { .Ok(ldap_test_entry_op("uid=alice,ou=people,dc=example,dc=test", [("cn", ["Alice A"]), ("mail", ["alice@example.test"]), ("objectClass", ["top", "person"])])?) } catch {
         e => .Err(e),
     }
@@ -1029,7 +1060,7 @@ priv fn ldap_tls_srv_send_entries(raw_fd: i32, mut session: tls.Session, search_
     match entry1_res {
         .Ok(entry1) => match entry2_res {
             .Ok(entry2) => match done_res {
-                .Ok(done_op) => ldap_tls_srv_send_msg(raw_fd, mut session, encode_ldap_message(search_id, entry1)) && ldap_tls_srv_send_msg(raw_fd, mut session, encode_ldap_message(search_id, entry2)) && ldap_tls_srv_send_msg(raw_fd, mut session, encode_ldap_message(search_id, done_op)),
+                .Ok(done_op) => ldap_tls_srv_send_msg(raw_fd, mut session, encode_ldap_message(search_id, entry1), frag) && ldap_tls_srv_send_msg(raw_fd, mut session, encode_ldap_message(search_id, entry2), frag) && ldap_tls_srv_send_msg(raw_fd, mut session, encode_ldap_message(search_id, done_op), frag),
                 .Err(_) => false,
             },
             .Err(_) => false,
@@ -1043,7 +1074,7 @@ priv fn ldap_tls_srv_send_entries(raw_fd: i32, mut session: tls.Session, search_
 /// exchange on an established session, returning a bitmask
 /// (bit0 bind, bit1 search, bit2 entries, bit3 unbind,
 /// bit4 close_notify). Plaintext `mask_in` bits are preserved.
-priv fn ldap_tls_srv_exchange(raw_peer: i32, move session: tls.Session, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes, mask_in: u64) -> u64 needs { std.sys.Net, std.sys.Clock } {
+priv fn ldap_tls_srv_exchange(raw_peer: i32, move session: tls.Session, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes, mask_in: u64, frag: bool) -> u64 needs { std.sys.Net, std.sys.Clock } {
     let mask = mask_in
     let (code1, bind_msg) = ldap_tls_srv_next(raw_peer, mut session, mut rx, mut plain, mut tx)
     if code1 != 1u64 {
@@ -1061,7 +1092,7 @@ priv fn ldap_tls_srv_exchange(raw_peer: i32, move session: tls.Session, mut rx: 
     }
     match bind_resp_res {
         .Ok(bind_resp) => {
-            if !ldap_tls_srv_send_msg(raw_peer, mut session, encode_ldap_message(bind_id, bind_resp)) {
+            if !ldap_tls_srv_send_msg(raw_peer, mut session, encode_ldap_message(bind_id, bind_resp), frag) {
                 session.abort()
                 return mask
             }
@@ -1082,7 +1113,7 @@ priv fn ldap_tls_srv_exchange(raw_peer: i32, move session: tls.Session, mut rx: 
         return mask
     }
     mask |= 2u64
-    if !ldap_tls_srv_send_entries(raw_peer, mut session, search_id) {
+    if !ldap_tls_srv_send_entries(raw_peer, mut session, search_id, frag) {
         session.abort()
         return mask
     }
@@ -1181,7 +1212,7 @@ priv fn ldap_mock_server_starttls(raw_listener: i32) -> u64 needs { std.sys.Net,
     }
     mask |= 2u64
     let plain = std.bytes.Bytes.new()
-    let sub_mask = ldap_tls_srv_exchange(raw_peer, move session, mut rx, mut plain, mut tx, 0u64)
+    let sub_mask = ldap_tls_srv_exchange(raw_peer, move session, mut rx, mut plain, mut tx, 0u64, false)
     sub_mask << 2u64 | mask
 }
 
@@ -1204,7 +1235,7 @@ priv fn ldap_mock_server_ldaps(raw_listener: i32) -> u64 needs { std.sys.Net, st
         .None => return 0u64,
     }
     let plain = std.bytes.Bytes.new()
-    let sub_mask = ldap_tls_srv_exchange(raw_peer, move session, mut rx, mut plain, mut tx, 0u64)
+    let sub_mask = ldap_tls_srv_exchange(raw_peer, move session, mut rx, mut plain, mut tx, 0u64, false)
     sub_mask << 1u64 | 1u64
 }
 
@@ -1336,5 +1367,423 @@ test "loopback ldaps encrypted bind search unbind and close_notify" {
         assert mask & 8u64 != 0u64
         assert mask & 16u64 != 0u64
         assert mask & 32u64 != 0u64
+    }
+}
+
+// ---------------------------------------------------------------------
+// Regression tests: failed bind, StartTLS injection / rejection,
+// fragmented TLS records, and unauthenticated TCP EOF.
+// ---------------------------------------------------------------------
+
+/// The message id of a valid plaintext StartTLS `ExtendedRequest`
+/// (`value`), or `.None`.
+priv fn ldap_srv_starttls_req_id(value: BerValue) -> Option<i64> {
+    let pair = match ldap_msg_pair(value) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    if !pair.1.is_application(LDAP_TAG_EXTENDED_REQUEST) {
+        return .None
+    }
+    let kids = match ldap_kids(pair.1) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    if kids.len() != 1u64 || !kids[0u64].is_context(0u8) || kids[0u64].constructed || kids[0u64].as_str() != LDAP_STARTTLS_OID {
+        return .None
+    }
+    .Some(pair.0)
+}
+
+/// Plaintext mock that rejects the bind with resultCode 49
+/// (bit0 = bind seen, bit1 = unbind seen).
+priv fn ldap_mock_server_bind_reject(raw_listener: i32) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let fd = match ldap_srv_accept(raw_listener) {
+        .Some(found) => found,
+        .None => return 0u64,
+    }
+    let raw_peer = fd.borrow().raw_fd()
+    defer std.sys.Net.close_quiet(move fd)
+    if !ldap_srv_set_nonblocking(raw_peer) {
+        return 0u64
+    }
+    let mask = 0u64
+    let buf = std.bytes.Bytes.new()
+    let bind_msg = match ldap_srv_next_plain(raw_peer, mut buf) {
+        .Some(found) => found,
+        .None => return 0u64,
+    }
+    let (bind_ok, bind_id) = ldap_check_bind_msg(bind_msg)
+    if !bind_ok {
+        return 0u64
+    }
+    mask |= 1u64
+    let reject_res: Result<Vec<u8>, LdapError> = try { .Ok(ldap_test_result_op(LDAP_TAG_BIND_RESPONSE, 49i64)?) } catch {
+        e => .Err(e),
+    }
+    match reject_res {
+        .Ok(reject_op) => {
+            if !ldap_srv_send_plain(raw_peer, bind_id, reject_op) {
+                return mask
+            }
+        },
+        .Err(_) => return mask,
+    }
+    let unbind_msg = match ldap_srv_next_plain(raw_peer, mut buf) {
+        .Some(found) => found,
+        .None => return mask,
+    }
+    let (unbind_ok, _unbind_id) = ldap_check_unbind_msg(unbind_msg)
+    if unbind_ok {
+        mask |= 2u64
+    }
+    mask
+}
+
+/// Plaintext mock sending a successful StartTLS response
+/// followed by injected trailing plaintext bytes in the same
+/// send (CVE-2011-0411 shape; bit0 = request seen).
+priv fn ldap_mock_server_starttls_trailing(raw_listener: i32) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let fd = match ldap_srv_accept(raw_listener) {
+        .Some(found) => found,
+        .None => return 0u64,
+    }
+    let raw_peer = fd.borrow().raw_fd()
+    defer std.sys.Net.close_quiet(move fd)
+    if !ldap_srv_set_nonblocking(raw_peer) {
+        return 0u64
+    }
+    let buf = std.bytes.Bytes.new()
+    let ext_msg = match ldap_srv_next_plain(raw_peer, mut buf) {
+        .Some(found) => found,
+        .None => return 0u64,
+    }
+    let ext_id = match ldap_srv_starttls_req_id(ext_msg) {
+        .Some(found) => found,
+        .None => return 0u64,
+    }
+    let resp_res: Result<Vec<u8>, LdapError> = try { .Ok(ldap_test_result_op(LDAP_TAG_EXTENDED_RESPONSE, 0i64)?) } catch {
+        e => .Err(e),
+    }
+    match resp_res {
+        .Ok(resp_op) => {
+            let framed = encode_ldap_message(ext_id, resp_op)
+            framed.push_bytes(std.bytes.of_str("INJECTED"))
+            if ldap_srv_send(raw_peer, framed) { 1u64 } else { 0u64 }
+        },
+        .Err(_) => 0u64,
+    }
+}
+
+/// Plaintext mock rejecting StartTLS with resultCode 1
+/// (bit0 = request seen).
+priv fn ldap_mock_server_starttls_reject(raw_listener: i32) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let fd = match ldap_srv_accept(raw_listener) {
+        .Some(found) => found,
+        .None => return 0u64,
+    }
+    let raw_peer = fd.borrow().raw_fd()
+    defer std.sys.Net.close_quiet(move fd)
+    if !ldap_srv_set_nonblocking(raw_peer) {
+        return 0u64
+    }
+    let buf = std.bytes.Bytes.new()
+    let ext_msg = match ldap_srv_next_plain(raw_peer, mut buf) {
+        .Some(found) => found,
+        .None => return 0u64,
+    }
+    let ext_id = match ldap_srv_starttls_req_id(ext_msg) {
+        .Some(found) => found,
+        .None => return 0u64,
+    }
+    let resp_res: Result<Vec<u8>, LdapError> = try { .Ok(ldap_test_result_op(LDAP_TAG_EXTENDED_RESPONSE, 1i64)?) } catch {
+        e => .Err(e),
+    }
+    match resp_res {
+        .Ok(resp_op) => {
+            if ldap_srv_send_plain(raw_peer, ext_id, resp_op) { 1u64 } else { 0u64 }
+        },
+        .Err(_) => 0u64,
+    }
+}
+
+/// The LDAPS mock server with every server-to-client record
+/// fragmented into 17-byte TCP pieces.
+priv fn ldap_mock_server_ldaps_fragmented(raw_listener: i32) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let fd = match ldap_srv_accept(raw_listener) {
+        .Some(found) => found,
+        .None => return 0u64,
+    }
+    let raw_peer = fd.borrow().raw_fd()
+    defer std.sys.Net.close_quiet(move fd)
+    if !ldap_srv_set_nonblocking(raw_peer) {
+        return 0u64
+    }
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let session = match ldap_tls_srv_establish(raw_peer, mut rx, mut tx) {
+        .Some(found) => found,
+        .None => return 0u64,
+    }
+    let plain = std.bytes.Bytes.new()
+    let sub_mask = ldap_tls_srv_exchange(raw_peer, move session, mut rx, mut plain, mut tx, 0u64, true)
+    sub_mask << 1u64 | 1u64
+}
+
+/// LDAPS mock that answers the bind, then drops the TCP
+/// connection with no `close_notify` (bit0 = established,
+/// bit1 = bind seen).
+priv fn ldap_mock_server_ldaps_eof(raw_listener: i32) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let fd = match ldap_srv_accept(raw_listener) {
+        .Some(found) => found,
+        .None => return 0u64,
+    }
+    let raw_peer = fd.borrow().raw_fd()
+    defer std.sys.Net.close_quiet(move fd)
+    if !ldap_srv_set_nonblocking(raw_peer) {
+        return 0u64
+    }
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let session = match ldap_tls_srv_establish(raw_peer, mut rx, mut tx) {
+        .Some(found) => found,
+        .None => return 0u64,
+    }
+    let plain = std.bytes.Bytes.new()
+    let (code1, bind_msg) = ldap_tls_srv_next(raw_peer, mut session, mut rx, mut plain, mut tx)
+    if code1 != 1u64 {
+        session.abort()
+        return 1u64
+    }
+    let (bind_ok, bind_id) = ldap_check_bind_msg(bind_msg)
+    if !bind_ok {
+        session.abort()
+        return 1u64
+    }
+    let resp_res: Result<Vec<u8>, LdapError> = try { .Ok(ldap_test_result_op(LDAP_TAG_BIND_RESPONSE, 0i64)?) } catch {
+        e => .Err(e),
+    }
+    match resp_res {
+        .Ok(resp_op) => {
+            let _sent = ldap_tls_srv_send_msg(raw_peer, mut session, encode_ldap_message(bind_id, resp_op), false)
+        },
+        .Err(_) => (),
+    }
+    // No close_notify: abort sends nothing, then the deferred
+    // socket close makes the peer see a bare TCP EOF.
+    session.abort()
+    if code1 == 1u64 { 3u64 } else { 1u64 }
+}
+
+/// Failed-bind client body: bind must fail `Auth` (49) and must
+/// leave the client unbound (connection still usable).
+priv fn ldap_test_client_bind_reject_body(mut client: LdapClient) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let kind: str = try {
+        client.bind_simple("cn=alice,dc=example,dc=test", "s3cret-bind-pw")?
+        "ran"
+    } catch {
+        e => e.kind(),
+    }
+    assert kind == "auth"
+    assert !client.is_bound()
+    1u64
+}
+
+/// Failed-bind plaintext client side; 1 on success.
+priv fn ldap_test_client_bind_reject(port: u16) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Dns } fails { LdapError } {
+    let cfg = LdapConfig.new()
+        .with_host("127.0.0.1")
+        .with_port(port)
+        .with_connect_timeout_ms(10000u64)
+        .with_request_timeout_ms(10000u64)
+    let client = LdapClient.connect(cfg)?
+    let body_result = ldap_test_client_bind_reject_body(mut client)
+    client.unbind_and_close()
+    body_result
+}
+
+/// TLS EOF client body: bind succeeds, then the peer vanishes
+/// without `close_notify`, so the search must fail `Closed`.
+priv fn ldap_test_client_tls_eof_body(mut client: LdapTlsClient) -> u64 needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { LdapError } {
+    assert client.is_tls_alive()
+    client.bind_simple("cn=alice,dc=example,dc=test", "s3cret-bind-pw")?
+    assert client.is_bound()
+    let opts = SearchOptions.new()
+        .with_base_dn("dc=example,dc=test")
+        .with_filter("(uid=alice)")
+        .with_attributes(["cn", "mail"])
+    let kind: str = try {
+        let _entries = client.search(opts)?
+        "ran"
+    } catch {
+        e => e.kind(),
+    }
+    assert kind == "closed"
+    1u64
+}
+
+/// TLS EOF client side; 1 on success.
+priv fn ldap_test_client_tls_eof(port: u16, roots: std.sync.Shared<tls.TrustStore>) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Dns, tls.Tls } fails { LdapError } {
+    let cfg = LdapConfig.new()
+        .with_host("127.0.0.1")
+        .with_port(port)
+        .with_connect_timeout_ms(10000u64)
+        .with_request_timeout_ms(10000u64)
+    let now = std.time.Timestamp { ns: 1800000000i64 * 1000000000i64 }
+    let client = LdapTlsClient.connect_ldaps_with_roots(cfg, roots, tls.ServerName.Dns { name: "example.test" }, [42u8; 32], now)?
+    let result: Result<u64, LdapError> = try { .Ok(ldap_test_client_tls_eof_body(mut client)?) } catch {
+        e => .Err(e),
+    }
+    match result {
+        .Ok(n) => {
+            client.close()
+            n
+        },
+        .Err(e) => {
+            client.close()
+            fail e
+        },
+    }
+}
+
+test "loopback failed bind result 49 fails auth and clears bound" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert port != 0u16
+        let raw_listener = listener.borrow().raw_fd()
+        let mask = 0u64
+        scope {
+            let tok = std.tasks.scope_token()
+            let server = fork { ldap_mock_server_bind_reject(raw_listener) }
+            let outcome: Result<u64, LdapError> = try { .Ok(ldap_test_client_bind_reject(port)?) } catch {
+                e => .Err(e),
+            }
+            mask = server.join_ok()
+            tok.cancel()
+            match outcome {
+                .Ok(n) => assert n == 1u64,
+                .Err(e) => fail e,
+            }
+        }
+        assert mask & 1u64 != 0u64
+        assert mask & 2u64 != 0u64
+    }
+}
+
+test "loopback starttls trailing plaintext bytes are rejected" {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
+        let roots = ldap_tls_test_roots()?
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert port != 0u16
+        let raw_listener = listener.borrow().raw_fd()
+        let mask = 0u64
+        let kind = "ran"
+        scope {
+            let tok = std.tasks.scope_token()
+            let server = fork { ldap_mock_server_starttls_trailing(raw_listener) }
+            kind = try {
+                let _n = ldap_test_client_starttls(port, roots)?
+                "ran"
+            } catch {
+                e => e.kind(),
+            }
+            mask = server.join_ok()
+            tok.cancel()
+        }
+        assert mask & 1u64 != 0u64
+        assert kind == "protocol"
+    }
+}
+
+test "loopback starttls non-zero result code is rejected" {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
+        let roots = ldap_tls_test_roots()?
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert port != 0u16
+        let raw_listener = listener.borrow().raw_fd()
+        let mask = 0u64
+        let kind = "ran"
+        scope {
+            let tok = std.tasks.scope_token()
+            let server = fork { ldap_mock_server_starttls_reject(raw_listener) }
+            kind = try {
+                let _n = ldap_test_client_starttls(port, roots)?
+                "ran"
+            } catch {
+                e => e.kind(),
+            }
+            mask = server.join_ok()
+            tok.cancel()
+        }
+        assert mask & 1u64 != 0u64
+        assert kind == "server"
+    }
+}
+
+test "loopback ldaps fragmented 17-byte tls records reassemble" {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
+        let roots = ldap_tls_test_roots()?
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert port != 0u16
+        let raw_listener = listener.borrow().raw_fd()
+        let mask = 0u64
+        scope {
+            let tok = std.tasks.scope_token()
+            let server = fork { ldap_mock_server_ldaps_fragmented(raw_listener) }
+            let outcome: Result<u64, LdapError> = try { .Ok(ldap_test_client_ldaps(port, roots)?) } catch {
+                e => .Err(e),
+            }
+            mask = server.join_ok()
+            tok.cancel()
+            match outcome {
+                .Ok(n) => assert n == 1u64,
+                .Err(e) => fail e,
+            }
+        }
+        assert mask & 1u64 != 0u64
+        assert mask & 2u64 != 0u64
+        assert mask & 4u64 != 0u64
+        assert mask & 8u64 != 0u64
+        assert mask & 16u64 != 0u64
+        assert mask & 32u64 != 0u64
+    }
+}
+
+test "loopback ldaps tcp eof without close_notify fails closed" {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
+        let roots = ldap_tls_test_roots()?
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert port != 0u16
+        let raw_listener = listener.borrow().raw_fd()
+        let mask = 0u64
+        scope {
+            let tok = std.tasks.scope_token()
+            let server = fork { ldap_mock_server_ldaps_eof(raw_listener) }
+            let outcome: Result<u64, LdapError> = try { .Ok(ldap_test_client_tls_eof(port, roots)?) } catch {
+                e => .Err(e),
+            }
+            mask = server.join_ok()
+            tok.cancel()
+            match outcome {
+                .Ok(n) => assert n == 1u64,
+                .Err(e) => fail e,
+            }
+        }
+        assert mask & 1u64 != 0u64
+        assert mask & 2u64 != 0u64
     }
 }

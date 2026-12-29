@@ -9,14 +9,14 @@ Pure-Blood LDAPv3 client: a strict, bounded BER codec (RFC 4511), RFC 4515 searc
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.3 --path lib/ldap --name neotales.ldap
+blood pkg add github:neotales/blood@v0.0.5 --path lib/ldap --name neotales.ldap
 ```
 
 The plaintext `LdapClient` needs only `std.sys.Host` (Net, Clock, Dns): it deliberately does not `need { tls.Tls }`, so plaintext callers are unchanged. For LDAPS/StartTLS, additionally provide a `tls.Tls` backend (for example `tls.Unaudited` in tests) and use `LdapTlsClient`. Blood's TLS stack is pre-alpha and unaudited; do not use it in production. The package is pure Blood — zero FFI.
 
 ## What you can do
 
-**Bind and search in plaintext.** 🔌 `bind_simple` builds the `BindRequest` in a volatile-zeroed buffer and verifies the response; `search` streams `SearchResultEntry` messages until `SearchResultDone` (which must carry `resultCode == 0`).
+**Bind and search in plaintext.** 🔌 `connect` establishes an unauthenticated TCP connection only — it does not bind. `bind_simple` builds the `BindRequest` in a volatile-zeroed buffer and verifies the response; `search` streams `SearchResultEntry` messages until `SearchResultDone` (which must carry `resultCode == 0`) and returns a `Vec<LdapEntry>`. Pass credentials to `bind_simple` explicitly: `LdapConfig`'s `bind_dn`/`bind_password` are caller-held fields kept beside the connection settings, not used by `connect` itself.
 
 ```blood
 provide { std.sys.Host } {
@@ -38,9 +38,15 @@ provide { std.sys.Host } {
 }
 ```
 
-**Escape values safely.** 🛡️ `escape_filter_value` (RFC 4515) escapes `\`, `*`, `(`, `)`, NUL and control bytes as `\XX`; `escape_dn_value` (RFC 4514 §2.4) escapes leading space/`#`, trailing space, and `",+;,<>\\`. `LdapEntry.get`/`get_all` look attributes up case-insensitively, and `LdapConfig`'s `Show`/`describe` never print the bind password.
+**Escape values safely.** 🛡️ `escape_filter_value` (RFC 4515) escapes `\`, `*`, `(`, `)`, NUL and control bytes as `\XX`; `escape_dn_value` (RFC 4514 §2.4) escapes a leading space or `#`, a trailing space, and the characters `"`, `,`, `+`, `;`, `<`, `>`, and `\`. `LdapEntry.get`/`get_all` look attributes up case-insensitively, and `LdapConfig`'s `Show`/`describe` never print the bind password.
 
-**Upgrade with StartTLS or dial LDAPS directly.** 🔐 `connect_starttls_with_roots` sends the plaintext `ExtendedRequest` for OID `1.3.6.1.4.1.1466.20037`, requires `resultCode == 0` and an empty pre-TLS inbox, then upgrades the same socket to TLS 1.3. `connect_ldaps_with_roots` speaks TLS 1.3 immediately (port 636 by convention). Both return the linear `LdapTlsClient`; `close` sends `UnbindRequest` plus `close_notify` on a clean connection.
+**Upgrade with StartTLS or dial LDAPS directly.** 🔐 `connect_starttls_with_roots` sends the plaintext `ExtendedRequest` for OID `1.3.6.1.4.1.1466.20037`, requires `resultCode == 0` and an empty pre-TLS inbox, then upgrades the same socket to TLS 1.3. `connect_ldaps_with_roots` speaks TLS 1.3 immediately (port 636 by convention), and the convenience `connect_ldaps(cfg)` (also available as `LdapClient.connect_ldaps(cfg)`) derives the system roots, server name, fresh seed, and validation time from `cfg` for you:
+
+```blood
+let client = neotales.ldap.LdapTlsClient.connect_ldaps(cfg)?
+```
+
+Both return the linear `LdapTlsClient`; `close` sends `UnbindRequest` plus `close_notify` on a clean connection. As with plaintext, `connect*` here is unauthenticated — call `bind_simple` on the returned client to bind.
 
 ```blood
 provide { std.sys.Host, tls.Unaudited } {

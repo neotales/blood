@@ -101,26 +101,43 @@ priv fn ldap_alloc_id(mut c: LdapClient) -> i64 fails { LdapError } {
 }
 
 /// Wraps a protocol-op encoding in an `LDAPMessage` SEQUENCE.
+/// Every intermediate buffer is volatile-zeroed on exit: on the
+/// bind path `op`/`content` carry the plaintext password, and no
+/// heap copy of it may survive in freed memory. The returned
+/// frame is a separate allocation owned by the caller.
 priv fn encode_ldap_message(id: i64, op: Vec<u8>) -> Vec<u8> {
+    let op_owned = op.clone()
+    defer op_owned.zeroize()
     let content = ber_integer(id)
-    content.push_bytes(op)
+    defer content.zeroize()
+    content.push_bytes(op_owned)
     ber_sequence(content)
 }
 
 /// Builds a complete `BindRequest` frame (simple authentication).
 /// The caller owns the returned buffer and should volatile-zero
-/// it after sending (it contains the password).
+/// it after sending (it contains the password); every
+/// password-bearing intermediate here is likewise zeroized.
 priv fn encode_bind_frame(id: i64, dn: str, password: str) -> Vec<u8> fails { LdapError } {
+    let pw_bytes = std.bytes.of_str(password)
+    defer pw_bytes.zeroize()
+    let pw_tlv = ber_context_primitive(0u8, pw_bytes)?
+    defer pw_tlv.zeroize()
     let content = ber_integer(3i64)
+    defer content.zeroize()
     content.push_bytes(ber_octet_string_str(dn))
-    content.push_bytes(ber_context_primitive(0u8, std.bytes.of_str(password))?)
+    content.push_bytes(pw_tlv)
     let op = ber_application(LDAP_TAG_BIND_REQUEST, content)?
+    defer op.zeroize()
     encode_ldap_message(id, op)
 }
 
 /// Builds a complete `UnbindRequest` frame (no response follows).
+/// RFC 4511 §4.3: `UnbindRequest ::= [APPLICATION 2] NULL`, a
+/// primitive encoding (`0x42 0x00`), not constructed.
 priv fn encode_unbind_frame(id: i64) -> Vec<u8> fails { LdapError } {
-    let op = ber_application(LDAP_TAG_UNBIND_REQUEST, [])?
+    let op = ber_application_primitive(LDAP_TAG_UNBIND_REQUEST, [])?
+    defer op.zeroize()
     encode_ldap_message(id, op)
 }
 
@@ -158,31 +175,47 @@ priv fn parse_ldap_message(value: BerValue) -> (i64, BerValue) fails { LdapError
         fail LdapError.Protocol { message: "ldap message is not a SEQUENCE" }
     }
     let kids = value.children()?
-    if kids.len() != 2u64 {
+    // RFC 4511 §4: LDAPMessage ::= SEQUENCE { messageID MessageID,
+    // protocolOp [APPLICATION ...], controls [0] Controls OPTIONAL }.
+    let controls_ok = kids.len() == 3u64 && kids[2u64].is_context(0u8) && kids[2u64].constructed
+    if kids.len() != 2u64 && !controls_ok {
         fail LdapError.Protocol { message: "ldap message must have id and operation" }
+    }
+    // messageID is a universal INTEGER (not ENUMERATED), primitive.
+    if !kids[0u64].is_universal(BER_TAG_INTEGER) || kids[0u64].constructed {
+        fail LdapError.Protocol { message: "ldap message id must be a primitive integer" }
     }
     let id = kids[0u64].as_i64()?
     let op = kids[1u64].clone()
-    if op.tag_class != BER_CLASS_APPLICATION || !op.constructed {
+    // Protocol ops are constructed application-class values, except
+    // UnbindRequest ([APPLICATION 2] NULL), which is primitive.
+    let op_shape_ok = op.tag_class == BER_CLASS_APPLICATION && (op.constructed || op.tag == LDAP_TAG_UNBIND_REQUEST)
+    if !op_shape_ok {
         fail LdapError.Protocol { message: "ldap protocol op is not application-class" }
     }
     (id, op)
 }
 
 /// Extracts `(resultCode, matchedDN, diagnosticMessage)` from a
-/// response op whose first element is an `LDAPResult` SEQUENCE.
+/// response op.
+///
+/// RFC 4511 §4.2.2/§4.5.2/§4.14.1: the responses are
+/// `[APPLICATION n] SEQUENCE { COMPONENTS OF LDAPResult, ... }`,
+/// so the `LDAPResult` fields (`resultCode` ENUMERATED,
+/// `matchedDN`/`diagnosticMessage` OCTET STRING) are inlined
+/// directly inside the application value — there is no inner
+/// `SEQUENCE` wrapper. All three fields must be primitive.
 priv fn parse_ldap_result(op: BerValue) -> (i64, str, str) fails { LdapError } {
-    let kids = op.children()?
-    if kids.is_empty() || !kids[0u64].is_universal(BER_TAG_SEQUENCE) {
-        fail LdapError.Protocol { message: "ldap result is not a SEQUENCE" }
-    }
-    let parts = kids[0u64].children()?
+    let parts = op.children()?
     if parts.len() < 3u64 {
         fail LdapError.Protocol { message: "ldap result is truncated" }
     }
+    if !parts[0u64].is_universal(BER_TAG_ENUMERATED) || parts[0u64].constructed {
+        fail LdapError.Protocol { message: "ldap result code must be a primitive enumerated" }
+    }
     let code = parts[0u64].as_i64()?
-    if !parts[1u64].is_universal(BER_TAG_OCTET_STRING) || !parts[2u64].is_universal(BER_TAG_OCTET_STRING) {
-        fail LdapError.Protocol { message: "ldap result strings must be octet strings" }
+    if !parts[1u64].is_universal(BER_TAG_OCTET_STRING) || parts[1u64].constructed || !parts[2u64].is_universal(BER_TAG_OCTET_STRING) || parts[2u64].constructed {
+        fail LdapError.Protocol { message: "ldap result strings must be primitive octet strings" }
     }
     (code, parts[1u64].as_str(), parts[2u64].as_str())
 }
@@ -212,8 +245,8 @@ priv fn parse_search_entry(op: BerValue) -> LdapEntry fails { LdapError } {
     if kids.len() != 2u64 {
         fail LdapError.Protocol { message: "search result entry must have dn and attributes" }
     }
-    if !kids[0u64].is_universal(BER_TAG_OCTET_STRING) {
-        fail LdapError.Protocol { message: "entry dn must be an octet string" }
+    if !kids[0u64].is_universal(BER_TAG_OCTET_STRING) || kids[0u64].constructed {
+        fail LdapError.Protocol { message: "entry dn must be a primitive octet string" }
     }
     if !kids[1u64].is_universal(BER_TAG_SEQUENCE) {
         fail LdapError.Protocol { message: "entry attributes must be a SEQUENCE" }
@@ -228,15 +261,15 @@ priv fn parse_search_entry(op: BerValue) -> LdapEntry fails { LdapError } {
             fail LdapError.Protocol { message: "entry attribute must be a SEQUENCE" }
         }
         let parts = attr.children()?
-        if parts.len() != 2u64 || !parts[0u64].is_universal(BER_TAG_OCTET_STRING) || !parts[1u64].is_universal(BER_TAG_SET) {
+        if parts.len() != 2u64 || !parts[0u64].is_universal(BER_TAG_OCTET_STRING) || parts[0u64].constructed || !parts[1u64].is_universal(BER_TAG_SET) {
             fail LdapError.Protocol { message: "entry attribute is malformed" }
         }
         let values: Vec<str> = []
         let wire_values = parts[1u64].children()?
         let j = 0u64
         while j < wire_values.len() {
-            if !wire_values[j].is_universal(BER_TAG_OCTET_STRING) {
-                fail LdapError.Protocol { message: "attribute values must be octet strings" }
+            if !wire_values[j].is_universal(BER_TAG_OCTET_STRING) || wire_values[j].constructed {
+                fail LdapError.Protocol { message: "attribute values must be primitive octet strings" }
             }
             values.push(wire_values[j].as_str())
             j = j + 1u64
@@ -388,6 +421,9 @@ priv fn ldap_send_all(mut c: LdapClient, frame: [u8], timeout_ms: u64) -> () nee
     }
     let deadline = ldap_deadline_ms(clamped)
     let tx = std.bytes.Bytes.from_vec(frame.to_vec())
+    // The Bytes copy may carry a plaintext bind password: wipe it
+    // on success, error, and timeout alike.
+    defer tx.zeroize()
     let fd = std.os.from_raw(c.raw_fd_value)
     let sent = 0u64
     let failure: Option<LdapError> = .None
@@ -518,6 +554,12 @@ priv fn ldap_next_parsed(mut c: LdapClient, deadline: u64) -> (i64, BerValue) ne
     }
 }
 
+/// A dummy empty BER value used to seed bind-response holders
+/// before the (skipping-id-0) receive loop fills them.
+priv fn ldap_dummy_op() -> BerValue {
+    BerValue { tag_class: 0u8, constructed: false, tag: 0u8, content: [], depth_val: 0u64, header_len_val: 0u64 }
+}
+
 /// Authenticates with a simple bind (`dn` + `password`).
 ///
 /// Builds the `BindRequest` directly into a framed buffer that
@@ -527,6 +569,9 @@ priv fn ldap_next_parsed(mut c: LdapClient, deadline: u64) -> (i64, BerValue) ne
 /// the connection usable; transport/protocol failures poison it.
 pub fn LdapClient.bind_simple(mut c: LdapClient, dn: str, password: str) -> () needs { std.sys.Net, std.sys.Clock } fails { LdapError } {
     ldap_check_open(c)?
+    // A (re)bind attempt invalidates any earlier bound state until
+    // the server confirms success below.
+    c.bound_flag = false
     if dn.len() > 65536u64 || password.len() > 65536u64 {
         fail LdapError.InvalidConfig { message: "ldap bind credentials are too long" }
     }
@@ -536,7 +581,20 @@ pub fn LdapClient.bind_simple(mut c: LdapClient, dn: str, password: str) -> () n
     ldap_send_all(mut c, frame, c.config_state.request_timeout_ms)?
     std.mem.volatile_zero_slice(mut frame)
     let deadline = ldap_deadline_ms(c.config_state.request_timeout_ms)
-    let (mid, op) = ldap_next_parsed(mut c, deadline)?
+    let mid_holder = 0i64
+    let op_holder = ldap_dummy_op()
+    let done_waiting = false
+    while !done_waiting {
+        let (next_mid, next_op) = ldap_next_parsed(mut c, deadline)?
+        if next_mid == 0i64 {
+            continue
+        }
+        mid_holder = next_mid
+        op_holder = next_op
+        done_waiting = true
+    }
+    let mid = mid_holder
+    let op = op_holder
     if mid != id {
         fail ldap_poison_fail(mut c, LdapError.Protocol { message: "ldap bind response message id mismatch" })
     }
@@ -549,6 +607,9 @@ pub fn LdapClient.bind_simple(mut c: LdapClient, dn: str, password: str) -> () n
     let code = match code_res {
         .Ok(found) => found,
         .Err(err) => fail ldap_poison_fail(mut c, err),
+    }
+    if code != 0i64 {
+        c.bound_flag = false
     }
     ldap_check_result(code, "bind")?
     c.bound_flag = true
