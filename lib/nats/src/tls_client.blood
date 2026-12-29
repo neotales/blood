@@ -30,8 +30,15 @@ namespace neotales.nats
 /// Blood's TLS stack is pre-alpha and unaudited; do not use it in
 /// production. JetStream helpers operate on the plaintext
 /// `NatsClient` and are not available over this TLS client yet.
+///
+/// The linear `tls.Conn` handle and the ciphertext buffer live
+/// here, not on the plaintext [`NatsClient`], so plaintext
+/// callers stay non-linear and unchanged. `close` (by move)
+/// publicly consumes the handle.
 pub struct NatsTlsClient {
     priv inner_state: NatsClient,
+    priv tls_conn_state: Option<tls.Conn>,
+    priv tls_rx_state: Vec<u8>,
 }
 
 /// A subscription on a [`NatsTlsClient`]; pair it with the client
@@ -124,11 +131,8 @@ priv fn NatsTlsClient.connect_tls_with_roots_inner(cfg: NatsConfig, roots: std.s
         info_state: ServerInfo.new(),
         next_sid_state: 1u64,
         pending: [],
-        tls_conn_state: .None,
-        tls_rx_state: [],
     }
-    let ready = tls_handshake_nats(client, tls_cfg, roots, server_name, seed, now)?
-    NatsTlsClient { inner_state: ready }
+    tls_handshake_nats(client, tls_cfg, roots, server_name, seed, now)?
 }
 
 /// A fresh 32-byte handshake seed from the CSPRNG.
@@ -149,70 +153,35 @@ priv fn tls_seed_nats() -> [u8; 32] needs { std.sys.Random } fails { NatsError }
 }
 
 /// Moves the TLS handle out of `c`, leaving `.None` behind.
-priv fn tls_take_conn_nats(mut c: NatsClient) -> Option<tls.Conn> {
+priv fn tls_take_conn_nats(mut c: NatsTlsClient) -> Option<tls.Conn> {
     let taken = move c.tls_conn_state
     c.tls_conn_state = .None
     taken
 }
 
-/// Consumes any TLS handle in `c` without a service call (for
-/// plaintext paths where the handle is always absent, so the
-/// linear field is still consumed on every exit).
-priv fn tls_abandon_conn_nats(mut c: NatsClient) {
-    let taken = tls_take_conn_nats(mut c)
-    match taken {
-        .Some(conn) => tls.Conn.abandon(move conn),
-        .None => (),
-    }
-}
-
-/// Consumes a whole TLS wrapper client (after `close`, or on a
-/// fatal path): abandons any surviving handle and closes the
-/// socket unless already closed.
-priv fn tls_consume_tls_client_nats(move c: NatsTlsClient) needs { std.sys.Net } {
-    let NatsTlsClient { inner_state } = move c
-    tls_consume_client_nats(move inner_state)
-}
-
-/// Consumes a whole client on a fatal path: abandons any TLS
-/// handle and closes the socket. For `move c` parameters whose
-/// every exit path must consume the linear field.
-priv fn tls_consume_client_nats(move c: NatsClient) needs { std.sys.Net } {
-    let NatsClient { tls_conn_state: dropped_tls, raw_fd_value: raw, closed_flag: was_closed, .. } = move c
-    match move dropped_tls {
-        .Some(dropped_conn) => tls.Conn.abandon(move dropped_conn),
-        .None => (),
-    }
-    if !was_closed {
-        std.sys.Net.close_quiet(std.os.from_raw(raw))
-    }
-}
-
-/// Consumes a whole client on a fatal TLS path: closes the TLS
-/// handle (if any), closes the socket unless already closed, and
+/// Consumes a whole TLS wrapper client on a fatal path: closes
+/// the TLS handle (if any), closes the inner socket, and
 /// returns `err` for the caller to fail with.
-priv fn tls_fail_consume_nats(move c: NatsClient, move err: NatsError) -> NatsError needs { std.sys.Net, tls.Tls } {
-    let NatsClient { tls_conn_state: dropped_tls, raw_fd_value: raw, closed_flag: was_closed, .. } = move c
+priv fn tls_fail_consume_nats(move c: NatsTlsClient, move err: NatsError) -> NatsError needs { std.sys.Net, tls.Tls } {
+    let NatsTlsClient { inner_state: inner, tls_conn_state: dropped_tls, .. } = move c
     match move dropped_tls {
         .Some(dropped_conn) => tls.Tls.close(move dropped_conn),
         .None => (),
     }
-    if !was_closed {
-        std.sys.Net.close_quiet(std.os.from_raw(raw))
-    }
+    inner.close()
     err
 }
 
 /// Closes the TLS handle (if any) without `close_notify`, then the
 /// plaintext socket, and returns `err` for the caller to fail with.
-priv fn tls_fail_close_nats(mut c: NatsClient, move err: NatsError) -> NatsError needs { std.sys.Net, tls.Tls } {
+priv fn tls_fail_close_nats(mut c: NatsTlsClient, move err: NatsError) -> NatsError needs { std.sys.Net, tls.Tls } {
     let taken = tls_take_conn_nats(mut c)
     match taken {
         .Some(conn) => tls.Tls.close(move conn),
         .None => (),
     }
     c.tls_rx_state = []
-    c.close()
+    c.inner_state.close()
     err
 }
 
@@ -272,9 +241,9 @@ priv fn send_raw_quiet_nats(mut c: NatsClient, move bytes: Vec<u8>, timeout_ms: 
 /// Reads ciphertext from the socket into `tls_rx_state` (no
 /// decryption). Returns false on would-block; a peer EOF or hard
 /// I/O error closes the client and fails.
-priv fn recv_cipher_once_nats(mut c: NatsClient) -> bool needs { std.sys.Net, tls.Tls } fails { NatsError } {
-    check_open(c)?
-    let fd = std.os.from_raw(c.raw_fd_value)
+priv fn recv_cipher_once_nats(mut c: NatsTlsClient) -> bool needs { std.sys.Net, tls.Tls } fails { NatsError } {
+    check_open(c.inner_state)?
+    let fd = std.os.from_raw(c.inner_state.raw_fd_value)
     let temp = std.bytes.Bytes.new()
     let count_res: Option<u64> = .None
     let fatal = false
@@ -292,7 +261,7 @@ priv fn recv_cipher_once_nats(mut c: NatsClient) -> bool needs { std.sys.Net, tl
         },
     }
     let raw = std.os.into_raw(fd)
-    c.raw_fd_value = raw
+    c.inner_state.raw_fd_value = raw
     let _ = ok
     if fatal {
         fail tls_fail_close_nats(mut c, NatsError.Connection { message: "nats tls receive failed" })
@@ -313,8 +282,10 @@ priv fn recv_cipher_once_nats(mut c: NatsClient) -> bool needs { std.sys.Net, tl
 }
 
 /// Seals `frame` with `tls.Tls.seal_pair` and sends the ciphertext.
-priv fn send_frame_tls(mut c: NatsClient, move frame: Vec<u8>, timeout_ms: u64) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { NatsError } {
-    check_open(c)?
+/// `frame` is volatile-zeroed on every exit path (secret plaintext).
+priv fn send_frame_tls(mut c: NatsTlsClient, move frame: Vec<u8>, timeout_ms: u64) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { NatsError } {
+    defer std.mem.volatile_zero_slice(mut frame)
+    check_open(c.inner_state)?
     if frame.is_empty() {
         return ()
     }
@@ -333,7 +304,7 @@ priv fn send_frame_tls(mut c: NatsClient, move frame: Vec<u8>, timeout_ms: u64) 
     if seal_failed {
         fail tls_fail_close_nats(mut c, NatsError.Tls { message: "nats tls seal failed" })
     }
-    let sent = send_raw_quiet_nats(mut c, tx, timeout_ms)
+    let sent = send_raw_quiet_nats(mut c.inner_state, tx, timeout_ms)
     if !sent {
         fail tls_fail_close_nats(mut c, NatsError.Connection { message: "nats tls send failed" })
     }
@@ -345,8 +316,8 @@ priv fn send_frame_tls(mut c: NatsClient, move frame: Vec<u8>, timeout_ms: u64) 
 /// reading more ciphertext from the socket on `NeedMore`. Returns
 /// false when nothing was available. Outbound replies produced by
 /// `open_record` (for example a key update) are sentbest-effort.
-priv fn recv_once_tls(mut c: NatsClient) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { NatsError } {
-    check_open(c)?
+priv fn recv_once_tls(mut c: NatsTlsClient) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { NatsError } {
+    check_open(c.inner_state)?
     let got_plain = false
     let attempts = 0u64
     while attempts < 1000u64 {
@@ -372,19 +343,19 @@ priv fn recv_once_tls(mut c: NatsClient) -> bool needs { std.sys.Net, std.sys.Cl
         }
         c.tls_rx_state = local_rx
         if !tx.is_empty() {
-            let _sent = send_raw_quiet_nats(mut c, std.mem.take(mut tx), 2000u64)
+            let _sent = send_raw_quiet_nats(mut c.inner_state, std.mem.take(mut tx), 2000u64)
         }
         if open_failed {
             fail tls_fail_close_nats(mut c, NatsError.Tls { message: "nats tls record open failed" })
         }
         match opened {
             .Some(.Data) => {
-                c.inbox.push_bytes(plain.view_of())
+                c.inner_state.inbox.push_bytes(plain.view_of())
                 return true
             },
             .Some(.Handled) => {
                 if !plain.is_empty() {
-                    c.inbox.push_bytes(plain.view_of())
+                    c.inner_state.inbox.push_bytes(plain.view_of())
                     got_plain = true
                 }
             },
@@ -399,7 +370,7 @@ priv fn recv_once_tls(mut c: NatsClient) -> bool needs { std.sys.Net, std.sys.Cl
             },
             .Some(.PeerClosed) => {
                 if !plain.is_empty() {
-                    c.inbox.push_bytes(plain.view_of())
+                    c.inner_state.inbox.push_bytes(plain.view_of())
                 }
                 fail tls_fail_close_nats(mut c, NatsError.Closed { message: "nats tls peer sent close_notify" })
             },
@@ -412,14 +383,14 @@ priv fn recv_once_tls(mut c: NatsClient) -> bool needs { std.sys.Net, std.sys.Cl
 /// TLS counterpart of `pump_step`: parses decrypted frames from
 /// the inbox, buffering `MSG`/`HMSG` and answering server `PING`s
 /// with encrypted `PONG`s.
-priv fn pump_step_tls(mut c: NatsClient) -> PumpOutcome needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { NatsError } {
-    check_open(c)?
+priv fn pump_step_tls(mut c: NatsTlsClient) -> PumpOutcome needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { NatsError } {
+    check_open(c.inner_state)?
     let parsed: Option<(ServerFrame, u64)> = .None
     let parse_failed: Option<NatsError> = .None
     {
-        let view = c.inbox.view_range(c.inbox_pos, c.inbox.len())
+        let view = c.inner_state.inbox.view_range(c.inner_state.inbox_pos, c.inner_state.inbox.len())
         let step: Option<(ServerFrame, u64)> = try {
-            parse_server_frame_capped(view, c.info_state.max_payload)?
+            parse_server_frame_capped(view, c.inner_state.info_state.max_payload)?
         } catch {
             e => {
                 parse_failed = .Some(e)
@@ -436,21 +407,21 @@ priv fn pump_step_tls(mut c: NatsClient) -> PumpOutcome needs { std.sys.Net, std
         .Some(pair) => {
             let frame = pair.0
             let consumed = pair.1
-            c.inbox_pos = c.inbox_pos + consumed
-            if c.inbox_pos >= c.inbox.len() {
-                c.inbox.clear()
-                c.inbox_pos = 0u64
-            } else if c.inbox_pos >= 65536u64 && c.inbox_pos * 2u64 >= c.inbox.len() {
-                c.inbox.consume(c.inbox_pos)
-                c.inbox_pos = 0u64
+            c.inner_state.inbox_pos = c.inner_state.inbox_pos + consumed
+            if c.inner_state.inbox_pos >= c.inner_state.inbox.len() {
+                c.inner_state.inbox.clear()
+                c.inner_state.inbox_pos = 0u64
+            } else if c.inner_state.inbox_pos >= 65536u64 && c.inner_state.inbox_pos * 2u64 >= c.inner_state.inbox.len() {
+                c.inner_state.inbox.consume(c.inner_state.inbox_pos)
+                c.inner_state.inbox_pos = 0u64
             }
             match frame {
                 .Ping => {
-                    send_frame_tls(mut c, encode_pong(), c.config_state.request_timeout_ms)?
+                    send_frame_tls(mut c, encode_pong(), c.inner_state.config_state.request_timeout_ms)?
                     PumpOutcome.TimeoutFrame
                 },
                 .Msg { subject, sid, reply_to, payload } => {
-                    let enqueued = try enqueue_pending(mut c, sid, NatsMessage {
+                    let enqueued = try enqueue_pending(mut c.inner_state, sid, NatsMessage {
                         subject,
                         reply_to,
                         payload,
@@ -463,7 +434,7 @@ priv fn pump_step_tls(mut c: NatsClient) -> PumpOutcome needs { std.sys.Net, std
                     }
                 },
                 .HMsg { subject, sid, reply_to, status, description: _, headers, payload } => {
-                    let enqueued = try enqueue_pending(mut c, sid, NatsMessage {
+                    let enqueued = try enqueue_pending(mut c.inner_state, sid, NatsMessage {
                         subject,
                         reply_to,
                         status,
@@ -490,7 +461,7 @@ priv fn pump_step_tls(mut c: NatsClient) -> PumpOutcome needs { std.sys.Net, std
 }
 
 /// Waits for a `PONG` until `deadline` (ms) over TLS.
-priv fn wait_pong_tls(mut c: NatsClient, deadline: u64) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { NatsError } {
+priv fn wait_pong_tls(mut c: NatsTlsClient, deadline: u64) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { NatsError } {
     while !past_deadline(deadline) {
         match pump_step_tls(mut c)? {
             .Frame(.Pong) => return (),
@@ -507,10 +478,10 @@ priv fn wait_pong_tls(mut c: NatsClient, deadline: u64) -> () needs { std.sys.Ne
 
 /// Takes the oldest buffered message for `sid` over TLS, receiving
 /// until `deadline`; `.None` on timeout.
-priv fn take_message_tls(mut c: NatsClient, sid: u64, deadline: u64) -> Option<NatsMessage> needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { NatsError } {
-    check_open(c)?
+priv fn take_message_tls(mut c: NatsTlsClient, sid: u64, deadline: u64) -> Option<NatsMessage> needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { NatsError } {
+    check_open(c.inner_state)?
     while !past_deadline(deadline) {
-        match take_pending_for(mut c, sid) {
+        match take_pending_for(mut c.inner_state, sid) {
             .Some(msg) => return .Some(msg),
             .None => (),
         }
@@ -521,7 +492,7 @@ priv fn take_message_tls(mut c: NatsClient, sid: u64, deadline: u64) -> Option<N
             .NeedMore => std.sys.Clock.sleep(std.time.millis(2)),
         }
     }
-    match take_pending_for(mut c, sid) {
+    match take_pending_for(mut c.inner_state, sid) {
         .Some(msg) => .Some(msg),
         .None => .None,
     }
@@ -546,31 +517,32 @@ pub fn NatsTlsClient.is_closed(c: NatsTlsClient) -> bool {
 /// Whether the TLS session is established and alive. Always false
 /// before the handshake finishes or after `close`.
 pub fn NatsTlsClient.is_tls_alive(c: NatsTlsClient) -> bool needs { tls.Tls } {
-    match c.inner_state.tls_conn_state {
+    match c.tls_conn_state {
         .Some(conn) => tls.Tls.is_alive(conn),
         .None => false,
     }
 }
 
 /// Closes the TLS connection: queues `close_notify` (best-effort
-/// send), then closes the socket. Idempotent.
-pub fn NatsTlsClient.close(mut c: NatsTlsClient) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } {
-    if c.inner_state.closed_flag && c.inner_state.tls_conn_state.is_none() {
-        return ()
-    }
-    let taken = tls_take_conn_nats(mut c.inner_state)
-    match taken {
+/// send), then closes the socket.
+///
+/// Consumes the client by move, cleanly disposing of the linear
+/// `tls.Conn` handle on every path (a handle already taken by a
+/// fatal-path close is simply absent). After `close` the client
+/// cannot be reused — that is the point of the move.
+pub fn NatsTlsClient.close(move c: NatsTlsClient) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    let NatsTlsClient { inner_state: inner, tls_conn_state: conn_opt, .. } = move c
+    match move conn_opt {
         .Some(conn) => {
             let tx: Vec<u8> = []
             let queued = tls.Tls.close_notify(move conn, mut tx)
-            if queued && !tx.is_empty() && !c.inner_state.closed_flag {
-                let _sent = send_raw_quiet_nats(mut c.inner_state, tx, 2000u64)
+            if queued && !tx.is_empty() && !inner.closed_flag {
+                let _sent = send_raw_quiet_nats(mut inner, tx, 2000u64)
             }
         },
         .None => (),
     }
-    c.inner_state.tls_rx_state = []
-    c.inner_state.close()
+    inner.close()
     ()
 }
 
@@ -578,7 +550,7 @@ pub fn NatsTlsClient.close(mut c: NatsTlsClient) -> () needs { std.sys.Net, std.
 pub fn NatsTlsClient.publish(mut c: NatsTlsClient, subject: str, payload: [u8]) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { NatsError } {
     check_open(c.inner_state)?
     check_payload_size(c.inner_state, 0u64, payload.len())?
-    send_frame_tls(mut c.inner_state, encode_pub(subject, .None, payload)?, c.inner_state.config_state.request_timeout_ms)?
+    send_frame_tls(mut c, encode_pub(subject, .None, payload)?, c.inner_state.config_state.request_timeout_ms)?
 }
 
 /// Publishes `payload` to `subject` with `NATS/1.0` headers over TLS.
@@ -586,14 +558,14 @@ pub fn NatsTlsClient.publish_with_headers(mut c: NatsTlsClient, subject: str, he
     check_open(c.inner_state)?
     let hdr_bytes = encode_headers(headers)?
     check_payload_size(c.inner_state, hdr_bytes.len(), payload.len())?
-    send_frame_tls(mut c.inner_state, encode_hpub_encoded(subject, .None, hdr_bytes, payload)?, c.inner_state.config_state.request_timeout_ms)?
+    send_frame_tls(mut c, encode_hpub_encoded(subject, .None, hdr_bytes, payload)?, c.inner_state.config_state.request_timeout_ms)?
 }
 
 /// Publishes `payload` to `subject` with a `reply_to` over TLS.
 pub fn NatsTlsClient.publish_with_reply(mut c: NatsTlsClient, subject: str, reply_to: str, payload: [u8]) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { NatsError } {
     check_open(c.inner_state)?
     check_payload_size(c.inner_state, 0u64, payload.len())?
-    send_frame_tls(mut c.inner_state, encode_pub(subject, .Some(reply_to.clone()), payload)?, c.inner_state.config_state.request_timeout_ms)?
+    send_frame_tls(mut c, encode_pub(subject, .Some(reply_to.clone()), payload)?, c.inner_state.config_state.request_timeout_ms)?
 }
 
 /// Publishes with headers and a reply subject over TLS.
@@ -601,59 +573,59 @@ pub fn NatsTlsClient.publish_with_headers_and_reply(mut c: NatsTlsClient, subjec
     check_open(c.inner_state)?
     let hdr_bytes = encode_headers(headers)?
     check_payload_size(c.inner_state, hdr_bytes.len(), payload.len())?
-    send_frame_tls(mut c.inner_state, encode_hpub_encoded(subject, .Some(reply_to.clone()), hdr_bytes, payload)?, c.inner_state.config_state.request_timeout_ms)?
+    send_frame_tls(mut c, encode_hpub_encoded(subject, .Some(reply_to.clone()), hdr_bytes, payload)?, c.inner_state.config_state.request_timeout_ms)?
 }
 
 /// TLS subscription creation on the inner client.
-priv fn subscribe_queue_tls(mut c: NatsClient, subject: str, queue_group: str) -> Subscription needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { NatsError } {
-    check_open(c)?
+priv fn subscribe_queue_tls(mut c: NatsTlsClient, subject: str, queue_group: str) -> Subscription needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { NatsError } {
+    check_open(c.inner_state)?
     validate_subscribe_subject(subject)?
     let queue_opt: Option<str> = if queue_group.is_empty() { .None } else { .Some(queue_group.clone()) }
     match queue_opt.clone() {
         .Some(q) => validate_queue_group(q)?,
         .None => (),
     }
-    let sid = c.next_sid_state
-    c.next_sid_state = c.next_sid_state + 1u64
-    send_frame_tls(mut c, encode_sub(subject, sid, queue_opt)?, c.config_state.request_timeout_ms)?
-    c.pending.push((sid, std.VecDeque.new<NatsMessage>(), 0u64, .None))
+    let sid = c.inner_state.next_sid_state
+    c.inner_state.next_sid_state = c.inner_state.next_sid_state + 1u64
+    send_frame_tls(mut c, encode_sub(subject, sid, queue_opt)?, c.inner_state.config_state.request_timeout_ms)?
+    c.inner_state.pending.push((sid, std.VecDeque.new<NatsMessage>(), 0u64, .None))
     Subscription { sid, subject: subject.clone(), queue_group: queue_group.clone() }
 }
 
 /// Subscribes to `subject` over TLS and returns the subscription.
 pub fn NatsTlsClient.subscribe(mut c: NatsTlsClient, subject: str) -> NatsTlsSubscription needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { NatsError } {
-    let sub = subscribe_queue_tls(mut c.inner_state, subject, "")?
+    let sub = subscribe_queue_tls(mut c, subject, "")?
     NatsTlsSubscription { sid: sub.sid, subject: sub.subject.clone(), queue_group: sub.queue_group.clone() }
 }
 
 /// Subscribes to `subject` in `queue_group` over TLS.
 pub fn NatsTlsClient.subscribe_queue(mut c: NatsTlsClient, subject: str, queue_group: str) -> NatsTlsSubscription needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { NatsError } {
-    let sub = subscribe_queue_tls(mut c.inner_state, subject, queue_group)?
+    let sub = subscribe_queue_tls(mut c, subject, queue_group)?
     NatsTlsSubscription { sid: sub.sid, subject: sub.subject.clone(), queue_group: sub.queue_group.clone() }
 }
 
 /// Sends encrypted `PING` and waits for encrypted `PONG`.
 pub fn NatsTlsClient.flush(mut c: NatsTlsClient) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { NatsError } {
     check_open(c.inner_state)?
-    send_frame_tls(mut c.inner_state, encode_ping(), c.inner_state.config_state.request_timeout_ms)?
-    wait_pong_tls(mut c.inner_state, deadline_ms(c.inner_state.config_state.request_timeout_ms))?
+    send_frame_tls(mut c, encode_ping(), c.inner_state.config_state.request_timeout_ms)?
+    wait_pong_tls(mut c, deadline_ms(c.inner_state.config_state.request_timeout_ms))?
 }
 
 /// Sends a request over TLS and waits for the first inbox reply.
 pub fn NatsTlsClient.request(mut c: NatsTlsClient, subject: str, payload: [u8], timeout_ms: u64) -> NatsMessage needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } fails { NatsError } {
-    request_inner_tls(mut c.inner_state, subject, .None, payload, timeout_ms)?
+    request_inner_tls(mut c, subject, .None, payload, timeout_ms)?
 }
 
 /// Like `request`, with `NATS/1.0` headers, over TLS.
 pub fn NatsTlsClient.request_with_headers(mut c: NatsTlsClient, subject: str, headers: Vec<(str, str)>, payload: [u8], timeout_ms: u64) -> NatsMessage needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } fails { NatsError } {
-    request_inner_tls(mut c.inner_state, subject, .Some(headers.clone()), payload, timeout_ms)?
+    request_inner_tls(mut c, subject, .Some(headers.clone()), payload, timeout_ms)?
 }
 
 /// Waits up to `timeout_ms` for the next message on this TLS
 /// subscription, returning `.None` on timeout.
 pub fn NatsTlsSubscription.next_message(sub: NatsTlsSubscription, mut client: NatsTlsClient, timeout_ms: u64) -> Option<NatsMessage> needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { NatsError } {
     check_open(client.inner_state)?
-    take_message_tls(mut client.inner_state, sub.sid, deadline_ms(timeout_ms))?
+    take_message_tls(mut client, sub.sid, deadline_ms(timeout_ms))?
 }
 
 /// Unsubscribes this TLS subscription.
@@ -663,14 +635,14 @@ pub fn NatsTlsSubscription.unsubscribe(sub: NatsTlsSubscription, mut client: Nat
         .Some(n) => set_sub_remaining(mut client.inner_state, sub.sid, n),
         .None => remove_sub(mut client.inner_state, sub.sid),
     }
-    send_frame_tls(mut client.inner_state, encode_unsub(sub.sid, max_msgs)?, client.inner_state.config_state.request_timeout_ms)?
+    send_frame_tls(mut client, encode_unsub(sub.sid, max_msgs)?, client.inner_state.config_state.request_timeout_ms)?
 }
 
 /// Best-effort full unsubscribe of a one-shot TLS subscription.
-priv fn cleanup_unsub_tls(mut c: NatsClient, sub: Subscription) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+priv fn cleanup_unsub_tls(mut c: NatsTlsClient, sub: Subscription) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls } {
     let done: bool = try {
-        remove_sub(mut c, sub.sid)
-        send_frame_tls(mut c, encode_unsub(sub.sid, .None)?, c.config_state.request_timeout_ms)?
+        remove_sub(mut c.inner_state, sub.sid)
+        send_frame_tls(mut c, encode_unsub(sub.sid, .None)?, c.inner_state.config_state.request_timeout_ms)?
         true
     } catch {
         NatsError.InvalidConfig { .. } | NatsError.Connection { .. } | NatsError.Tls { .. } | NatsError.Auth { .. } | NatsError.Timeout { .. } | NatsError.Protocol { .. } | NatsError.Server { .. } | NatsError.Limit { .. } | NatsError.Closed { .. } | NatsError.NotFound { .. } => false,
@@ -679,8 +651,8 @@ priv fn cleanup_unsub_tls(mut c: NatsClient, sub: Subscription) -> bool needs { 
 }
 
 /// TLS counterpart of `request_inner`.
-priv fn request_inner_tls(mut c: NatsClient, subject: str, headers_opt: Option<Vec<(str, str)>>, payload: [u8], timeout_ms: u64) -> NatsMessage needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } fails { NatsError } {
-    check_open(c)?
+priv fn request_inner_tls(mut c: NatsTlsClient, subject: str, headers_opt: Option<Vec<(str, str)>>, payload: [u8], timeout_ms: u64) -> NatsMessage needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } fails { NatsError } {
+    check_open(c.inner_state)?
     validate_publish_subject(subject)?
     if timeout_ms == 0u64 || timeout_ms > 300000u64 {
         fail NatsError.InvalidConfig { message: "request timeout must be between 1 and 300000 ms" }
@@ -690,14 +662,14 @@ priv fn request_inner_tls(mut c: NatsClient, subject: str, headers_opt: Option<V
         .None => [],
     }
     let has_headers = headers_opt.is_some()
-    check_payload_size(c, hdr_bytes.len(), payload.len())?
+    check_payload_size(c.inner_state, hdr_bytes.len(), payload.len())?
     let inbox = make_inbox_subject()?
     let sub = subscribe_queue_tls(mut c, inbox, "")?
     let published: Option<NatsError> = try {
         if has_headers {
-            send_frame_tls(mut c, encode_hpub_encoded(subject, .Some(inbox.clone()), hdr_bytes, payload)?, c.config_state.request_timeout_ms)?
+            send_frame_tls(mut c, encode_hpub_encoded(subject, .Some(inbox.clone()), hdr_bytes, payload)?, c.inner_state.config_state.request_timeout_ms)?
         } else {
-            send_frame_tls(mut c, encode_pub(subject, .Some(inbox.clone()), payload)?, c.config_state.request_timeout_ms)?
+            send_frame_tls(mut c, encode_pub(subject, .Some(inbox.clone()), payload)?, c.inner_state.config_state.request_timeout_ms)?
         }
         .None
     } catch {
@@ -762,14 +734,14 @@ priv fn tls_connect_opts_nats(c: NatsClient, cfg: NatsConfig) -> ConnectOptions 
 /// The full STARTTLS handshake: plaintext `INFO`, TLS 1.3 upgrade
 /// via `tls.Tls`, then encrypted `CONNECT` + `PING` / `PONG`.
 /// Every failure path closes the socket (and TLS handle) first.
-priv fn tls_handshake_nats(move c: NatsClient, cfg: NatsConfig, roots: std.sync.Shared<tls.TrustStore>, server_name: tls.ServerName, seed: [u8; 32], now: std.time.Timestamp) -> NatsClient needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { NatsError } {
+priv fn tls_handshake_nats(move c: NatsClient, cfg: NatsConfig, roots: std.sync.Shared<tls.TrustStore>, server_name: tls.ServerName, seed: [u8; 32], now: std.time.Timestamp) -> NatsTlsClient needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { NatsError } {
     let nb_res: Result<(), NatsError> = try { set_nonblocking_checked(mut c, true)?; .Ok(()) } catch {
         e => .Err(e),
     }
     match nb_res {
         .Ok(()) => (),
         .Err(e) => {
-            tls_consume_client_nats(move c)
+            c.close()
             fail e
         },
     }
@@ -791,7 +763,7 @@ priv fn tls_handshake_nats(move c: NatsClient, cfg: NatsConfig, roots: std.sync.
         let _ = ran
         match step_err {
             .Some(err) => {
-                tls_consume_client_nats(move c)
+                c.close()
                 fail err
             },
             .None => (),
@@ -800,7 +772,7 @@ priv fn tls_handshake_nats(move c: NatsClient, cfg: NatsConfig, roots: std.sync.
             .Some(.Frame(.Info(found))) => info = .Some(found),
             .Some(.Frame(.Err(text))) => {
                 let err = sanitize_server_err(text)
-                tls_consume_client_nats(move c)
+                c.close()
                 fail err
             },
             .Some(.Frame(_)) => (),
@@ -812,7 +784,7 @@ priv fn tls_handshake_nats(move c: NatsClient, cfg: NatsConfig, roots: std.sync.
     match info {
         .Some(found) => c.info_state = found,
         .None => {
-            tls_consume_client_nats(move c)
+            c.close()
             fail NatsError.Timeout { message: "nats INFO handshake timed out" }
         },
     }
@@ -821,23 +793,18 @@ priv fn tls_handshake_nats(move c: NatsClient, cfg: NatsConfig, roots: std.sync.
         tls.Tls.open_client(server_name, roots, [], [], seed, now)?
     } catch {
         _ => {
-            tls_consume_client_nats(move c)
+            c.close()
             fail NatsError.Tls { message: "nats tls handshake could not start" }
         },
     }
-    let prior_tls = move c.tls_conn_state
-    c.tls_conn_state = .Some(conn)
-    match move prior_tls {
-        .Some(prior_conn) => tls.Conn.abandon(move prior_conn),
-        .None => (),
-    }
+    let wrapped = NatsTlsClient { inner_state: c, tls_conn_state: .Some(conn), tls_rx_state: [] }
     let established = false
     let pending_tx: Vec<u8> = []
     while !established && !past_deadline(deadline) {
-        let rx_c: Vec<u8> = std.mem.take(mut c.tls_rx_state)
+        let rx_c: Vec<u8> = std.mem.take(mut wrapped.tls_rx_state)
         let tx_c: Vec<u8> = []
         let step_kind = 0i32
-        match c.tls_conn_state {
+        match wrapped.tls_conn_state {
             .Some(conn) => {
                 let step_res = try tls.Tls.step(conn, mut rx_c, mut tx_c)
                 match step_res {
@@ -851,26 +818,26 @@ priv fn tls_handshake_nats(move c: NatsClient, cfg: NatsConfig, roots: std.sync.
             },
             .None => step_kind = 3i32,
         }
-        c.tls_rx_state = rx_c
+        wrapped.tls_rx_state = rx_c
         if step_kind == 3i32 {
-            fail tls_fail_consume_nats(move c, NatsError.Tls { message: "nats tls connection is not established" })
+            fail tls_fail_consume_nats(move wrapped, NatsError.Tls { message: "nats tls connection is not established" })
         }
         if step_kind == 2i32 {
             if !tx_c.is_empty() {
-                let _sent = send_raw_quiet_nats(mut c, std.mem.take(mut tx_c), 2000u64)
+                let _sent = send_raw_quiet_nats(mut wrapped.inner_state, std.mem.take(mut tx_c), 2000u64)
             }
-            fail tls_fail_consume_nats(move c, NatsError.Tls { message: "nats tls handshake failed" })
+            fail tls_fail_consume_nats(move wrapped, NatsError.Tls { message: "nats tls handshake failed" })
         }
         if established {
             pending_tx = tx_c
         } else {
             if !tx_c.is_empty() {
-                let sent = send_raw_quiet_nats(mut c, tx_c, cfg.connect_timeout_ms)
+                let sent = send_raw_quiet_nats(mut wrapped.inner_state, tx_c, cfg.connect_timeout_ms)
                 if !sent {
-                    fail tls_fail_consume_nats(move c, NatsError.Connection { message: "nats tls handshake send failed" })
+                    fail tls_fail_consume_nats(move wrapped, NatsError.Connection { message: "nats tls handshake send failed" })
                 }
             }
-            let got_res: Result<bool, NatsError> = try { .Ok(recv_cipher_once_nats(mut c)?) } catch {
+            let got_res: Result<bool, NatsError> = try { .Ok(recv_cipher_once_nats(mut wrapped)?) } catch {
                 e => .Err(e),
             }
             match got_res {
@@ -879,44 +846,44 @@ priv fn tls_handshake_nats(move c: NatsClient, cfg: NatsConfig, roots: std.sync.
                         std.sys.Clock.sleep(std.time.millis(2))
                     }
                 },
-                .Err(e) => fail tls_fail_consume_nats(move c, e),
+                .Err(e) => fail tls_fail_consume_nats(move wrapped, e),
             }
         }
     }
     if !established {
-        fail tls_fail_consume_nats(move c, NatsError.Timeout { message: "nats tls handshake timed out" })
+        fail tls_fail_consume_nats(move wrapped, NatsError.Timeout { message: "nats tls handshake timed out" })
     }
     if !pending_tx.is_empty() {
-        let sent = send_raw_quiet_nats(mut c, pending_tx, cfg.connect_timeout_ms)
+        let sent = send_raw_quiet_nats(mut wrapped.inner_state, pending_tx, cfg.connect_timeout_ms)
         if !sent {
-            fail tls_fail_consume_nats(move c, NatsError.Connection { message: "nats tls handshake send failed" })
+            fail tls_fail_consume_nats(move wrapped, NatsError.Connection { message: "nats tls handshake send failed" })
         }
     }
     // Phase 3: encrypted CONNECT + PING, wait for PONG.
-    let opts = try { tls_connect_opts_nats(c, cfg)? } catch {
-        e => fail tls_fail_consume_nats(move c, e),
+    let opts = try { tls_connect_opts_nats(wrapped.inner_state, cfg)? } catch {
+        e => fail tls_fail_consume_nats(move wrapped, e),
     }
     let frame = encode_connect(opts)
     let combined = frame
     combined.push_bytes(std.bytes.of_str("PING\r\n"))
     let sent_res: Option<NatsError> = try {
-        send_frame_tls(mut c, combined, cfg.connect_timeout_ms)?
+        send_frame_tls(mut wrapped, combined, cfg.connect_timeout_ms)?
         .None
     } catch {
         e => .Some(e),
     }
     match sent_res {
-        .Some(err) => fail tls_fail_consume_nats(move c, err),
+        .Some(err) => fail tls_fail_consume_nats(move wrapped, err),
         .None => (),
     }
     let ponged: Option<NatsError> = try {
-        wait_pong_tls(mut c, deadline)?
+        wait_pong_tls(mut wrapped, deadline)?
         .None
     } catch {
         e => .Some(e),
     }
     match ponged {
-        .Some(err) => fail tls_fail_consume_nats(move c, err),
-        .None => c,
+        .Some(err) => fail tls_fail_consume_nats(move wrapped, err),
+        .None => wrapped,
     }
 }

@@ -138,6 +138,14 @@ priv fn session_set_tls_conn_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>
     })
 }
 
+/// Appends coalesced post-handshake ciphertext (e.g. a
+/// `NewSessionTicket` record that arrived in the same segment
+/// as the server `Finished`) to the session buffer, so it is
+/// never dropped when the handshake loop exits.
+priv fn session_append_tls_rx_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>, move rx: Vec<u8>) {
+    std.sync.Shared.with_mutex(s, { mut v => v.tls_rx_state.push_bytes(rx.view_of()) })
+}
+
 /// Closes the session TLS handle (sending `close_notify` when
 /// established) and then the socket, exactly once. No-op when
 /// the socket is already closed.
@@ -233,17 +241,22 @@ priv fn tls_drive_handshake_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>
                     }
                     if failed_kind == 0i32 {
                         let temp = std.bytes.Bytes.new()
-                        let count_res: Result<u64, AmqpError> = try { .Ok(std.sys.Net.recv_upto(fd, mut temp, 65536u64)?) } catch {
+                        // -1 = retryable (WouldBlock/EINTR): sleep and
+                        // retry. A real 0-byte read is peer EOF and
+                        // fails immediately below, never sleeping
+                        // until the connect deadline expires.
+                        let count_res: Result<i64, AmqpError> = try { .Ok(std.sys.Net.recv_upto(fd, mut temp, 65536u64)?.to_i64()) } catch {
                             err => {
                                 if io_retryable_amqp(err.kind) {
-                                    .Ok(0u64)
+                                    .Ok(-1i64)
                                 } else {
                                     .Err(AmqpError.Connection { message: "amqps tls handshake receive failed" })
                                 }
                             },
                         }
                         match count_res {
-                            .Ok(0u64) => std.sys.Clock.sleep(std.time.millis(2)),
+                            .Ok(-1i64) => std.sys.Clock.sleep(std.time.millis(2)),
+                            .Ok(0i64) => failed_kind = 3i32,
                             .Ok(_) => {
                                 rx_c.push_bytes(temp.view_of())
                                 if rx_c.len() > 1048576u64 {
@@ -254,9 +267,24 @@ priv fn tls_drive_handshake_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>
                         }
                     }
                 },
-                .Err(_) => failed_kind = 2i32,
+                .Err(_) => {
+                    // Best-effort flush of the fatal TLS alert
+                    // queued by `step` before `tls.Tls.close`
+                    // below (matching the NATS handshake drive).
+                    if !tx_c.is_empty() {
+                        let wire: Vec<u8> = std.mem.take(mut tx_c)
+                        let _sent = amqp_send_all_until(fd, std.bytes.Bytes.from_vec(move wire), amqp_deadline_after_ms(2000u64))
+                    }
+                    failed_kind = 2i32
+                },
             }
         }
+    }
+    // Attempt-cap exhaustion without establishing (and without
+    // any other failure kind) is a timeout: never return Ok
+    // with an unestablished handle.
+    if !established && failed_kind == 0i32 {
+        failed_kind = 1i32
     }
     if established && !tx_c.is_empty() {
         let wire: Vec<u8> = std.mem.take(mut tx_c)
@@ -269,6 +297,9 @@ priv fn tls_drive_handshake_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>
     session_store_raw_fd_amqp(s, back)
     match failed_kind {
         0i32 => {
+            // Preserve any coalesced post-handshake ciphertext
+            // `step` left unconsumed in `rx_c` (e.g. tickets).
+            session_append_tls_rx_amqp(s, std.mem.take(mut rx_c))
             session_set_tls_conn_amqp(s, move conn)
             ()
         },
@@ -290,7 +321,10 @@ priv fn tls_drive_handshake_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>
 /// Seals `bytes` and sends the ciphertext on the session
 /// socket. Returns `0` on success, `1` when the session is
 /// already (peer-)closed, and `2` on a seal/send failure.
+/// `bytes` is secret plaintext and is zeroized on every exit
+/// path, including the closed-session and seal-failure returns.
 priv fn session_send_status_tls_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>, move bytes: Vec<u8>, deadline_ns: u64) -> i32 needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    defer bytes.zeroize()
     std.sync.Shared.with_mutex(s, { mut v =>
         if v.fd_closed_flag || v.peer_closed_flag {
             1i32
