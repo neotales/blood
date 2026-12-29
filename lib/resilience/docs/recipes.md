@@ -1,6 +1,6 @@
 # neotales.resilience recipes
 
-Examples use Blood 0.0.25 and the exported API of `neotales.resilience`. Time is always an explicit `now_ms` argument (or a caller-supplied clock function), so recipes are deterministic. Tests live in `src/resilience_tests.blood` and `src/consumer_tests.blood`.
+Examples use Blood 0.0.26 and the exported API of `neotales.resilience`. Time is always an explicit `now_ms` argument (or a caller-supplied clock function), so recipes are deterministic. Tests live in `src/resilience_tests.blood` and `src/consumer_tests.blood`.
 
 ## Trip and recover a circuit breaker
 

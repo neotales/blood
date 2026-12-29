@@ -1,6 +1,6 @@
 # Algorithms in neotales.crypto
 
-This page lists what `lib/crypto/src/` actually implements in Blood 0.0.25. Every row names the exported type or function in `neotales.crypto`. If a primitive is not listed here, this package does not provide it.
+This page lists what `lib/crypto/src/` actually implements in Blood 0.0.26. Every row names the exported type or function in `neotales.crypto`. If a primitive is not listed here, this package does not provide it.
 
 Blood and this package are pre-alpha and unaudited. Do not use them in production. See [Security and hygiene](security-and-hygiene.md) for the constant-time boundaries.
 
