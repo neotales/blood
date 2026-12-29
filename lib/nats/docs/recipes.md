@@ -1,6 +1,6 @@
 # neotales.nats recipes
 
-Examples use Blood 0.0.25 and the exported API of `neotales.nats`. Core messaging needs `std.sys.Net`, `std.sys.Clock`, and (for connect) `std.sys.Dns` at the root; request-reply and JetStream also need `std.sys.Random`. Tests live in `src/nats_tests.blood` and `src/nats_live_tests.blood`.
+Examples use Blood 0.0.26 and the exported API of `neotales.nats`. Core messaging needs `std.sys.Net`, `std.sys.Clock`, and (for connect) `std.sys.Dns` at the root; request-reply and JetStream also need `std.sys.Random`. Tests live in `src/nats_tests.blood` and `src/nats_live_tests.blood`.
 
 ## Connect and exchange a message
 
