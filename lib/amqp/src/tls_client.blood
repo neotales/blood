@@ -1,0 +1,1443 @@
+namespace neotales.amqp
+
+/// A TLS 1.3 AMQP connection (`amqps://`): direct TLS over TCP.
+///
+/// Wraps an [`AmqpConnection`] whose session socket is upgraded
+/// to TLS 1.3 via the sans-I/O `tls.Tls` service immediately
+/// after the TCP connect (`tls.Tls.open_client` + `step` driven
+/// to `Established`), before the AMQP `AMQP\x00\x00\x09\x01`
+/// protocol header is sent. Every AMQP frame after that is
+/// sealed with `tls.Tls.seal_pair` and every inbound record is
+/// opened with `tls.Tls.open_record`; `close` additionally sends
+/// the TLS `close_notify` alert before closing the socket.
+///
+/// The plaintext [`AmqpConnection`] API is unchanged and needs
+/// no `tls.Tls` provider: callers that only provide
+/// `std.sys.Host` keep working exactly as before (including the
+/// fail-closed behaviour of `connect` for `use_tls` configs).
+/// Callers who provide a TLS backend use this type instead:
+///
+/// ```text
+/// provide { std.sys.Host, tls.Unaudited } {
+///     let conn = AmqpTlsConnection.connect_tls_with_roots(
+///         cfg, roots, server_name, seed, now)?;
+///     let ch = conn.open_channel()?;
+///     conn.close()
+///     conn.release()
+/// }
+/// ```
+///
+/// Blood's TLS stack is pre-alpha and unaudited; do not use it
+/// in production.
+pub struct AmqpTlsConnection {
+    priv inner_state: AmqpConnection,
+}
+
+/// A live AMQP channel on an [`AmqpTlsConnection`]: the TLS
+/// counterpart of [`AmqpChannel`] with the same operations.
+/// `release` drops the session share exactly once (like the
+/// plaintext channel); `close` runs the `Channel.Close`
+/// handshake over TLS first.
+pub struct AmqpTlsChannel {
+    priv inner_state: AmqpChannel,
+}
+
+/// Connects to `config` with TLS 1.3 (`amqps://`), trusting the
+/// system roots (`tls.TrustStore.system()`), with the server
+/// name derived from `config.host`, a fresh CSPRNG seed, and
+/// the wall clock as the certificate-validation time. See
+/// `connect_tls_with_roots` for the full contract.
+pub fn AmqpTlsConnection.connect_tls(config: AmqpConfig) -> AmqpTlsConnection needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { AmqpError } {
+    let store = try { tls.TrustStore.system()? } catch {
+        _ => fail AmqpError.Tls { message: "could not load system trust roots for amqps" },
+    }
+    let roots = std.sync.Shared.new<tls.TrustStore>(move store)
+    let result: Result<AmqpTlsConnection, AmqpError> = try {
+        let name = try { tls.ServerName.parse(config.host)? } catch {
+            _ => fail AmqpError.Tls { message: "amqp host is not a valid tls server name" },
+        }
+        let seed = tls_seed_amqp()?
+        let now = std.sys.Clock.wall()
+        .Ok(AmqpTlsConnection.connect_tls_with_roots_inner(config, roots, name, seed, now)?)
+    } catch {
+        e => .Err(e),
+    }
+    std.sync.Shared.release<tls.TrustStore>(move roots)
+    match result {
+        .Ok(found) => found,
+        .Err(e) => fail e,
+    }
+}
+
+/// Connects to `config` with direct TLS 1.3 over TCP, trusting
+/// exactly `roots`, verifying the peer as `server_name`, and
+/// using `seed`/`now` for the handshake (the same values
+/// `tls.Tls.open_client` takes).
+///
+/// `config.host` must be an IP literal to dial (like the
+/// plaintext connect); `server_name` is the name verified
+/// against the peer certificate and sent as SNI, so dialing an
+/// IP literal with a DNS identity is supported. `seed` must
+/// come from a fresh CSPRNG for the unaudited backend outside
+/// deterministic tests; OS-backed backends ignore it. On any
+/// failure the socket (and TLS handle, if created) is closed
+/// before the error propagates.
+pub fn AmqpTlsConnection.connect_tls_with_roots(config: AmqpConfig, roots: std.sync.Shared<tls.TrustStore>, server_name: tls.ServerName, seed: [u8; 32], now: std.time.Timestamp) -> AmqpTlsConnection needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    AmqpTlsConnection.connect_tls_with_roots_inner(config, roots, server_name, seed, now)?
+}
+
+/// Alias entry point on [`AmqpConnection`]: TLS counterpart of
+/// `AmqpConnection.connect`, returning an [`AmqpTlsConnection`].
+pub fn AmqpConnection.connect_tls(config: AmqpConfig) -> AmqpTlsConnection needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { AmqpError } {
+    AmqpTlsConnection.connect_tls(config)?
+}
+
+/// Alias entry point on [`AmqpConnection`]: see
+/// `AmqpTlsConnection.connect_tls_with_roots`.
+pub fn AmqpConnection.connect_tls_with_roots(config: AmqpConfig, roots: std.sync.Shared<tls.TrustStore>, server_name: tls.ServerName, seed: [u8; 32], now: std.time.Timestamp) -> AmqpTlsConnection needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    AmqpTlsConnection.connect_tls_with_roots(config, roots, server_name, seed, now)?
+}
+
+/// A fresh 32-byte handshake seed from the CSPRNG.
+priv fn tls_seed_amqp() -> [u8; 32] needs { std.sys.Random } fails { AmqpError } {
+    let bytes = try { std.sys.Random.bytes(32u64)? } catch {
+        std.os.Errno { .. } => fail AmqpError.Connection { message: "random source unavailable" },
+    }
+    if bytes.len() != 32u64 {
+        fail AmqpError.Connection { message: "random source unavailable" }
+    }
+    let arr: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 {
+        arr[i] = bytes[i]
+        i = i + 1u64
+    }
+    arr
+}
+
+/// The session's raw descriptor value.
+priv fn session_raw_fd_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>) -> i32 {
+    std.sync.Shared.with_mutex(s, { v => v.raw_fd_value })
+}
+
+/// Stores a descriptor value back into the session.
+priv fn session_store_raw_fd_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>, raw: i32) {
+    std.sync.Shared.with_mutex(s, { mut v => v.raw_fd_value = raw })
+}
+
+/// Stores the established TLS handle into the session (the
+/// previous handle, always absent on this path, is abandoned).
+priv fn session_set_tls_conn_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>, move conn: tls.Conn) {
+    std.sync.Shared.with_mutex(s, { mut v =>
+        let prior = move v.tls_conn_state
+        v.tls_conn_state = .Some(conn)
+        match move prior {
+            .Some(old) => tls.Conn.abandon(move old),
+            .None => (),
+        }
+    })
+}
+
+/// Appends coalesced post-handshake ciphertext (e.g. a
+/// `NewSessionTicket` record that arrived in the same segment
+/// as the server `Finished`) to the session buffer, so it is
+/// never dropped when the handshake loop exits.
+priv fn session_append_tls_rx_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>, move rx: Vec<u8>) {
+    std.sync.Shared.with_mutex(s, { mut v => v.tls_rx_state.push_bytes(rx.view_of()) })
+}
+
+/// Closes the session TLS handle (sending `close_notify` when
+/// established) and then the socket, exactly once. No-op when
+/// the socket is already closed.
+priv fn session_close_fd_tls_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    std.sync.Shared.with_mutex(s, { mut v =>
+        if !v.fd_closed_flag {
+            v.fd_closed_flag = true
+            let taken = move v.tls_conn_state
+            v.tls_conn_state = .None
+            let tx: Vec<u8> = []
+            let has_alert = match move taken {
+                .Some(conn) => tls.Tls.close_notify(move conn, mut tx),
+                .None => false,
+            }
+            if has_alert && !tx.is_empty() {
+                let fd = std.os.from_raw(v.raw_fd_value)
+                let deadline = amqp_deadline_after_ms(2000u64)
+                let _sent = amqp_send_all_until(fd, std.bytes.Bytes.from_vec(move tx), deadline)
+                let raw = std.os.into_raw(fd)
+                v.raw_fd_value = raw
+            }
+            let fd = std.os.from_raw(v.raw_fd_value)
+            std.sys.Net.close_quiet(move fd)
+        }
+    })
+}
+
+/// Consumes a connection on a fatal path: TLS `close_notify` +
+/// socket close via the session, then releases the session
+/// share. Never sends a plaintext `Connection.Close`.
+priv fn tls_abandon_connection_amqp(move c: AmqpConnection) needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    session_close_fd_tls_amqp(c.session_state)
+    let AmqpConnection { session_state, .. } = move c
+    session_release_share_amqp(move session_state)
+}
+
+/// Drives the client TLS handshake on the session socket to
+/// `Established` and stores the handle in the session. The
+/// socket is switched to non-blocking mode for the drive and
+/// left non-blocking (the frame pump toggles it per call).
+priv fn tls_drive_handshake_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>, roots: std.sync.Shared<tls.TrustStore>, server_name: tls.ServerName, seed: [u8; 32], now: std.time.Timestamp, deadline_ns: u64) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    let raw = session_raw_fd_amqp(s)
+    let fd = std.os.from_raw(raw)
+    let nb_res: Result<(), AmqpError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(AmqpError.Connection { message: "amqp socket configuration failed" }),
+    }
+    match nb_res {
+        .Ok(()) => (),
+        .Err(e) => {
+            let back = std.os.into_raw(fd)
+            session_store_raw_fd_amqp(s, back)
+            fail e
+        },
+    }
+    let conn_res: Result<tls.Conn, AmqpError> = try {
+        .Ok(tls.Tls.open_client(server_name, roots, [], [], seed, now)?)
+    } catch {
+        _ => .Err(AmqpError.Tls { message: "amqps tls handshake could not start" }),
+    }
+    let conn = match conn_res {
+        .Ok(found) => found,
+        .Err(e) => {
+            let back = std.os.into_raw(fd)
+            session_store_raw_fd_amqp(s, back)
+            fail e
+        },
+    }
+    let rx_c: Vec<u8> = []
+    let tx_c: Vec<u8> = []
+    let established = false
+    let failed_kind = 0i32
+    let attempts = 0u64
+    while !established && failed_kind == 0i32 && attempts < 100000u64 {
+        attempts += 1u64
+        if amqp_deadline_passed(deadline_ns) {
+            failed_kind = 1i32
+        } else {
+            let step_res: Result<tls.Step, tls.Error> = try { .Ok(tls.Tls.step(conn, mut rx_c, mut tx_c)?) } catch {
+                e => .Err(e),
+            }
+            match step_res {
+                .Ok(.Established { .. }) => established = true,
+                .Ok(.NeedMore) => {
+                    if !tx_c.is_empty() {
+                        let wire: Vec<u8> = std.mem.take(mut tx_c)
+                        let sent = amqp_send_all_until(fd, std.bytes.Bytes.from_vec(move wire), deadline_ns)
+                        if !sent {
+                            failed_kind = 3i32
+                        }
+                    }
+                    if failed_kind == 0i32 {
+                        let temp = std.bytes.Bytes.new()
+                        // -1 = retryable (WouldBlock/EINTR): sleep and
+                        // retry. A real 0-byte read is peer EOF and
+                        // fails immediately below, never sleeping
+                        // until the connect deadline expires.
+                        let count_res: Result<i64, AmqpError> = try { .Ok(std.sys.Net.recv_upto(fd, mut temp, 65536u64)?.to_i64()) } catch {
+                            err => {
+                                if io_retryable_amqp(err.kind) {
+                                    .Ok(-1i64)
+                                } else {
+                                    .Err(AmqpError.Connection { message: "amqps tls handshake receive failed" })
+                                }
+                            },
+                        }
+                        match count_res {
+                            .Ok(-1i64) => std.sys.Clock.sleep(std.time.millis(2)),
+                            .Ok(0i64) => failed_kind = 3i32,
+                            .Ok(_) => {
+                                rx_c.push_bytes(temp.view_of())
+                                if rx_c.len() > 1048576u64 {
+                                    failed_kind = 2i32
+                                }
+                            },
+                            .Err(_) => failed_kind = 3i32,
+                        }
+                    }
+                },
+                .Err(_) => {
+                    // Best-effort flush of the fatal TLS alert
+                    // queued by `step` before `tls.Tls.close`
+                    // below (matching the NATS handshake drive).
+                    if !tx_c.is_empty() {
+                        let wire: Vec<u8> = std.mem.take(mut tx_c)
+                        let _sent = amqp_send_all_until(fd, std.bytes.Bytes.from_vec(move wire), amqp_deadline_after_ms(2000u64))
+                    }
+                    failed_kind = 2i32
+                },
+            }
+        }
+    }
+    // Attempt-cap exhaustion without establishing (and without
+    // any other failure kind) is a timeout: never return Ok
+    // with an unestablished handle.
+    if !established && failed_kind == 0i32 {
+        failed_kind = 1i32
+    }
+    if established && !tx_c.is_empty() {
+        let wire: Vec<u8> = std.mem.take(mut tx_c)
+        let sent = amqp_send_all_until(fd, std.bytes.Bytes.from_vec(move wire), deadline_ns)
+        if !sent {
+            failed_kind = 3i32
+        }
+    }
+    let back = std.os.into_raw(fd)
+    session_store_raw_fd_amqp(s, back)
+    match failed_kind {
+        0i32 => {
+            // Preserve any coalesced post-handshake ciphertext
+            // `step` left unconsumed in `rx_c` (e.g. tickets).
+            session_append_tls_rx_amqp(s, std.mem.take(mut rx_c))
+            session_set_tls_conn_amqp(s, move conn)
+            ()
+        },
+        1i32 => {
+            tls.Tls.close(move conn)
+            fail AmqpError.Connection { message: "amqps tls handshake timed out" }
+        },
+        2i32 => {
+            tls.Tls.close(move conn)
+            fail AmqpError.Tls { message: "amqps tls handshake failed" }
+        },
+        _ => {
+            tls.Tls.close(move conn)
+            fail AmqpError.Connection { message: "amqps tls handshake i/o failed" }
+        },
+    }
+}
+
+/// Seals `bytes` and sends the ciphertext on the session
+/// socket. Returns `0` on success, `1` when the session is
+/// already (peer-)closed, and `2` on a seal/send failure.
+/// `bytes` is secret plaintext and is zeroized on every exit
+/// path, including the closed-session and seal-failure returns.
+priv fn session_send_status_tls_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>, move bytes: Vec<u8>, deadline_ns: u64) -> i32 needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    defer bytes.zeroize()
+    std.sync.Shared.with_mutex(s, { mut v =>
+        if v.fd_closed_flag || v.peer_closed_flag {
+            1i32
+        } else {
+            let tx: Vec<u8> = []
+            let seal_failed = false
+            match v.tls_conn_state {
+                .Some(conn) => {
+                    let sealed = try tls.Tls.seal_pair(conn, [], bytes.view_of(), mut tx)
+                    match sealed {
+                        .Ok(()) => (),
+                        .Err(_) => seal_failed = true,
+                    }
+                },
+                .None => seal_failed = true,
+            }
+            if seal_failed {
+                2i32
+            } else {
+                let fd = std.os.from_raw(v.raw_fd_value)
+                let ok = amqp_send_all_until(fd, std.bytes.Bytes.from_vec(move tx), deadline_ns)
+                let raw = std.os.into_raw(fd)
+                v.raw_fd_value = raw
+                if ok {
+                    v.last_tx_ns = std.sys.Clock.now()
+                    0i32
+                } else {
+                    2i32
+                }
+            }
+        }
+    })
+}
+
+/// Sends every byte of `bytes` sealed over TLS, failing with
+/// `Connection` when the session is closed or the send fails,
+/// and with `Tls` when sealing fails.
+priv fn session_send_all_tls_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>, move bytes: Vec<u8>, deadline_ns: u64) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    match session_send_status_tls_amqp(s, move bytes, deadline_ns) {
+        0i32 => (),
+        1i32 => fail AmqpError.Connection { message: "amqp connection is closed" },
+        _ => fail AmqpError.Connection { message: "amqp tls send failed" },
+    }
+}
+
+/// One non-blocking TLS poll step on the session (mutex held):
+/// decode from the plaintext inbox first, enforce heartbeat
+/// deadlines (proactive heartbeats are sealed), otherwise open
+/// records from the ciphertext buffer into the inbox, reading
+/// more ciphertext from the socket on `NeedMore`. Returns
+/// `(code, frame, error)` like `session_poll_once_amqp`.
+priv fn session_poll_once_tls_amqp(mut s: AmqpSession, deadline_ns: u64) -> (i32, Option<AmqpFrame>, Option<AmqpError>) needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    if s.fd_closed_flag {
+        return (2i32, .None, .Some(AmqpError.Connection { message: "amqp connection is closed" }))
+    }
+    let first = session_try_consume_amqp(mut s)
+    if first.0 != 0i32 {
+        return first
+    }
+    let heartbeat = s.heartbeat_state
+    if heartbeat != 0u16 {
+        let now = std.sys.Clock.now()
+        let hb_ns = heartbeat.to_u64() * 1000000000u64
+        if s.last_rx_ns != 0u64 && now >= s.last_rx_ns && now - s.last_rx_ns > 2u64 * hb_ns {
+            return (4i32, .None, .Some(AmqpError.Connection { message: "amqp heartbeat timeout: peer silent" }))
+        }
+        if s.last_tx_ns == 0u64 {
+            s.last_tx_ns = now
+        } else if now >= s.last_tx_ns && now - s.last_tx_ns >= hb_ns / 2u64 {
+            let frame = AmqpFrame.new(FRAME_HEARTBEAT, 0u16, [])
+            let framed_result = try frame.encode_with_frame_max(s.frame_max_state)
+            match framed_result {
+                .Ok(framed) => {
+                    let tx: Vec<u8> = []
+                    let seal_failed = false
+                    match s.tls_conn_state {
+                        .Some(conn) => {
+                            let sealed = try tls.Tls.seal_pair(conn, [], framed.view_of(), mut tx)
+                            match sealed {
+                                .Ok(()) => (),
+                                .Err(_) => seal_failed = true,
+                            }
+                        },
+                        .None => seal_failed = true,
+                    }
+                    if seal_failed {
+                        return (5i32, .None, .Some(AmqpError.Tls { message: "amqp tls heartbeat seal failed" }))
+                    }
+                    let fd = std.os.from_raw(s.raw_fd_value)
+                    let ok = amqp_send_all_until(fd, std.bytes.Bytes.from_vec(move tx), deadline_ns)
+                    let raw = std.os.into_raw(fd)
+                    s.raw_fd_value = raw
+                    if !ok {
+                        return (5i32, .None, .Some(AmqpError.Connection { message: "amqp heartbeat send failed" }))
+                    }
+                    s.last_tx_ns = now
+                }
+                .Err(err) => return (5i32, .None, .Some(err)),
+            }
+        }
+    }
+    let attempts = 0u64
+    while attempts < 100u64 {
+        attempts += 1u64
+        let plain: Vec<u8> = []
+        let tx: Vec<u8> = []
+        let rx_local: Vec<u8> = std.mem.take(mut s.tls_rx_state)
+        let local_rx = rx_local
+        let opened_kind = -1i32
+        match s.tls_conn_state {
+            .Some(conn) => {
+                let result = try tls.Tls.open_record(conn, mut local_rx, mut plain, mut tx)
+                match result {
+                    .Ok(.NeedMore) => opened_kind = 0i32,
+                    .Ok(.Data) => opened_kind = 1i32,
+                    .Ok(.Handled) => opened_kind = 2i32,
+                    .Ok(.PeerClosed) => opened_kind = 3i32,
+                    .Err(_) => opened_kind = 4i32,
+                }
+            },
+            .None => opened_kind = 5i32,
+        }
+        s.tls_rx_state = local_rx
+        if !tx.is_empty() {
+            let fd = std.os.from_raw(s.raw_fd_value)
+            let _sent = amqp_send_all_until(fd, std.bytes.Bytes.from_vec(move tx), deadline_ns)
+            let raw = std.os.into_raw(fd)
+            s.raw_fd_value = raw
+        }
+        match opened_kind {
+            1i32 => {
+                if !plain.is_empty() {
+                    s.inbox.push_bytes(plain.view_of())
+                }
+                return session_try_consume_amqp(mut s)
+            },
+            2i32 => {
+                if !plain.is_empty() {
+                    s.inbox.push_bytes(plain.view_of())
+                }
+                let consumed = session_try_consume_amqp(mut s)
+                if consumed.0 != 0i32 {
+                    return consumed
+                }
+            },
+            0i32 => {
+                let temp = std.bytes.Bytes.new()
+                let fd = std.os.from_raw(s.raw_fd_value)
+                let status: i64 = try {
+                    std.sys.Net.recv_upto(fd, mut temp, 65536u64)?.to_i64()
+                } catch {
+                    std.sys.IoError { kind, .. } => if io_retryable_amqp(kind) { -1i64 } else { -2i64 },
+                }
+                let raw = std.os.into_raw(fd)
+                s.raw_fd_value = raw
+                if status == -1i64 {
+                    return (0i32, .None, .None)
+                }
+                if status == -2i64 {
+                    return (6i32, .None, .Some(AmqpError.Connection { message: "amqp tls receive failed" }))
+                }
+                if status == 0i64 {
+                    return (7i32, .None, .Some(AmqpError.Connection { message: "amqp connection closed by peer" }))
+                }
+                s.tls_rx_state.push_bytes(temp.view_of())
+                if s.tls_rx_state.len() > 1048576u64 {
+                    return (6i32, .None, .Some(AmqpError.Limit { message: "amqp tls inbound buffer exceeds maximum size" }))
+                }
+            },
+            3i32 => return (7i32, .None, .Some(AmqpError.Connection { message: "amqp tls peer sent close_notify" })),
+            4i32 => return (6i32, .None, .Some(AmqpError.Tls { message: "amqp tls record open failed" })),
+            _ => return (6i32, .None, .Some(AmqpError.Tls { message: "amqp tls connection is not established" })),
+        }
+    }
+    (0i32, .None, .None)
+}
+
+/// Reads the next frame before `deadline_ns` over TLS; `.None`
+/// means the deadline passed with no complete frame.
+priv fn session_next_frame_until_tls_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>, deadline_ns: u64) -> Option<AmqpFrame> needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    if !session_set_nonblocking_amqp(s, true) {
+        fail AmqpError.Connection { message: "amqp socket configuration failed" }
+    }
+    let frame: Option<AmqpFrame> = .None
+    let decode_error: Option<AmqpError> = .None
+    let done: bool = false
+    let attempts = 0u64
+    while !done && attempts < 10000000u64 {
+        attempts += 1u64
+        if amqp_deadline_passed(deadline_ns) {
+            done = true
+        } else {
+            let step = std.sync.Shared.with_mutex(s, { mut v => session_poll_once_tls_amqp(mut v, deadline_ns) })
+            match step.0 {
+                1i32 => {
+                    frame = step.1
+                    done = true
+                }
+                0i32 => std.sys.Clock.sleep(std.time.millis(2)),
+                _ => {
+                    decode_error = step.2
+                    done = true
+                }
+            }
+        }
+    }
+    let _restored = session_set_nonblocking_amqp(s, false)
+    match decode_error {
+        .Some(err) => fail err,
+        .None => (),
+    }
+    frame
+}
+
+/// Frames and sends `frame` on the connection (channel 0)
+/// session over TLS, bounded by the session frame max.
+priv fn conn_send_frame_tls_amqp(mut c: AmqpConnection, mut frame: AmqpFrame) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    defer frame.payload.zeroize()
+    let framed = frame.encode_with_frame_max(session_frame_max_amqp(c.session_state))?
+    let deadline = amqp_deadline_after_ms(c.config_state.command_timeout_ms)
+    session_send_all_tls_amqp(c.session_state, framed, deadline)?
+}
+
+/// Best-effort TLS variant of `conn_send_frame_quiet_amqp`.
+priv fn conn_send_frame_quiet_tls_amqp(mut c: AmqpConnection, mut frame: AmqpFrame) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    defer frame.payload.zeroize()
+    let framed_result = try frame.encode_with_frame_max(session_frame_max_amqp(c.session_state))
+    match framed_result {
+        .Ok(framed) => {
+            let deadline = amqp_deadline_after_ms(c.config_state.command_timeout_ms)
+            let try_result = try session_send_all_tls_amqp(c.session_state, framed, deadline)
+            match try_result {
+                .Ok(()) => true,
+                .Err(_) => false,
+            }
+        }
+        .Err(_) => false,
+    }
+}
+
+/// Reads the next connection-level method frame over TLS before
+/// `deadline_ns`, replying to heartbeats on the way.
+priv fn conn_expect_method_tls_amqp(mut c: AmqpConnection, deadline_ns: u64) -> (u16, u16, Vec<u8>) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    let attempts = 0u64
+    while attempts < 1000000u64 {
+        attempts += 1u64
+        match session_next_frame_until_tls_amqp(c.session_state, deadline_ns)? {
+            .None => fail AmqpError.Connection { message: "amqp handshake timed out" },
+            .Some(frame) => {
+                if frame.frame_type == FRAME_HEARTBEAT {
+                    if frame.channel != 0u16 || !frame.payload.is_empty() {
+                        fail AmqpError.Protocol { message: "malformed amqp heartbeat frame" }
+                    }
+                    conn_send_frame_tls_amqp(mut c, mut AmqpFrame.new(FRAME_HEARTBEAT, 0u16, []))?
+                } else if frame.frame_type != FRAME_METHOD || frame.channel != 0u16 {
+                    fail AmqpError.Protocol { message: "expected amqp connection method frame" }
+                } else {
+                    let ids = read_method_id(frame.payload)?
+                    return (ids.0, ids.1, frame.payload)
+                }
+            }
+        }
+    }
+    fail AmqpError.Connection { message: "amqp handshake timed out" }
+}
+
+/// The TLS connection handshake on an established TLS session;
+/// mirrors `handshake_amqp_inner` over encrypted frames.
+priv fn handshake_tls_inner_amqp(mut c: AmqpConnection) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    let deadline = amqp_deadline_after_ms(c.config_state.connect_timeout_ms)
+    defer clear_amqp_password(mut c)
+    session_send_all_tls_amqp(c.session_state, amqp_protocol_header(), deadline)?
+    let start = conn_expect_method_tls_amqp(mut c, deadline)?
+    if start.0 != 10u16 || start.1 != 10u16 {
+        fail AmqpError.Protocol { message: "expected Connection.Start" }
+    }
+    let parsed_start = parse_connection_start(start.2)?
+    validate_connection_start(parsed_start)?
+    let client_props: Vec<(str, AmqpFieldValue)> = [
+        ("product", AmqpFieldValue.long_string("neotales.amqp")),
+        ("version", AmqpFieldValue.long_string("0.1.0")),
+    ]
+    let sasl_response = plain_sasl_response(c.config_state.username, c.config_state.password)?
+    defer sasl_response.zeroize()
+    let start_ok = encode_connection_start_ok(
+        client_props,
+        "PLAIN",
+        sasl_response,
+        "en_US",
+    )?
+    conn_send_frame_tls_amqp(mut c, mut AmqpFrame.new(FRAME_METHOD, 0u16, start_ok))?
+    c.config_state.password = ""
+    let tune_frame = conn_expect_method_tls_amqp(mut c, deadline)?
+    if tune_frame.0 == 10u16 && tune_frame.1 == 50u16 {
+        let close = parse_server_close(tune_frame.2.clone(), 10u16, 50u16)?
+        let _sent = conn_send_frame_quiet_tls_amqp(mut c, mut AmqpFrame.new(FRAME_METHOD, 0u16, encode_connection_close_ok()))
+        session_mark_peer_closed_amqp(c.session_state)
+        fail server_close_error("connection", close)
+    }
+    if tune_frame.0 != 10u16 || tune_frame.1 != 30u16 {
+        fail AmqpError.Protocol { message: "expected Connection.Tune" }
+    }
+    let tune = parse_connection_tune(tune_frame.2)?
+    if tune.frame_max != 0u32 && tune.frame_max < MIN_FRAME_MAX {
+        fail AmqpError.Protocol { message: "broker sent invalid frame_max in Connection.Tune" }
+    }
+    let channel_max = negotiate_channel_max(c.config_state.channel_max, tune.channel_max)
+    let frame_max = negotiate_frame_max(c.config_state.frame_max, tune.frame_max)
+    let heartbeat = negotiate_heartbeat(c.config_state.heartbeat, tune.heartbeat)
+    session_set_limits_amqp(c.session_state, channel_max, frame_max, heartbeat)
+    conn_send_frame_tls_amqp(mut c, mut AmqpFrame.new(FRAME_METHOD, 0u16, encode_connection_tune_ok(channel_max, frame_max, heartbeat)))?
+    conn_send_frame_tls_amqp(mut c, mut AmqpFrame.new(FRAME_METHOD, 0u16, encode_connection_open(c.config_state.vhost)?))?
+    let open_frame = conn_expect_method_tls_amqp(mut c, deadline)?
+    if open_frame.0 == 10u16 && open_frame.1 == 50u16 {
+        let close = parse_server_close(open_frame.2.clone(), 10u16, 50u16)?
+        let _sent = conn_send_frame_quiet_tls_amqp(mut c, mut AmqpFrame.new(FRAME_METHOD, 0u16, encode_connection_close_ok()))
+        session_mark_peer_closed_amqp(c.session_state)
+        fail server_close_error("connection", close)
+    }
+    if open_frame.0 != 10u16 || open_frame.1 != 41u16 {
+        fail AmqpError.Protocol { message: "expected Connection.OpenOk" }
+    }
+    let _reserved = parse_connection_open_ok(open_frame.2)?
+    ()
+}
+
+/// Shared implementation of the `connect_tls` entry points.
+priv fn AmqpTlsConnection.connect_tls_with_roots_inner(config: AmqpConfig, roots: std.sync.Shared<tls.TrustStore>, server_name: tls.ServerName, seed: [u8; 32], now: std.time.Timestamp) -> AmqpTlsConnection needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    config.validate()?
+    let tls_config = config.clone()
+    tls_config.use_tls = true
+    let addr = try { std.sys.SocketAddr.parse_ip(tls_config.host, tls_config.port)? } catch {
+        _ => fail AmqpError.Connection { message: "could not resolve amqp host" },
+    }
+    let fd = try { std.sys.Net.connect(addr, connect_timeout_amqp(tls_config.connect_timeout_ms))? } catch {
+        std.sys.IoError { .. } => fail AmqpError.Connection { message: "could not connect to amqp" },
+    }
+    let conn: AmqpConnection = AmqpConnection {
+        session_state: std.sync.Shared.new_mutex(AmqpSession {
+            raw_fd_value: std.os.into_raw(fd),
+            fd_closed_flag: false,
+            peer_closed_flag: false,
+            blocked_flag: false,
+            inbox: std.bytes.Bytes.new(),
+            frame_max_state: DEFAULT_FRAME_MAX,
+            channel_max_state: 0u16,
+            heartbeat_state: 0u16,
+            last_rx_ns: 0u64,
+            last_tx_ns: 0u64,
+            active_channels_state: [],
+            tls_conn_state: .None,
+            tls_rx_state: [],
+        }),
+        config_state: tls_config.clone(),
+        closed_flag: false,
+    }
+    let deadline = amqp_deadline_after_ms(tls_config.connect_timeout_ms)
+    let drive_res: Result<(), AmqpError> = try {
+        tls_drive_handshake_amqp(conn.session_state, roots, server_name, seed, now, deadline)?
+        handshake_tls_inner_amqp(mut conn)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match drive_res {
+        .Ok(()) => AmqpTlsConnection { inner_state: conn },
+        .Err(err) => {
+            tls_abandon_connection_amqp(move conn)
+            fail err
+        }
+    }
+}
+
+/// The configuration this TLS connection was opened with, with
+/// the password redacted (dropped right after `StartOk`).
+pub fn AmqpTlsConnection.config(mut c: AmqpTlsConnection) -> AmqpConfig {
+    c.inner_state.config_state.password = ""
+    c.inner_state.config_state.clone()
+}
+
+/// Whether `close` has been called on this connection (or the
+/// broker closed it and `CloseOk` was replied).
+pub fn AmqpTlsConnection.is_closed(c: AmqpTlsConnection) -> bool {
+    if c.inner_state.closed_flag {
+        return true
+    }
+    session_fd_closed_amqp(c.inner_state.session_state)
+}
+
+/// The negotiated maximum channel id (`0` = unlimited).
+pub fn AmqpTlsConnection.channel_max(c: AmqpTlsConnection) -> u16 {
+    session_channel_max_amqp(c.inner_state.session_state)
+}
+
+/// The negotiated maximum frame size in bytes.
+pub fn AmqpTlsConnection.frame_max(c: AmqpTlsConnection) -> u32 {
+    session_frame_max_amqp(c.inner_state.session_state)
+}
+
+/// The negotiated heartbeat interval in seconds (`0` = disabled).
+pub fn AmqpTlsConnection.heartbeat(c: AmqpTlsConnection) -> u16 {
+    session_heartbeat_amqp(c.inner_state.session_state)
+}
+
+/// Releases this TLS connection's session share, closing it
+/// first (idempotently, with `close_notify`) if still open.
+pub fn AmqpTlsConnection.release(move c: AmqpTlsConnection) needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    c.close()
+    let AmqpTlsConnection { inner_state } = move c
+    inner_state.release()
+}
+
+/// Sends `Connection.Close` over TLS, waits (best-effort) for
+/// `Connection.CloseOk`, sends `close_notify`, and closes the
+/// socket. Idempotent. Never fails.
+pub fn AmqpTlsConnection.close(mut c: AmqpTlsConnection) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    if c.inner_state.closed_flag {
+        return ()
+    }
+    c.inner_state.closed_flag = true
+    if !session_peer_closed_amqp(c.inner_state.session_state) {
+        let close_payload = try encode_connection_close(200u16, "Normal shutdown")
+        match close_payload {
+            .Ok(payload) => {
+                let _sent = conn_send_frame_quiet_tls_amqp(mut c.inner_state, mut AmqpFrame.new(FRAME_METHOD, 0u16, payload))
+            }
+            .Err(_) => (),
+        }
+        let deadline = amqp_deadline_after_ms(2000u64)
+        let done: bool = false
+        let attempts = 0u64
+        while !done && attempts < 1000000u64 && !amqp_deadline_passed(deadline) {
+            attempts += 1u64
+            let frame_result = try session_next_frame_until_tls_amqp(c.inner_state.session_state, deadline)
+            match frame_result {
+                .Ok(.Some(frame)) => {
+                    if frame.frame_type == FRAME_HEARTBEAT {
+                        if frame.payload.is_empty() {
+                            let _sent = conn_send_frame_quiet_tls_amqp(mut c.inner_state, mut AmqpFrame.new(FRAME_HEARTBEAT, 0u16, []))
+                        } else {
+                            done = true
+                        }
+                    } else if frame.frame_type == FRAME_METHOD && frame.channel == 0u16 {
+                        let ids_result = try read_method_id(frame.payload)
+                        match ids_result {
+                            .Ok(ids) => {
+                                if ids.0 == 10u16 && ids.1 == 51u16 {
+                                    done = true
+                                }
+                            }
+                            .Err(_) => done = true,
+                        }
+                    }
+                }
+                .Ok(.None) => done = true,
+                .Err(_) => done = true,
+            }
+        }
+    }
+    session_close_fd_tls_amqp(c.inner_state.session_state)
+    ()
+}
+
+/// Frames and sends one frame on this channel over TLS.
+priv fn ch_send_frame_tls_amqp(mut ch: AmqpChannel, mut frame: AmqpFrame) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    defer frame.payload.zeroize()
+    let framed = frame.encode_with_frame_max(session_frame_max_amqp(ch.session_state))?
+    let deadline = amqp_deadline_after_ms(ch.command_timeout_state)
+    session_send_all_tls_amqp(ch.session_state, framed, deadline)?
+}
+
+/// Sends a Method payload on this channel over TLS.
+priv fn ch_send_method_tls_amqp(mut ch: AmqpChannel, payload: [u8]) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    ch_send_frame_tls_amqp(mut ch, mut AmqpFrame.new(FRAME_METHOD, ch.channel_id_state, payload.to_vec()))?
+}
+
+/// Replies to a broker Heartbeat frame with a Heartbeat frame
+/// over TLS.
+priv fn ch_reply_heartbeat_tls_amqp(mut ch: AmqpChannel) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    let frame = AmqpFrame.new(FRAME_HEARTBEAT, 0u16, [])
+    let framed = frame.encode_with_frame_max(session_frame_max_amqp(ch.session_state))?
+    let deadline = amqp_deadline_after_ms(ch.command_timeout_state)
+    session_send_all_tls_amqp(ch.session_state, framed, deadline)?
+}
+
+/// Opens the next channel over TLS (`Channel.Open` ->
+/// `Channel.OpenOk`); the TLS counterpart of
+/// `AmqpConnection.open_channel`.
+pub fn AmqpTlsConnection.open_channel(mut c: AmqpTlsConnection) -> AmqpTlsChannel needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    if c.inner_state.closed_flag || session_fd_closed_amqp(c.inner_state.session_state) {
+        fail AmqpError.Connection { message: "amqp connection is closed" }
+    }
+    let channel_id = session_alloc_channel_amqp(c.inner_state.session_state)
+    if channel_id == 0u16 {
+        fail AmqpError.Limit { message: "amqp channel id space exhausted" }
+    }
+    let open_payload = encode_channel_open()?
+    let channel: AmqpChannel = AmqpChannel {
+        session_state: std.sync.Shared.share(c.inner_state.session_state),
+        channel_id_state: channel_id,
+        closed_flag: false,
+        cleanly_closed_flag: false,
+        released_flag: false,
+        confirm_mode_flag: false,
+        next_confirm_tag_state: 1u64,
+        awaiting_confirm_state: 0u64,
+        confirm_failed_state: false,
+        command_timeout_state: c.inner_state.config_state.command_timeout_ms,
+        pending_deliveries: [],
+        pending_head_state: 0u64,
+        pending_bytes_state: 0u64,
+        pending_returns: [],
+        returns_head_state: 0u64,
+        returns_bytes_state: 0u64,
+        pending_get_ok_state: .None,
+        broker_cancelled_state: .None,
+        partial_state: .None,
+    }
+    let try_result_1 = try ch_send_method_tls_amqp(mut channel, open_payload)
+    match try_result_1 {
+        .Ok(()) => (),
+        .Err(err) => {
+            channel.release()
+            fail err.clone()
+        }
+    }
+    let deadline = amqp_deadline_after_ms(channel.command_timeout_state)
+    let try_result_2 = try pump_until_tls_amqp(mut channel, deadline, 20u16, 11u16, false, false, false)
+    match try_result_2 {
+        .Ok(.Some(payload)) => {
+            let try_result_3 = try parse_channel_open_ok(payload)
+            match try_result_3 {
+                .Ok(_reserved) => AmqpTlsChannel { inner_state: channel },
+                .Err(err) => {
+                    channel.release()
+                    fail err.clone()
+                }
+            }
+        }
+        .Ok(.None) => {
+            channel.release()
+            fail AmqpError.Connection { message: "timed out waiting for Channel.OpenOk" }
+        }
+        .Err(err) => {
+            channel.release()
+            fail err.clone()
+        }
+    }
+}
+
+/// The TLS frame pump: mirrors `pump_until_amqp` over encrypted
+/// frames (heartbeats answered over TLS, content assembly and
+/// confirm recording identical).
+priv fn pump_until_tls_amqp(mut ch: AmqpChannel, deadline_ns: u64, want_class: u16, want_method: u16, stop_on_delivery: bool, stop_on_get_ok: bool, stop_on_confirm: bool) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    let attempts = 0u64
+    while attempts < 1000000u64 {
+        attempts += 1u64
+        if stop_on_delivery && ch_has_delivery_amqp(ch) {
+            return .None
+        }
+        if stop_on_get_ok && ch.pending_get_ok_state.is_some() {
+            return .None
+        }
+        if stop_on_confirm && ch.awaiting_confirm_state == 0u64 {
+            return .None
+        }
+        if amqp_deadline_passed(deadline_ns) {
+            return .None
+        }
+        match session_next_frame_until_tls_amqp(ch.session_state, deadline_ns)? {
+            .None => return .None,
+            .Some(frame) => {
+                if frame.frame_type == FRAME_HEARTBEAT {
+                    if frame.channel != 0u16 || !frame.payload.is_empty() {
+                        fail AmqpError.Protocol { message: "malformed amqp heartbeat frame" }
+                    }
+                    ch_reply_heartbeat_tls_amqp(mut ch)?
+                } else if frame.frame_type == FRAME_HEADER || frame.frame_type == FRAME_BODY {
+                    if frame.channel != ch.channel_id_state {
+                        fail AmqpError.Protocol { message: "amqp frame for unexpected channel" }
+                    }
+                    ch_feed_content_amqp(mut ch, frame)?
+                } else if frame.frame_type == FRAME_METHOD {
+                    let ids = read_method_id(frame.payload)?
+                    if frame.channel == 0u16 {
+                        if ids.0 == 10u16 && ids.1 == 50u16 {
+                            let close = parse_server_close(frame.payload, 10u16, 50u16)?
+                            let sent = try ch_send_frame_tls_amqp(mut ch, mut AmqpFrame.new(FRAME_METHOD, 0u16, encode_connection_close_ok()))
+                            let _ = sent
+                            session_mark_peer_closed_amqp(ch.session_state)
+                            ch.closed_flag = true
+                            fail server_close_error("connection", close)
+                        } else if ids.0 == 10u16 && ids.1 == 60u16 {
+                            let _reason = parse_connection_blocked(frame.payload)?
+                            session_set_blocked_amqp(ch.session_state, true)
+                            continue
+                        } else if ids.0 == 10u16 && ids.1 == 61u16 {
+                            parse_connection_unblocked(frame.payload)?
+                            session_set_blocked_amqp(ch.session_state, false)
+                            continue
+                        } else {
+                            fail AmqpError.Protocol { message: "unexpected method on amqp connection channel" }
+                        }
+                    }
+                    if frame.channel != ch.channel_id_state {
+                        fail AmqpError.Protocol { message: "amqp frame for unexpected channel" }
+                    }
+                    if ids.0 == 20u16 && ids.1 == 40u16 {
+                        let close = parse_server_close(frame.payload, 20u16, 40u16)?
+                        let sent = try ch_send_frame_tls_amqp(mut ch, mut AmqpFrame.new(FRAME_METHOD, ch.channel_id_state, encode_channel_close_ok()))
+                        match sent {
+                            .Ok(()) => ch.cleanly_closed_flag = true,
+                            .Err(_) => (),
+                        }
+                        ch.closed_flag = true
+                        fail server_close_error("channel", close)
+                    }
+                    if want_class != 0u16 && ids.0 == want_class && ids.1 == want_method {
+                        return .Some(frame.payload)
+                    }
+                    if ids.0 == 60u16 && ids.1 == 60u16 {
+                        if ch.partial_state.is_some() {
+                            fail AmqpError.Protocol { message: "unexpected Basic.Deliver while content incomplete" }
+                        }
+                        let deliver = parse_basic_deliver(frame.payload)?
+                        ch.partial_state = .Some(PendingContent {
+                            kind_state: 0u8,
+                            consumer_tag: .Some(deliver.consumer_tag),
+                            delivery_tag: deliver.delivery_tag,
+                            redelivered: deliver.redelivered,
+                            exchange: deliver.exchange,
+                            routing_key: deliver.routing_key,
+                            message_count: .None,
+                            returned_flag: false,
+                            reply_code: .None,
+                            body_size_state: 0u64,
+                            properties_state: .None,
+                            body_state: [],
+                        })
+                    } else if ids.0 == 60u16 && ids.1 == 71u16 {
+                        if ch.partial_state.is_some() {
+                            fail AmqpError.Protocol { message: "unexpected Basic.GetOk while content incomplete" }
+                        }
+                        let get_ok = parse_basic_get_ok(frame.payload)?
+                        ch.partial_state = .Some(PendingContent {
+                            kind_state: 1u8,
+                            consumer_tag: .None,
+                            delivery_tag: get_ok.delivery_tag,
+                            redelivered: get_ok.redelivered,
+                            exchange: get_ok.exchange,
+                            routing_key: get_ok.routing_key,
+                            message_count: .Some(get_ok.message_count),
+                            returned_flag: false,
+                            reply_code: .None,
+                            body_size_state: 0u64,
+                            properties_state: .None,
+                            body_state: [],
+                        })
+                    } else if ids.0 == 60u16 && ids.1 == 50u16 {
+                        if ch.partial_state.is_some() {
+                            fail AmqpError.Protocol { message: "unexpected Basic.Return while content incomplete" }
+                        }
+                        let returned = parse_basic_return(frame.payload)?
+                        ch.partial_state = .Some(PendingContent {
+                            kind_state: 2u8,
+                            consumer_tag: .None,
+                            delivery_tag: 0u64,
+                            redelivered: false,
+                            exchange: returned.exchange,
+                            routing_key: returned.routing_key,
+                            message_count: .None,
+                            returned_flag: true,
+                            reply_code: .Some(returned.reply_code),
+                            body_size_state: 0u64,
+                            properties_state: .None,
+                            body_state: [],
+                        })
+                    } else if ids.0 == 60u16 && ids.1 == 80u16 {
+                        ch_record_confirm_amqp(mut ch, frame.payload, false)?
+                    } else if ids.0 == 60u16 && ids.1 == 120u16 {
+                        ch_record_confirm_amqp(mut ch, frame.payload, true)?
+                    } else if ids.0 == 60u16 && ids.1 == 30u16 {
+                        let cancelled = parse_basic_cancel(frame.payload)?
+                        ch.broker_cancelled_state = .Some(cancelled.0)
+                    } else {
+                        fail AmqpError.Protocol { message: "unexpected amqp method ${ids.0}/${ids.1} on channel" }
+                    }
+                } else {
+                    fail AmqpError.Protocol { message: "amqp frame for unexpected channel" }
+                }
+            }
+        }
+    }
+    fail AmqpError.Connection { message: "amqp frame pump exceeded its budget" }
+}
+
+/// Sends `payload` over TLS and waits for the wanted reply,
+/// poisoning the channel on timeout/failure (like `ch_rpc_amqp`).
+priv fn ch_rpc_tls_amqp(mut ch: AmqpChannel, payload: [u8], want_class: u16, want_method: u16) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    ch_check_open_amqp(ch)?
+    ch_send_method_tls_amqp(mut ch, payload)?
+    let deadline = amqp_deadline_after_ms(ch.command_timeout_state)
+    let try_result = try pump_until_tls_amqp(mut ch, deadline, want_class, want_method, false, false, false)
+    match try_result {
+        .Ok(.Some(reply)) => reply,
+        .Ok(.None) => {
+            ch.closed_flag = true
+            fail AmqpError.Connection { message: "timed out waiting for broker reply" }
+        }
+        .Err(err) => {
+            ch.closed_flag = true
+            fail err
+        }
+    }
+}
+
+/// The channel id of this TLS channel.
+pub fn AmqpTlsChannel.channel_id(ch: AmqpTlsChannel) -> u16 {
+    ch.inner_state.channel_id_state
+}
+
+/// Whether this TLS channel is closed (or its session is).
+pub fn AmqpTlsChannel.is_closed(ch: AmqpTlsChannel) -> bool {
+    if ch.inner_state.closed_flag {
+        return true
+    }
+    session_fd_closed_amqp(ch.inner_state.session_state) || session_peer_closed_amqp(ch.inner_state.session_state)
+}
+
+/// Whether the broker sent `Connection.Blocked` on this TLS
+/// connection without a following `Connection.Unblocked`.
+pub fn AmqpTlsChannel.is_blocked(ch: AmqpTlsChannel) -> bool {
+    session_is_blocked_amqp(ch.inner_state.session_state)
+}
+
+/// Whether publisher confirms are enabled on this TLS channel.
+pub fn AmqpTlsChannel.confirm_mode(ch: AmqpTlsChannel) -> bool {
+    ch.inner_state.confirm_mode_flag
+}
+
+/// Releases this TLS channel's session share exactly once.
+pub fn AmqpTlsChannel.release(move ch: AmqpTlsChannel) {
+    let AmqpTlsChannel { inner_state } = move ch
+    inner_state.release()
+}
+
+/// Drains all buffered `Basic.Return` messages on this TLS
+/// channel (never handed out as consumer deliveries).
+pub fn AmqpTlsChannel.take_returns(mut ch: AmqpTlsChannel) -> Vec<AmqpDelivery> {
+    ch.inner_state.take_returns()
+}
+
+/// TLS implementation of `exchange_declare` on the inner channel.
+priv fn ch_exchange_declare_tls_amqp(mut ch: AmqpChannel, name: str, kind: str, options: ExchangeDeclareOptions) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    let payload = encode_exchange_declare(name, kind, options)?
+    if options.nowait {
+        ch_check_open_amqp(ch)?
+        ch_send_method_tls_amqp(mut ch, payload)?
+        return ()
+    }
+    let _reply = ch_rpc_tls_amqp(mut ch, payload, 40u16, 11u16)?
+    ()
+}
+
+/// Declares an exchange over TLS (`Exchange.Declare`).
+pub fn AmqpTlsChannel.exchange_declare(mut ch: AmqpTlsChannel, name: str, kind: str, options: ExchangeDeclareOptions) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    ch_exchange_declare_tls_amqp(mut ch.inner_state, name, kind, options)?
+}
+
+/// TLS implementation of `exchange_delete`.
+priv fn ch_exchange_delete_tls_amqp(mut ch: AmqpChannel, name: str, options: ExchangeDeleteOptions) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    let payload = encode_exchange_delete(name, options)?
+    if options.nowait {
+        ch_check_open_amqp(ch)?
+        ch_send_method_tls_amqp(mut ch, payload)?
+        return ()
+    }
+    let _reply = ch_rpc_tls_amqp(mut ch, payload, 40u16, 21u16)?
+    ()
+}
+
+/// Deletes an exchange over TLS (`Exchange.Delete`).
+pub fn AmqpTlsChannel.exchange_delete(mut ch: AmqpTlsChannel, name: str, options: ExchangeDeleteOptions) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    ch_exchange_delete_tls_amqp(mut ch.inner_state, name, options)?
+}
+
+/// TLS implementation of `queue_declare`.
+priv fn ch_queue_declare_tls_amqp(mut ch: AmqpChannel, name: str, options: QueueDeclareOptions) -> QueueDeclareOk needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    let payload = encode_queue_declare(name, options)?
+    if options.nowait {
+        ch_check_open_amqp(ch)?
+        ch_send_method_tls_amqp(mut ch, payload)?
+        return QueueDeclareOk { queue: name.clone(), message_count: 0u32, consumer_count: 0u32 }
+    }
+    let reply = ch_rpc_tls_amqp(mut ch, payload, 50u16, 11u16)?
+    parse_queue_declare_ok(reply)?
+}
+
+/// Declares a queue over TLS (`Queue.Declare`).
+pub fn AmqpTlsChannel.queue_declare(mut ch: AmqpTlsChannel, name: str, options: QueueDeclareOptions) -> QueueDeclareOk needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    ch_queue_declare_tls_amqp(mut ch.inner_state, name, options)?
+}
+
+/// Binds `queue` to `exchange` over TLS (`Queue.Bind`).
+pub fn AmqpTlsChannel.queue_bind(mut ch: AmqpTlsChannel, queue: str, exchange: str, routing_key: str, arguments: Vec<(str, AmqpFieldValue)>) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    let payload = encode_queue_bind(queue, exchange, routing_key, arguments)?
+    let _reply = ch_rpc_tls_amqp(mut ch.inner_state, payload, 50u16, 21u16)?
+    ()
+}
+
+/// Unbinds `queue` from `exchange` over TLS (`Queue.Unbind`).
+pub fn AmqpTlsChannel.queue_unbind(mut ch: AmqpTlsChannel, queue: str, exchange: str, routing_key: str, options: QueueUnbindOptions) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    let payload = encode_queue_unbind(queue, exchange, routing_key, options)?
+    let _reply = ch_rpc_tls_amqp(mut ch.inner_state, payload, 50u16, 51u16)?
+    ()
+}
+
+/// Purges a queue over TLS (`Queue.Purge`), returning the count.
+pub fn AmqpTlsChannel.queue_purge(mut ch: AmqpTlsChannel, queue: str, nowait: bool) -> u32 needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    let payload = encode_queue_purge(queue, nowait)?
+    if nowait {
+        ch_check_open_amqp(ch.inner_state)?
+        ch_send_method_tls_amqp(mut ch.inner_state, payload)?
+        return 0u32
+    }
+    let reply = ch_rpc_tls_amqp(mut ch.inner_state, payload, 50u16, 31u16)?
+    parse_queue_purge_ok(reply)?
+}
+
+/// Deletes a queue over TLS (`Queue.Delete`), returning the count.
+pub fn AmqpTlsChannel.queue_delete(mut ch: AmqpTlsChannel, name: str, options: QueueDeleteOptions) -> u32 needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    let payload = encode_queue_delete(name, options)?
+    if options.nowait {
+        ch_check_open_amqp(ch.inner_state)?
+        ch_send_method_tls_amqp(mut ch.inner_state, payload)?
+        return 0u32
+    }
+    let reply = ch_rpc_tls_amqp(mut ch.inner_state, payload, 50u16, 41u16)?
+    parse_queue_delete_ok(reply)?
+}
+
+/// Configures QoS over TLS (`Basic.Qos`).
+pub fn AmqpTlsChannel.basic_qos(mut ch: AmqpTlsChannel, prefetch_size: u32, prefetch_count: u16, global: bool) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    let payload = encode_basic_qos(prefetch_size, prefetch_count, global)
+    let _reply = ch_rpc_tls_amqp(mut ch.inner_state, payload, 60u16, 11u16)?
+    ()
+}
+
+/// TLS implementation of `confirm_select`.
+priv fn ch_confirm_select_tls_amqp(mut ch: AmqpChannel) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    ch_check_open_amqp(ch)?
+    if ch.confirm_mode_flag {
+        return ()
+    }
+    let payload = encode_confirm_select(false)
+    let _reply = ch_rpc_tls_amqp(mut ch, payload, 85u16, 11u16)?
+    ch.confirm_mode_flag = true
+    ch.next_confirm_tag_state = 1u64
+    ch.awaiting_confirm_state = 0u64
+    ch.confirm_failed_state = false
+    ()
+}
+
+/// Enables publisher confirms on this TLS channel.
+pub fn AmqpTlsChannel.confirm_select(mut ch: AmqpTlsChannel) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    ch_confirm_select_tls_amqp(mut ch.inner_state)?
+}
+
+/// TLS implementation of `basic_publish` (plain sends become
+/// sealed sends; the confirm wait pumps over TLS).
+priv fn ch_basic_publish_tls_amqp(mut ch: AmqpChannel, exchange: str, routing_key: str, options: BasicPublishOptions, properties: BasicProperties, body: [u8]) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    ch_check_open_amqp(ch)?
+    if body.len() > MAX_FRAME_BYTES {
+        fail AmqpError.Limit { message: "amqp content body exceeds 16 MiB limit" }
+    }
+    let method_payload = encode_basic_publish(exchange, routing_key, options)?
+    let header_payload = encode_basic_properties(properties, body.len())?
+    if ch.confirm_mode_flag {
+        let tag = ch.next_confirm_tag_state
+        ch.next_confirm_tag_state = tag + 1u64
+        ch.awaiting_confirm_state = tag
+        ch.confirm_failed_state = false
+    }
+    let try_result_1 = try ch_send_method_tls_amqp(mut ch, method_payload)
+    match try_result_1 {
+        .Ok(()) => (),
+        .Err(err) => {
+            ch.closed_flag = true
+            ch.awaiting_confirm_state = 0u64
+            ch.confirm_failed_state = true
+            fail err
+        }
+    }
+    let try_result_2 = try ch_send_frame_tls_amqp(mut ch, mut AmqpFrame.new(FRAME_HEADER, ch.channel_id_state, header_payload))
+    match try_result_2 {
+        .Ok(()) => (),
+        .Err(err) => {
+            ch.closed_flag = true
+            ch.awaiting_confirm_state = 0u64
+            ch.confirm_failed_state = true
+            fail err
+        }
+    }
+    let chunk_size = max_body_chunk(session_frame_max_amqp(ch.session_state))
+    let offset = 0u64
+    while offset < body.len() {
+        let remaining = body.len() - offset
+        let take = if remaining > chunk_size { chunk_size } else { remaining }
+        let chunk = body[offset..offset + take].to_vec()
+        let try_result_3 = try ch_send_frame_tls_amqp(mut ch, mut AmqpFrame.new(FRAME_BODY, ch.channel_id_state, chunk))
+        match try_result_3 {
+            .Ok(()) => (),
+            .Err(err) => {
+                ch.closed_flag = true
+                ch.awaiting_confirm_state = 0u64
+                ch.confirm_failed_state = true
+                fail err
+            }
+        }
+        offset += take
+    }
+    if ch.confirm_mode_flag {
+        let deadline = amqp_deadline_after_ms(ch.command_timeout_state)
+        while ch.awaiting_confirm_state != 0u64 && !amqp_deadline_passed(deadline) {
+            let _pump = pump_until_tls_amqp(mut ch, deadline, 0u16, 0u16, false, false, true)?
+        }
+        if ch.awaiting_confirm_state != 0u64 {
+            ch.confirm_failed_state = true
+            ch.awaiting_confirm_state = 0u64
+            ch.closed_flag = true
+            fail AmqpError.Connection { message: "publisher confirm timed out" }
+        }
+        if ch.confirm_failed_state {
+            fail AmqpError.Server { code: 0u16, message: "broker negatively acknowledged publish (Basic.Nack)" }
+        }
+    }
+    ()
+}
+
+/// Publishes `body` over TLS (`Basic.Publish` + content frames,
+/// sealed). Mirrors `AmqpChannel.basic_publish`.
+pub fn AmqpTlsChannel.basic_publish(mut ch: AmqpTlsChannel, exchange: str, routing_key: str, options: BasicPublishOptions, properties: BasicProperties, body: [u8]) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    ch_basic_publish_tls_amqp(mut ch.inner_state, exchange, routing_key, options, properties, body)?
+}
+
+/// TLS implementation of `wait_for_confirm`.
+priv fn ch_wait_for_confirm_tls_amqp(mut ch: AmqpChannel, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    if ch.awaiting_confirm_state == 0u64 {
+        return !ch.confirm_failed_state
+    }
+    let deadline = amqp_deadline_after_ms(timeout_ms)
+    while ch.awaiting_confirm_state != 0u64 && !amqp_deadline_passed(deadline) {
+        let _pump = pump_until_tls_amqp(mut ch, deadline, 0u16, 0u16, false, false, true)?
+    }
+    if ch.awaiting_confirm_state != 0u64 {
+        ch.confirm_failed_state = true
+        ch.awaiting_confirm_state = 0u64
+        return false
+    }
+    !ch.confirm_failed_state
+}
+
+/// Waits for the outstanding publisher confirm over TLS.
+pub fn AmqpTlsChannel.wait_for_confirm(mut ch: AmqpTlsChannel, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    ch_wait_for_confirm_tls_amqp(mut ch.inner_state, timeout_ms)?
+}
+
+/// TLS implementation of `basic_get`.
+priv fn ch_basic_get_tls_amqp(mut ch: AmqpChannel, queue: str, no_ack: bool) -> Option<AmqpDelivery> needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    ch_check_open_amqp(ch)?
+    let payload = encode_basic_get(queue, no_ack)?
+    let try_result = try ch_send_method_tls_amqp(mut ch, payload)
+    match try_result {
+        .Ok(()) => (),
+        .Err(err) => {
+            ch.closed_flag = true
+            fail err
+        }
+    }
+    let deadline = amqp_deadline_after_ms(ch.command_timeout_state)
+    let attempts = 0u64
+    while attempts < 1000000u64 {
+        attempts += 1u64
+        if ch.pending_get_ok_state.is_some() {
+            return std.mem.take(mut ch.pending_get_ok_state)
+        }
+        match pump_until_tls_amqp(mut ch, deadline, 60u16, 72u16, false, true, false)? {
+            .Some(empty_payload) => {
+                let _cluster_id = parse_basic_get_empty(empty_payload)?
+                return .None
+            }
+            .None => {
+                if ch.pending_get_ok_state.is_some() {
+                    continue
+                }
+                ch.closed_flag = true
+                fail AmqpError.Connection { message: "timed out waiting for Basic.GetOk" }
+            }
+        }
+    }
+    fail AmqpError.Connection { message: "timed out waiting for Basic.GetOk" }
+}
+
+/// Polls one message from `queue` over TLS (`Basic.Get`).
+pub fn AmqpTlsChannel.basic_get(mut ch: AmqpTlsChannel, queue: str, no_ack: bool) -> Option<AmqpDelivery> needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    ch_basic_get_tls_amqp(mut ch.inner_state, queue, no_ack)?
+}
+
+/// TLS implementation of `basic_consume`.
+priv fn ch_basic_consume_tls_amqp(mut ch: AmqpChannel, queue: str, consumer_tag: str, options: ConsumeOptions) -> str needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    if options.prefetch_count != 0u16 {
+        let payload = encode_basic_qos(0u32, options.prefetch_count, false)
+        let _reply = ch_rpc_tls_amqp(mut ch, payload, 60u16, 11u16)?
+    }
+    let payload = encode_basic_consume(queue, consumer_tag, options)?
+    let reply = ch_rpc_tls_amqp(mut ch, payload, 60u16, 21u16)?
+    parse_basic_consume_ok(reply)?
+}
+
+/// Starts consuming from `queue` over TLS (`Basic.Consume`).
+pub fn AmqpTlsChannel.basic_consume(mut ch: AmqpTlsChannel, queue: str, consumer_tag: str, options: ConsumeOptions) -> str needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    ch_basic_consume_tls_amqp(mut ch.inner_state, queue, consumer_tag, options)?
+}
+
+/// Cancels a consumer over TLS (`Basic.Cancel`).
+pub fn AmqpTlsChannel.basic_cancel(mut ch: AmqpTlsChannel, consumer_tag: str) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    let payload = encode_basic_cancel(consumer_tag, false)?
+    let _reply = ch_rpc_tls_amqp(mut ch.inner_state, payload, 60u16, 31u16)?
+    ()
+}
+
+/// TLS implementation of `next_delivery`.
+priv fn ch_next_delivery_tls_amqp(mut ch: AmqpChannel, timeout_ms: u64) -> Option<AmqpDelivery> needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    ch_check_open_amqp(ch)?
+    match ch_pop_delivery_amqp(mut ch) {
+        .Some(delivery) => return .Some(delivery),
+        .None => (),
+    }
+    if ch.broker_cancelled_state.is_some() {
+        fail AmqpError.Server { code: 0u16, message: "broker cancelled consumer (Basic.Cancel)" }
+    }
+    let deadline = amqp_deadline_after_ms(timeout_ms)
+    while !ch_has_delivery_amqp(ch) && !amqp_deadline_passed(deadline) {
+        let _pump = pump_until_tls_amqp(mut ch, deadline, 0u16, 0u16, true, false, false)?
+    }
+    match ch_pop_delivery_amqp(mut ch) {
+        .Some(delivery) => .Some(delivery),
+        .None => {
+            if ch.broker_cancelled_state.is_some() {
+                fail AmqpError.Server { code: 0u16, message: "broker cancelled consumer (Basic.Cancel)" }
+            }
+            .None
+        }
+    }
+}
+
+/// Reads the next delivered message over TLS, waiting up to
+/// `timeout_ms`; `.None` on timeout.
+pub fn AmqpTlsChannel.next_delivery(mut ch: AmqpTlsChannel, timeout_ms: u64) -> Option<AmqpDelivery> needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    ch_next_delivery_tls_amqp(mut ch.inner_state, timeout_ms)?
+}
+
+/// Acknowledges a delivery over TLS (`Basic.Ack`).
+pub fn AmqpTlsChannel.basic_ack(mut ch: AmqpTlsChannel, delivery_tag: u64, multiple: bool) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    ch_check_open_amqp(ch.inner_state)?
+    ch_send_method_tls_amqp(mut ch.inner_state, encode_basic_ack(delivery_tag, multiple))?
+}
+
+/// Negatively acknowledges a delivery over TLS (`Basic.Nack`).
+pub fn AmqpTlsChannel.basic_nack(mut ch: AmqpTlsChannel, delivery_tag: u64, options: BasicNackOptions) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    ch_check_open_amqp(ch.inner_state)?
+    ch_send_method_tls_amqp(mut ch.inner_state, encode_basic_nack(delivery_tag, options))?
+}
+
+/// Rejects a single delivery over TLS (`Basic.Reject`).
+pub fn AmqpTlsChannel.basic_reject(mut ch: AmqpTlsChannel, delivery_tag: u64, requeue: bool) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { AmqpError } {
+    ch_check_open_amqp(ch.inner_state)?
+    ch_send_method_tls_amqp(mut ch.inner_state, encode_basic_reject(delivery_tag, requeue))?
+}
+
+/// TLS implementation of `AmqpChannel.close` (best-effort
+/// `Channel.Close`/`CloseOk` over TLS; never fails).
+priv fn ch_close_tls_amqp(mut ch: AmqpChannel) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    if ch.closed_flag {
+        ch_release_id_if_clean_amqp(mut ch)
+        return ()
+    }
+    ch.closed_flag = true
+    let close_payload = try encode_channel_close(200u16, "Normal shutdown")
+    match close_payload {
+        .Ok(payload) => {
+            let sent = try ch_send_method_tls_amqp(mut ch, payload)
+            match sent {
+                .Ok(()) => {
+                    let deadline = amqp_deadline_after_ms(5000u64)
+                    let pump_result = try pump_until_tls_amqp(mut ch, deadline, 20u16, 41u16, false, false, false)
+                    match pump_result {
+                        .Ok(.Some(_payload)) => ch.cleanly_closed_flag = true,
+                        .Ok(.None) => (),
+                        .Err(_) => (),
+                    }
+                }
+                .Err(_) => (),
+            }
+        }
+        .Err(_) => (),
+    }
+    ch_release_id_if_clean_amqp(mut ch)
+    ()
+}
+
+/// Closes this TLS channel (`Channel.Close` -> `Channel.CloseOk`
+/// over TLS, best-effort). Idempotent; never fails.
+pub fn AmqpTlsChannel.close(mut ch: AmqpTlsChannel) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    ch_close_tls_amqp(mut ch.inner_state)
+}
