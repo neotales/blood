@@ -2,6 +2,26 @@
 
 Changes to the `neotales/blood` workspace are recorded here, newest first. Blood is pre-alpha and has no backward compatibility before 1.0, so breaking changes can appear in any release.
 
+## v0.0.5
+
+### Toolchain & Dependencies
+
+- Upgraded the workspace, `package.lock` (all 13 `anomalyco/blood` packages plus new pure-Blood `brotli`), `.github/workflows/ci.yml`, `eng/cross-build-xplat-tests.sh`, and package docs to Blood `v0.0.26`.
+
+### New Features (`brotli` & `tls.Tls`)
+
+- **`neotales.web`**: added pure-Blood `brotli` (`caps: []`) with full `q`-value `Accept-Encoding` negotiation (`br` preferred over `gzip` on ties, `q=0` exclusion, gzip fallback), `CompressionConfig.{enable_brotli, brotli_level}`, and `maybe_compress_negotiated`, while keeping legacy unlabeled `maybe_compress` gzip-only.
+- **`neotales.d1`, `neotales.clickhouse`, `neotales.vaults`**: added sans-I/O `tls.Tls` HTTPS / TLS 1.3 transports (`D1Transport.{Https, HttpsSystem}`, `ClickhouseTransport.{Https, HttpsSystem, TcpForConfig}`, `VaultHttp` / `VaultHttpTls` / `VaultHttpSystem`) with RFC 8446 §6.1 unauthenticated EOF rejection and fatal alert flushing.
+- **`neotales.nats` & `neotales.amqp`**: added `NatsTlsClient` (STARTTLS upgrade + `close(move c)`) and `AmqpTlsConnection` / `AmqpTlsChannel` (`amqps://` direct TLS 1.3) with volatile secret frame zeroing and clean `close_notify`.
+- **`neotales.mysql` & `neotales.mssql`**: added linear `MysqlTlsConnection` (`SSLRequest` upgrade + pre-TLS smuggling check) and `MssqlTlsConnection` (TDS 8.0 `EncryptMode.Strict` TLS before `PRELOGIN`) with fragmented-record handling and framed secret zeroing.
+
+### Capability & Manifest Updates
+
+- Added `Dep { name: "tls", source: .Blood, caps: [.Fs] }` to `neotales.d1`, `neotales.clickhouse`, `neotales.vaults`, `neotales.nats`, `neotales.amqp`, `neotales.mysql`, and `neotales.mssql` (propagating `.Fs` to `neotales.db.d1`, `neotales.db.clickhouse`, `neotales.db.mysql`, and `neotales.db.mssql`).
+- Added explicit `Dep { name: "neotales.db" }` to `neotales.audit.web`, `neotales.auth.web`, and `neotales.d1` (`test_deps`) for Blood `v0.0.26` (`#8925`).
+- Removed obsolete `Grant { via: ["http", "tls"] }` from `workspace.blood`.
+- Bumped all 81 library packages and `tools/xplat_tests` to `version: "0.0.5"`.
+
 ## v0.0.4
 
 ### Breaking changes
