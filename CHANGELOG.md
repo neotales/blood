@@ -2,6 +2,54 @@
 
 Changes to the `neotales/blood` workspace are recorded here, newest first. Blood is pre-alpha and has no backward compatibility before 1.0, so breaking changes can appear in any release.
 
+## v0.0.4
+
+### Breaking changes
+
+- `neotales.web`: renamed `ApiResponse.to_json_str`, `ApiCollection.to_json_str`, and `ApiOperation.to_json_str` to `.to_json()` (and added `ApiError.to_json`). `resolve_client_ip` now fails closed to `"unknown"` when `peer` is `Option.None`. `ApiError.to_problem_json` now always emits `"type":"about:blank"` (never `null`) and redacts all `5xx` error details.
+- `neotales.sprig`: fixed `required` to the standard 2-argument form `required "msg" $val`.
+- `neotales.win.acl`: `Ace.to_sddl` and `Dacl.to_sddl` now declare `fails { AclError }` to reject SDDL injection inputs.
+- `neotales.darwin.launchd`: added `KeepAliveValue.BoolMap(Vec<(str, bool)>)` and bounded `umask` to `0..=0o777`.
+- `neotales.vaults`: `HashiCorpVault.new_v1`, `HashiCorpVault.new_v2`, and `InfisicalVault.with_secret_path` now declare `fails { VaultError }`; normalized backend `close()` signatures to `move v`.
+- `neotales.resilience`: added `BreakerError.WindowTooLarge`.
+
+### Capability expansions
+
+- `neotales.amqp`: `basic_ack`, `basic_nack`, and `basic_reject` added `std.sys.Clock`.
+- `neotales.mysql`, `neotales.db.mysql`, `neotales.mssql`, `neotales.db.mssql`, `neotales.d1`, `neotales.db.d1`, `neotales.clickhouse`, and `neotales.db.clickhouse`: TCP I/O paths added `std.sys.Clock` for deadline-bounded backoff (`neotales.db.mysql` now declares `.Clock` on its `neotales.mysql` dependency).
+- `neotales.web`: added dependency on Blood stdlib `html`.
+
+### New packages
+
+- `neotales.crypto.aesgcm` (`lib/crypto/aesgcm`): AES-GCM payload codec package.
+- `neotales.crypto.aescbc` (`lib/crypto/aescbc`): AES-CBC payload codec package.
+- Workspace expanded from 79 to 81 library packages, all bumped to `version: "0.0.4"`.
+
+### Toolchain & CI
+
+- Upgraded workspace to Blood `v0.0.25`.
+- Switched CI to Linux-only cross-compilation with compiler-free cross-platform (`xplat`) end-to-end test execution, fetching packages prior to cross-build and pinning `xwin` SDK `10.0.22621`.
+- Fixed Zig version checking and skipped Zig setup on `windows-amd64`.
+
+### Highlights
+
+- **Crypto (`neotales.crypto`, `aesgcm`, `aescbc`)**: added ML-KEM-512/768/1024, X-Wing hybrid KEM (RFC 9180 HPKE KEM ID `0x647a`), RFC 9180 HPKE base mode, AES-KW/KWP, ECDH, scrypt (with SIMD acceleration and configurable memory cap), Shamir GF(256), and TOTP/HOTP; added butterfly ML-DSA NTT, deduplicated PBKDF2-SHA384, and expanded in-place secret zeroization.
+- **Age & KeePass (`neotales.age`, `neotales.keepass`)**: added ML-KEM-768+X25519 hybrid encryption, streaming, and encrypted OpenSSH key support in `age`; brought `keepass` to KDBX 4.1 parity with tombstone UUID merging, OTP algorithm mapping, and secret-hygiene/perf improvements.
+- **SSH & X.509 (`neotales.ssh`, `neotales.x509`)**: added hybrid ML-KEM KEX, EtM MACs, directional MAC setters, rekey timing, and bounded send retries in `ssh`; added X.509 path validation, exact trust anchors, EKU/CRL hardening, OpenSSH GCM support, and secret wiping.
+- **Docker & Test Containers (`neotales.docker.*`, `neotales.test_containers*`)**: security hardening, perf, and Engine/Compose/OCI parity; bounded log fetches, readiness liveness, HTTP status overflow guards, wait-race fixes, parity builders, and TOCTOU avoidance in `test_containers_lite`.
+- **Exec, Args & UUID (`neotales.exec`, `neotales.args`, `neotales.uuid`)**: neutralized `cmd`/PowerShell quoting breakouts, fixed pipefail cancellation and Windows executable discovery, added security caps/redaction, and implemented SIMD `u8x16` hex parsing and formatting for `uuid`.
+- **Web (`neotales.web`, `neotales.audit.web`)**: security, performance, and ergonomic fixes across compression, config, session rotation, rate limiting, and fail-closed peer-less XFF handling.
+- **ASN.1, AMQP, Dotenv & Config (`neotales.asn1`, `neotales.amqp`, `neotales.dotenv`, `neotales.config`)**: security/perf/ergonomics hardening; fixed AMQP blocked pump fallthrough, channel ID reclamation, and secret wipes.
+- **Retry, Resilience, Sprig & Gotmpl (`neotales.retry`, `neotales.resilience`, `neotales.sprig`, `neotales.gotmpl`)**: flattened `else-with` arms, indexed call graph, bounded `required`, and correctness/security/parity fixes.
+- **Platform packages (`neotales.darwin.*`, `neotales.linux.*`, `neotales.win.*`)**: secret temp wiping, condvar deadline/return-code fixes, plist writer budgets, launchd parity, systemd rollback, mode-preserving store writes, `O(N^2)` fix in `merged_lines`, and Windows security/perf/parity fixes.
+- **Database drivers (`neotales.mysql`, `neotales.mssql`, `neotales.d1`, `neotales.clickhouse`, `neotales.db.*`)**: partial-write loops, secret zeroization, `COM_QUIT` ordering, strict loopback and fail-closed URL parsing, PLP/prelogin bounds, provenance-stamped pool checkouts rejecting foreign clients, framing/SQL-lexer hardening, and dollar-rewrite/statistics fixes.
+- **NATS, Notifications & Vaults (`neotales.nats`, `neotales.notifications`, `neotales.vaults`)**: fail-closed socket mode, redacted `Show`, single header encodes, JetStream acks, injection and router perf fixes; wipe-after-clone fixes, age key wipes, case-insensitive endpoint redaction, and URI/path validation in `vaults`.
+
+### Documentation
+
+- Added comprehensive READMEs and documentation across all 81 library packages (crypto, age, keepass, x509, asn1, ssh, web, auth, audit, config, vaults, docker, test_containers, amqp, nats, resilience, retry, notifications, db/drivers, os/exec/scripts/args/dotenv/templates/uuid, ospm, cloud auth/s3, and linux/darwin/win platform packages).
+- Documented musl/Alpine cross-compilation linking guidance and why `neotales.web` REST envelopes skip `std.Json`.
+
 ## v0.0.3
 
 ### Breaking changes
