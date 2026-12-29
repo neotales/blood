@@ -1,0 +1,666 @@
+namespace neotales.auth.webauthn
+
+// Tests for the WebAuthn verification package. Keys are generated
+// fresh in-test (deterministic `Random.Fixed` streams, plus a
+// counter-advancing stream for RSA prime generation); authenticator
+// outputs are built byte-for-byte the way a real authenticator
+// would emit them.
+
+/// Counter-advancing deterministic `std.sys.Random` for RSA prime
+/// generation (`Random.Fixed` repeats the same bytes and cannot
+/// drive the rejection loop). Mirrors the helper in
+/// `neotales.crypto`'s tests.
+layer WebAuthnSeqRandom(move counter: std.sync.Atomic<u64>): std.sys.Random {
+    @overflow(wrap)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let draw: u64 = counter.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        let out: Vec<u8> = Vec.new<u8>()
+        let word_idx: u64 = 0u64
+        while out.len() < n {
+            let z: u64 = (draw + 1u64) * 0x9E3779B97F4A7C15u64 + word_idx * 0xBF58476D1CE4E5B9u64
+            let a: u64 = z ^ (z >> 30u64)
+            let b: u64 = a * 0xBF58476D1CE4E5B9u64
+            let c: u64 = b ^ (b >> 27u64)
+            let d: u64 = c * 0x94D049BB133111EBu64
+            let w: u64 = d ^ (d >> 31u64)
+            let shift: u64 = 0u64
+            while shift < 64u64 && out.len() < n {
+                out.push(((w >> shift) & 0xFFu64).to_u8())
+                shift = shift + 8u64
+            }
+            word_idx = word_idx + 1u64
+        }
+        out
+    }
+}
+
+/// The expected RP id used throughout the tests.
+priv fn test_rp_id() -> str {
+    "example.com"
+}
+
+/// The expected origin used throughout the tests.
+priv fn test_origin() -> str {
+    "https://example.com"
+}
+
+/// The fixed expected challenge used throughout the tests.
+priv fn fixed_challenge() -> Vec<u8> {
+    Vec.filled(32u64, 0x5Au8)
+}
+
+/// The base64url (unpadded) encoding of `fixed_challenge()`.
+priv fn fixed_challenge_b64() -> str {
+    std.enc.base64_str(fixed_challenge(), std.enc.Base64.UrlNoPad)
+}
+
+/// Build a `clientDataJSON` document.
+priv fn client_json(typ: str, challenge: Vec<u8>, origin: str, cross_origin: bool) -> Vec<u8> {
+    let b64 = std.enc.base64_str(challenge, std.enc.Base64.UrlNoPad)
+    let cross_text = if cross_origin { "true" } else { "false" }
+    let text = "{\"type\":\"${typ}\",\"challenge\":\"${b64}\",\"origin\":\"${origin}\",\"crossOrigin\":${cross_text}}"
+    std.bytes.of_str(text)
+}
+
+/// `SHA-256` of an RP id string.
+priv fn rp_hash(rp_id: str) -> [u8; 32] {
+    std.crypto.sha256(std.bytes.of_str(rp_id))
+}
+
+/// Build an `authenticatorData` value. `aaguid`/`cred_id`/`cose_cbor`
+/// are only emitted when AT is set in `flags`; `extensions_cbor`
+/// only when ED is set.
+priv fn make_auth_data(hash: [u8; 32], flags: u8, sign_count: u32, aaguid: [u8; 16], cred_id: Vec<u8>, cose_cbor: Vec<u8>, extensions_cbor: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(hash)
+    out.push_byte(flags)
+    out.push_u32_be(sign_count)
+    if (flags & 0x40u8) != 0u8 {
+        out.push_bytes(aaguid)
+        out.push_u16_be(cred_id.len().to_u16())
+        out.push_bytes(cred_id)
+        out.push_bytes(cose_cbor)
+    }
+    if (flags & 0x80u8) != 0u8 {
+        out.push_bytes(extensions_cbor)
+    }
+    out.into_vec()
+}
+
+/// The last `n` bytes of a public key's SPKI DER (the raw key
+/// material for Ed25519 and the SEC1 point for EC keys).
+priv fn spki_tail(pk: neotales.x509.PublicKey, n: u64) -> Vec<u8> {
+    let der = pk.to_spki_der()
+    der[der.len() - n..der.len()].to_vec()
+}
+
+/// The COSE_Key for an Ed25519 public key.
+priv fn ed_cose(pk: neotales.x509.PublicKey) -> neotales.cbor.CoseKey {
+    neotales.cbor.CoseKey.OkpEd25519 { alg: neotales.cbor.CoseAlgorithm.EdDsa, x: spki_tail(pk, 32u64) }
+}
+
+/// The COSE_Key for a P-256 public key.
+priv fn p256_cose(pk: neotales.x509.PublicKey) -> neotales.cbor.CoseKey {
+    let sec1 = spki_tail(pk, 65u64)
+    neotales.cbor.CoseKey.Ec2P256 { alg: neotales.cbor.CoseAlgorithm.Es256, x: sec1[1..33].to_vec(), y: sec1[33..65].to_vec() }
+}
+
+/// The COSE_Key for a P-384 public key.
+priv fn p384_cose(pk: neotales.x509.PublicKey) -> neotales.cbor.CoseKey {
+    let sec1 = spki_tail(pk, 97u64)
+    neotales.cbor.CoseKey.Ec2P384 { alg: neotales.cbor.CoseAlgorithm.Es384, x: sec1[1..49].to_vec(), y: sec1[49..97].to_vec() }
+}
+
+/// A copy of `bytes` with its last byte flipped.
+priv fn tampered(bytes: Vec<u8>) -> Vec<u8> {
+    let out = bytes.clone()
+    if !out.is_empty() {
+        let last = out.len() - 1u64
+        out[last] = out[last] ^ 1u8
+    }
+    out
+}
+
+/// The attestation signature input: `authData || SHA-256(clientDataJSON)`.
+priv fn signed_data(auth_data: Vec<u8>, client: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in auth_data {
+        out.push(b)
+    }
+    let hash = std.crypto.sha256(client)
+    for b in hash {
+        out.push(b)
+    }
+    out
+}
+
+/// Registration options for the standard test ceremony.
+priv fn reg_opts() -> RegistrationVerifyOptions {
+    RegistrationVerifyOptions {
+        rp_id: test_rp_id(),
+        expected_origin: test_origin(),
+        expected_challenge: fixed_challenge(),
+        require_user_verification: true,
+        allow_cross_origin: false,
+        now_unix: .None,
+    }
+}
+
+/// Registration options with a `now_unix` validity expectation.
+priv fn reg_opts_at(now_unix: u64) -> RegistrationVerifyOptions {
+    RegistrationVerifyOptions {
+        rp_id: test_rp_id(),
+        expected_origin: test_origin(),
+        expected_challenge: fixed_challenge(),
+        require_user_verification: true,
+        allow_cross_origin: false,
+        now_unix: .Some(now_unix),
+    }
+}
+
+/// Assertion options for the standard test ceremony.
+priv fn assert_opts(stored_sign_count: u32) -> AssertionVerifyOptions {
+    AssertionVerifyOptions {
+        rp_id: test_rp_id(),
+        expected_origin: test_origin(),
+        expected_challenge: fixed_challenge(),
+        stored_sign_count: stored_sign_count,
+        require_user_verification: true,
+        allow_cross_origin: false,
+    }
+}
+
+/// Encode an attestation object.
+priv fn attestation_object(fmt: str, auth_data: Vec<u8>, stmt: neotales.cbor.CborValue) -> Vec<u8> fails { neotales.cbor.CborError } {
+    let object = neotales.cbor.CborValue.Map([
+        (neotales.cbor.CborValue.Text("fmt"), neotales.cbor.CborValue.Text(fmt.clone())),
+        (neotales.cbor.CborValue.Text("authData"), neotales.cbor.CborValue.Bytes(auth_data.clone())),
+        (neotales.cbor.CborValue.Text("attStmt"), stmt.clone()),
+    ])
+    neotales.cbor.encode(object)?
+}
+
+/// A `packed` attestation statement without `x5c`.
+priv fn packed_self_stmt(alg: i64, sig: Vec<u8>) -> neotales.cbor.CborValue {
+    neotales.cbor.CborValue.Map([
+        (neotales.cbor.CborValue.Text("alg"), neotales.cbor.CborValue.signed(alg)),
+        (neotales.cbor.CborValue.Text("sig"), neotales.cbor.CborValue.Bytes(sig.clone())),
+    ])
+}
+
+/// An attestation statement with `alg`, `sig`, and `x5c` certs.
+priv fn x5c_stmt(alg: i64, sig: Vec<u8>, cert_ders: Vec<Vec<u8>>) -> neotales.cbor.CborValue {
+    let items: Vec<neotales.cbor.CborValue> = []
+    for der in cert_ders {
+        items.push(neotales.cbor.CborValue.Bytes(der.clone()))
+    }
+    neotales.cbor.CborValue.Map([
+        (neotales.cbor.CborValue.Text("alg"), neotales.cbor.CborValue.signed(alg)),
+        (neotales.cbor.CborValue.Text("sig"), neotales.cbor.CborValue.Bytes(sig.clone())),
+        (neotales.cbor.CborValue.Text("x5c"), neotales.cbor.CborValue.Array(items)),
+    ])
+}
+
+/// Whether registration verification fails with exactly `want`.
+priv fn registration_error_is(attestation: Vec<u8>, client: Vec<u8>, opts: RegistrationVerifyOptions, want: WebAuthnError) -> bool {
+    let result = try verify_registration(attestation, client, opts)
+    match move result {
+        .Ok(_) => false,
+        .Err(e) => e == want,
+    }
+}
+
+/// Whether assertion verification fails with exactly `want`.
+priv fn assertion_error_is(auth: Vec<u8>, client: Vec<u8>, sig: Vec<u8>, pk: neotales.x509.PublicKey, stored: u32, want: WebAuthnError) -> bool {
+    let result = try verify_assertion(auth, client, sig, pk, assert_opts(stored))
+    match move result {
+        .Ok(_) => false,
+        .Err(e) => e == want,
+    }
+}
+
+/// Whether `client_data_error_is`'s call fails with exactly `want`.
+priv fn client_data_error_is(raw: Vec<u8>, typ: str, challenge: Vec<u8>, want: WebAuthnError) -> bool {
+    let result = try validate_client_data(raw, typ, challenge, test_origin(), false)
+    match move result {
+        .Ok(_) => false,
+        .Err(e) => e == want,
+    }
+}
+
+/// A test certificate validity window (2026-01-01 to 2030-01-01).
+priv fn test_validity() -> neotales.x509.Validity fails { neotales.x509.X509Error } {
+    neotales.x509.Validity.from_unix(1767225600u64, 1893456000u64)?
+}
+
+/// Flags for a registration with user verification: UP|UV|AT.
+priv fn reg_flags() -> u8 {
+    0x01u8 | 0x04u8 | 0x40u8
+}
+
+/// Flags for an assertion with user verification: UP|UV.
+priv fn assertion_flags() -> u8 {
+    0x01u8 | 0x04u8
+}
+
+/// Build, sign, and return `(authenticatorData, clientDataJSON,
+/// signature)` for an assertion under `key` with the given
+/// authenticator asserting `rp_id`.
+priv fn assertion_inputs(key: neotales.x509.PrivateKey, hash: [u8; 32], sign_count: u32) -> (Vec<u8>, Vec<u8>, Vec<u8>) fails { neotales.x509.X509Error } {
+    let auth = make_auth_data(hash, assertion_flags(), sign_count, [0u8; 16], [], [], [])
+    let client = client_json("webauthn.get", fixed_challenge(), test_origin(), false)
+    let sig = key.sign(signed_data(auth, client))?
+    (auth, client, sig)
+}
+
+test "cose bridge converts all four key types" {
+    provide { std.sys.Random.Fixed } {
+        let ed = neotales.x509.PrivateKey.generate_ed25519()?
+        let ed_pk = cose_key_to_public_key(ed_cose(ed.public_key()))?
+        assert ed_pk.algorithm() == neotales.x509.KeyAlgorithm.Ed25519
+        assert ed_pk.same_key(ed.public_key())
+
+        let p256 = neotales.x509.PrivateKey.generate_p256()?
+        let p256_pk = cose_key_to_public_key(p256_cose(p256.public_key()))?
+        assert p256_pk.algorithm() == neotales.x509.KeyAlgorithm.EcdsaP256
+        assert p256_pk.same_key(p256.public_key())
+
+        let p384 = neotales.x509.PrivateKey.generate_p384()?
+        let p384_pk = cose_key_to_public_key(p384_cose(p384.public_key()))?
+        assert p384_pk.algorithm() == neotales.x509.KeyAlgorithm.EcdsaP384
+        assert p384_pk.same_key(p384.public_key())
+    }
+    // RSA: a structurally valid 2048-bit odd modulus with e = 65537
+    // bridges without needing a factored key.
+    let n: Vec<u8> = Vec.filled(256u64, 0xBFu8)
+    let rsa_cose = neotales.cbor.CoseKey.Rsa { alg: neotales.cbor.CoseAlgorithm.Rs256, n: n, e: [0x01u8, 0x00u8, 0x01u8] }
+    let rsa_pk = cose_key_to_public_key(rsa_cose)?
+    assert rsa_pk.algorithm() == neotales.x509.KeyAlgorithm.Rsa
+}
+
+test "cose bridge rejects invalid points and weak RSA" {
+    // (0, 0) is not on P-256.
+    let bad_point = neotales.cbor.CoseKey.Ec2P256 {
+        alg: neotales.cbor.CoseAlgorithm.Es256,
+        x: Vec.filled(32u64, 0u8),
+        y: Vec.filled(32u64, 0u8),
+    }
+    assert (try cose_key_to_public_key(bad_point)).is_err()
+    // Wrong component size for Ed25519.
+    let bad_ed = neotales.cbor.CoseKey.OkpEd25519 { alg: neotales.cbor.CoseAlgorithm.EdDsa, x: Vec.filled(31u64, 0x11u8) }
+    assert (try cose_key_to_public_key(bad_ed)).is_err()
+    // 1024-bit modulus.
+    let small_rsa = neotales.cbor.CoseKey.Rsa {
+        alg: neotales.cbor.CoseAlgorithm.Rs256,
+        n: Vec.filled(128u64, 0xBFu8),
+        e: [0x01u8, 0x00u8, 0x01u8],
+    }
+    assert (try cose_key_to_public_key(small_rsa)).is_err()
+    // 2048 bytes of modulus but with a leading zero byte (non-canonical).
+    let leading_zero_n: Vec<u8> = [0u8]
+    let filler: Vec<u8> = Vec.filled(255u64, 0xBFu8)
+    for b in filler {
+        leading_zero_n.push(b)
+    }
+    let leading_rsa = neotales.cbor.CoseKey.Rsa { alg: neotales.cbor.CoseAlgorithm.Rs256, n: leading_zero_n, e: [0x01u8, 0x00u8, 0x01u8] }
+    assert (try cose_key_to_public_key(leading_rsa)).is_err()
+    // Even exponent.
+    let even_e = neotales.cbor.CoseKey.Rsa {
+        alg: neotales.cbor.CoseAlgorithm.Rs256,
+        n: Vec.filled(256u64, 0xBFu8),
+        e: [0x02u8],
+    }
+    assert (try cose_key_to_public_key(even_e)).is_err()
+    // Exponent below 3.
+    let tiny_e = neotales.cbor.CoseKey.Rsa {
+        alg: neotales.cbor.CoseAlgorithm.Rs256,
+        n: Vec.filled(256u64, 0xBFu8),
+        e: [0x01u8],
+    }
+    assert (try cose_key_to_public_key(tiny_e)).is_err()
+}
+
+test "authenticatorData parsing with all flags" {
+    let cose = neotales.cbor.CoseKey.OkpEd25519 { alg: neotales.cbor.CoseAlgorithm.EdDsa, x: Vec.filled(32u64, 0x11u8) }
+    let cose_cbor = cose.to_bytes()
+    let ext_value = neotales.cbor.CborValue.Map([(neotales.cbor.CborValue.Text("example"), neotales.cbor.CborValue.Bool(true))])
+    let ext_cbor = neotales.cbor.encode(ext_value)?
+    let aaguid: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+    let cred_id = std.bytes.of_str("credential-id-1234")
+    let flags: u8 = 0x01u8 | 0x04u8 | 0x08u8 | 0x10u8 | 0x40u8 | 0x80u8
+    let auth = make_auth_data(rp_hash(test_rp_id()), flags, 16909060u32, aaguid, cred_id, cose_cbor, ext_cbor)
+    let parsed = AuthenticatorData.parse(auth)?
+    assert parsed.rp_id_hash == rp_hash(test_rp_id())
+    assert parsed.flags == flags
+    assert parsed.user_present()
+    assert parsed.user_verified()
+    assert parsed.backup_eligible()
+    assert parsed.backup_state()
+    assert parsed.attested_credential_data_included()
+    assert parsed.extension_data_included()
+    assert parsed.sign_count == 16909060u32
+    assert parsed.aaguid == aaguid
+    assert parsed.credential_id == cred_id
+    assert parsed.credential_public_key_cbor == cose_cbor
+    assert parsed.cose_key == .Some(cose)
+    assert parsed.extensions_cbor == ext_cbor
+    assert parsed.extensions == .Some(ext_value)
+}
+
+test "authenticatorData rejections" {
+    let hash = rp_hash(test_rp_id())
+    // BS without BE.
+    let bs_only = make_auth_data(hash, 0x01u8 | 0x10u8, 0u32, [0u8; 16], [], [], [])
+    let r1 = try AuthenticatorData.parse(bs_only)
+    match move r1 {
+        .Err(WebAuthnError.InvalidBackupFlags) => {}
+        _ => assert false,
+    }
+    // Truncated below the 37-byte head.
+    let short: Vec<u8> = Vec.filled(36u64, 0u8)
+    assert (try AuthenticatorData.parse(short)).is_err()
+    // Trailing byte after the COSE key with ED clear.
+    let cose = neotales.cbor.CoseKey.OkpEd25519 { alg: neotales.cbor.CoseAlgorithm.EdDsa, x: Vec.filled(32u64, 0x22u8) }
+    let mut_trailing = make_auth_data(hash, reg_flags(), 1u32, [0u8; 16], std.bytes.of_str("cred"), cose.to_bytes(), [])
+    mut_trailing.push(0xFFu8)
+    let r2 = try AuthenticatorData.parse(mut_trailing)
+    match move r2 {
+        .Err(WebAuthnError.TrailingBytes) => {}
+        _ => assert false,
+    }
+    // credentialIdLength == 0.
+    let zero_len = std.bytes.Bytes.new()
+    zero_len.push_bytes(hash)
+    zero_len.push_byte(reg_flags())
+    zero_len.push_u32_be(0u32)
+    zero_len.push_bytes([0u8; 16])
+    zero_len.push_u16_be(0u16)
+    let r3 = try AuthenticatorData.parse(zero_len.view_of())
+    match move r3 {
+        .Err(WebAuthnError.InvalidCredentialIdLength) => {}
+        _ => assert false,
+    }
+    // credentialIdLength == 1024 (above the 1023 cap).
+    let big_len = std.bytes.Bytes.new()
+    big_len.push_bytes(hash)
+    big_len.push_byte(reg_flags())
+    big_len.push_u32_be(0u32)
+    big_len.push_bytes([0u8; 16])
+    big_len.push_u16_be(1024u16)
+    let r4 = try AuthenticatorData.parse(big_len.view_of())
+    match move r4 {
+        .Err(WebAuthnError.InvalidCredentialIdLength) => {}
+        _ => assert false,
+    }
+    // A bare assertion-shaped value (no AT, no ED) parses cleanly.
+    let bare = make_auth_data(hash, assertion_flags(), 42u32, [0u8; 16], [], [], [])
+    let parsed = AuthenticatorData.parse(bare)?
+    assert parsed.sign_count == 42u32
+    assert parsed.cose_key is .None
+    assert parsed.credential_id.is_empty()
+    assert !parsed.attested_credential_data_included()
+    assert !parsed.extension_data_included()
+}
+
+test "clientDataJSON validation" {
+    let good = client_json("webauthn.create", fixed_challenge(), test_origin(), false)
+    let parsed = validate_client_data(good.clone(), "webauthn.create", fixed_challenge(), test_origin(), false)?
+    assert parsed.client_type == "webauthn.create"
+    assert parsed.challenge == fixed_challenge()
+    assert parsed.challenge_text == fixed_challenge_b64()
+    assert parsed.origin == test_origin()
+    assert !parsed.cross_origin
+    // Wrong ceremony type.
+    let wrong_enum = client_json("webauthn.get", fixed_challenge(), test_origin(), false)
+    assert client_data_error_is(wrong_enum, "webauthn.create", fixed_challenge(), WebAuthnError.InvalidType)
+    // Wrong challenge bytes.
+    assert client_data_error_is(good, "webauthn.create", Vec.filled(32u64, 0xFFu8), WebAuthnError.InvalidChallenge)
+    // Wrong origin.
+    let evil_origin = client_json("webauthn.create", fixed_challenge(), "https://evil.example", false)
+    assert client_data_error_is(evil_origin, "webauthn.create", fixed_challenge(), WebAuthnError.InvalidOrigin)
+    // crossOrigin: true rejected by default, accepted when allowed.
+    let cross = client_json("webauthn.create", fixed_challenge(), test_origin(), true)
+    assert client_data_error_is(cross, "webauthn.create", fixed_challenge(), WebAuthnError.CrossOriginNotAllowed)
+    let allowed = validate_client_data(cross, "webauthn.create", fixed_challenge(), test_origin(), true)?
+    assert allowed.cross_origin
+    // crossOrigin with a non-boolean value.
+    let cross_str = std.bytes.of_str("{\"type\":\"webauthn.create\",\"challenge\":\"${fixed_challenge_b64()}\",\"origin\":\"${test_origin()}\",\"crossOrigin\":\"yes\"}")
+    assert client_data_error_is(cross_str, "webauthn.create", fixed_challenge(), WebAuthnError.InvalidClientData)
+    // Duplicate keys.
+    let dup = std.bytes.of_str("{\"type\":\"webauthn.create\",\"type\":\"webauthn.create\",\"challenge\":\"${fixed_challenge_b64()}\",\"origin\":\"${test_origin()}\"}")
+    assert client_data_error_is(dup, "webauthn.create", fixed_challenge(), WebAuthnError.MalformedJson)
+    // Padded challenge (padding is not unpadded base64url).
+    let padded = std.bytes.of_str("{\"type\":\"webauthn.create\",\"challenge\":\"${fixed_challenge_b64()}=\",\"origin\":\"${test_origin()}\"}")
+    assert client_data_error_is(padded, "webauthn.create", fixed_challenge(), WebAuthnError.InvalidChallenge)
+    // Lone surrogate in a string.
+    let surrogate = std.bytes.of_str("{\"type\":\"webauthn.create\",\"challenge\":\"${fixed_challenge_b64()}\",\"origin\":\"https://example.com\\ud800\"}")
+    assert client_data_error_is(surrogate, "webauthn.create", fixed_challenge(), WebAuthnError.MalformedJson)
+}
+
+test "registration with none attestation" {
+    provide { std.sys.Random.Fixed } {
+        let key = neotales.x509.PrivateKey.generate_ed25519()?
+        let cose = ed_cose(key.public_key())
+        let aaguid: [u8; 16] = [9u8, 8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+        let cred_id = std.bytes.of_str("none-credential")
+        let auth = make_auth_data(rp_hash(test_rp_id()), reg_flags(), 7u32, aaguid, cred_id, cose.to_bytes(), [])
+        let client = client_json("webauthn.create", fixed_challenge(), test_origin(), false)
+        let attestation = attestation_object("none", auth, neotales.cbor.CborValue.Map([]))?
+        let verified = verify_registration(attestation.clone(), client.clone(), reg_opts())?
+        assert verified.credential_id == cred_id
+        assert verified.sign_count == 7u32
+        assert verified.aaguid == aaguid
+        assert verified.user_verified
+        assert !verified.backup_eligible
+        assert !verified.backup_state
+        assert verified.attestation_format == "none"
+        assert verified.attestation_certs.is_empty()
+        assert verified.public_key.same_key(key.public_key())
+        assert verified.cose_key == cose
+        // `none` with a non-empty attStmt is rejected.
+        let bad_stmt = attestation_object("none", auth, neotales.cbor.CborValue.Map([(neotales.cbor.CborValue.Text("sig"), neotales.cbor.CborValue.Bytes([1u8]))]))?
+        assert registration_error_is(bad_stmt, client, reg_opts(), WebAuthnError.InvalidAttestationStatement)
+        // UV required but not asserted.
+        let no_uv_auth = make_auth_data(rp_hash(test_rp_id()), 0x01u8 | 0x40u8, 7u32, aaguid, cred_id, cose.to_bytes(), [])
+        let no_uv = attestation_object("none", no_uv_auth, neotales.cbor.CborValue.Map([]))?
+        assert registration_error_is(no_uv, client, reg_opts(), WebAuthnError.UserVerificationRequired)
+        // Wrong rpIdHash.
+        let wrong_rp_auth = make_auth_data(rp_hash("evil.example"), reg_flags(), 7u32, aaguid, cred_id, cose.to_bytes(), [])
+        let wrong_rp = attestation_object("none", wrong_rp_auth, neotales.cbor.CborValue.Map([]))?
+        assert registration_error_is(wrong_rp, client, reg_opts(), WebAuthnError.RpIdHashMismatch)
+        // Wrong challenge.
+        let wrong_client = client_json("webauthn.create", Vec.filled(32u64, 0xEEu8), test_origin(), false)
+        assert registration_error_is(attestation, wrong_client, reg_opts(), WebAuthnError.InvalidChallenge)
+    }
+}
+
+test "registration with packed self-attestation" {
+    provide { std.sys.Random.Fixed } {
+        let key = neotales.x509.PrivateKey.generate_p256()?
+        let cose = p256_cose(key.public_key())
+        let auth = make_auth_data(rp_hash(test_rp_id()), reg_flags(), 1u32, [0u8; 16], std.bytes.of_str("packed-self"), cose.to_bytes(), [])
+        let client = client_json("webauthn.create", fixed_challenge(), test_origin(), false)
+        let sig = key.sign(signed_data(auth, client))?
+        let attestation = attestation_object("packed", auth, packed_self_stmt(-7i64, sig))?
+        let verified = verify_registration(attestation.clone(), client.clone(), reg_opts())?
+        assert verified.attestation_format == "packed"
+        assert verified.attestation_certs.is_empty()
+        assert verified.public_key.same_key(key.public_key())
+        // Tampered signature.
+        let bad_sig = attestation_object("packed", auth, packed_self_stmt(-7i64, tampered(sig)))?
+        assert registration_error_is(bad_sig, client, reg_opts(), WebAuthnError.InvalidSignature)
+        // Algorithm that does not match the credential key.
+        let wrong_alg = attestation_object("packed", auth, packed_self_stmt(-35i64, sig))?
+        assert registration_error_is(wrong_alg, client, reg_opts(), WebAuthnError.UnsupportedAlgorithm)
+    }
+}
+
+test "registration with packed x5c attestation" {
+    provide { std.sys.Random.Fixed } {
+        let cred_key = neotales.x509.PrivateKey.generate_ed25519()?
+        let cose = ed_cose(cred_key.public_key())
+        let att_key = neotales.x509.PrivateKey.generate_p256()?
+        let validity = test_validity()?
+        let dn = neotales.x509.DistinguishedName.new().common_name("attestation.example")
+        let cert = neotales.x509.CertificateBuilder.tls_client(dn, [], validity).self_sign(att_key)?
+        let auth = make_auth_data(rp_hash(test_rp_id()), reg_flags(), 3u32, [0u8; 16], std.bytes.of_str("packed-x5c"), cose.to_bytes(), [])
+        let client = client_json("webauthn.create", fixed_challenge(), test_origin(), false)
+        let sig = att_key.sign(signed_data(auth, client))?
+        let attestation = attestation_object("packed", auth, x5c_stmt(-7i64, sig, [cert.to_der()]))?
+        // With an in-window `now_unix`, the certs are returned.
+        let verified = verify_registration(attestation.clone(), client.clone(), reg_opts_at(1767225600u64))?
+        assert verified.attestation_format == "packed"
+        assert verified.attestation_certs.len() == 1u64
+        assert verified.attestation_certs[0].fingerprint_sha256() == cert.fingerprint_sha256()
+        assert verified.public_key.same_key(cred_key.public_key())
+        // At a time before the cert's validity window, it is rejected.
+        assert registration_error_is(attestation, client, reg_opts_at(0u64), WebAuthnError.InvalidAttestationCertificate)
+    }
+}
+
+test "registration with fido-u2f attestation" {
+    provide { std.sys.Random.Fixed } {
+        let cred_key = neotales.x509.PrivateKey.generate_p256()?
+        let cose = p256_cose(cred_key.public_key())
+        let (x_bytes, y_bytes) = match cose.clone() {
+            .Ec2P256 { x, y, .. } => (x, y),
+            _ => (Vec.new<u8>(), Vec.new<u8>()),
+        }
+        let validity = test_validity()?
+        let dn = neotales.x509.DistinguishedName.new().common_name("u2f.example")
+        let cert = neotales.x509.CertificateBuilder.new(dn, validity).self_sign(cred_key)?
+        let cred_id = std.bytes.of_str("u2f-credential")
+        let auth = make_auth_data(rp_hash(test_rp_id()), reg_flags(), 2u32, [0u8; 16], cred_id, cose.to_bytes(), [])
+        let client = client_json("webauthn.create", fixed_challenge(), test_origin(), false)
+        let client_hash = std.crypto.sha256(client.clone())
+        let payload = std.bytes.Bytes.new()
+        payload.push_byte(0x00u8)
+        payload.push_bytes(rp_hash(test_rp_id()))
+        payload.push_bytes(client_hash)
+        payload.push_bytes(cred_id)
+        payload.push_byte(0x04u8)
+        payload.push_bytes(x_bytes)
+        payload.push_bytes(y_bytes)
+        let sig = cred_key.sign(payload.view_of())?
+        let attestation = attestation_object("fido-u2f", auth, x5c_stmt(-7i64, sig, [cert.to_der()]))?
+        let verified = verify_registration(attestation.clone(), client.clone(), reg_opts())?
+        assert verified.attestation_format == "fido-u2f"
+        assert verified.attestation_certs.len() == 1u64
+        // A non-zero aaguid is not a U2F credential.
+        let bad_aaguid: [u8; 16] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let bad_auth = make_auth_data(rp_hash(test_rp_id()), reg_flags(), 2u32, bad_aaguid, cred_id, cose.to_bytes(), [])
+        let bad_attestation = attestation_object("fido-u2f", bad_auth, x5c_stmt(-7i64, sig, [cert.to_der()]))?
+        assert registration_error_is(bad_attestation, client, reg_opts(), WebAuthnError.InvalidAttestationStatement)
+    }
+}
+
+/// Build the Apple nonce extension DER: `SEQUENCE { [1] EXPLICIT OCTET STRING }`.
+priv fn apple_ext_der(nonce: [u8; 32]) -> Vec<u8> {
+    let octet = std.bytes.Bytes.new()
+    octet.push_byte(0x04u8)
+    octet.push_byte(32u8)
+    octet.push_bytes(nonce)
+    let explicit = std.bytes.Bytes.new()
+    explicit.push_byte(0xA1u8)
+    explicit.push_byte(34u8)
+    explicit.push_bytes(octet.view_of())
+    let seq = std.bytes.Bytes.new()
+    seq.push_byte(0x30u8)
+    seq.push_byte(36u8)
+    seq.push_bytes(explicit.view_of())
+    seq.into_vec()
+}
+
+test "registration with apple attestation" {
+    provide { std.sys.Random.Fixed } {
+        let cred_key = neotales.x509.PrivateKey.generate_p256()?
+        let cose = p256_cose(cred_key.public_key())
+        let auth = make_auth_data(rp_hash(test_rp_id()), reg_flags(), 4u32, [0u8; 16], std.bytes.of_str("apple-credential"), cose.to_bytes(), [])
+        let client = client_json("webauthn.create", fixed_challenge(), test_origin(), false)
+        let nonce = std.crypto.sha256(signed_data(auth, client))
+        let validity = test_validity()?
+        let dn = neotales.x509.DistinguishedName.new().common_name("apple.example")
+        let apple_oid: Vec<u64> = [1u64, 2u64, 840u64, 113635u64, 100u64, 8u64, 2u64]
+        let cert = neotales.x509.CertificateBuilder.new(dn, validity).extra_extension(apple_oid, false, apple_ext_der(nonce)).self_sign(cred_key)?
+        let stmt = neotales.cbor.CborValue.Map([(neotales.cbor.CborValue.Text("x5c"), neotales.cbor.CborValue.Array([neotales.cbor.CborValue.Bytes(cert.to_der())]))])
+        let attestation = attestation_object("apple", auth, stmt)?
+        let verified = verify_registration(attestation.clone(), client.clone(), reg_opts())?
+        assert verified.attestation_format == "apple"
+        assert verified.attestation_certs.len() == 1u64
+        assert verified.public_key.same_key(cred_key.public_key())
+        // A leaf carrying a different nonce is rejected.
+        let wrong_nonce = std.crypto.sha256(b"not the nonce")
+        let bad_cert = neotales.x509.CertificateBuilder.new(dn, validity).extra_extension(apple_oid, false, apple_ext_der(wrong_nonce)).self_sign(cred_key)?
+        let bad_stmt = neotales.cbor.CborValue.Map([(neotales.cbor.CborValue.Text("x5c"), neotales.cbor.CborValue.Array([neotales.cbor.CborValue.Bytes(bad_cert.to_der())]))])
+        let bad_attestation = attestation_object("apple", auth, bad_stmt)?
+        assert registration_error_is(bad_attestation, client, reg_opts(), WebAuthnError.InvalidSignature)
+    }
+}
+
+test "assertion verification for Ed25519 ES256 ES384" {
+    provide { std.sys.Random.Fixed } {
+        let ed = neotales.x509.PrivateKey.generate_ed25519()?
+        let (ed_auth, ed_client, ed_sig) = assertion_inputs(ed, rp_hash(test_rp_id()), 5u32)?
+        let ed_verified = verify_assertion(ed_auth, ed_client, ed_sig, ed.public_key(), assert_opts(4u32))?
+        assert ed_verified.new_sign_count == 5u32
+        assert ed_verified.user_present
+        assert ed_verified.user_verified
+        assert !ed_verified.backup_eligible
+
+        let p256 = neotales.x509.PrivateKey.generate_p256()?
+        let (p256_auth, p256_client, p256_sig) = assertion_inputs(p256, rp_hash(test_rp_id()), 5u32)?
+        let p256_verified = verify_assertion(p256_auth, p256_client, p256_sig, p256.public_key(), assert_opts(4u32))?
+        assert p256_verified.new_sign_count == 5u32
+
+        let p384 = neotales.x509.PrivateKey.generate_p384()?
+        let (p384_auth, p384_client, p384_sig) = assertion_inputs(p384, rp_hash(test_rp_id()), 5u32)?
+        let p384_verified = verify_assertion(p384_auth, p384_client, p384_sig, p384.public_key(), assert_opts(4u32))?
+        assert p384_verified.new_sign_count == 5u32
+    }
+}
+
+test "assertion verification for RS256" {
+    provide { WebAuthnSeqRandom(move std.sync.Atomic.new(7u64)) } {
+        let sk = neotales.crypto.RsaPrivateKey.generate(2048u64)?
+        let cose = neotales.cbor.CoseKey.Rsa { alg: neotales.cbor.CoseAlgorithm.Rs256, n: sk.n_bytes(), e: sk.e_bytes() }
+        let pk = cose_key_to_public_key(cose)?
+        let auth = make_auth_data(rp_hash(test_rp_id()), assertion_flags(), 9u32, [0u8; 16], [], [], [])
+        let client = client_json("webauthn.get", fixed_challenge(), test_origin(), false)
+        let sig = sk.sign_pkcs1v15_sha256(signed_data(auth, client))?
+        let verified = verify_assertion(auth.clone(), client.clone(), sig.clone(), pk, assert_opts(8u32))?
+        assert verified.new_sign_count == 9u32
+        assert assertion_error_is(auth, client, tampered(sig), pk, 8u32, WebAuthnError.InvalidSignature)
+    }
+}
+
+test "assertion rejections and signCount anti-cloning" {
+    provide { std.sys.Random.Fixed } {
+        let key = neotales.x509.PrivateKey.generate_ed25519()?
+        let pk = key.public_key()
+        // stored 5, got 5: rollback.
+        let (auth5, client5, sig5) = assertion_inputs(key, rp_hash(test_rp_id()), 5u32)?
+        assert assertion_error_is(auth5, client5, sig5, pk, 5u32, WebAuthnError.SignCountRollback)
+        // stored 5, got 4: rollback.
+        let (auth4, client4, sig4) = assertion_inputs(key, rp_hash(test_rp_id()), 4u32)?
+        assert assertion_error_is(auth4, client4, sig4, pk, 5u32, WebAuthnError.SignCountRollback)
+        // stored 0, got 0: pass (synced passkeys).
+        let (auth0, client0, sig0) = assertion_inputs(key, rp_hash(test_rp_id()), 0u32)?
+        let verified0 = verify_assertion(auth0, client0, sig0, pk, assert_opts(0u32))?
+        assert verified0.new_sign_count == 0u32
+        // stored 5, got 6: pass.
+        let (auth6, client6, sig6) = assertion_inputs(key, rp_hash(test_rp_id()), 6u32)?
+        let verified6 = verify_assertion(auth6, client6, sig6, pk, assert_opts(5u32))?
+        assert verified6.new_sign_count == 6u32
+        // Tampered signature.
+        let (auth_t, client_t, sig_t) = assertion_inputs(key, rp_hash(test_rp_id()), 1u32)?
+        assert assertion_error_is(auth_t, client_t, tampered(sig_t), pk, 0u32, WebAuthnError.InvalidSignature)
+        // Wrong rpIdHash (validly signed over the wrong RP).
+        let (auth_r, client_r, sig_r) = assertion_inputs(key, rp_hash("evil.example"), 1u32)?
+        assert assertion_error_is(auth_r, client_r, sig_r, pk, 0u32, WebAuthnError.RpIdHashMismatch)
+        // Wrong ceremony type in clientDataJSON.
+        let cert_client = client_json("webauthn.create", fixed_challenge(), test_origin(), false)
+        let (auth_c, _ignored, sig_c) = assertion_inputs(key, rp_hash(test_rp_id()), 1u32)?
+        let _ = _ignored
+        assert assertion_error_is(auth_c, cert_client, sig_c, pk, 0u32, WebAuthnError.InvalidType)
+    }
+}
