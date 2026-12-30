@@ -394,7 +394,12 @@ time in every capture buffer, so loops and external commands (which get
 the same bound via `Command.max_output_bytes`) cannot buffer unbounded
 output before truncation; buffers later routed to files or pipeline
 stages are therefore capped too. `stdout_truncated` and
-`stderr_truncated` report discarded bytes. Lexing enforces the 1 MiB source and
+`stderr_truncated` report discarded bytes. External commands are the
+exception on overflow: a child whose captured stdout or stderr exceeds
+the cap fails with a capture-limit `ExecError` (surfaced as
+`ScriptError.Exec`) rather than being silently truncated, so the
+`*_truncated` flags describe only the runner's own capture buffers
+(builtins, fallbacks, and pipeline stages). Lexing enforces the 1 MiB source and
 65,536-token caps during the scan; parsing caps nesting depth at 64 and the
 AST at 100,000 nodes; arithmetic nesting is likewise capped at 64;
 `rm`/`cp`/`glob` traversals examine at most 100,000 entries, and glob
