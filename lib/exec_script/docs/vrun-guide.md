@@ -389,9 +389,12 @@ pipeline stages, and each external command receives at most the remaining
 time. Set limits with
 `.max_loop_iterations(n)`, `.max_output_bytes(n)`, and `.timeout_ms(ms)`;
 zero output cap and zero timeout mean unlimited/no bound. Output caps apply
-independently to final captured stdout and stderr. `stdout_truncated` and
-`stderr_truncated` report discarded bytes. Redirected file output and
-pipeline transport are not capped. Lexing enforces the 1 MiB source and
+independently to captured stdout and stderr and are enforced at append
+time in every capture buffer, so loops and external commands (which get
+the same bound via `Command.max_output_bytes`) cannot buffer unbounded
+output before truncation; buffers later routed to files or pipeline
+stages are therefore capped too. `stdout_truncated` and
+`stderr_truncated` report discarded bytes. Lexing enforces the 1 MiB source and
 65,536-token caps during the scan; parsing caps nesting depth at 64 and the
 AST at 100,000 nodes; arithmetic nesting is likewise capped at 64;
 `rm`/`cp`/`glob` traversals examine at most 100,000 entries, and glob

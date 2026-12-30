@@ -91,6 +91,12 @@ priv fn split_output_lines(bytes: Vec<u8>) -> Vec<str> {
 /// disable the bound explicitly.
 pub const DEFAULT_TIMEOUT_MS: u64 = 300000u64
 
+/// Maximum bytes read from one script input file (`< FILE`,
+/// `for ... in lines < FILE`, fallback `cat FILE`) in a single read
+/// (16 MiB). Larger files fail instead of buffering whole into
+/// memory.
+pub const MAX_SCRIPT_READ_BYTES: u64 = 16777216u64
+
 /// A `.vrun` script runner: configuration plus `parse`/`output`/`run`.
 ///
 /// The runner owns the script's working directory, environment snapshot,
@@ -177,8 +183,12 @@ pub fn Runner.max_loop_iterations(move runner: Runner, limit: u64) -> Runner {
     runner
 }
 
-/// Caps each final captured stream independently (default unlimited).
-/// Output redirected to files and pipeline transport are not truncated.
+/// Caps each captured stream independently (default unlimited).
+/// The cap is enforced at append time in every capture buffer (so
+/// loops and commands cannot buffer unbounded output before the
+/// final truncation), and external commands get the same bound via
+/// `Command.max_output_bytes`; bytes dropped at the cap set the
+/// corresponding `*_truncated` flag on the result.
 pub fn Runner.max_output_bytes(move runner: Runner, limit: u64) -> Runner {
     runner.max_output = limit
     runner
@@ -219,8 +229,13 @@ pub fn Runner.output(move runner: Runner, source: str) -> ScriptOutput needs { s
     let script = parse_script(source)?
     let ctx = build_context(runner)?
     let (code, _control) = exec_statements(script.statements, mut ctx, [], true)?
-    let (stdout, stdout_truncated) = cap_stream(ctx.out, ctx_max_output(ctx))
-    let (stderr, stderr_truncated) = cap_stream(ctx.err, ctx_max_output(ctx))
+    let (stdout, capped_out) = cap_stream(ctx.out, ctx_max_output(ctx))
+    let (stderr, capped_err) = cap_stream(ctx.err, ctx_max_output(ctx))
+    // Appends already enforce the cap (and record discarded bytes on
+    // the context); `cap_stream` remains as the final safety net for
+    // any buffer a path filled without going through them.
+    let stdout_truncated = capped_out || ctx.out_truncated
+    let stderr_truncated = capped_err || ctx.err_truncated
     ScriptOutput { code, stdout, stderr, stdout_truncated, stderr_truncated }
 }
 
@@ -282,6 +297,10 @@ priv struct ExecCtx {
     suppress_ff: u64,
     out: Vec<u8>,
     err: Vec<u8>,
+    /// Whether appending to `out` discarded bytes at `max_output_cap`.
+    out_truncated: bool,
+    /// Whether appending to `err` discarded bytes at `max_output_cap`.
+    err_truncated: bool,
     depth: u64,
 }
 
@@ -368,6 +387,8 @@ priv fn build_context(runner: Runner) -> ExecCtx needs { std.sys.Env } fails { S
         suppress_ff: 0u64,
         out: [],
         err: [],
+        out_truncated: false,
+        err_truncated: false,
         depth: 0u64,
     }
 }
@@ -682,14 +703,27 @@ priv fn is_null_device(path: str) -> bool {
 }
 
 /// Reads a whole file, mapping failures to `ScriptError.IoError`.
+/// Files larger than `MAX_SCRIPT_READ_BYTES` are refused from the
+/// stat size before reading (and re-checked after, in case the file
+/// grew between the two), so a script cannot make the runner buffer
+/// an unbounded input whole.
 priv fn read_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ScriptError } {
+    match stat_of(path) {
+        .Some(st) if st.len > MAX_SCRIPT_READ_BYTES => fail ScriptError.IoError { message: "input file too large" },
+        _ => {}
+    }
     let result: Result<Vec<u8>, ScriptError> = try {
         .Ok(std.sys.Fs.read(path)?)
     } catch {
         std.sys.IoError { .. } => .Err(ScriptError.IoError { message: "cannot read file" }),
     }
     match result {
-        .Ok(bytes) => bytes,
+        .Ok(bytes) => {
+            if bytes.len() > MAX_SCRIPT_READ_BYTES {
+                fail ScriptError.IoError { message: "input file too large" }
+            }
+            bytes
+        },
         .Err(e) => fail e,
     }
 }
@@ -747,25 +781,73 @@ priv fn lstat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
     }
 }
 
-/// Appends `bytes` to `dst` (linear: the buffer is never re-cloned).
-priv fn append_bytes(mut dst: Vec<u8>, bytes: Vec<u8>) {
-    for b in bytes {
-        dst.push(b)
+/// Appends `bytes` to `dst`, stopping at `limit` bytes total
+/// (`0` = unlimited) and reporting whether any byte was dropped.
+/// Enforcing the cap here — at append time, in every capture path —
+/// keeps loops and commands from buffering unbounded output before
+/// the final stream is truncated at `Runner.output`.
+priv fn append_bytes(mut dst: Vec<u8>, bytes: Vec<u8>, limit: u64) -> bool {
+    let room = if limit == 0u64 {
+        bytes.len()
+    } else if dst.len() >= limit {
+        0u64
+    } else if bytes.len() > limit - dst.len() {
+        limit - dst.len()
+    } else {
+        bytes.len()
     }
+    let i = 0u64
+    while i < room {
+        dst.push(bytes[i])
+        i = i + 1u64
+    }
+    room < bytes.len()
+}
+
+/// Appends raw bytes to the context's stdout capture, enforcing
+/// `max_output_cap` and recording any dropped bytes on the context.
+priv fn ctx_append_out(mut ctx: ExecCtx, bytes: Vec<u8>) {
+    let limit = ctx.max_output_cap
+    if append_bytes(mut ctx.out, bytes, limit) {
+        ctx.out_truncated = true
+    }
+}
+
+/// Appends raw bytes to the context's stderr capture, enforcing
+/// `max_output_cap` and recording any dropped bytes on the context.
+priv fn ctx_append_err(mut ctx: ExecCtx, bytes: Vec<u8>) {
+    let limit = ctx.max_output_cap
+    if append_bytes(mut ctx.err, bytes, limit) {
+        ctx.err_truncated = true
+    }
+}
+
+/// Like `ctx_append_out`, for bytes produced by a sub-context whose
+/// own appends may already have dropped bytes (`source_truncated`).
+priv fn ctx_append_out_from(mut ctx: ExecCtx, bytes: Vec<u8>, source_truncated: bool) {
+    if source_truncated {
+        ctx.out_truncated = true
+    }
+    ctx_append_out(mut ctx, bytes)
+}
+
+/// Like `ctx_append_err`, for bytes produced by a sub-context whose
+/// own appends may already have dropped bytes (`source_truncated`).
+priv fn ctx_append_err_from(mut ctx: ExecCtx, bytes: Vec<u8>, source_truncated: bool) {
+    if source_truncated {
+        ctx.err_truncated = true
+    }
+    ctx_append_err(mut ctx, bytes)
 }
 
 /// Appends text to the context's stdout capture.
 priv fn ctx_out_text(mut ctx: ExecCtx, text: str) {
-    for b in std.bytes.of_str(text) {
-        ctx.out.push(b)
-    }
+    ctx_append_out(mut ctx, std.bytes.of_str(text))
 }
 
 /// Appends text to the context's stderr capture.
 priv fn ctx_err_text(mut ctx: ExecCtx, text: str) {
-    for b in std.bytes.of_str(text) {
-        ctx.err.push(b)
-    }
+    ctx_append_err(mut ctx, std.bytes.of_str(text))
 }
 
 /// Clones a context with empty output captures (for stages/scopes).
@@ -871,17 +953,19 @@ priv fn exec_pipeline(pipeline: Pipeline, mut ctx: ExecCtx, stdin: Vec<u8>) -> (
         control = stage_control
     } else {
         let current_stdin = stdin.clone()
+        let last_out_truncated = false
         for stage in stages {
             let stage_ctx = isolated_ctx(ctx)
             let (stage_code, _stage_control) = exec_stage(stage, mut stage_ctx, current_stdin)?
             if stage_ctx.loop_used > ctx.loop_used {
                 ctx.loop_used = stage_ctx.loop_used
             }
-            append_bytes(mut ctx.err, stage_ctx.err)
+            ctx_append_err_from(mut ctx, stage_ctx.err, stage_ctx.err_truncated)
             current_stdin = stage_ctx.out.clone()
+            last_out_truncated = stage_ctx.out_truncated
             code = stage_code
         }
-        append_bytes(mut ctx.out, current_stdin)
+        ctx_append_out_from(mut ctx, current_stdin, last_out_truncated)
         ctx.last_status = code
     }
     if pipeline.negated && control is .None {
@@ -915,17 +999,20 @@ priv fn exec_stage(stage: Stage, mut ctx: ExecCtx, stdin: Vec<u8>) -> (i32, Cont
     let sub_ctx = isolated_ctx(ctx)
     let (code, control) = exec_stage_kind(stage.kind, mut sub_ctx, eff_stdin)?
     copy_state_back(mut ctx, sub_ctx)
-    route_output(mut ctx, dest_clone(out_dest), sub_ctx.out)?
-    route_output(mut ctx, dest_clone(err_dest), sub_ctx.err)?
+    route_output(mut ctx, dest_clone(out_dest), sub_ctx.out, sub_ctx.out_truncated)?
+    route_output(mut ctx, dest_clone(err_dest), sub_ctx.err, sub_ctx.err_truncated)?
     ctx.last_status = code
     (code, control)
 }
 
 /// Routes captured `bytes` to `dest` (capture buffers or a file).
-priv fn route_output(mut ctx: ExecCtx, dest: Dest, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { ScriptError } {
+/// `source_truncated` records bytes the producing sub-context
+/// already dropped at the cap; it only counts when the destination
+/// is one of the captured streams, not a file.
+priv fn route_output(mut ctx: ExecCtx, dest: Dest, bytes: Vec<u8>, source_truncated: bool) -> () needs { std.sys.Fs } fails { ScriptError } {
     match dest {
-        .CaptureSelf => append_bytes(mut ctx.out, bytes),
-        .CaptureErr => append_bytes(mut ctx.err, bytes),
+        .CaptureSelf => ctx_append_out_from(mut ctx, bytes, source_truncated),
+        .CaptureErr => ctx_append_err_from(mut ctx, bytes, source_truncated),
         .Discard => {}
         .File(path) => {
             if !bytes.is_empty() {
@@ -1041,8 +1128,8 @@ priv fn exec_stage_kind(kind: StageKind, mut ctx: ExecCtx, stdin: Vec<u8>) -> (i
             if sub_ctx.loop_used > ctx.loop_used {
                 ctx.loop_used = sub_ctx.loop_used
             }
-            append_bytes(mut ctx.out, sub_ctx.out)
-            append_bytes(mut ctx.err, sub_ctx.err)
+            ctx_append_out_from(mut ctx, sub_ctx.out, sub_ctx.out_truncated)
+            ctx_append_err_from(mut ctx, sub_ctx.err, sub_ctx.err_truncated)
             ctx.last_status = code
             (code, .None)
         }
@@ -1926,7 +2013,7 @@ priv fn run_cmdsub(source: str, mut ctx: ExecCtx, stdin: Vec<u8>) -> str needs {
         ctx.loop_used = sub_ctx.loop_used
     }
     ctx.last_status = code
-    append_bytes(mut ctx.err, sub_ctx.err)
+    ctx_append_err_from(mut ctx, sub_ctx.err, sub_ctx.err_truncated)
     trim_trailing_newlines(std.text.from_utf8_lossy(sub_ctx.out.clone()))
 }
 
