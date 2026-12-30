@@ -70,7 +70,8 @@ priv fn ldap_tls_mark_broken(mut c: LdapTlsClient) -> () {
 }
 
 /// Sends every byte of `bytes` (already-sealed ciphertext) on
-/// the socket, bounded by `timeout_ms`; returns false instead
+/// the socket, bounded by `timeout_ms` (`0` = already expired,
+/// sends nothing and returns false); returns false instead
 /// of failing so handshake/close paths can stay best-effort.
 priv fn ldap_send_raw_quiet(mut c: LdapClient, move bytes: Vec<u8>, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
     if bytes.is_empty() {
@@ -79,9 +80,13 @@ priv fn ldap_send_raw_quiet(mut c: LdapClient, move bytes: Vec<u8>, timeout_ms: 
     if c.closed_flag || c.raw_fd_value < 0i32 {
         return false
     }
-    let clamped = if timeout_ms == 0u64 {
-        10000u64
-    } else if timeout_ms > 300000u64 {
+    // A zero budget means the caller's deadline already expired
+    // (see `ldap_tls_remaining_ms`); never expand it to a fresh
+    // timeout, which would defeat the handshake deadline.
+    if timeout_ms == 0u64 {
+        return false
+    }
+    let clamped = if timeout_ms > 300000u64 {
         300000u64
     } else {
         timeout_ms
@@ -176,13 +181,20 @@ priv fn ldap_tls_recv_cipher_once(mut c: LdapTlsClient) -> bool needs { std.sys.
 
 /// Milliseconds left until `deadline` (0 once passed), so a
 /// nested send gets only the remaining handshake budget instead
-/// of a fresh full timeout.
-priv fn ldap_tls_remaining_ms(deadline: u64) -> u64 needs { std.sys.Clock } {
-    if ldap_past_deadline(deadline) {
+/// of a fresh full timeout. A single clock read drives both the
+/// expiry check and the subtraction, so the deadline passing
+/// between two reads can never underflow the result; `0` means
+/// expired (callers must not expand it to a fresh timeout).
+priv fn ldap_tls_remaining_ms_at(deadline: u64, now: u64) -> u64 {
+    if now >= deadline {
         0u64
     } else {
-        deadline - ldap_now_ms()
+        deadline - now
     }
+}
+
+priv fn ldap_tls_remaining_ms(deadline: u64) -> u64 needs { std.sys.Clock } {
+    ldap_tls_remaining_ms_at(deadline, ldap_now_ms())
 }
 
 /// Drives `tls.Tls.step` until `Established`, shuttling
@@ -687,9 +699,22 @@ pub fn LdapClient.connect_starttls_with_roots(cfg: LdapConfig, roots: std.sync.S
     LdapTlsClient.connect_starttls_with_roots(cfg, roots, server_name, seed, now)?
 }
 
-/// The config this TLS client was opened with.
+/// The config this TLS client was opened with, with the
+/// retained bind password redacted to `""` (it is zeroized by
+/// `close` and never handed back out of the client).
 pub fn LdapTlsClient.config(c: LdapTlsClient) -> LdapConfig {
-    c.inner_state.config_state.clone()
+    // Construct the redacted config directly: cloning
+    // `config_state` first would copy the heap bind password
+    // into a second allocation that a plain `= ""` overwrite
+    // drops without zeroizing.
+    LdapConfig {
+        host: c.inner_state.config_state.host.clone(),
+        port: c.inner_state.config_state.port,
+        bind_dn: c.inner_state.config_state.bind_dn.clone(),
+        bind_password: "",
+        connect_timeout_ms: c.inner_state.config_state.connect_timeout_ms,
+        request_timeout_ms: c.inner_state.config_state.request_timeout_ms,
+    }
 }
 
 /// Whether the inner socket has been closed.
@@ -805,7 +830,13 @@ pub fn LdapTlsClient.search(mut c: LdapTlsClient, opts: SearchOptions) -> Vec<Ld
                 e => .Err(e),
             }
             match entry_res {
-                .Ok(entry) => entries.push(entry),
+                .Ok(entry) => {
+                    if entries.len() >= MAX_SEARCH_ENTRIES {
+                        ldap_tls_mark_broken(mut c)
+                        fail LdapError.Limit { message: "ldap search result exceeds maximum entry count" }
+                    }
+                    entries.push(entry)
+                },
                 .Err(err) => {
                     ldap_tls_mark_broken(mut c)
                     fail err
@@ -858,7 +889,7 @@ priv fn ldap_tls_try_seal(conn_opt: Option<tls.Conn>, frame: [u8], mut tx: Vec<u
 /// or never-established connection releases the handle via
 /// `tls.Tls.close` without a notify.
 pub fn LdapTlsClient.close(move c: LdapTlsClient) -> () needs { std.sys.Net, std.sys.Clock, tls.Tls } {
-    let LdapTlsClient { inner_state: inner, tls_conn_state: conn_opt, tls_rx_state: _, established_flag: established, broken_flag: broken } = move c
+    let LdapTlsClient { inner_state: inner, tls_conn_state: conn_opt, tls_rx_state: rx_state, established_flag: established, broken_flag: broken } = move c
     let clean = established && !broken && !inner.closed_flag
     if clean {
         let frame_res: Result<Vec<u8>, LdapError> = try { .Ok(encode_unbind_frame(inner.next_id_state)?) } catch {
@@ -892,6 +923,9 @@ pub fn LdapTlsClient.close(move c: LdapTlsClient) -> () needs { std.sys.Net, std
         },
         .None => (),
     }
+    // Wipe buffered ciphertext and the plaintext inbox/retained
+    // bind password (via the inner close) before dropping.
+    rx_state.zeroize()
     inner.close()
     ()
 }
