@@ -1,16 +1,16 @@
 # neotales.win.acl reference
 
-The package handles Windows discretionary access control lists in two layers: pure-Blood SDDL building, parsing, and privacy checks that run everywhere, and native handle-based `GetSecurityInfo` and `SetSecurityInfo` calls (via `CreateFileW`) behind the `Native` service on Windows. Off Windows the native layer reports `AclError.UnsupportedPlatform`.
+The package handles Windows discretionary access control lists in two layers: pure-Blood SDDL building, parsing, and privacy checks that run everywhere, and native handle-based `GetSecurityInfo` and `SetSecurityInfo` calls (via `CreateFileW`) behind the `Sys` service on Windows. Off Windows the native layer reports `AclError.UnsupportedPlatform`.
 
 ## Interface
 
-- Service `Acl` with layers `Acl.Live` (needs `Native`) and `Acl.Memory(current_sid)`, plus methods `current_user_sid`, `get_sddl(path)`, `set_dacl_sddl(path, sddl, protected)`, `set_owner_only(path)`, `set_owner_read_only(path)`, and `is_owner_only(path)`. Free functions over `Native` carry the same names.
+- Service `Acl` with layers `Acl.Live` (needs `Sys`) and `Acl.Memory(current_sid)`, plus methods `current_user_sid`, `get_sddl(path)`, `set_dacl_sddl(path, sddl, protected)`, `set_owner_only(path)`, `set_owner_read_only(path)`, and `is_owner_only(path)`. Free functions over `Sys` carry the same names.
 - Pure SDDL surface: `Ace.allow`, `Ace.deny`, `Ace.to_sddl`, `AceType`, `Dacl.new`, `Dacl.from_sddl`, `Dacl.to_sddl`, `Dacl.owner_only`, `Dacl.owner_only_sddl`, `Dacl.owner_read_only`, `Dacl.owner_read_only_sddl`, `Dacl.is_private`, `Dacl.is_private_to`, `SecurityDescriptor.from_sddl`, `SecurityDescriptor.dacl`, `is_valid_sid`, `is_trusted_system_sid`, `is_sddl_private`, and `is_supported()`.
 - `AclStore` (pure, in-memory): `AclStore.new()`, `AclStore.mock()`, `contains`, `len`, `get_sddl`, `set`, `set_dacl_sddl`, `set_owner_only`, `set_owner_read_only`, and `is_owner_only`, all taking the store explicitly. `SecurityDescriptor` fields: `owner_sid`, `group_sid`, `dacl_sddl`, `full_sddl`.
 
 ## Platform access
 
-Pure Blood: SDDL parsing and rendering, SID validation, privacy checks, the rights and inheritance constants, and `AclStore`. OS calls: the `Native` free functions and `Acl.Live` open the path and call the Win32 security APIs; the scratch buffer handed to the shim is capped at `MAX_SDDL_BYTES` (16384).
+Pure Blood: SDDL parsing and rendering, SID validation, privacy checks, the rights and inheritance constants, and `AclStore`. OS calls: the `Sys` free functions and `Acl.Live` open the path and call the Win32 security APIs; the scratch buffer handed to the shim is capped at `MAX_SDDL_BYTES` (16384).
 
 ## Supported vs not yet supported
 
