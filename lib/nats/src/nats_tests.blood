@@ -1309,6 +1309,7 @@ priv fn tls_test_client_nats(port: u16) -> u64 needs { std.sys.Net, std.sys.Cloc
         .with_host("127.0.0.1")
         .with_port(port)
         .with_tls(true)
+        .with_token("tok-tls-loopback-secret")
     let now = std.time.Timestamp { ns: 1800000000i64 * 1000000000 }
     let client = NatsTlsClient.connect_tls_with_roots(
         cfg,
@@ -1330,6 +1331,8 @@ priv fn tls_test_client_nats(port: u16) -> u64 needs { std.sys.Net, std.sys.Cloc
 /// Encrypted PUB/SUB/MSG, PING/PONG and request-reply rounds.
 priv fn tls_test_client_body(mut client: NatsTlsClient) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } fails { NatsError } {
     assert client.is_tls_alive()
+    assert client.config().auth == NatsAuth.None
+    assert !client.config().describe().contains("tok-tls-loopback-secret")
     let info = client.server_info()
     assert info.server_id == "TLSLOOP"
     assert info.tls_required
@@ -1371,6 +1374,135 @@ test "tls loopback nats handshake encrypted pub sub ping and request" {
             tok.cancel()
             match outcome {
                 .Ok(n) => assert n == 1u64,
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+test "auth zeroization clears every secret variant from retained config" {
+    for cfg in [
+        NatsConfig.new().with_token("tok-unit-secret"),
+        NatsConfig.new().with_user_pass("alice-unit", "pw-unit-secret"),
+        NatsConfig.new().with_nkey_seed("SU-unit-seed"),
+    ] {
+        let client = NatsClient {
+            raw_fd_value: -1i32,
+            config_state: cfg.clone(),
+            closed_flag: true,
+            inbox: std.bytes.Bytes.new(),
+            inbox_pos: 0u64,
+            info_state: ServerInfo.new(),
+            next_sid_state: 1u64,
+            pending: [],
+        }
+        zeroize_client_auth_nats(mut client)
+        assert client.config().auth == NatsAuth.None
+        assert !client.config().describe().contains("unit-secret")
+        assert !client.config().describe().contains("alice-unit")
+    }
+}
+
+/// Loopback server that sends a valid `INFO` with an injected
+/// plaintext `MSG` frame trailing it in the same send, before
+/// any TLS upgrade. Returns 1 when the client fails closed
+/// and closes the socket, 0 otherwise.
+priv fn tls_test_server_inject_nats(raw_listener: i32) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let fd = match tls_accept_nats(raw_listener) {
+        .Some(found) => found,
+        .None => return 0u64,
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let _nb: bool = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let payload = "INFO {\"server_id\":\"INJECT\",\"version\":\"2.10.0\",\"proto\":1,\"max_payload\":1048576,\"headers\":true,\"tls_required\":true,\"nonce\":\"inject-nonce\"}\r\nMSG evil 1 4\r\nPWN!\r\n"
+    if !tls_server_send_nats(fd, std.bytes.of_str(payload).view_of()) {
+        return 0u64
+    }
+    let rx = std.bytes.Bytes.new()
+    let tries = 0u64
+    let closed = false
+    while !closed && tries < 1000u64 {
+        tries += 1u64
+        let count: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut rx, 65536u64)?) } catch {
+            std.sys.IoError { kind, .. } => {
+                if io_retryable_nats_value(kind) {
+                    .None
+                } else {
+                    .Some(0u64)
+                }
+            },
+        }
+        match count {
+            .Some(0u64) => closed = true,
+            .Some(_) => (),
+            .None => std.sys.Clock.sleep(std.time.millis(2)),
+        }
+    }
+    if closed { 1u64 } else { 0u64 }
+}
+
+/// Client for the STARTTLS injection regression: returns
+/// "protocol" only when `connect_tls*` fails closed with
+/// `Protocol` on the trailing plaintext.
+priv fn tls_test_client_inject_nats(port: u16) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Dns, tls.Tls } fails { NatsError } {
+    let store = tls.TrustStore.new()
+    let inserted: bool = try {
+        store.insert_der(tls_hex_decode_nats(TLS_TEST_ROOT))?
+        true
+    } catch {
+        _ => fail NatsError.Tls { message: "test root rejected" },
+    }
+    assert inserted
+    let roots = std.sync.Shared.new<tls.TrustStore>(move store)
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+    let cfg = NatsConfig.new()
+        .with_host("127.0.0.1")
+        .with_port(port)
+        .with_tls(true)
+        .with_token("tok-inject-secret")
+    let now = std.time.Timestamp { ns: 1800000000i64 * 1000000000 }
+    let tag: str = try {
+        let client = NatsTlsClient.connect_tls_with_roots(
+            cfg,
+            roots,
+            tls.ServerName.Dns { name: "example.test" },
+            [42u8; 32],
+            now,
+        )?
+        client.close()
+        "ran"
+    } catch {
+        NatsError.Protocol { .. } => "protocol",
+        NatsError.InvalidConfig { .. } | NatsError.Connection { .. } | NatsError.Tls { .. } | NatsError.Auth { .. } | NatsError.Timeout { .. } | NatsError.Server { .. } | NatsError.Limit { .. } | NatsError.Closed { .. } | NatsError.NotFound { .. } => "other",
+    }
+    tag
+}
+
+test "tls starttls rejects trailing plaintext injection before upgrade" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert port != 0u16
+        let borrowed = listener.borrow()
+        let raw_listener = borrowed.raw_fd()
+        scope {
+            let tok = std.tasks.scope_token()
+            let server = fork { tls_test_server_inject_nats(raw_listener) }
+            let outcome: Result<str, NatsError> = try {
+                .Ok(tls_test_client_inject_nats(port)?)
+            } catch {
+                e => .Err(e),
+            }
+            assert server.join() == .Ok(1u64)
+            tok.cancel()
+            match outcome {
+                .Ok(tag) => assert tag == "protocol",
                 .Err(e) => fail e,
             }
         }
