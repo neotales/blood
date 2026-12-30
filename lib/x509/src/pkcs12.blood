@@ -308,3 +308,672 @@ pub fn Pkcs12Builder.build(b: Pkcs12Builder, passphrase: str) -> Vec<u8> needs {
     }
     pfx
 }
+
+/// SHA-1 digest OID `1.3.14.3.2.26`.
+priv const OID_SHA1_DIGEST: [u32; 6] = [1, 3, 14, 3, 2, 26]
+/// HMAC-SHA-1 PRF OID `1.2.840.113549.2.7`.
+priv const OID_HMAC_SHA1: [u32; 6] = [1, 2, 840, 113549, 2, 7]
+/// PKCS#12 key bag OID `1.2.840.113549.1.12.10.1.1`.
+priv const OID_KEY_BAG: [u32; 9] = [1, 2, 840, 113549, 1, 12, 10, 1, 1]
+/// Maximum KDF iteration count accepted when importing a PFX (MAC and
+/// PBES2 alike): larger counts in untrusted input are rejected before
+/// any derivation runs, capping the CPU work a crafted file can demand.
+priv const PKCS12_IMPORT_MAX_ITERATIONS: u64 = 2000000u64
+
+/// A parsed PKCS#12 (PFX) bundle: the leaf certificate matching the
+/// private key, the remaining chain certificates, and the optional
+/// friendly name carried by the key or leaf-certificate bag.
+pub struct Pkcs12Bundle {
+    /// The leaf certificate matching `private_key`.
+    pub certificate: Certificate,
+    /// The private key held in the bundle.
+    pub private_key: PrivateKey,
+    /// Every other certificate in the bundle, in bag order.
+    pub chain: Vec<Certificate>,
+    /// The friendly name from the key or leaf bag, if present.
+    pub friendly_name: Option<str>,
+}
+
+/// Zero the bundle's private-key secret. The bundle can no longer be
+/// used for signing (its key no longer matches the certificate).
+pub fn Pkcs12Bundle.wipe(mut b: Pkcs12Bundle) {
+    b.private_key.wipe()
+}
+
+/// RFC 7292 Appendix B MAC key derivation (ID 3, v = 64) producing
+/// exactly one hash-length block, with SHA-1 (`use_sha1`) or SHA-256:
+/// `H^iterations(D || I)` over the diversifier, the repeated salt, and
+/// the repeated BMP password. The repeated password material is wiped
+/// on every path.
+priv fn pkcs12_mac_key_block(bmp: [u8], salt: [u8], iterations: u64, use_sha1: bool) -> Vec<u8> {
+    let material: Vec<u8> = []
+    let i: u64 = 0
+    while i < 64u64 {
+        material.push(3u8)
+        i = i + 1
+    }
+    let salt_total = ((salt.len() + 63u64) / 64u64) * 64u64
+    let salt_rep = repeat_to(salt, salt_total)
+    defer std.mem.volatile_zero_slice(mut salt_rep)
+    append_bytes(mut material, salt_rep)
+    let bmp_total = ((bmp.len() + 63u64) / 64u64) * 64u64
+    let bmp_rep = repeat_to(bmp, bmp_total)
+    defer std.mem.volatile_zero_slice(mut bmp_rep)
+    append_bytes(mut material, bmp_rep)
+    defer std.mem.volatile_zero_slice(mut material)
+    let rounds: u64 = if iterations == 0u64 { 1u64 } else { iterations }
+    if use_sha1 {
+        let digest = std.crypto.sha1(material)
+        let round: u64 = 1u64
+        while round < rounds {
+            digest = std.crypto.sha1(digest)
+            round = round + 1u64
+        }
+        vec_of(digest)
+    } else {
+        let digest = std.crypto.sha256(material)
+        let round: u64 = 1u64
+        while round < rounds {
+            digest = std.crypto.sha256(digest)
+            round = round + 1u64
+        }
+        vec_of(digest)
+    }
+}
+
+/// Append the UTF-8 encoding of code point `cp` to `out`.
+priv fn append_utf8_cp(mut out: Vec<u8>, cp: u32) {
+    if cp < 0x80u32 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Decode BMPString content octets (UTF-16BE code units, including
+/// surrogate pairs) to a UTF-8 string.
+priv fn bmp_content_to_str(content: [u8]) -> str fails { X509Error } {
+    if content.len() % 2u64 != 0u64 {
+        fail X509Error.InvalidPkcs12
+    }
+    let out: Vec<u8> = Vec.with_capacity(content.len())
+    let at: u64 = 0
+    while at < content.len() {
+        let unit: u32 = (content[at].to_u32() << 8u32) | content[at + 1u64].to_u32()
+        let cp: u32 = unit
+        if unit >= 0xD800u32 && unit <= 0xDBFFu32 {
+            if at + 4u64 > content.len() {
+                fail X509Error.InvalidPkcs12
+            }
+            let low: u32 = (content[at + 2u64].to_u32() << 8u32) | content[at + 3u64].to_u32()
+            if low < 0xDC00u32 || low > 0xDFFFu32 {
+                fail X509Error.InvalidPkcs12
+            }
+            cp = 0x10000u32 + ((unit - 0xD800u32) << 10u32) + (low - 0xDC00u32)
+            at += 2u64
+        } else if unit >= 0xDC00u32 && unit <= 0xDFFFu32 {
+            fail X509Error.InvalidPkcs12
+        }
+        append_utf8_cp(mut out, cp)
+        at += 2u64
+    }
+    let r = try std.text.from_utf8_slice(out)
+    match move r {
+        .Err(_) => fail X509Error.InvalidPkcs12,
+        .Ok(s) => s,
+    }
+}
+
+/// Parsed PBES2 parameters for PKCS#12 bag decryption. `prf` is
+/// 0 = HMAC-SHA-1, 1 = HMAC-SHA-256, 2 = HMAC-SHA-512.
+priv struct Pkcs12Pbes2Params {
+    priv salt: Vec<u8>,
+    priv iterations: u32,
+    priv prf: u8,
+    priv key_len: u64,
+    priv aes128: bool,
+    priv iv: Vec<u8>,
+}
+
+/// Parse the content of a PBES2 AlgorithmIdentifier SEQUENCE for a
+/// PKCS#12 bag: PBKDF2 with an HMAC-SHA-1 (also the RFC 8018 default
+/// when the PRF field is absent), HMAC-SHA-256, or HMAC-SHA-512 PRF,
+/// plus AES-128-CBC or AES-256-CBC. Iteration counts are capped at
+/// `PKCS12_IMPORT_MAX_ITERATIONS` before any derivation runs.
+priv fn parse_pkcs12_pbes2_params(content: [u8]) -> Pkcs12Pbes2Params fails { X509Error } {
+    let r = neotales.asn1.DerReader.new(content)
+    let alg_arcs = asn1_as(try r.read_oid(), X509Error.InvalidPkcs12)?
+    if !oid_eq(alg_arcs, OID_PBES2) {
+        fail X509Error.UnsupportedAlgorithm
+    }
+    let params_tlv = asn1_as(try r.read_tlv(), X509Error.InvalidPkcs12)?
+    if params_tlv.0 != neotales.asn1.TAG_SEQUENCE {
+        fail X509Error.InvalidPkcs12
+    }
+    asn1_as(try r.finish(), X509Error.InvalidPkcs12)?
+    let pr = neotales.asn1.DerReader.new(params_tlv.1)
+    let kdf = asn1_as(try pr.read_tlv(), X509Error.InvalidPkcs12)?
+    if kdf.0 != neotales.asn1.TAG_SEQUENCE {
+        fail X509Error.InvalidPkcs12
+    }
+    let enc = asn1_as(try pr.read_tlv(), X509Error.InvalidPkcs12)?
+    if enc.0 != neotales.asn1.TAG_SEQUENCE {
+        fail X509Error.InvalidPkcs12
+    }
+    asn1_as(try pr.finish(), X509Error.InvalidPkcs12)?
+    let enc_r = neotales.asn1.DerReader.new(enc.1)
+    let enc_arcs = asn1_as(try enc_r.read_oid(), X509Error.InvalidPkcs12)?
+    let aes128 = false
+    let key_len: u64 = 0
+    if oid_eq(enc_arcs, OID_AES256_CBC) {
+        key_len = 32u64
+    } else if oid_eq(enc_arcs, OID_AES128_CBC) {
+        aes128 = true
+        key_len = 16u64
+    } else {
+        fail X509Error.UnsupportedAlgorithm
+    }
+    let iv = asn1_as(try enc_r.read_octet_string(), X509Error.InvalidPkcs12)?
+    if iv.len() != 16u64 {
+        fail X509Error.InvalidPkcs12
+    }
+    asn1_as(try enc_r.finish(), X509Error.InvalidPkcs12)?
+    let kdf_r = neotales.asn1.DerReader.new(kdf.1)
+    let kdf_arcs = asn1_as(try kdf_r.read_oid(), X509Error.InvalidPkcs12)?
+    if !oid_eq(kdf_arcs, OID_PBKDF2) {
+        fail X509Error.UnsupportedAlgorithm
+    }
+    let kparams_tlv = asn1_as(try kdf_r.read_tlv(), X509Error.InvalidPkcs12)?
+    if kparams_tlv.0 != neotales.asn1.TAG_SEQUENCE {
+        fail X509Error.InvalidPkcs12
+    }
+    asn1_as(try kdf_r.finish(), X509Error.InvalidPkcs12)?
+    let p_r = neotales.asn1.DerReader.new(kparams_tlv.1)
+    let salt = asn1_as(try p_r.read_octet_string(), X509Error.InvalidPkcs12)?
+    if salt.len() < 8u64 || salt.len() > 64u64 {
+        fail X509Error.InvalidPkcs12
+    }
+    let iter_u64 = asn1_as(try p_r.read_u64(), X509Error.InvalidPkcs12)?
+    if iter_u64 < 1u64 || iter_u64 > PKCS12_IMPORT_MAX_ITERATIONS {
+        fail X509Error.InvalidPkcs12
+    }
+    let iterations = iter_u64.to_u32()
+    if p_r.peek_tag() is .Some(0x02u8) {
+        let declared = asn1_as(try p_r.read_u64(), X509Error.InvalidPkcs12)?
+        if declared != key_len {
+            fail X509Error.InvalidPkcs12
+        }
+    }
+    let prf: u8 = 0u8
+    if p_r.peek_tag() is .Some(0x30u8) {
+        let prf_tlv = asn1_as(try p_r.read_tlv(), X509Error.InvalidPkcs12)?
+        let prf_r = neotales.asn1.DerReader.new(prf_tlv.1)
+        let prf_arcs = asn1_as(try prf_r.read_oid(), X509Error.InvalidPkcs12)?
+        if oid_eq(prf_arcs, OID_HMAC_SHA1) {
+            prf = 0u8
+        } else if oid_eq(prf_arcs, OID_HMAC_SHA256) {
+            prf = 1u8
+        } else if oid_eq(prf_arcs, OID_HMAC_SHA512) {
+            prf = 2u8
+        } else {
+            fail X509Error.UnsupportedAlgorithm
+        }
+        if !prf_r.is_empty() {
+            asn1_as(try prf_r.read_null(), X509Error.InvalidPkcs12)?
+        }
+        asn1_as(try prf_r.finish(), X509Error.InvalidPkcs12)?
+    }
+    asn1_as(try p_r.finish(), X509Error.InvalidPkcs12)?
+    Pkcs12Pbes2Params { salt: move salt, iterations: iterations, prf: prf, key_len: key_len, aes128: aes128, iv: move iv }
+}
+
+/// Derive the PBES2 key for `params` and decrypt `ciphertext` under
+/// it. The derived key is wiped on every path.
+priv fn decrypt_pkcs12_pbes2(ciphertext: [u8], passphrase: str, params: Pkcs12Pbes2Params) -> Vec<u8> fails { X509Error } {
+    if ciphertext.is_empty() || ciphertext.len() % 16u64 != 0u64 {
+        fail X509Error.InvalidPkcs12
+    }
+    let password = std.bytes.of_str(passphrase)
+    defer std.mem.volatile_zero_slice(mut password)
+    let key: Vec<u8> = []
+    if params.prf == 1u8 {
+        let key_r = try neotales.crypto.pbkdf2_hmac_sha256(password, params.salt, params.iterations, params.key_len)
+        key = match move key_r {
+            .Err(_) => fail X509Error.InvalidPkcs12,
+            .Ok(v) => v,
+        }
+    } else if params.prf == 2u8 {
+        let key_r = try neotales.crypto.pbkdf2_hmac_sha512(password, params.salt, params.iterations, params.key_len)
+        key = match move key_r {
+            .Err(_) => fail X509Error.InvalidPkcs12,
+            .Ok(v) => v,
+        }
+    } else {
+        let key_r = try std.crypto.pbkdf2_hmac_sha1(password, params.salt, params.iterations, params.key_len)
+        key = match move key_r {
+            .Err(_) => fail X509Error.InvalidPkcs12,
+            .Ok(v) => v,
+        }
+    }
+    defer std.mem.volatile_zero_slice(mut key)
+    let plain_r = match params.aes128 {
+        true => try neotales.crypto.aes128_cbc_decrypt(key, params.iv, ciphertext),
+        false => try neotales.crypto.aes256_cbc_decrypt(key, params.iv, ciphertext),
+    }
+    match move plain_r {
+        .Err(_) => fail X509Error.InvalidPkcs12,
+        .Ok(v) => v,
+    }
+}
+
+/// One parsed certificate bag.
+priv struct Pkcs12CertEntry {
+    priv cert: Certificate,
+    priv local_key_id: Option<Vec<u8>>,
+    priv friendly_name: Option<str>,
+}
+
+/// The parsed key bag (at most one per bundle).
+priv struct Pkcs12KeyEntry {
+    priv key: PrivateKey,
+    priv local_key_id: Option<Vec<u8>>,
+    priv friendly_name: Option<str>,
+}
+
+/// Bags collected from every safe in a PFX.
+priv struct Pkcs12Collector {
+    priv certs: Vec<Pkcs12CertEntry>,
+    priv key: Option<Pkcs12KeyEntry>,
+    priv bags: u64,
+}
+
+/// Parse a SafeBag attributes SET content, returning the first
+/// friendlyName (BMPString decoded to UTF-8) and localKeyID values.
+priv fn parse_bag_attributes(content: [u8]) -> (Option<str>, Option<Vec<u8>>) fails { X509Error } {
+    let friendly_name: Option<str> = .None
+    let local_key_id: Option<Vec<u8>> = .None
+    let r = neotales.asn1.DerReader.new(content)
+    while !r.is_empty() {
+        let attr = asn1_as(try r.read_tlv(), X509Error.InvalidPkcs12)?
+        if attr.0 != neotales.asn1.TAG_SEQUENCE {
+            fail X509Error.InvalidPkcs12
+        }
+        let ar = neotales.asn1.DerReader.new(attr.1)
+        let oid = asn1_as(try ar.read_oid(), X509Error.InvalidPkcs12)?
+        let values = asn1_as(try ar.read_tlv(), X509Error.InvalidPkcs12)?
+        if values.0 != neotales.asn1.TAG_SET {
+            fail X509Error.InvalidPkcs12
+        }
+        asn1_as(try ar.finish(), X509Error.InvalidPkcs12)?
+        let vr = neotales.asn1.DerReader.new(values.1)
+        while !vr.is_empty() {
+            let value = asn1_as(try vr.read_tlv(), X509Error.InvalidPkcs12)?
+            if oid_eq(oid, OID_FRIENDLY_NAME) && value.0 == neotales.asn1.TAG_BMP_STRING && friendly_name is .None {
+                friendly_name = .Some(bmp_content_to_str(value.1)?)
+            } else if oid_eq(oid, OID_LOCAL_KEY_ID) && value.0 == neotales.asn1.TAG_OCTET_STRING && local_key_id is .None {
+                local_key_id = .Some(value.1.clone())
+            }
+        }
+        asn1_as(try vr.finish(), X509Error.InvalidPkcs12)?
+    }
+    asn1_as(try r.finish(), X509Error.InvalidPkcs12)?
+    (friendly_name, local_key_id)
+}
+
+/// Extract the certificate DER from a CertBag SEQUENCE DER value.
+priv fn parse_cert_bag_der(der: [u8]) -> Vec<u8> fails { X509Error } {
+    let outer = neotales.asn1.DerReader.new(der)
+    let content = asn1_as(try outer.expect_tag(neotales.asn1.TAG_SEQUENCE), X509Error.InvalidPkcs12)?
+    asn1_as(try outer.finish(), X509Error.InvalidPkcs12)?
+    let r = neotales.asn1.DerReader.new(content)
+    let bag_oid = asn1_as(try r.read_oid(), X509Error.InvalidPkcs12)?
+    if !oid_eq(bag_oid, OID_X509_CERT_BAG) {
+        fail X509Error.InvalidPkcs12
+    }
+    let explicit = asn1_as(try r.read_tlv(), X509Error.InvalidPkcs12)?
+    if explicit.0 != 0xA0u8 {
+        fail X509Error.InvalidPkcs12
+    }
+    asn1_as(try r.finish(), X509Error.InvalidPkcs12)?
+    let ir = neotales.asn1.DerReader.new(explicit.1)
+    let cert_der = asn1_as(try ir.read_octet_string(), X509Error.InvalidPkcs12)?
+    asn1_as(try ir.finish(), X509Error.InvalidPkcs12)?
+    cert_der
+}
+
+/// Decrypt an EncryptedPrivateKeyInfo SEQUENCE DER value and parse
+/// the plaintext PKCS#8 key. The plaintext is wiped on every path.
+priv fn decrypt_key_bag_der(der: [u8], passphrase: str) -> PrivateKey fails { X509Error } {
+    let outer = neotales.asn1.DerReader.new(der)
+    let content = asn1_as(try outer.expect_tag(neotales.asn1.TAG_SEQUENCE), X509Error.InvalidPkcs12)?
+    asn1_as(try outer.finish(), X509Error.InvalidPkcs12)?
+    let r = neotales.asn1.DerReader.new(content)
+    let alg = asn1_as(try r.read_tlv(), X509Error.InvalidPkcs12)?
+    if alg.0 != neotales.asn1.TAG_SEQUENCE {
+        fail X509Error.InvalidPkcs12
+    }
+    let ciphertext = asn1_as(try r.read_octet_string(), X509Error.InvalidPkcs12)?
+    asn1_as(try r.finish(), X509Error.InvalidPkcs12)?
+    let params = parse_pkcs12_pbes2_params(alg.1)?
+    let plaintext = decrypt_pkcs12_pbes2(ciphertext, passphrase, params)?
+    defer std.mem.volatile_zero_slice(mut plaintext)
+    let key_r = try PrivateKey.from_pkcs8_der(plaintext)
+    match move key_r {
+        .Err(_) => fail X509Error.InvalidPkcs12,
+        .Ok(k) => k,
+    }
+}
+
+/// Add the bags in one SafeBag SEQUENCE content to `c`.
+/// Passphrase-protected bag plaintexts are wiped by the callees.
+priv fn collector_add_bags(move c: Pkcs12Collector, content: [u8], passphrase: str) -> Pkcs12Collector fails { X509Error } {
+    let r = neotales.asn1.DerReader.new(content)
+    while !r.is_empty() {
+        let bag = asn1_as(try r.read_tlv(), X509Error.InvalidPkcs12)?
+        if bag.0 != neotales.asn1.TAG_SEQUENCE {
+            fail X509Error.InvalidPkcs12
+        }
+        c.bags += 1u64
+        if c.bags > MAX_BAGS {
+            fail X509Error.InvalidPkcs12
+        }
+        let br = neotales.asn1.DerReader.new(bag.1)
+        let oid = asn1_as(try br.read_oid(), X509Error.InvalidPkcs12)?
+        let explicit = asn1_as(try br.read_tlv(), X509Error.InvalidPkcs12)?
+        if explicit.0 != 0xA0u8 {
+            fail X509Error.InvalidPkcs12
+        }
+        let friendly_name: Option<str> = .None
+        let local_key_id: Option<Vec<u8>> = .None
+        if br.peek_tag() is .Some(0x31u8) {
+            let set_tlv = asn1_as(try br.read_tlv(), X509Error.InvalidPkcs12)?
+            let parsed = parse_bag_attributes(set_tlv.1)?
+            friendly_name = parsed.0
+            local_key_id = parsed.1
+        }
+        asn1_as(try br.finish(), X509Error.InvalidPkcs12)?
+        if oid_eq(oid, OID_CERT_BAG) {
+            let cert_der = parse_cert_bag_der(explicit.1)?
+            let cert_r = try Certificate.from_der(cert_der)
+            let cert = match move cert_r {
+                .Err(_) => fail X509Error.InvalidPkcs12,
+                .Ok(v) => v,
+            }
+            c.certs.push(Pkcs12CertEntry { cert: cert, local_key_id: local_key_id.clone(), friendly_name: friendly_name.clone() })
+        } else if oid_eq(oid, OID_SHROUDED_KEY_BAG) {
+            if c.key is .Some(_) {
+                fail X509Error.InvalidPkcs12
+            }
+            let key = decrypt_key_bag_der(explicit.1, passphrase)?
+            c.key = .Some(Pkcs12KeyEntry { key: key, local_key_id: local_key_id.clone(), friendly_name: friendly_name.clone() })
+        } else if oid_eq(oid, OID_KEY_BAG) {
+            if c.key is .Some(_) {
+                fail X509Error.InvalidPkcs12
+            }
+            let key_r = try PrivateKey.from_pkcs8_der(explicit.1)
+            let key = match move key_r {
+                .Err(_) => fail X509Error.InvalidPkcs12,
+                .Ok(v) => v,
+            }
+            c.key = .Some(Pkcs12KeyEntry { key: key, local_key_id: local_key_id.clone(), friendly_name: friendly_name.clone() })
+        } else {
+            fail X509Error.InvalidPkcs12
+        }
+    }
+    asn1_as(try r.finish(), X509Error.InvalidPkcs12)?
+    c
+}
+
+/// Add the bags of one ContentInfo (a plain `data` safe or an
+/// `encryptedData` safe) to `c`. Decrypted safe plaintext is wiped.
+priv fn collector_add_content_info(move c: Pkcs12Collector, content: [u8], passphrase: str) -> Pkcs12Collector fails { X509Error } {
+    let r = neotales.asn1.DerReader.new(content)
+    let oid = asn1_as(try r.read_oid(), X509Error.InvalidPkcs12)?
+    let explicit = asn1_as(try r.read_tlv(), X509Error.InvalidPkcs12)?
+    if explicit.0 != 0xA0u8 {
+        fail X509Error.InvalidPkcs12
+    }
+    asn1_as(try r.finish(), X509Error.InvalidPkcs12)?
+    if oid_eq(oid, OID_DATA) {
+        let ir = neotales.asn1.DerReader.new(explicit.1)
+        let inner = asn1_as(try ir.read_octet_string(), X509Error.InvalidPkcs12)?
+        asn1_as(try ir.finish(), X509Error.InvalidPkcs12)?
+        let outer = neotales.asn1.DerReader.new(inner)
+        let bags_content = asn1_as(try outer.expect_tag(neotales.asn1.TAG_SEQUENCE), X509Error.InvalidPkcs12)?
+        asn1_as(try outer.finish(), X509Error.InvalidPkcs12)?
+        c = collector_add_bags(move c, bags_content, passphrase)?
+    } else if oid_eq(oid, OID_ENCRYPTED_DATA) {
+        let outer = neotales.asn1.DerReader.new(explicit.1)
+        let enc_content = asn1_as(try outer.expect_tag(neotales.asn1.TAG_SEQUENCE), X509Error.InvalidPkcs12)?
+        asn1_as(try outer.finish(), X509Error.InvalidPkcs12)?
+        let er = neotales.asn1.DerReader.new(enc_content)
+        let version = asn1_as(try er.read_u64(), X509Error.InvalidPkcs12)?
+        if version != 0u64 {
+            fail X509Error.InvalidPkcs12
+        }
+        let eci = asn1_as(try er.read_tlv(), X509Error.InvalidPkcs12)?
+        if eci.0 != neotales.asn1.TAG_SEQUENCE {
+            fail X509Error.InvalidPkcs12
+        }
+        asn1_as(try er.finish(), X509Error.InvalidPkcs12)?
+        let cr = neotales.asn1.DerReader.new(eci.1)
+        let content_oid = asn1_as(try cr.read_oid(), X509Error.InvalidPkcs12)?
+        if !oid_eq(content_oid, OID_DATA) {
+            fail X509Error.InvalidPkcs12
+        }
+        let alg = asn1_as(try cr.read_tlv(), X509Error.InvalidPkcs12)?
+        if alg.0 != neotales.asn1.TAG_SEQUENCE {
+            fail X509Error.InvalidPkcs12
+        }
+        let ct_tlv = asn1_as(try cr.read_tlv(), X509Error.InvalidPkcs12)?
+        if ct_tlv.0 != 0x80u8 {
+            fail X509Error.InvalidPkcs12
+        }
+        asn1_as(try cr.finish(), X509Error.InvalidPkcs12)?
+        let params = parse_pkcs12_pbes2_params(alg.1)?
+        let plaintext = decrypt_pkcs12_pbes2(ct_tlv.1, passphrase, params)?
+        defer std.mem.volatile_zero_slice(mut plaintext)
+        let p_outer = neotales.asn1.DerReader.new(plaintext)
+        let bags_content = asn1_as(try p_outer.expect_tag(neotales.asn1.TAG_SEQUENCE), X509Error.InvalidPkcs12)?
+        asn1_as(try p_outer.finish(), X509Error.InvalidPkcs12)?
+        c = collector_add_bags(move c, bags_content, passphrase)?
+    } else {
+        fail X509Error.InvalidPkcs12
+    }
+    c
+}
+
+/// Verify a MacData SEQUENCE content over the AuthenticatedSafe
+/// bytes: the PKCS#12 KDF (SHA-256 as emitted by `Pkcs12Builder` and
+/// modern OpenSSL, or SHA-1 as emitted by older OpenSSL) derives the
+/// HMAC key, and the tag is compared in constant time. Iteration
+/// counts are capped before any derivation runs.
+priv fn verify_pkcs12_mac(content: [u8], auth_safe: [u8], bmp: [u8]) -> () fails { X509Error } {
+    let r = neotales.asn1.DerReader.new(content)
+    let digest_info = asn1_as(try r.read_tlv(), X509Error.InvalidPkcs12)?
+    if digest_info.0 != neotales.asn1.TAG_SEQUENCE {
+        fail X509Error.InvalidPkcs12
+    }
+    let dr = neotales.asn1.DerReader.new(digest_info.1)
+    let alg = asn1_as(try dr.read_tlv(), X509Error.InvalidPkcs12)?
+    if alg.0 != neotales.asn1.TAG_SEQUENCE {
+        fail X509Error.InvalidPkcs12
+    }
+    let digest = asn1_as(try dr.read_octet_string(), X509Error.InvalidPkcs12)?
+    asn1_as(try dr.finish(), X509Error.InvalidPkcs12)?
+    let ar = neotales.asn1.DerReader.new(alg.1)
+    let digest_oid = asn1_as(try ar.read_oid(), X509Error.InvalidPkcs12)?
+    if !ar.is_empty() {
+        asn1_as(try ar.read_null(), X509Error.InvalidPkcs12)?
+    }
+    asn1_as(try ar.finish(), X509Error.InvalidPkcs12)?
+    let salt = asn1_as(try r.read_octet_string(), X509Error.InvalidPkcs12)?
+    if salt.len() > 64u64 {
+        fail X509Error.InvalidPkcs12
+    }
+    let iterations: u64 = 1u64
+    if r.peek_tag() is .Some(0x02u8) {
+        iterations = asn1_as(try r.read_u64(), X509Error.InvalidPkcs12)?
+    }
+    asn1_as(try r.finish(), X509Error.InvalidPkcs12)?
+    if iterations < 1u64 || iterations > PKCS12_IMPORT_MAX_ITERATIONS {
+        fail X509Error.InvalidPkcs12
+    }
+    let use_sha1 = false
+    let want_len: u64 = 0
+    if oid_eq(digest_oid, OID_SHA256) {
+        use_sha1 = false
+        want_len = 32u64
+    } else if oid_eq(digest_oid, OID_SHA1_DIGEST) {
+        use_sha1 = true
+        want_len = 20u64
+    } else {
+        fail X509Error.UnsupportedAlgorithm
+    }
+    if digest.len() != want_len {
+        fail X509Error.InvalidPkcs12
+    }
+    let mac_key = pkcs12_mac_key_block(bmp, salt, iterations, use_sha1)
+    defer std.mem.volatile_zero_slice(mut mac_key)
+    let computed: Vec<u8> = if use_sha1 {
+        vec_of(std.crypto.hmac_sha1(mac_key, auth_safe))
+    } else {
+        vec_of(std.crypto.hmac_sha256(mac_key, auth_safe))
+    }
+    defer std.mem.volatile_zero_slice(mut computed)
+    if !std.crypto.ct_eq(computed, digest) {
+        fail X509Error.InvalidPkcs12
+    }
+    ()
+}
+
+/// Import a PKCS#12 (PFX) DER bundle, requiring a valid MacData MAC
+/// for `passphrase` (missing MacData is rejected): PKCS#12-KDF
+/// HMAC-SHA-256 (as emitted by `Pkcs12Builder` and modern OpenSSL) or
+/// HMAC-SHA-1 (older OpenSSL), with iteration counts capped at
+/// 2,000,000. Encrypted safes and shrouded key bags are decrypted
+/// with PBES2 (PBKDF2-HMAC-SHA-1/SHA-256/SHA-512 + AES-256-CBC or
+/// AES-128-CBC). The leaf certificate is the one matching the private
+/// key by public key (or, failing that, by localKeyID); the remaining
+/// certificates form the chain. Derived keys, BMP password bytes,
+/// and decrypted bag plaintexts are wiped on every path.
+pub fn Pkcs12Bundle.from_der(pfx: [u8], passphrase: str) -> Pkcs12Bundle fails { X509Error } {
+    if pfx.len() > MAX_DOCUMENT_BYTES {
+        fail X509Error.InvalidPkcs12
+    }
+    if passphrase.is_empty() || passphrase.len() > MAX_PASSWORD_BYTES {
+        fail X509Error.InvalidPkcs12
+    }
+    validate_doc(pfx, X509Error.InvalidPkcs12)?
+    let bmp = bmp_password(passphrase)?
+    defer std.mem.volatile_zero_slice(mut bmp)
+    let outer = neotales.asn1.DerReader.new(pfx)
+    let content = asn1_as(try outer.expect_tag(neotales.asn1.TAG_SEQUENCE), X509Error.InvalidPkcs12)?
+    asn1_as(try outer.finish(), X509Error.InvalidPkcs12)?
+    let r = neotales.asn1.DerReader.new(content)
+    let version = asn1_as(try r.read_u64(), X509Error.InvalidPkcs12)?
+    if version != 3u64 {
+        fail X509Error.InvalidPkcs12
+    }
+    let ci = asn1_as(try r.read_tlv(), X509Error.InvalidPkcs12)?
+    if ci.0 != neotales.asn1.TAG_SEQUENCE {
+        fail X509Error.InvalidPkcs12
+    }
+    let cr = neotales.asn1.DerReader.new(ci.1)
+    let ci_oid = asn1_as(try cr.read_oid(), X509Error.InvalidPkcs12)?
+    if !oid_eq(ci_oid, OID_DATA) {
+        fail X509Error.InvalidPkcs12
+    }
+    let explicit = asn1_as(try cr.read_tlv(), X509Error.InvalidPkcs12)?
+    if explicit.0 != 0xA0u8 {
+        fail X509Error.InvalidPkcs12
+    }
+    asn1_as(try cr.finish(), X509Error.InvalidPkcs12)?
+    let ir = neotales.asn1.DerReader.new(explicit.1)
+    let auth_safe = asn1_as(try ir.read_octet_string(), X509Error.InvalidPkcs12)?
+    asn1_as(try ir.finish(), X509Error.InvalidPkcs12)?
+    if r.is_empty() {
+        fail X509Error.InvalidPkcs12
+    }
+    let mac_data = asn1_as(try r.read_tlv(), X509Error.InvalidPkcs12)?
+    if mac_data.0 != neotales.asn1.TAG_SEQUENCE {
+        fail X509Error.InvalidPkcs12
+    }
+    asn1_as(try r.finish(), X509Error.InvalidPkcs12)?
+    verify_pkcs12_mac(mac_data.1, auth_safe, bmp)?
+    let auth_outer = neotales.asn1.DerReader.new(auth_safe)
+    let auth_content = asn1_as(try auth_outer.expect_tag(neotales.asn1.TAG_SEQUENCE), X509Error.InvalidPkcs12)?
+    asn1_as(try auth_outer.finish(), X509Error.InvalidPkcs12)?
+    let collector = Pkcs12Collector { certs: [], key: .None, bags: 0u64 }
+    let ar = neotales.asn1.DerReader.new(auth_content)
+    while !ar.is_empty() {
+        let safe_ci = asn1_as(try ar.read_tlv(), X509Error.InvalidPkcs12)?
+        if safe_ci.0 != neotales.asn1.TAG_SEQUENCE {
+            fail X509Error.InvalidPkcs12
+        }
+        collector = collector_add_content_info(move collector, safe_ci.1, passphrase)?
+    }
+    asn1_as(try ar.finish(), X509Error.InvalidPkcs12)?
+    let Pkcs12Collector { certs: entries, key: key_opt, bags: _bag_count } = move collector
+    let key_entry = match key_opt {
+        .Some(entry) => entry,
+        .None => fail X509Error.InvalidPkcs12,
+    }
+    let key_pub = key_entry.key.public_key()
+    let leaf_idx: Option<u64> = .None
+    let scan: u64 = 0
+    while scan < entries.len() {
+        let cert_pub_r = try entries[scan].cert.public_key()
+        let cert_pub = match move cert_pub_r {
+            .Err(_) => fail X509Error.InvalidPkcs12,
+            .Ok(v) => v,
+        }
+        if cert_pub.same_key(key_pub) {
+            leaf_idx = .Some(scan)
+            break
+        }
+        scan += 1
+    }
+    if leaf_idx is .None {
+        let local_opt = key_entry.local_key_id.clone()
+        let .Some(want) = local_opt else { fail X509Error.InvalidPkcs12 }
+        let scan2: u64 = 0
+        while scan2 < entries.len() {
+            let have = entries[scan2].local_key_id.clone()
+            if have == .Some(want.clone()) {
+                leaf_idx = .Some(scan2)
+                break
+            }
+            scan2 += 1
+        }
+    }
+    let .Some(leaf_at) = leaf_idx else { fail X509Error.InvalidPkcs12 }
+    let friendly_name: Option<str> = match key_entry.friendly_name.clone() {
+        .Some(name) => .Some(name),
+        .None => entries[leaf_at].friendly_name.clone(),
+    }
+    let chain: Vec<Certificate> = []
+    let ci2: u64 = 0
+    while ci2 < entries.len() {
+        if ci2 != leaf_at {
+            chain.push(entries[ci2].cert.clone())
+        }
+        ci2 += 1
+    }
+    Pkcs12Bundle {
+        certificate: entries[leaf_at].cert.clone(),
+        private_key: key_entry.key,
+        chain: chain,
+        friendly_name: friendly_name,
+    }
+}
