@@ -642,6 +642,29 @@ static void close_key(HKEY key, int owned) {
 
 int32_t blood_win_reg_available(void) { return 1; }
 
+/* Lightweight existence probe for `key_exists`: opens the key with
+ * `RegOpenKeyExW` (via `open_key`, `KEY_QUERY_VALUE`) and closes it,
+ * without enumerating any subkeys or values. Hive roots (empty
+ * subkey) exist by definition. Returns the shared status codes. */
+int32_t blood_win_reg_key_exists(int32_t hive_idx, const uint8_t *subkey,
+                                 size_t subkey_len) {
+    HKEY hive = hive_from_index(hive_idx);
+    HKEY key = NULL;
+    int owned = 0;
+    int32_t status;
+
+    if (hive == NULL || null_or_nul(subkey, subkey_len)) {
+        return ST_INVALID_KEY;
+    }
+    status = open_key(hive, subkey, subkey_len, KEY_QUERY_VALUE, 0, &key,
+                      &owned);
+    if (status != ST_OK) {
+        return status;
+    }
+    close_key(key, owned);
+    return ST_OK;
+}
+
 int32_t blood_win_reg_get(int32_t hive_idx, const uint8_t *subkey,
                           size_t subkey_len, const uint8_t *name,
                           size_t name_len, uint8_t *out, size_t out_cap) {
