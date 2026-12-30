@@ -63,6 +63,13 @@ let (summary, presented) = engine.create_api_key_for(
 let principal = engine.verify_api_key(presented, 1_700_000_210u64)?
 ```
 
+**Rotate the MFA sealing key.** Factors sealed under a retired key keep verifying while that key is in the engine's retired-key ring. Add entries with `with_prev_mfa_key` (or `with_prev_mfa_keys` for a whole ring): the retired `key_id` must be 1–64 bytes and differ from the current `mfa_key_id`, the key must be 32 bytes, and re-adding a `key_id` replaces (and deduplicates) the existing entry.
+
+```blood
+let engine = engine.with_prev_mfa_key("mfa-key-2025-01", retired_key_bytes)?
+let engine = engine.with_prev_mfa_keys([("mfa-key-2024-01", oldest_key_bytes)])?
+```
+
 Docs: [recipes](docs/recipes.md) and [reference](docs/reference.md).
 
 ## Licence

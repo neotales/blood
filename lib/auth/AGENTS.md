@@ -27,7 +27,12 @@ Blood auth library (`lib/auth/`, `namespace neotales.auth`). Read
   key bytes, hostnames, or DSNs here; never read a credential — hand
   secret reads to `system-admin`. Rotating `digest_key` invalidates all
   digests; MFA keys rotate via `key_id` + `replace_mfa`.
-  `verify_mfa`/`confirm_mfa` pin `factor.key_id == engine.mfa_key_id`.
+  `verify_mfa`/`confirm_mfa` resolve `factor.key_id` against the
+  current `mfa_key_id` first, then the `mfa_prev_keys` retired-key
+  ring (add entries with `AuthEngine.with_prev_mfa_key` /
+  `AuthEngine.with_prev_mfa_keys`; a retired `key_id` must be 1–64
+  bytes, differ from the current `mfa_key_id`, its key must be
+  32 bytes, and re-adding a `key_id` replaces/deduplicates it).
   Sessions carry `mfa_verified_at` (`None` for password-only/magic-link).
   Recovery codes are 128-bit, 39 chars (`XXXX-`x8).
 
@@ -55,6 +60,8 @@ Blood auth library (`lib/auth/`, `namespace neotales.auth`). Read
 ```blood
 AuthEngine.new(digest_key: Vec<u8>, mfa_key: Vec<u8>, mfa_key_id: str) -> AuthEngine
 AuthEngine.try_new(digest_key: Vec<u8>, mfa_key: Vec<u8>, mfa_key_id: str) -> AuthEngine fails { AuthError }  // validates 32-byte keys + key_id 1-64 + policy
+AuthEngine.with_prev_mfa_key(engine, key_id: str, key: Vec<u8>) -> AuthEngine fails { AuthError }  // retired-key ring entry; rejects key_id == current mfa_key_id; duplicate key_id replaces/deduplicates
+AuthEngine.with_prev_mfa_keys(engine, ring: Vec<(str, Vec<u8>)>) -> AuthEngine fails { AuthError }  // bulk form; wipes ring keys (incl. already-inserted) on error exit
 AuthEngine.create_tenant(engine, name: str, now: u64) -> Tenant needs { AuthStore, AuditHook, std.sys.Random, std.sys.Clock } fails { AuthError }
 AuthEngine.register(engine, tenant_id: str, email: str, password: str, now: u64) -> User  // same needs/fails
 AuthEngine.sign_in(engine, tenant_id: str, email: str, password: str, now: u64) -> SignInOutcome
