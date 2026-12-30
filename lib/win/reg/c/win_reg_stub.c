@@ -18,6 +18,14 @@
 
 int32_t blood_win_reg_available(void) { return 0; }
 
+int32_t blood_win_reg_key_exists(int32_t hive_idx, const uint8_t *subkey,
+                                 size_t subkey_len) {
+    (void)hive_idx;
+    (void)subkey;
+    (void)subkey_len;
+    return BLOOD_WIN_REG_UNSUPPORTED;
+}
+
 int32_t blood_win_reg_get(int32_t hive_idx, const uint8_t *subkey,
                           size_t subkey_len, const uint8_t *name,
                           size_t name_len, uint8_t *out, size_t out_cap) {
