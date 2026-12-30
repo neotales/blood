@@ -1,6 +1,6 @@
 # neotales.win.acl recipes
 
-Provide `neotales.win.acl.Native` plus `Acl.Live` for native operations on Windows, or `Acl.Memory(current_sid)` for deterministic tests on any platform (the free functions talk to `Native` directly; the service methods are the shape application code should use). Off Windows the live operations fail with `AclError.UnsupportedPlatform`, while `is_supported()` (a pure target check) and every SDDL helper still work.
+Provide `neotales.win.acl.Sys` plus `Acl.Live` for native operations on Windows, or `Acl.Memory(current_sid)` for deterministic tests on any platform (the free functions talk to `Sys` directly; the service methods are the shape application code should use). Off Windows the live operations fail with `AclError.UnsupportedPlatform`, while `is_supported()` (a pure target check) and every SDDL helper still work.
 
 ## Restrict a path to its owner
 

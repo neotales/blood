@@ -19,7 +19,7 @@ Add `Dep { name: "neotales.win.acl", allow_ffi: true }` to enable the native C s
 **Make a file private to its owner.** `set_owner_only` replaces the DACL with a protected one granting the current user and SYSTEM full control. Test on a copy first: this replaces the existing DACL. 🔐
 
 ```blood
-provide { neotales.win.acl.Native, neotales.win.acl.Acl.Live } {
+provide { neotales.win.acl.Sys, neotales.win.acl.Acl.Live } {
     neotales.win.acl.Acl.set_owner_only("C:\secret.txt")?
     assert neotales.win.acl.Acl.is_owner_only("C:\secret.txt")?
 }
