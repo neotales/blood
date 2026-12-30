@@ -2,6 +2,62 @@
 
 Changes to the `neotales/blood` workspace are recorded here, newest first. Blood is pre-alpha and has no backward compatibility before 1.0, so breaking changes can appear in any release.
 
+## [Unreleased]
+
+### New packages
+
+- `neotales.cbor` (`lib/cbor`): strict deterministic CBOR (RFC 8949) encoder/decoder with bounded nesting, duplicate-key rejection, and trailing-byte checks, plus COSE_Key (RFC 9052/9053) decoding.
+- `neotales.auth.webauthn` (`lib/auth/webauthn`): WebAuthn / Passkeys `authenticatorData` parser, `clientDataJSON` validation, attestation (`none`, `packed`, `fido-u2f`, `apple`), assertion signature verification, and `signCount` anti-cloning checks.
+- `neotales.xmldsig` (`lib/xmldsig`): Exclusive XML Canonicalization (`exc-c14n`), XMLDSig enveloped sign/verify (`ECDSA-SHA256/384`, `Ed25519`, `RSA-SHA256`), and XSW structural guards (unique IDs, DTD/XXE rejection, verified-subtree return).
+- `neotales.ldap` (`lib/ldap`): LDAPv3 BER wire client (RFC 4511) with `BindRequest`/`SearchRequest`, StartTLS (`LdapTlsClient`), RFC 4515 filter escaping, and RFC 4514 DN escaping.
+- Workspace expanded from 81 to 85 library packages.
+
+### Breaking changes
+
+- **`neotales.win.acl`**: replaced `pub extern service Native` with `pub shareable extern service Sys` (raw FFI methods are now `priv` so callers cannot bypass SDDL/NUL validation).
+- **`neotales.ospm`, `neotales.ospm.linux`, `neotales.ospm.unix`**: live command execution wrappers now require `needs { std.sys.Env }` (in addition to `std.sys.Process`) to preserve inherited host environment via `Command.inherit_env()`. `Manager.{install,remove}_command` for Winget/Chocolatey/Scoop now enforce metacharacter and drive-prefix validation via `checked_*`.
+- **`neotales.db`**: `IsolationLevel.begin_sql(.Mysql)` now emits `"SET TRANSACTION ISOLATION LEVEL <name>; START TRANSACTION"` instead of invalid MySQL `"START TRANSACTION ISOLATION LEVEL <name>"`.
+- **`neotales.auth` & `neotales.auth.web`**:
+  - `AuthEngine` gained `mfa_prev_keys: Vec<(str, Vec<u8>)>` (external struct-literal construction must switch to `AuthEngine.new` + `with_prev_mfa_key(s)`); `verify_mfa`/`confirm_mfa` now accept retired `key_id`s present in the ring.
+  - `session_mfa_verified` now requires `sess.mfa_verified_at.is_some()` (magic-link sessions minted after MFA enrollment no longer count as MFA-verified).
+- **`neotales.ssh`**: username validation now rejects empty strings, NUL/control bytes (`< 0x20`, `0x7F`), `$`, `\`, and lengths `> 64 KiB` (including `ssh_config` `User` directives).
+- **`neotales.x509`**: `Pkcs12Bundle.from_der` now strictly requires `cert.public_key().same_key(private_key.public_key())` for the leaf certificate and no longer falls back to mismatched `localKeyID` pairing.
+- **`neotales.crypto.aesgcm`**: `seal_secret` and `open_secret` now fail with `GcmError.LimitExceeded` when `aad.len() > 0xFFFFFFFF` or the sealed envelope exceeds `MAX_SEALED_SECRET_BYTES` (`64 MiB`).
+- **`neotales.ldap`**: `LdapClient.config()` and `LdapTlsClient.config()` now redact `bind_password` to `""`.
+- **`neotales.docker`**: `decode_body` now strictly rejects combined or repeated `Transfer-Encoding` headers (only a single `"chunked"` header is accepted).
+- **`neotales.mysql`, `neotales.mssql`, `neotales.d1`, `neotales.libsql`**: `close_all()` on `MysqlPool`, `MssqlPool`, `D1Pool`, and `LibsqlPool` now permanently marks the pool closed so subsequent `acquire()` fails closed and `release()` drops connections; `LibsqlPool` also enforces per-checkout provenance IDs.
+- **`neotales.libsql` & `neotales.db.libsql`**: `LibsqlClient.new` and `LibsqlPool.new` now accept TLS configurations over `tls.Tls` instead of failing closed.
+- **`neotales.linux.libsecret`, `neotales.darwin.keychain`, `neotales.win.cred`**: `SecretStore.store`, `set`, `KeychainItem.generic`, and `Credential.generic` changed `secret: Vec<u8>` to `secret: [u8]` (auto-borrows for `Vec<u8>` callers; custom `SecretStore` layers must update signatures).
+- **`neotales.win.{accounts,reg,scheduler,service}`**: store service traits gained `is_available()` (custom layers must implement it).
+- **`neotales.linux.mounts` & `neotales.linux.systemd`**: `Mounts.is_mounted` now fails with `MountError.Parse` on NUL paths instead of returning `false`; fresh `systemd` unit installs now use mode `0644`.
+- **`neotales.retry`**: `parse_retry_after_ms` now parses RFC 9110 HTTP-date headers and returns `Some(ms)` (previously `None`).
+- **`neotales.exec_script`**: external commands exceeding `max_output_bytes` now fail with a capture-limit `ExecError`, capture buffers are capped at append time, and `< FILE` / `for-lines` / `cat` reject files `> 16 MiB` or non-regular files via `read_regular_bounded`.
+
+### Capability expansions
+
+- **`neotales.aws.auth`, `neotales.aws.s3`, `neotales.azure.auth`, `neotales.gcp.auth`**: added `Dep { name: "tls", source: .Blood, caps: [.Fs] }` for `tls.Tls` HTTPS transports and `std.sys.Clock` on plaintext HTTP transports (replacing `WouldBlock` busy-spins with 1 ms backoff).
+- **`neotales.vaults`**: `hashicorp`, `infisical`, and `vaultwarden` backends gained `needs { std.sys.Clock }`.
+- **`neotales.db.postgres`**: added `Dep { name: "tls", source: .Blood, caps: [.Fs] }` (`PgTlsClient`) and `needs { std.sys.Clock }` on `PgConnection`/`PgPool`/`PgDb`/`PgTxDb`.
+- **`neotales.libsql` & `neotales.db.libsql`**: `LibsqlClient`, `LibsqlTransaction`, `LibsqlPool.acquire`, and `LibsqlDb` now require `needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }`.
+
+### Highlights
+
+- **Crypto, Auth & PKI (`neotales.crypto`, `aesgcm`, `aescbc`, `x509`, `auth`, `auth.oidc`, `age`, `keepass`, `vaults`)**:
+  - Added HChaCha20 + XChaCha20-Poly1305, AES-256-CTR+HMAC-SHA256 EtM (streaming HMAC), unbiased rejection-sampled `pwgen`, `ShamirShare.{to_text,from_text}`, ECDSA DER/raw transcoding, webhook HMAC-SHA256 hex helpers, and RSA-PSS-SHA384/SHA512 (`sign_pss_sha384/512`, `verify_pss_sha384/512`).
+  - Promoted versioned `seal_secret`/`open_secret` into `neotales.crypto.aesgcm` and added `AuthEngine.mfa_prev_keys` retired-key ring for zero-downtime TOTP key rotation.
+  - Added `JwtVerifier` RS256/RS384/PS256 verification, RFC 7638 JWK thumbprints, DPoP (RFC 9449) proof signer/verifier, and OIDC Back-Channel Logout token builder/verifier.
+  - Added `Validity.from_unix`, `UtcTime.from_unix`, `Certificate.{to_der_base64,from_der_base64,fingerprint_sha256}`, `is_encrypted_pem`, raw `PublicKey` accessors, `Pkcs12Bundle.from_der`, and `SshKrlBuilder`.
+  - Broad secret-zeroization and hot-path allocation cleanup across `age`, `auth`, `crypto`, `aescbc`, `aesgcm`, `keepass`, `vaults`, and `x509` (stack-buffered armor encoding, streaming KeePass block MACs, borrowed X.509 pool scans).
+- **SSH & OpenSSH 10.6/10.7 Hardening (`neotales.ssh`)**:
+  - Added stateful SSH-agent server opcodes `6/17/18/19` with strict zeroization and canonical mpints.
+  - Applied OpenSSH 10.6/10.7 hardening: strict username validation, control/escape sanitization, algorithm/channel bounds, and zeroization fixes.
+- **TLS 1.3 Wiring & Protocol/Pool Hardening (`aws/*`, `azure/auth`, `gcp/auth`, `db/postgres`, `libsql`, `db/libsql`, `db/sqlite`, `amqp`, `docker`, `clickhouse`, `d1`, `web`, `ldap`, `nats`, `mysql`, `mssql`)**:
+  - Wired `tls.Tls` HTTPS/TLS 1.3 across cloud auth/S3 clients, `PgTlsClient` (`SSLRequest` -> TLS 1.3), and `LibsqlClient`, plus `SqliteTxDb` and `ClickhouseTransport`/`D1Transport` `HttpsForConfig`/`HttpsSystemForConfig`/`system_roots()`.
+  - Eliminated 100% CPU `WouldBlock` busy-spins across cloud and DB transports; added atomic AMQP channel demux (`MAX_PENDING_FRAMES = 4096`), Docker `@sha256:` digest pulls, LDAP `MAX_SEARCH_ENTRIES` + `close()` zeroization, and Web `keys_view()` eviction.
+- **Templates, Config, Exec, Retry & Platform Polish (`gotmpl`, `sprig`, `config`, `config/web`, `exec_script`, `ospm/*`, `retry`, `db/api`, `db/clickhouse`, `os/*`, `linux/*`, `darwin/*`, `win/*`)**:
+  - Indexed merges and single-pass lookups in `config`, `docker/compose`, `db/api`, `db/clickhouse`, `ospm/lang_tools`, and `os/env` snapshots.
+  - Added `gotmpl`/Sprig template helpers, RFC 9110 HTTP-date `Retry-After` parsing, bounded `exec_script` captures and `read_regular_bounded` reads, `ospm/core` URL credential headroom redaction, `launchd`/`systemd` `read_regular_bounded_nofollow` + rollback, `win/reg` `blood_win_reg_key_exists` C shim, `win/scheduler` `LogonType`/`user_id`, `win/pe` `rva_offset_and_end`, and `impl std.Show` across platform error types.
+
 ## v0.0.5
 
 ### Toolchain & Dependencies
