@@ -17,6 +17,12 @@ pub const MAX_PENDING_RETURNS: u64 = 64u64
 /// messages on one channel.
 pub const MAX_PENDING_RETURNS_BYTES: u64 = 16777216u64
 
+/// The maximum number of frames buffered in the session demux
+/// queue (`AmqpSession.pending_frames`) for other open channels
+/// while one channel is pumping. Buffering past this cap fails
+/// with `Limit` instead of growing the session without bound.
+pub const MAX_PENDING_FRAMES: u64 = 4096u64
+
 /// The socket session state shared between an `AmqpConnection` and
 /// the `AmqpChannel`s it opens.
 ///
@@ -47,6 +53,7 @@ pub struct AmqpSession {
     priv last_rx_ns: u64,
     priv last_tx_ns: u64,
     priv active_channels_state: Vec<u16>,
+    priv pending_frames: Vec<AmqpFrame>,
     priv tls_conn_state: Option<tls.Conn>,
     priv tls_rx_state: Vec<u8>,
 }
@@ -161,6 +168,7 @@ pub fn AmqpConnection.connect(config: AmqpConfig) -> AmqpConnection needs { std.
             last_rx_ns: 0u64,
             last_tx_ns: 0u64,
             active_channels_state: [],
+            pending_frames: [],
             tls_conn_state: .None,
             tls_rx_state: [],
         }),
@@ -536,6 +544,78 @@ priv fn session_set_limits_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>,
     })
 }
 
+/// Whether `channel_id` is currently an open (active) channel on
+/// this session. Only frames for active channels may be buffered
+/// by a pump running for a different channel; frames for unknown
+/// or retired ids stay protocol errors.
+priv fn session_is_active_channel_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>, channel_id: u16) -> bool {
+    std.sync.Shared.with_mutex(s, { v =>
+        let found: bool = false
+        for active_id in v.active_channels_state {
+            if active_id == channel_id {
+                found = true
+            }
+        }
+        found
+    })
+}
+
+/// Buffers `frame` in the session demux queue for the channel
+/// that owns it. Returns `false` (without buffering) when the
+/// queue already holds `MAX_PENDING_FRAMES` frames; callers fail
+/// with `Limit` so a peer flooding other channels cannot grow
+/// the session without bound.
+priv fn session_buffer_frame_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>, move frame: AmqpFrame) -> bool {
+    std.sync.Shared.with_mutex(s, { mut v =>
+        if v.pending_frames.len() >= MAX_PENDING_FRAMES {
+            false
+        } else {
+            v.pending_frames.push(move frame)
+            true
+        }
+    })
+}
+
+/// Removes and returns the oldest buffered frame for
+/// `want_channel`, or `.None` when the demux queue holds none for
+/// it. Pumps check this before reading the socket so interleaved
+/// frames buffered for their channel are delivered in wire order.
+priv fn session_take_pending_frame_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>, want_channel: u16) -> Option<AmqpFrame> {
+    std.sync.Shared.with_mutex(s, { mut v =>
+        let found_idx: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < v.pending_frames.len() {
+            if v.pending_frames[i].channel == want_channel {
+                found_idx = .Some(i)
+                break
+            }
+            i = i + 1u64
+        }
+        match found_idx {
+            .Some(idx) => {
+                let taken: AmqpFrame = try { v.pending_frames.remove(idx)? } catch { std.NotFound { .. } => AmqpFrame { frame_type: 0u8, channel: 0u16, payload: [] } }
+                .Some(taken)
+            }
+            .None => .None,
+        }
+    })
+}
+
+/// Drops every buffered frame for `channel_id` (used when its id
+/// is released for reuse, so a late frame can never alias the
+/// fresh channel that reclaims the id).
+priv fn session_drop_pending_frames_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>, channel_id: u16) {
+    std.sync.Shared.with_mutex(s, { mut v =>
+        let i: u64 = v.pending_frames.len()
+        while i > 0u64 {
+            i = i - 1u64
+            if v.pending_frames[i].channel == channel_id {
+                let _removed: AmqpFrame = try { v.pending_frames.remove(i)? } catch { std.NotFound { .. } => AmqpFrame { frame_type: 0u8, channel: 0u16, payload: [] } }
+            }
+        }
+    })
+}
+
 /// Closes the session socket exactly once (later calls no-op).
 priv fn session_close_fd_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSession>>) -> () needs { std.sys.Net } {
     std.sync.Shared.with_mutex(s, { mut v =>
@@ -686,6 +766,7 @@ priv fn session_release_channel_amqp(s: std.sync.Shared<std.sync.Mutex<AmqpSessi
             let _popped: u16 = try { v.active_channels_state.pop()? } catch { std.NotFound { .. } => 0u16 }
         }
     })
+    session_drop_pending_frames_amqp(s, channel_id)
 }
 
 /// Frames and sends `frame` on the connection (channel 0) session,
@@ -1185,7 +1266,11 @@ pub fn AmqpChannel.take_returns(mut ch: AmqpChannel) -> Vec<AmqpDelivery> {
 /// is remembered for `next_delivery` to surface, and broker
 /// `Close` methods fail sanitized errors (a connection `Close`
 /// also marks the session peer-closed so `close` never sends a
-/// second `Connection.Close`).
+/// second `Connection.Close`). Frames for another open channel
+/// are buffered in the session demux queue (bounded by
+/// `MAX_PENDING_FRAMES`) and delivered when that channel pumps,
+/// instead of failing this channel; frames for unknown channels
+/// still fail with `Protocol`.
 priv fn pump_until_amqp(mut ch: AmqpChannel, deadline_ns: u64, want_class: u16, want_method: u16, stop_on_delivery: bool, stop_on_get_ok: bool, stop_on_confirm: bool) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock } fails { AmqpError } {
     let attempts = 0u64
     while attempts < 1000000u64 {
@@ -1202,7 +1287,13 @@ priv fn pump_until_amqp(mut ch: AmqpChannel, deadline_ns: u64, want_class: u16, 
         if amqp_deadline_passed(deadline_ns) {
             return .None
         }
-        match session_next_frame_until_amqp(ch.session_state, deadline_ns)? {
+        // Demux first: deliver any frame an earlier pump buffered
+        // for this channel before reading more from the socket.
+        let next_frame: Option<AmqpFrame> = match session_take_pending_frame_amqp(ch.session_state, ch.channel_id_state) {
+            .Some(buffered) => .Some(buffered),
+            .None => session_next_frame_until_amqp(ch.session_state, deadline_ns)?,
+        }
+        match next_frame {
             .None => return .None,
             .Some(frame) => {
                 if frame.frame_type == FRAME_HEARTBEAT {
@@ -1212,10 +1303,26 @@ priv fn pump_until_amqp(mut ch: AmqpChannel, deadline_ns: u64, want_class: u16, 
                     ch_reply_heartbeat_amqp(mut ch)?
                 } else if frame.frame_type == FRAME_HEADER || frame.frame_type == FRAME_BODY {
                     if frame.channel != ch.channel_id_state {
+                        if frame.channel != 0u16 && session_is_active_channel_amqp(ch.session_state, frame.channel) {
+                            if !session_buffer_frame_amqp(ch.session_state, frame) {
+                                fail AmqpError.Limit { message: "amqp pending frame buffer exceeds maximum size" }
+                            }
+                        } else {
+                            fail AmqpError.Protocol { message: "amqp frame for unexpected channel" }
+                        }
+                    } else {
+                        ch_feed_content_amqp(mut ch, frame)?
+                    }
+                } else if frame.frame_type == FRAME_METHOD {
+                    if frame.channel != 0u16 && frame.channel != ch.channel_id_state {
+                        if session_is_active_channel_amqp(ch.session_state, frame.channel) {
+                            if !session_buffer_frame_amqp(ch.session_state, frame) {
+                                fail AmqpError.Limit { message: "amqp pending frame buffer exceeds maximum size" }
+                            }
+                            continue
+                        }
                         fail AmqpError.Protocol { message: "amqp frame for unexpected channel" }
                     }
-                    ch_feed_content_amqp(mut ch, frame)?
-                } else if frame.frame_type == FRAME_METHOD {
                     let ids = read_method_id(frame.payload)?
                     if frame.channel == 0u16 {
                         if ids.0 == 10u16 && ids.1 == 50u16 {
@@ -1241,9 +1348,9 @@ priv fn pump_until_amqp(mut ch: AmqpChannel, deadline_ns: u64, want_class: u16, 
                             fail AmqpError.Protocol { message: "unexpected method on amqp connection channel" }
                         }
                     }
-                    if frame.channel != ch.channel_id_state {
-                        fail AmqpError.Protocol { message: "amqp frame for unexpected channel" }
-                    }
+                    // Non-zero frames for other channels were
+                    // buffered above, and channel-0 frames handled
+                    // or failed above, so only this channel remains.
                     if ids.0 == 20u16 && ids.1 == 40u16 {
                         let close = parse_server_close(frame.payload, 20u16, 40u16)?
                         let sent = try ch_send_frame_amqp(mut ch, mut AmqpFrame.new(FRAME_METHOD, ch.channel_id_state, encode_channel_close_ok()))
