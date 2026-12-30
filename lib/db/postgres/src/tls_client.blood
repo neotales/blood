@@ -1,0 +1,942 @@
+namespace neotales.db.postgres
+
+/// A live PostgreSQL connection upgraded to TLS 1.3 over a
+/// `tls.Tls` stream.
+///
+/// `PgTlsClient` is `linear`: it owns the linear `tls.Conn`
+/// handle plus the raw socket descriptor, every operation
+/// borrows it mutably (`mut conn`), and
+/// `PgTlsClient.close(move conn)` consumes it exactly once
+/// (sending `Terminate` inside the tunnel and then the TLS
+/// `close_notify`). Create one with `connect_tls` /
+/// `connect_tls_with_roots` / `connect_tls_named` inside a
+/// `provide { tls.Tls }` scope (for example `tls.Unaudited`
+/// in tests, or a production TLS layer at the program root);
+/// the plaintext `PgConnection` API is unchanged and never
+/// requires `tls.Tls`.
+///
+/// Wire sequence: the 8-byte `SSLRequest` (`[0,0,0,8,
+/// 0x04,0xD2,0x16,0x2F]`) is sent in the clear, the server's
+/// single-byte `S` reply is verified (with an empty cleartext
+/// inbox), the TLS 1.3 handshake is driven to `Established`
+/// through `tls.Tls`, and the `StartupMessage` plus every
+/// later frame travels sealed inside the TLS tunnel.
+pub linear struct PgTlsClient {
+    priv tls_conn: tls.Conn,
+    priv raw_fd_value: i32,
+    priv client: PgClient,
+    priv config_state: PgConfig,
+    priv established_flag: bool,
+    priv closed_flag: bool,
+    priv broken_flag: bool,
+    priv inbox: std.bytes.Bytes,
+    priv tls_rx: Vec<u8>,
+}
+
+/// Maximum ciphertext bytes buffered in `tls_rx` (16 MiB). A
+/// peer that never completes a TLS record cannot make the
+/// client buffer unboundedly: reads fail closed with `Query`
+/// before the cap is exceeded.
+pub const MAX_TLS_RX_BYTES: u64 = 16777216u64
+
+/// Fresh 32-byte seed for `tls.Tls.open_client` from the OS
+/// CSPRNG (`std.sys.Random`).
+priv fn pg_tls_seed32() -> [u8; 32] needs { std.sys.Random } fails { neotales.db.DbError } {
+    let bytes = try { std.sys.Random.bytes(32u64)? } catch {
+        std.os.Errno { .. } => fail neotales.db.DbError.Connection { message: "random source unavailable for postgres TLS handshake" },
+    }
+    if bytes.len() != 32u64 {
+        bytes.zeroize()
+        fail neotales.db.DbError.Connection { message: "random source unavailable for postgres TLS handshake" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 {
+        out[i] = bytes[i]
+        i += 1u64
+    }
+    bytes.zeroize()
+    out
+}
+
+/// Parses `name` as a TLS server name (SNI / certificate
+/// name); a malformed name fails with a generic `Connection`
+/// error (the name is never echoed).
+priv fn pg_tls_server_name(name: str) -> tls.ServerName fails { neotales.db.DbError } {
+    try { tls.ServerName.parse(name)? } catch {
+        _ => fail neotales.db.DbError.Connection { message: "invalid postgres TLS server name" },
+    }
+}
+
+/// Opens a `tls.Tls` client handshake for `name` against
+/// `roots`, mapping any TLS failure onto a generic
+/// `Connection` error.
+priv fn pg_tls_open_client(name: str, roots: std.sync.Shared<tls.TrustStore>) -> tls.Conn needs { tls.Tls, std.sys.Random, std.sys.Clock } fails { neotales.db.DbError } {
+    let server_name = pg_tls_server_name(name)?
+    let seed = pg_tls_seed32()?
+    defer std.mem.volatile_zero_slice(mut seed)
+    let now = std.sys.Clock.wall()
+    try { tls.Tls.open_client(server_name, roots, [], [], seed, now)? } catch {
+        _ => fail neotales.db.DbError.Connection { message: "postgres TLS handshake could not start" },
+    }
+}
+
+/// Dials `config`, upgrades to TLS 1.3 against the trust
+/// roots loaded from the system store
+/// (`tls.TrustStore.system()`). The TLS server name is
+/// `config.host`. Certificate verification is always full
+/// (chain + name); there is no insecure skip-verify mode.
+///
+/// Requires a `tls.Tls` provider in scope (the caller's
+/// `provide`): this function `needs { tls.Tls }`, unlike the
+/// plaintext `PgConnection.connect`, whose signature is
+/// unchanged (it gains only `std.sys.Clock` for its I/O
+/// backoff). `config.host` must be an IP literal for the
+/// dial (`std.sys.Net` connects by address); use
+/// `connect_tls_named` when the certificate name differs
+/// from the dialed address. Fails closed (`Connection`)
+/// when `config.ssl_mode` is `Disable`, when the server
+/// replies `N` to the `SSLRequest`, or on any handshake
+/// failure (the socket and TLS handle are released first).
+/// On success the retained password is zeroized, exactly as
+/// in plaintext `connect`.
+pub fn PgTlsClient.connect_tls(config: PgConfig) -> PgTlsClient needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { neotales.db.DbError } {
+    let store = try { tls.TrustStore.system()? } catch {
+        _ => fail neotales.db.DbError.Connection { message: "postgres TLS system trust store unavailable" },
+    }
+    let roots = std.sync.Shared.new<tls.TrustStore>(move store)
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+    let name = config.host.clone()
+    PgTlsClient.connect_tls_named(config, roots, name)?
+}
+
+/// Dials `config`, upgrades to TLS 1.3 against `roots`
+/// (borrowed for the handshake; the caller retains or
+/// releases its `Shared` handle). The TLS server name is
+/// `config.host`. See `connect_tls` for the full contract.
+pub fn PgTlsClient.connect_tls_with_roots(config: PgConfig, roots: std.sync.Shared<tls.TrustStore>) -> PgTlsClient needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random } fails { neotales.db.DbError } {
+    let name = config.host.clone()
+    PgTlsClient.connect_tls_named(config, roots, name)?
+}
+
+/// Alias of `PgTlsClient.connect_tls_with_roots` kept on the
+/// plaintext type for call-site symmetry; it returns the
+/// linear `PgTlsClient`, never a plaintext `PgConnection`.
+pub fn PgConnection.connect_tls(config: PgConfig, roots: std.sync.Shared<tls.TrustStore>) -> PgTlsClient needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random } fails { neotales.db.DbError } {
+    PgTlsClient.connect_tls_with_roots(config, roots)?
+}
+
+/// Dials `config` (by IP literal), upgrades to TLS 1.3 with
+/// SNI / certificate name `server_name` verified against
+/// `roots`, and completes authentication inside the tunnel.
+/// This is the entry point to use when dialing an IP
+/// literal whose certificate carries a DNS name (the usual
+/// loopback and container case).
+pub fn PgTlsClient.connect_tls_named(config: PgConfig, roots: std.sync.Shared<tls.TrustStore>, server_name: str) -> PgTlsClient needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random } fails { neotales.db.DbError } {
+    config.validate()?
+    if config.ssl_mode == .Disable {
+        fail neotales.db.DbError.Connection { message: "postgres TLS connection requires an ssl_mode other than Disable" }
+    }
+    let fd = dial(config)?
+    let opened: Result<tls.Conn, neotales.db.DbError> = try {
+        .Ok(pg_tls_open_client(server_name, roots)?)
+    } catch {
+        e => .Err(e.clone()),
+    }
+    let tls_conn = match opened {
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        }
+        .Ok(opened_conn) => opened_conn,
+    }
+    let conn: PgTlsClient = PgTlsClient {
+        tls_conn: move tls_conn,
+        raw_fd_value: std.os.into_raw(fd),
+        client: PgClient.new(config),
+        config_state: config.clone(),
+        established_flag: false,
+        closed_flag: false,
+        broken_flag: false,
+        inbox: std.bytes.Bytes.new(),
+        tls_rx: [],
+    }
+    let ready = try pg_tls_handshake_inner(mut conn)
+    match ready {
+        .Ok(()) => {
+            std.text.zeroize(mut conn.config_state.password)
+            conn
+        }
+        .Err(err) => {
+            conn.close()
+            fail err
+        }
+    }
+}
+
+/// Alias of `connect_tls_named` on the plaintext type; see
+/// `PgConnection.connect_tls`.
+pub fn PgConnection.connect_tls_named(config: PgConfig, roots: std.sync.Shared<tls.TrustStore>, server_name: str) -> PgTlsClient needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random } fails { neotales.db.DbError } {
+    PgTlsClient.connect_tls_named(config, roots, server_name)?
+}
+
+/// Runs the cleartext `SSLRequest` exchange, the TLS 1.3
+/// handshake, and the in-tunnel authentication exchange on a
+/// dialed connection. The caller closes the connection on
+/// failure.
+priv fn pg_tls_handshake_inner(mut c: PgTlsClient) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random } fails { neotales.db.DbError } {
+    // 8-byte SSLRequest, in the clear.
+    pg_tls_send_raw(mut c, encode_ssl_request())?
+    let byte = pg_tls_recv_byte(mut c)?
+    let offered = parse_ssl_response(byte)?
+    if !c.inbox.is_empty() {
+        c.mark_broken_tls()
+        fail neotales.db.DbError.Query { message: "postgres server sent unexpected data before the TLS upgrade" }
+    }
+    if !offered {
+        fail neotales.db.DbError.Connection { message: "postgres server does not offer TLS (SSLRequest replied N)" }
+    }
+    pg_tls_drive_handshake(mut c)?
+    pg_tls_authenticate(mut c)?
+    ()
+}
+
+/// Marks a TLS connection broken (poisoned).
+priv fn PgTlsClient.mark_broken_tls(mut c: PgTlsClient) -> () {
+    c.broken_flag = true
+    c.client.mark_poisoned()
+    ()
+}
+
+/// Drives `tls.Tls.step` until `Established`, shuttling
+/// ciphertext between the socket and the sans-I/O engine.
+priv fn pg_tls_drive_handshake(mut c: PgTlsClient) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { neotales.db.DbError } {
+    let deadline = pg_deadline_after_ms(c.config_state.io_timeout_ms)
+    let out: Vec<u8> = []
+    let done = false
+    let attempts = 0u64
+    while !done && attempts < 1000u64 {
+        attempts += 1u64
+        let step_result: Result<tls.Step, tls.Error> = try {
+            .Ok(tls.Tls.step(c.tls_conn, mut c.tls_rx, mut out)?)
+        } catch {
+            err => .Err(err),
+        }
+        match step_result {
+            .Err(_) => {
+                if !out.is_empty() {
+                    // Best-effort flush of any fatal alert the
+                    // engine queued before failing.
+                    let alert = std.mem.take(mut out)
+                    let _sent = try pg_tls_send_raw(mut c, move alert)
+                }
+                fail neotales.db.DbError.Connection { message: "postgres TLS handshake failed" }
+            }
+            .Ok(.Established { .. }) => {
+                if !out.is_empty() {
+                    let flight = std.mem.take(mut out)
+                    pg_tls_send_raw(mut c, move flight)?
+                }
+                c.established_flag = true
+                done = true
+            }
+            .Ok(.NeedMore) => {
+                if !out.is_empty() {
+                    let flight = std.mem.take(mut out)
+                    pg_tls_send_raw(mut c, move flight)?
+                }
+                if std.perf.now_ns() >= deadline {
+                    fail neotales.db.DbError.Connection { message: "postgres operation timed out" }
+                }
+                let got = pg_tls_recv_ciphertext(mut c, deadline)?
+                if !got {
+                    fail neotales.db.DbError.Connection { message: "postgres closed the connection during TLS handshake" }
+                }
+            }
+        }
+    }
+    if !done {
+        fail neotales.db.DbError.Connection { message: "postgres TLS handshake did not complete" }
+    }
+    ()
+}
+
+/// Sends every byte of `bytes` on the raw socket, bounded by
+/// the I/O timeout (non-blocking socket, 1 ms backoff).
+priv fn pg_tls_send_raw(mut c: PgTlsClient, move bytes: Vec<u8>) -> () needs { std.sys.Net, std.sys.Clock } fails { neotales.db.DbError } {
+    if c.raw_fd_value < 0i32 {
+        fail neotales.db.DbError.Connection { message: "postgres connection is closed" }
+    }
+    let tx = std.bytes.Bytes.from_vec(move bytes)
+    let deadline = pg_deadline_after_ms(c.config_state.io_timeout_ms)
+    let fd = std.os.from_raw(c.raw_fd_value)
+    let sent = 0u64
+    let failed = false
+    let timed_out = false
+    while sent < tx.len() && !failed && !timed_out {
+        if std.perf.now_ns() >= deadline {
+            timed_out = true
+        } else {
+            let step: Option<u64> = try { .Some(std.sys.Net.send_from(fd, tx, sent)?) } catch {
+                err => {
+                    if pg_io_retryable(err) {
+                        .None
+                    } else {
+                        failed = true
+                        .Some(0u64)
+                    }
+                }
+            }
+            match step {
+                .Some(n) => {
+                    if n == 0u64 && !failed {
+                        std.sys.Clock.sleep(std.time.millis(1))
+                    } else if !failed {
+                        sent += n
+                    }
+                }
+                .None => std.sys.Clock.sleep(std.time.millis(1)),
+            }
+        }
+    }
+    let raw = std.os.into_raw(fd)
+    c.raw_fd_value = raw
+    if timed_out {
+        fail neotales.db.DbError.Connection { message: "postgres operation timed out" }
+    }
+    if failed {
+        fail neotales.db.DbError.Connection { message: "postgres send failed" }
+    }
+}
+
+/// Best-effort raw send on a bare descriptor value (used by
+/// `close` after the TLS handle is consumed).
+priv fn pg_tls_send_raw_fd(raw_fd: i32, move bytes: Vec<u8>, timeout_ms: u64) -> () needs { std.sys.Net, std.sys.Clock } {
+    if raw_fd < 0i32 || bytes.is_empty() {
+        return ()
+    }
+    let tx = std.bytes.Bytes.from_vec(move bytes)
+    let deadline = pg_deadline_after_ms(timeout_ms)
+    let fd = std.os.from_raw(raw_fd)
+    let sent = 0u64
+    let failed = false
+    while sent < tx.len() && !failed {
+        if std.perf.now_ns() >= deadline {
+            failed = true
+        } else {
+            let step: Option<u64> = try { .Some(std.sys.Net.send_from(fd, tx, sent)?) } catch {
+                err => {
+                    if pg_io_retryable(err) {
+                        .None
+                    } else {
+                        failed = true
+                        .Some(0u64)
+                    }
+                }
+            }
+            match step {
+                .Some(n) => {
+                    if n == 0u64 && !failed {
+                        std.sys.Clock.sleep(std.time.millis(1))
+                    } else if !failed {
+                        sent += n
+                    }
+                }
+                .None => std.sys.Clock.sleep(std.time.millis(1)),
+            }
+        }
+    }
+    let raw = std.os.into_raw(fd)
+    let _ = raw
+    ()
+}
+
+/// Reads one socket chunk into the ciphertext buffer.
+/// Returns `false` when the peer closed the transport
+/// (unauthenticated EOF) or the socket failed hard.
+priv fn pg_tls_recv_ciphertext(mut c: PgTlsClient, deadline_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { neotales.db.DbError } {
+    if c.raw_fd_value < 0i32 {
+        fail neotales.db.DbError.Connection { message: "postgres connection is closed" }
+    }
+    loop {
+        if std.perf.now_ns() >= deadline_ns {
+            fail neotales.db.DbError.Connection { message: "postgres operation timed out" }
+        }
+        let buf = std.bytes.Bytes.new()
+        let fd = std.os.from_raw(c.raw_fd_value)
+        let step: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut buf, 16384u64)?) } catch {
+            err => {
+                if pg_io_retryable(err) {
+                    .None
+                } else {
+                    .Some(0u64)
+                }
+            }
+        }
+        let raw = std.os.into_raw(fd)
+        c.raw_fd_value = raw
+        match step {
+            // A hard socket error and an orderly EOF both end
+            // the stream; the caller reports the closure.
+            .Some(0u64) => return false,
+            .Some(_) => {
+                let incoming = std.bytes.Bytes.into_vec(move buf)
+                if c.tls_rx.len() > MAX_TLS_RX_BYTES {
+                    c.mark_broken_tls()
+                    fail neotales.db.DbError.Query { message: "postgres TLS ciphertext buffer exceeds maximum size" }
+                }
+                if incoming.len() > MAX_TLS_RX_BYTES - c.tls_rx.len() {
+                    c.mark_broken_tls()
+                    fail neotales.db.DbError.Query { message: "postgres TLS ciphertext buffer exceeds maximum size" }
+                }
+                c.tls_rx.append_move(move incoming)
+                return true
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(1)),
+        }
+    }
+}
+
+/// Receives exactly one cleartext byte (the `SSLRequest`
+/// reply), bounded by the I/O deadline with 1 ms backoff.
+priv fn pg_tls_recv_byte(mut c: PgTlsClient) -> u8 needs { std.sys.Net, std.sys.Clock } fails { neotales.db.DbError } {
+    if c.raw_fd_value < 0i32 {
+        fail neotales.db.DbError.Connection { message: "postgres connection is closed" }
+    }
+    let deadline = pg_deadline_after_ms(c.config_state.io_timeout_ms)
+    loop {
+        if std.perf.now_ns() >= deadline {
+            fail neotales.db.DbError.Connection { message: "postgres operation timed out" }
+        }
+        let fd = std.os.from_raw(c.raw_fd_value)
+        let step: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut c.inbox, 1u64)?) } catch {
+            err => {
+                if pg_io_retryable(err) {
+                    .None
+                } else {
+                    .Some(0u64)
+                }
+            }
+        }
+        let raw = std.os.into_raw(fd)
+        c.raw_fd_value = raw
+        match step {
+            .Some(0u64) => fail neotales.db.DbError.Connection { message: "postgres closed the connection during SSL negotiation" },
+            .Some(_) => {
+                let byte = c.inbox.view_of()[0]
+                c.inbox.consume(1u64)
+                return byte
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(1)),
+        }
+    }
+}
+
+/// Seals `bytes` into the TLS tunnel and sends the
+/// ciphertext. `bytes` is taken by move and zeroized on every
+/// exit (after `seal_pair` has copied it into the tunnel), so
+/// cleartext frames — startup, password, and SCRAM replies —
+/// never linger in this buffer. A seal failure flushes any
+/// queued fatal alert best-effort and poisons the connection.
+priv fn pg_tls_send(mut c: PgTlsClient, move bytes: Vec<u8>) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { neotales.db.DbError } {
+    defer std.Vec.zeroize(mut bytes)
+    if c.broken_flag {
+        fail neotales.db.DbError.Connection { message: "postgres connection is broken" }
+    }
+    if !c.established_flag {
+        fail neotales.db.DbError.Connection { message: "postgres TLS connection is not established" }
+    }
+    let tx: Vec<u8> = []
+    let sealed: Result<(), tls.Error> = try {
+        tls.Tls.seal_pair(c.tls_conn, bytes, [], mut tx)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match sealed {
+        .Err(_) => {
+            c.mark_broken_tls()
+            if !tx.is_empty() {
+                let alert = std.mem.take(mut tx)
+                let _sent = try pg_tls_send_raw(mut c, move alert)
+            }
+            fail neotales.db.DbError.Connection { message: "postgres TLS seal failed" }
+        }
+        .Ok(()) => (),
+    }
+    let sent = try pg_tls_send_raw(mut c, move tx)
+    match sent {
+        .Ok(()) => (),
+        .Err(err) => {
+            c.mark_broken_tls()
+            fail err
+        }
+    }
+}
+
+/// Decodes the next backend message from the TLS tunnel,
+/// decrypting records with `tls.Tls.open_record` as needed
+/// and feeding plaintext into the sans-I/O `PgClient`. An
+/// unauthenticated EOF (no `close_notify`) fails closed.
+priv fn pg_tls_next_message(mut c: PgTlsClient) -> PgMessage needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { neotales.db.DbError } {
+    let got = try pg_tls_next_message_inner(mut c)
+    match got {
+        .Ok(msg) => msg,
+        .Err(err) => {
+            c.mark_broken_tls()
+            fail err
+        }
+    }
+}
+
+priv fn pg_tls_next_message_inner(mut c: PgTlsClient) -> PgMessage needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { neotales.db.DbError } {
+    if c.raw_fd_value < 0i32 {
+        fail neotales.db.DbError.Connection { message: "postgres connection is closed" }
+    }
+    let deadline = pg_deadline_after_ms(c.config_state.io_timeout_ms)
+    let attempts: u64 = 0u64
+    while attempts < 100000u64 {
+        attempts += 1u64
+        match c.client.next_message()? {
+            .Some(msg) => return msg,
+            .None => (),
+        }
+        if std.perf.now_ns() >= deadline {
+            fail neotales.db.DbError.Connection { message: "postgres operation timed out" }
+        }
+        if c.tls_rx.is_empty() {
+            let got = pg_tls_recv_ciphertext(mut c, deadline)?
+            if !got {
+                // RFC 8446 §6.1: unauthenticated EOF without
+                // close_notify must never end the stream.
+                fail neotales.db.DbError.Connection { message: "postgres closed the connection without TLS close_notify" }
+            }
+            continue
+        }
+        let plain: Vec<u8> = []
+        let tx: Vec<u8> = []
+        let opened_result: Result<tls.Opened, tls.Error> = try {
+            .Ok(tls.Tls.open_record(c.tls_conn, mut c.tls_rx, mut plain, mut tx)?)
+        } catch {
+            err => .Err(err),
+        }
+        match opened_result {
+            .Err(_) => {
+                if !tx.is_empty() {
+                    let bytes = std.mem.take(mut tx)
+                    let _sent = try pg_tls_send_raw(mut c, move bytes)
+                }
+                fail neotales.db.DbError.Connection { message: "postgres TLS record open failed" }
+            }
+            .Ok(opened) => {
+                if !tx.is_empty() {
+                    let bytes = std.mem.take(mut tx)
+                    pg_tls_send_raw(mut c, move bytes)?
+                }
+                match opened {
+                    .Data | .Handled => {
+                        if !plain.is_empty() {
+                            c.client.feed(plain)
+                        }
+                    }
+                    .NeedMore => {
+                        let got = pg_tls_recv_ciphertext(mut c, deadline)?
+                        if !got {
+                            fail neotales.db.DbError.Connection { message: "postgres closed the connection without TLS close_notify" }
+                        }
+                    }
+                    .PeerClosed => fail neotales.db.DbError.Connection { message: "postgres closed the connection" },
+                }
+            }
+        }
+    }
+    fail neotales.db.DbError.Connection { message: "postgres message exceeded the receive budget" }
+}
+
+/// Runs the startup + authentication handshake inside the
+/// tunnel. Mirrors the plaintext `authenticate` state
+/// machine exactly (see `client.blood`): only
+/// `AuthenticationOk` from a legitimate state (or a verified
+/// SASL exchange) plus idle `ReadyForQuery` completes it, and
+/// the retained password is zeroized on success.
+priv fn pg_tls_authenticate(mut c: PgTlsClient) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random } fails { neotales.db.DbError } {
+    let startup = c.client.startup_bytes()?
+    pg_tls_send(mut c, move startup)?
+    let scram_first: Option<ScramClientFirst> = .None
+    let scram_final: Option<ScramClientFinal> = .None
+    defer zeroize_scram_final_salted_password_lt(move scram_final)
+    let auth_state: AuthState = .Start
+    let done: bool = false
+    let attempts: u64 = 0u64
+    while !done && attempts < 100u64 {
+        attempts += 1u64
+        let step: Result<PgMessage, neotales.db.DbError> = try { .Ok(pg_tls_next_message(mut c)?) } catch {
+            e => .Err(e.clone()),
+        }
+        let msg = match step {
+            .Ok(message) => message,
+            .Err(err) => {
+                c.mark_broken_tls()
+                fail err
+            }
+        }
+        match msg {
+            .Authentication { kind, data } => {
+                pg_tls_answer_auth(mut c, kind, data, mut scram_first, mut scram_final, mut auth_state)?
+            }
+            .ReadyForQuery { status } => {
+                if auth_state != .AuthOk {
+                    c.mark_broken_tls()
+                    fail neotales.db.DbError.Connection { message: "postgres ReadyForQuery before authentication completed" }
+                }
+                if status != 73u8 {
+                    c.mark_broken_tls()
+                    fail neotales.db.DbError.Connection { message: "postgres startup did not reach idle state" }
+                }
+                done = true
+            }
+            .ParameterStatus { .. } => (),
+            .BackendKeyData { .. } => (),
+            .NoticeResponse { .. } => (),
+            .ErrorResponse { .. } => {
+                c.mark_broken_tls()
+                fail neotales.db.DbError.Connection { message: "postgres authentication failed" }
+            }
+            _ => {
+                c.mark_broken_tls()
+                fail neotales.db.DbError.Connection { message: "unexpected postgres message during startup" }
+            }
+        }
+    }
+    if !done {
+        c.mark_broken_tls()
+        fail neotales.db.DbError.Connection { message: "postgres startup did not reach ReadyForQuery" }
+    }
+    std.text.zeroize(mut c.config_state.password)
+    c.config_state.password = ""
+    c.client.clear_secrets()
+    scram_first = .None
+    scram_final = .None
+    ()
+}
+
+/// Answers one `Authentication` challenge inside the tunnel;
+/// mirrors `answer_auth` (see `client.blood`) with sealed
+/// sends.
+priv fn pg_tls_answer_auth(mut c: PgTlsClient, kind: i32, data: Vec<u8>, mut scram_first: Option<ScramClientFirst>, mut scram_final: Option<ScramClientFinal>, mut auth_state: AuthState) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random } fails { neotales.db.DbError } {
+    if kind == 0i32 {
+        if auth_state == .Start || auth_state == .PasswordSent || auth_state == .SaslVerified {
+            auth_state = .AuthOk
+            return ()
+        }
+        fail neotales.db.DbError.Connection { message: "unexpected AuthenticationOk during postgres startup" }
+    }
+    if kind == 3i32 || kind == 5i32 {
+        if auth_state != .Start {
+            fail neotales.db.DbError.Connection { message: "unexpected postgres password challenge" }
+        }
+        let weak_ok = c.config_state.allow_weak_auth || is_loopback_host(c.config_state.host)
+        if !weak_ok {
+            fail neotales.db.DbError.Connection { message: "postgres cleartext/MD5 authentication requires a loopback host or explicit allow_weak_auth" }
+        }
+        if kind == 3i32 {
+            let bytes = encode_password(c.config_state.password)?
+            pg_tls_send(mut c, move bytes)?
+        } else {
+            if data.len() != 4u64 {
+                fail neotales.db.DbError.Connection { message: "malformed MD5 password challenge" }
+            }
+            let response = md5_password_response(c.config_state.password, c.config_state.user, data)
+            defer std.text.zeroize(mut response)
+            let bytes = encode_password(response)?
+            pg_tls_send(mut c, move bytes)?
+        }
+        auth_state = .PasswordSent
+        return ()
+    }
+    if kind == 10i32 {
+        if auth_state != .Start {
+            fail neotales.db.DbError.Connection { message: "unexpected SASL mechanism offer during postgres startup" }
+        }
+        if !mechanisms_offer_scram(data) {
+            fail neotales.db.DbError.Connection { message: "postgres offered no SCRAM-SHA-256 mechanism" }
+        }
+        let (first_message, state) = scram_client_first_random(c.config_state.user)?
+        scram_first = .Some(state)
+        let bytes = frame_message(112u8, scram_initial_response(first_message)?)?
+        pg_tls_send(mut c, move bytes)?
+        auth_state = .SaslFirstSent
+        return ()
+    }
+    if kind == 11i32 {
+        if auth_state != .SaslFirstSent {
+            fail neotales.db.DbError.Connection { message: "unexpected SASLContinue without SCRAM start" }
+        }
+        let state = match scram_first {
+            .Some(state) => state.clone(),
+            .None => fail neotales.db.DbError.Connection { message: "unexpected SASLContinue without SCRAM start" },
+        }
+        let server_first = std.text.from_utf8_lossy(data)
+        let fin = scram_client_final(state, c.config_state.password, server_first)?
+        let fin_message = fin.message.clone()
+        defer std.text.zeroize(mut fin_message)
+        scram_final = .Some(fin)
+        let message_bytes: Vec<u8> = std.bytes.of_str(fin_message)
+        defer std.Vec.zeroize(mut message_bytes)
+        pg_tls_send(mut c, frame_message(112u8, message_bytes)?)?
+        auth_state = .SaslFinalSent
+        return ()
+    }
+    if kind == 12i32 {
+        if auth_state != .SaslFinalSent {
+            fail neotales.db.DbError.Connection { message: "unexpected SASLFinal without SCRAM exchange" }
+        }
+        let fin = match move scram_final {
+            .Some(state) => state,
+            .None => {
+                scram_final = .None
+                fail neotales.db.DbError.Connection { message: "unexpected SASLFinal without SCRAM exchange" }
+            }
+        }
+        scram_final = .None
+        let server_final = std.text.from_utf8_lossy(data)
+        if !scram_verify_server_final(mut fin, server_final) {
+            fail neotales.db.DbError.Connection { message: "SCRAM server proof verification failed" }
+        }
+        auth_state = .SaslVerified
+        return ()
+    }
+    fail neotales.db.DbError.Connection { message: "unsupported postgres authentication method" }
+}
+
+/// Runs one pipeline to `ReadyForQuery` inside the tunnel,
+/// collecting rows/tag/affected/status exactly like the
+/// plaintext `run_pipeline`. Errors are collected, not
+/// raised, so the pipeline drains first.
+priv fn pg_tls_run_pipeline(mut c: PgTlsClient, move bytes: Vec<u8>) -> QueryOutcome needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { neotales.db.DbError } {
+    c.client.begin_pipeline()
+    pg_tls_send(mut c, move bytes)?
+    let fields: Vec<PgField> = []
+    let rows: Vec<neotales.db.Row> = []
+    let tag: str = ""
+    let affected: u64 = 0u64
+    let status: u8 = 73u8
+    let error: Option<neotales.db.DbError> = .None
+    let done: bool = false
+    let attempts: u64 = 0u64
+    while !done && attempts < 1000000u64 {
+        attempts += 1u64
+        let step: Result<PgMessage, neotales.db.DbError> = try { .Ok(pg_tls_next_message(mut c)?) } catch {
+            e => .Err(e.clone()),
+        }
+        let msg = match step {
+            .Ok(message) => message,
+            .Err(err) => {
+                c.mark_broken_tls()
+                fail err
+            }
+        }
+        match msg {
+            .RowDescription { fields: described } => fields = described,
+            .DataRow { values } => {
+                let converted: Option<neotales.db.Row> = try { .Some(to_row_values(values, fields)?) } catch {
+                    e => {
+                        if error.is_none() {
+                            error = .Some(e.clone())
+                        }
+                        .None
+                    }
+                }
+                match converted {
+                    .Some(row) => rows.push(row),
+                    .None => (),
+                }
+            }
+            .CommandComplete { tag: completed } => {
+                affected += tag_affected(completed)
+                tag = completed
+            }
+            .ErrorResponse { fields: err_fields } => {
+                if error.is_none() {
+                    error = .Some(pg_error_from_fields(err_fields))
+                }
+            }
+            .ReadyForQuery { status: ready_status } => {
+                status = ready_status
+                done = true
+            }
+            .NoticeResponse { .. } => (),
+            .ParameterStatus { .. } => (),
+            .BackendKeyData { .. } => (),
+            .Authentication { .. } => (),
+            .EmptyQueryResponse => (),
+            .ParseComplete => (),
+            .BindComplete => (),
+            .CloseComplete => (),
+            .PortalSuspended => (),
+            .NoData => (),
+            .ParameterDescription { .. } => (),
+            .NotificationResponse { .. } => (),
+            .NegotiateProtocolVersion { .. } => (),
+            .Unknown { .. } => (),
+        }
+    }
+    if !done {
+        c.mark_broken_tls()
+        fail neotales.db.DbError.Connection { message: "postgres query did not reach ReadyForQuery" }
+    }
+    QueryOutcome { rows, tag, affected, status, error }
+}
+
+/// The configuration this connection was opened with. The
+/// password is cleared after authentication, so a live
+/// connection's config never carries it.
+pub fn PgTlsClient.config(c: PgTlsClient) -> PgConfig {
+    c.config_state.clone()
+}
+
+/// The backend pid from `BackendKeyData` (0 before the
+/// handshake completes).
+pub fn PgTlsClient.backend_pid(c: PgTlsClient) -> i32 {
+    c.client.backend_pid()
+}
+
+/// Whether the last pipeline finished at a `ReadyForQuery`
+/// and the stream is not poisoned.
+pub fn PgTlsClient.is_ready(c: PgTlsClient) -> bool {
+    c.established_flag && !c.broken_flag && !c.closed_flag && c.client.is_ready()
+}
+
+/// Whether the connection was closed or poisoned by a
+/// transport/framing failure and must not be reused.
+pub fn PgTlsClient.is_closed(c: PgTlsClient) -> bool {
+    c.closed_flag || c.broken_flag || c.client.is_poisoned()
+}
+
+/// Whether the TLS stream was poisoned by a transport, TLS,
+/// or framing failure.
+pub fn PgTlsClient.is_poisoned(c: PgTlsClient) -> bool {
+    c.broken_flag || c.client.is_poisoned()
+}
+
+/// Whether this connection is poisoned: a transport, TLS,
+/// framing, or decode error left its byte stream unknowable.
+pub fn PgTlsClient.is_broken(c: PgTlsClient) -> bool {
+    c.broken_flag
+}
+
+/// Whether the TLS handshake completed. (A live
+/// `PgTlsClient` value is always established; this is `true`
+/// for every returned connection.)
+pub fn PgTlsClient.is_established(c: PgTlsClient) -> bool {
+    c.established_flag
+}
+
+/// The transaction status byte from the last `ReadyForQuery`
+/// (`73`/`I` idle, `84`/`T` in transaction, `69`/`E` failed
+/// transaction).
+pub fn PgTlsClient.transaction_status(c: PgTlsClient) -> u8 {
+    c.client.transaction_status()
+}
+
+/// Sends a best-effort `Terminate` inside the tunnel, then
+/// the TLS `close_notify`, then closes the socket, wiping
+/// retained secret/buffer state. Consumes the connection
+/// exactly once (it is linear); a connection that never
+/// established or is broken releases its TLS handle via
+/// `tls.Tls.close` without a notify.
+pub fn PgTlsClient.close(move c: PgTlsClient) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } {
+    if c.established_flag && c.raw_fd_value >= 0i32 && !c.broken_flag {
+        let quit_result = try pg_tls_send(mut c, encode_terminate())
+        let _ = quit_result
+    }
+    let clean_close = c.established_flag && !c.broken_flag
+    c.closed_flag = true
+    std.text.zeroize(mut c.config_state.password)
+    c.config_state.password = ""
+    c.client.clear_secrets()
+    c.inbox.zeroize()
+    let timeout_ms = c.config_state.io_timeout_ms
+    let raw_fd_saved = c.raw_fd_value
+    let PgTlsClient { tls_conn, raw_fd_value: _, client: _, config_state: _, established_flag: _, closed_flag: _, broken_flag: _, inbox: _, tls_rx: _ } = move c
+    if clean_close {
+        let tx: Vec<u8> = []
+        let queued = tls.Tls.close_notify(move tls_conn, mut tx)
+        if queued && raw_fd_saved >= 0i32 {
+            pg_tls_send_raw_fd(raw_fd_saved, move tx, timeout_ms)
+        }
+    } else {
+        tls.Tls.close(move tls_conn)
+    }
+    if raw_fd_saved >= 0i32 {
+        let fd = std.os.from_raw(raw_fd_saved)
+        std.sys.Net.close_quiet(move fd)
+    }
+    ()
+}
+
+/// Runs a simple-query `sql` inside the tunnel and returns
+/// its rows.
+pub fn PgTlsClient.query(mut c: PgTlsClient, sql: str) -> Vec<neotales.db.Row> needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { neotales.db.DbError } {
+    let outcome = pg_tls_run_pipeline(mut c, encode_query(sql)?)?
+    outcome_or_fail(move outcome)?.rows
+}
+
+/// Runs a simple-query `sql` inside the tunnel and returns
+/// how many rows it affected.
+pub fn PgTlsClient.execute(mut c: PgTlsClient, sql: str) -> u64 needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { neotales.db.DbError } {
+    let outcome = pg_tls_run_pipeline(mut c, encode_query(sql)?)?
+    outcome_or_fail(move outcome)?.affected
+}
+
+/// Runs an extended-protocol statement inside the tunnel with
+/// `params` bound to `$1..$N` in text format, returning its
+/// rows.
+pub fn PgTlsClient.query_params(mut c: PgTlsClient, sql: str, params: Vec<neotales.db.Value>) -> Vec<neotales.db.Row> needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { neotales.db.DbError } {
+    let outcome = pg_tls_run_pipeline(mut c, encode_extended_query(sql, params)?)?
+    outcome_or_fail(move outcome)?.rows
+}
+
+/// Runs an extended-protocol statement inside the tunnel with
+/// `params` and returns how many rows it affected.
+pub fn PgTlsClient.execute_params(mut c: PgTlsClient, sql: str, params: Vec<neotales.db.Value>) -> u64 needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { neotales.db.DbError } {
+    let outcome = pg_tls_run_pipeline(mut c, encode_extended_query(sql, params)?)?
+    outcome_or_fail(move outcome)?.affected
+}
+
+/// Opens a transaction (`BEGIN`) inside the tunnel; fails
+/// unless PostgreSQL confirms with a `BEGIN` tag
+/// in-transaction.
+pub fn PgTlsClient.begin(mut c: PgTlsClient) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { neotales.db.DbError } {
+    let outcome = outcome_or_fail(pg_tls_run_pipeline(mut c, encode_query("BEGIN")?)?)?
+    if outcome.tag != "BEGIN" || outcome.status != 84u8 {
+        fail neotales.db.DbError.Query { message: "postgres BEGIN did not open a transaction" }
+    }
+    ()
+}
+
+/// Commits the current transaction (`COMMIT`) inside the
+/// tunnel. An aborted transaction's silent `ROLLBACK` tag is
+/// a failure, never a silent success (mirrors
+/// `PgConnection.commit`).
+pub fn PgTlsClient.commit(mut c: PgTlsClient) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { neotales.db.DbError } {
+    let outcome = outcome_or_fail(pg_tls_run_pipeline(mut c, encode_query("COMMIT")?)?)?
+    if outcome.tag == "ROLLBACK" {
+        fail neotales.db.DbError.Query { message: "postgres COMMIT rolled back an aborted transaction" }
+    }
+    if outcome.tag != "COMMIT" || outcome.status != 73u8 {
+        fail neotales.db.DbError.Query { message: "postgres COMMIT did not commit the transaction" }
+    }
+    ()
+}
+
+/// Rolls back the current transaction (`ROLLBACK`) inside
+/// the tunnel; fails unless PostgreSQL confirms with a
+/// `ROLLBACK` tag back at idle state.
+pub fn PgTlsClient.rollback(mut c: PgTlsClient) -> () needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { neotales.db.DbError } {
+    let outcome = outcome_or_fail(pg_tls_run_pipeline(mut c, encode_query("ROLLBACK")?)?)?
+    if outcome.tag != "ROLLBACK" || outcome.status != 73u8 {
+        fail neotales.db.DbError.Query { message: "postgres ROLLBACK did not roll back the transaction" }
+    }
+    ()
+}
