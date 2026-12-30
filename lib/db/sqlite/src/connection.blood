@@ -846,6 +846,244 @@ pub layer SqliteDbWithKey(config: SqliteConfig, key: std.crypto.SipKey): neotale
     }
 }
 
+/// Shared state held by the `SqliteTxDb` layer channel: the one
+/// live connection, the next transaction id to hand out, and the
+/// currently active transaction id (if any). Tracking the active
+/// id makes overlapping `begin()` calls and commit/rollback of a
+/// wrong handle fail closed instead of silently finishing
+/// someone else's transaction (mirrors the PostgreSQL `PgTxDb`
+/// layer state).
+priv struct SqliteTxState {
+    priv conn: SqliteConnection,
+    priv next_id: u64,
+    priv active_tx_id: Option<u64>,
+}
+
+/// The `neotales.db.TxDb` layer over the same one-connection
+/// channel shape as `SqliteDb`: `begin` runs the dialect's
+/// `BEGIN`/`BEGIN IMMEDIATE` (`IsolationLevel.begin_sql(.Sqlite)`)
+/// and hands out a linear `neotales.db.DbTx` with a per-layer
+/// sequential id; `commit`/`rollback` consume the handle, verify
+/// it is the layer's active transaction, and run
+/// `COMMIT`/`ROLLBACK` through the connection's existing
+/// transaction methods. Because the layer owns exactly one
+/// connection, statements issued between `begin` and
+/// `commit`/`rollback` run inside the transaction, and a second
+/// `begin` while one is active fails closed — provide
+/// `SqliteTxDb` instead of `SqliteDb` for transactional work
+/// (providing both would open two independent connections).
+///
+/// Unlike `SqliteDb`, the connection is returned to the channel
+/// without the sanitize-on-return rollback, so an open
+/// transaction survives between statements; a poisoned
+/// connection fails closed instead of being reused.
+pub layer SqliteTxDb(config: SqliteConfig): neotales.db.TxDb needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
+    let ch: std.sync.Channel<SqliteTxState> = tx_layer_open_channel(config)?
+    defer tx_layer_close_channel(move ch)
+    fn dialect() -> neotales.db.Dialect {
+        neotales.db.Dialect.Sqlite
+    }
+    fn execute(sql: str, params: Vec<neotales.db.Value>) -> neotales.db.QueryResult fails { neotales.db.DbError } {
+        tx_layer_execute(ch, sql, params)?
+    }
+    fn query(sql: str, params: Vec<neotales.db.Value>) -> neotales.db.QueryResult fails { neotales.db.DbError } {
+        tx_layer_query(ch, sql, params)?
+    }
+    fn begin(iso: neotales.db.IsolationLevel) -> neotales.db.DbTx fails { neotales.db.DbError } {
+        tx_layer_begin(ch, iso)?
+    }
+    fn commit(move tx: neotales.db.DbTx) fails { neotales.db.DbError } {
+        let parts = tx.into_parts()
+        if parts.1 != neotales.db.Dialect.Sqlite {
+            fail neotales.db.DbError.UnsupportedDialect { message: "sqlite transaction used on a non-sqlite connection" }
+        }
+        tx_layer_finish(ch, true, parts.0)?
+    }
+    fn rollback(move tx: neotales.db.DbTx) fails { neotales.db.DbError } {
+        let parts = tx.into_parts()
+        if parts.1 != neotales.db.Dialect.Sqlite {
+            fail neotales.db.DbError.UnsupportedDialect { message: "sqlite transaction used on a non-sqlite connection" }
+        }
+        tx_layer_finish(ch, false, parts.0)?
+    }
+}
+
+/// Opens the connection for `config` and creates the one-slot
+/// transaction layer channel holding it.
+priv fn tx_layer_open_channel(config: SqliteConfig) -> std.sync.Channel<SqliteTxState> needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
+    let conn = SqliteConnection.open(config)?
+    let ch: std.sync.Channel<SqliteTxState> = std.sync.Channel.new<SqliteTxState>(1u64)
+    tx_layer_put(ch, SqliteTxState { conn, next_id: 1u64, active_tx_id: .None })
+    ch
+}
+
+/// Returns `state` to its one-slot channel, closing its
+/// connection when the channel cannot take it back. No
+/// sanitize/rollback runs here: an active transaction must
+/// survive between statements.
+priv fn tx_layer_put(ch: std.sync.Channel<SqliteTxState>, move state: SqliteTxState) needs { std.sys.Fs } {
+    match move std.sync.Channel.try_send<SqliteTxState>(ch, move state) {
+        std.Result.Ok { .. } => (),
+        std.Result.Err { error } => match move error {
+            std.sync.SendError.Full { item } => {
+                let SqliteTxState { conn, .. } = move item
+                SqliteConnection.close(move conn)
+            }
+            std.sync.SendError.Closed { item } => {
+                let SqliteTxState { conn, .. } = move item
+                SqliteConnection.close(move conn)
+            }
+        },
+    }
+    ()
+}
+
+/// Takes the transaction layer state out of its channel.
+priv fn tx_layer_take(ch: std.sync.Channel<SqliteTxState>) -> SqliteTxState fails { neotales.db.DbError } {
+    try { std.sync.Channel.recv<SqliteTxState>(ch)? } catch {
+        std.sync.ChannelClosed { .. } => fail neotales.db.DbError.Connection { message: "sqlite layer connection channel is closed" },
+    }
+}
+
+/// Drains and closes the transaction layer channel's
+/// connection (layer exit; an open transaction rolls back on
+/// close).
+priv fn tx_layer_close_channel(move ch: std.sync.Channel<SqliteTxState>) needs { std.sys.Fs } {
+    let states = std.sync.Channel.into_vec<SqliteTxState>(move ch)
+    for state in move states {
+        let SqliteTxState { conn, .. } = move state
+        SqliteConnection.close(move conn)
+    }
+}
+
+/// Fails closed when the layer connection was poisoned by an
+/// earlier unrecoverable fault (the state is returned to the
+/// channel by the caller first).
+priv fn tx_layer_check_usable(state: SqliteTxState) -> () fails { neotales.db.DbError } {
+    if state.conn.is_poisoned() {
+        fail neotales.db.DbError.Connection { message: "sqlite layer connection is poisoned" }
+    }
+}
+
+/// Executes through the checked-out layer connection, returning
+/// the connection (transaction intact) even when the statement
+/// fails.
+priv fn tx_layer_execute(ch: std.sync.Channel<SqliteTxState>, sql: str, params: Vec<neotales.db.Value>) -> neotales.db.QueryResult needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
+    let state = tx_layer_take(ch)?
+    let usable: Result<(), neotales.db.DbError> = try {
+        tx_layer_check_usable(state)?
+        .Ok(())
+    } catch {
+        e => .Err(e.clone()),
+    }
+    match usable {
+        .Ok(()) => (),
+        .Err(err) => {
+            tx_layer_put(ch, move state)
+            fail err
+        }
+    }
+    let res = try run_execute(mut state.conn, sql, params)
+    tx_layer_put(ch, move state)
+    res?
+}
+
+/// Queries through the checked-out layer connection, returning
+/// the connection (transaction intact) even when the statement
+/// fails.
+priv fn tx_layer_query(ch: std.sync.Channel<SqliteTxState>, sql: str, params: Vec<neotales.db.Value>) -> neotales.db.QueryResult needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
+    let state = tx_layer_take(ch)?
+    let usable: Result<(), neotales.db.DbError> = try {
+        tx_layer_check_usable(state)?
+        .Ok(())
+    } catch {
+        e => .Err(e.clone()),
+    }
+    match usable {
+        .Ok(()) => (),
+        .Err(err) => {
+            tx_layer_put(ch, move state)
+            fail err
+        }
+    }
+    let res = try run_query_rows(mut state.conn, sql, params)
+    tx_layer_put(ch, move state)
+    match move res {
+        .Ok(rows) => {
+            let affected = rows.len()
+            neotales.db.QueryResult { rows_affected: affected, rows }
+        }
+        .Err(e) => fail e,
+    }
+}
+
+/// Begins a transaction at `iso` on the layer connection and
+/// returns its handle (sequential per-layer ids from 1). The
+/// connection is returned to the channel either way, so a
+/// failed `BEGIN` leaves the layer usable and consumes no id.
+/// A second `begin` while a transaction is active fails closed.
+priv fn tx_layer_begin(ch: std.sync.Channel<SqliteTxState>, iso: neotales.db.IsolationLevel) -> neotales.db.DbTx needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
+    let sql = iso.begin_sql(neotales.db.Dialect.Sqlite)
+    let state = tx_layer_take(ch)?
+    if state.active_tx_id.is_some() {
+        let err = neotales.db.DbError.Connection { message: "sqlite transaction already active on this layer" }
+        tx_layer_put(ch, move state)
+        fail err
+    }
+    let next_id = state.next_id
+    let outcome: Result<(), neotales.db.DbError> = try {
+        let _ = state.conn.execute(sql)?
+        if !state.conn.is_in_transaction() {
+            fail neotales.db.DbError.Query { message: "sqlite BEGIN did not open a transaction" }
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e.clone()),
+    }
+    match move outcome {
+        .Ok(()) => {
+            state.next_id = next_id + 1u64
+            state.active_tx_id = .Some(next_id)
+            tx_layer_put(ch, move state)
+            neotales.db.DbTx.new(next_id, neotales.db.Dialect.Sqlite, iso)
+        }
+        .Err(err) => {
+            tx_layer_put(ch, move state)
+            fail err
+        }
+    }
+}
+
+/// Finishes the layer's active transaction (`COMMIT` when
+/// `want_commit`, else `ROLLBACK`), verifying the handle id
+/// matches the active transaction. The active id is cleared on
+/// any finish attempt with a matching handle.
+priv fn tx_layer_finish(ch: std.sync.Channel<SqliteTxState>, want_commit: bool, tx_id: u64) -> () needs { std.sys.Fs, std.sys.Clock } fails { neotales.db.DbError } {
+    let state = tx_layer_take(ch)?
+    let active = state.active_tx_id
+    if active != .Some(tx_id) {
+        let err = neotales.db.DbError.Connection { message: "sqlite transaction handle does not match the active transaction" }
+        tx_layer_put(ch, move state)
+        fail err
+    }
+    let outcome: Result<(), neotales.db.DbError> = try {
+        if want_commit {
+            state.conn.commit()?
+        } else {
+            state.conn.rollback()?
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e.clone()),
+    }
+    state.active_tx_id = .None
+    tx_layer_put(ch, move state)
+    match move outcome {
+        .Ok(()) => (),
+        .Err(err) => fail err,
+    }
+}
+
 /// Opens the connection for `config` and creates the one-slot
 /// layer channel holding it. (A layer step cannot hold the linear
 /// connection directly, so it holds this channel instead.)

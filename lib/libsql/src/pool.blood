@@ -53,22 +53,35 @@ pub struct LibsqlPool {
     priv config_state: LibsqlPoolConfig,
     priv idle: Vec<LibsqlClient>,
     priv in_use: u64,
+    /// Set by `close_all()`: a closed pool never hands out or
+    /// re-pools clients again (`acquire` fails closed and
+    /// `release` drops the client instead of pooling it).
+    priv closed_flag: bool,
+    /// Process-unique provenance tag stamped on every client
+    /// this pool builds (see `LibsqlClient.pool_tag`).
+    priv tag: u64,
 }
 
 /// Builds an empty pool for `config`. Fails with `InvalidConfig`
-/// when `max_size` is 0 or `config.conn` is invalid, and with
-/// `Connection` for a TLS connection config (fail-closed, exactly
-/// as `LibsqlClient.new` — validation is never deferred to the
-/// first `acquire`). No clients are built yet.
+/// when `max_size` is 0 or `config.conn` is invalid (validation
+/// is never deferred to the first `acquire`). No clients are
+/// built yet. TLS connection configs are accepted: pooled
+/// clients run TLS operations exactly like `LibsqlClient`.
 pub fn LibsqlPool.new(config: LibsqlPoolConfig) -> LibsqlPool fails { LibsqlError } {
     if config.max_size == 0u64 {
         fail LibsqlError.InvalidConfig { message: "libsql pool max_size must be at least 1" }
     }
     config.conn.validate()?
-    if config.conn.use_tls {
-        fail LibsqlError.Connection { message: "TLS requires tls.io; use a plaintext http endpoint" }
-    }
-    LibsqlPool { config_state: config.clone(), idle: [], in_use: 0u64 }
+    let tag = std.sync.next_unique_id()
+    let tag = if tag == 0u64 { std.sync.next_unique_id() } else { tag }
+    LibsqlPool { config_state: config.clone(), idle: [], in_use: 0u64, closed_flag: false, tag }
+}
+
+/// Whether `close_all` has shut this pool down. A closed pool
+/// never hands out clients again: `acquire` fails closed and
+/// `release` drops released clients instead of pooling them.
+pub fn LibsqlPool.is_closed(pool: LibsqlPool) -> bool {
+    pool.closed_flag
 }
 
 /// The configuration this pool was built with.
@@ -104,7 +117,10 @@ pub fn LibsqlPool.in_use_count(pool: LibsqlPool) -> u64 {
 /// (no idle client and `in_use == max_size`) this fails with
 /// `LibsqlError.Connection("pool exhausted")` rather than
 /// blocking.
-pub fn LibsqlPool.acquire(mut pool: LibsqlPool) -> LibsqlClient needs { std.sys.Net } fails { LibsqlError } {
+pub fn LibsqlPool.acquire(mut pool: LibsqlPool) -> LibsqlClient needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { LibsqlError } {
+    if pool.closed_flag {
+        fail LibsqlError.Connection { message: "libsql pool is closed" }
+    }
     match pool.idle.try_pop() {
         .Some(client) => {
             if pool.config_state.validate_on_acquire {
@@ -128,6 +144,7 @@ pub fn LibsqlPool.acquire(mut pool: LibsqlPool) -> LibsqlClient needs { std.sys.
         .None => {
             if pool.in_use < pool.config_state.max_size {
                 let client = LibsqlClient.new(pool.config_state.conn)?
+                client.pool_tag = pool.tag
                 pool.in_use += 1u64
                 client
             } else {
@@ -139,12 +156,26 @@ pub fn LibsqlPool.acquire(mut pool: LibsqlPool) -> LibsqlClient needs { std.sys.
 
 /// Returns `client` to the pool for reuse by a later `acquire`.
 ///
-/// The pool's in-use count is decremented. A client that would
-/// exceed `max_size` idle clients (for example one not checked
-/// out from this pool) is dropped instead of being pooled.
+/// Ownership is verified by provenance: only a client this
+/// pool built and checked out (it carries this pool's tag,
+/// its config matches the pool's endpoint/auth config, and
+/// something is currently checked out) is pooled, and only
+/// then is the in-use count decremented. A foreign client
+/// (built by `LibsqlClient.new` or another pool, or already
+/// released once) is dropped without touching the count, so
+/// foreign handles cannot be injected into the pool or
+/// inflate its capacity. On a closed pool the client is
+/// likewise dropped. A client that would exceed `max_size`
+/// idle clients is dropped instead of being pooled.
 pub fn LibsqlPool.release(mut pool: LibsqlPool, move client: LibsqlClient) -> () {
+    if !pool_owns_lt(pool, client) {
+        return ()
+    }
     if pool.in_use > 0u64 {
         pool.in_use -= 1u64
+    }
+    if pool.closed_flag {
+        return ()
     }
     if pool.idle.len() >= pool.config_state.max_size {
         return ()
@@ -153,10 +184,26 @@ pub fn LibsqlPool.release(mut pool: LibsqlPool, move client: LibsqlClient) -> ()
     ()
 }
 
-/// Drops every idle client in the pool. Clients still checked
-/// out are the caller's responsibility; release them (they will
-/// be pooled again) or drop them directly.
+/// Whether `client` came from `pool`: it carries this pool's
+/// provenance tag (stamped at build; unpooled clients carry
+/// 0), its endpoint/auth config matches the pool's, and at
+/// least one client is currently checked out.
+priv fn pool_owns_lt(pool: LibsqlPool, client: LibsqlClient) -> bool {
+    if pool.in_use == 0u64 || pool.tag == 0u64 || client.pool_tag != pool.tag {
+        return false
+    }
+    let want = pool.config_state.conn
+    let have = client.config_state
+    have.host == want.host && have.port == want.port && have.use_tls == want.use_tls && have.base_path == want.base_path && have.auth_token == want.auth_token && have.timeout_ms == want.timeout_ms && have.hrana_version == want.hrana_version
+}
+
+/// Drops every idle client in the pool and marks the pool
+/// closed. Clients still checked out are the caller's
+/// responsibility; release them (they will be dropped, not
+/// pooled) or drop them directly. Afterwards `acquire` fails
+/// closed with `Connection` and `release` never pools again.
 pub fn LibsqlPool.close_all(mut pool: LibsqlPool) -> () {
+    pool.closed_flag = true
     while !pool.idle.is_empty() {
         match pool.idle.try_pop() {
             .Some(_client) => (),

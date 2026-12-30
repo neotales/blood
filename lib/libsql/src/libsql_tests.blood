@@ -419,10 +419,14 @@ test "pipeline response decoding batch and errors" {
     let by_message = HranaError { message: "FOREIGN KEY constraint failed", code: "" }
     assert !by_message.is_constraint()
     assert by_message.to_libsql_error().kind() == "query"
-    // The server free-text message is scrubbed from mapped errors.
+    // The server free-text message is scrubbed from mapped errors,
+    // except a validated `no such table: <ident>` marker (kept so
+    // MigrationRunner.plan() can recognize a missing ledger).
     let scrubbed = HranaError { message: "no such table: secret_table", code: "SQLITE_ERROR" }.to_libsql_error()
     assert scrubbed.kind() == "query"
-    assert !scrubbed.describe().contains("secret_table")
+    assert scrubbed.describe().contains("no such table: secret_table")
+    let noisy = HranaError { message: "no such table: t (token supersecret)", code: "SQLITE_ERROR" }.to_libsql_error()
+    assert !noisy.describe().contains("supersecret")
     let generic = HranaError { message: "boom", code: "SQLITE_BUSY" }
     assert !generic.is_constraint()
     assert generic.to_libsql_error().kind() == "query"
@@ -498,32 +502,22 @@ test "http response parsing and status mapping" {
     assert truncated_tag == "connection"
 }
 
-test "tls endpoints fail closed" {
+test "tls endpoints construct for tls operations" {
+    // TLS configs build successfully (operations run over TLS
+    // 1.3 against system roots; construction never dials and
+    // never downgrades to plaintext).
     let tls_cfg = LibsqlConfig.from_url("libsql://db.example.com")?
-    let tag = try {
-        LibsqlClient.new(tls_cfg)?
-        "ran"
-    } catch {
-        LibsqlError.Connection { message } => {
-            if message.contains("tls.io") { "tls" } else { "connection" }
-        }
-        _ => ?,
-    }
-    assert tag == "tls"
-
-    let https_tag = try {
-        LibsqlClient.new(LibsqlConfig.from_url("https://db.example.com:8443")?)?
-        "ran"
-    } catch {
-        LibsqlError.Connection { .. } => "connection",
-        _ => ?,
-    }
-    assert https_tag == "connection"
+    let client = LibsqlClient.new(tls_cfg)?
+    assert client.config().use_tls
+    let https_client = LibsqlClient.new(LibsqlConfig.from_url("https://db.example.com:8443")?)?
+    assert https_client.config().use_tls
+    let wss_client = LibsqlClient.new(LibsqlConfig.from_url("wss://db.example.com:8443")?)?
+    assert wss_client.config().use_tls
 
     // Plaintext construction succeeds without dialing.
-    let client = LibsqlClient.new(LibsqlConfig.from_url("http://127.0.0.1:8080")?.with_auth_token("secret"))?
-    assert client.config().host_header() == "127.0.0.1:8080"
-    assert !client.config().describe().contains("secret")
+    let plain = LibsqlClient.new(LibsqlConfig.from_url("http://127.0.0.1:8080")?.with_auth_token("secret"))?
+    assert plain.config().host_header() == "127.0.0.1:8080"
+    assert !plain.config().describe().contains("secret")
 }
 
 test "hrana value constructors and row getters" {
@@ -681,7 +675,7 @@ test "pool config defaults validation exhaustion and reuse" {
         _ => ?,
     }
     assert bad == "invalid"
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let pool = LibsqlPool.new(
             LibsqlPoolConfig.new(cfg).with_max_size(2u64).with_validate_on_acquire(false),
         )?
@@ -718,7 +712,7 @@ test "pool config defaults validation exhaustion and reuse" {
 }
 
 test "pool validate_on_acquire fails fast and drains idle on probe failure" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         // Nothing listens on 127.0.0.1:9, so the SELECT 1 probe
         // fails fast: `acquire` surfaces the probe error and
         // drains the idle list (stateless clones share one
@@ -1096,7 +1090,7 @@ test "begin requires a baton and rejects ws or cross-origin redirects" {
     assert adopted.baton() == .Some("b1")
     assert !adopted.is_closed()
     // A transaction with no baton refuses statements (poisoned).
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let dead_tx = LibsqlTransaction { config_state: cfg, baton: .None, base_url: .None, closed_flag: false }
         let dead_tag = try {
             dead_tx.execute("SELECT 1", [])?
@@ -1110,7 +1104,7 @@ test "begin requires a baton and rejects ws or cross-origin redirects" {
     }
 }
 
-test "pool new validates config and fails closed on tls" {
+test "pool new validates config and accepts tls" {
     let bad_host = try {
         LibsqlPool.new(LibsqlPoolConfig.new(LibsqlConfig.new("", 8080u64)))?
         "ran"
@@ -1127,16 +1121,11 @@ test "pool new validates config and fails closed on tls" {
         _ => ?,
     }
     assert bad_port == "invalid"
-    let tls_tag = try {
-        LibsqlPool.new(LibsqlPoolConfig.new(LibsqlConfig.from_url("https://db.example.com")?))?
-        "ran"
-    } catch {
-        LibsqlError.Connection { message } => {
-            if message.contains("tls.io") { "tls" } else { "connection" }
-        }
-        _ => ?,
-    }
-    assert tls_tag == "tls"
+    // A TLS pool config constructs (clients run TLS operations);
+    // validation of the endpoint still applies.
+    let tls_pool = LibsqlPool.new(LibsqlPoolConfig.new(LibsqlConfig.from_url("https://db.example.com")?))?
+    assert tls_pool.config().conn.use_tls
+    assert !tls_pool.is_closed()
 }
 
 test "config and transaction show redacts secrets" {
@@ -1171,4 +1160,352 @@ test "trailing close error surfaces through first_execute and check_ok" {
         _ => ?,
     }
     assert check_tag == "query"
+}
+
+test "pool close_all fails subsequent acquire and release does not re-pool" {
+    provide { std.sys.Host, tls.Unaudited } {
+        assert MAX_TLS_RX_BYTES == 16777216u64
+        let cfg = LibsqlConfig.new("127.0.0.1", 8080u64)
+        let pool = LibsqlPool.new(LibsqlPoolConfig.new(cfg).with_max_size(2u64).with_validate_on_acquire(false))?
+        let held = pool.acquire()?
+        pool.close_all()
+        assert pool.is_closed()
+        assert pool.idle_count() == 0u64
+        // Acquire on a closed pool fails closed.
+        let closed_tag = try {
+            pool.acquire()?
+            "ran"
+        } catch {
+            LibsqlError.Connection { message } => {
+                if message.contains("closed") { "closed" } else { "connection" }
+            }
+            _ => ?,
+        }
+        assert closed_tag == "closed"
+        // Releasing the still-checked-out client decrements the
+        // count but never re-pools it.
+        pool.release(move held)
+        assert pool.in_use_count() == 0u64
+        assert pool.idle_count() == 0u64
+    }
+}
+
+test "pool release rejects foreign clients" {
+    provide { std.sys.Host, tls.Unaudited } {
+        let cfg = LibsqlConfig.new("127.0.0.1", 8080u64)
+        let pool = LibsqlPool.new(LibsqlPoolConfig.new(cfg).with_max_size(2u64).with_validate_on_acquire(false))?
+        let held = pool.acquire()?
+        assert pool.in_use_count() == 1u64
+        // A directly built client (no pool tag) is foreign even
+        // with an identical config: dropped, count untouched.
+        let foreign = LibsqlClient.new(cfg)?
+        pool.release(move foreign)
+        assert pool.in_use_count() == 1u64
+        assert pool.idle_count() == 0u64
+        // A client from another pool is foreign here too.
+        let other = LibsqlPool.new(LibsqlPoolConfig.new(cfg).with_max_size(1u64).with_validate_on_acquire(false))?
+        let alien = other.acquire()?
+        pool.release(move alien)
+        assert pool.in_use_count() == 1u64
+        assert pool.idle_count() == 0u64
+        // The pool's own client pools normally.
+        pool.release(move held)
+        assert pool.in_use_count() == 0u64
+        assert pool.idle_count() == 1u64
+        // Releasing again (now nothing is checked out) is foreign.
+        let again = pool.acquire()?
+        pool.release(move again)
+        assert pool.idle_count() == 1u64
+        let double = LibsqlClient.new(cfg)?
+        pool.release(move double)
+        assert pool.idle_count() == 1u64
+        assert pool.in_use_count() == 0u64
+        pool.close_all()
+        other.close_all()
+    }
+}
+
+// ---------------------------------------------------------------------
+// TLS 1.3 loopback test: a fake libSQL HTTPS server that runs a
+// real TLS 1.3 handshake with tls.TlsServer and answers one
+// Hrana pipeline request inside the tunnel while the real
+// client runner (with the test CA as roots) drives it over a
+// loopback socket.
+// ---------------------------------------------------------------------
+
+/// Validity window for the loopback TLS test certificates.
+priv fn lt_tls_validity() -> tls.CertValidity {
+    tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 1577836800000000000i64 },
+        not_after: std.time.Timestamp { ns: 1893456000000000000i64 },
+    }
+}
+
+/// The deterministic loopback test CA private key (test only).
+priv fn lt_tls_ca_key() -> [u8; 32] {
+    [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+}
+
+/// The deterministic loopback test leaf private key (test only).
+priv fn lt_tls_leaf_key() -> [u8; 32] {
+    [2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8]
+}
+
+/// The deterministic loopback test root CA certificate (DER).
+priv fn lt_tls_root_der() -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "neotales libsql test root",
+        key: lt_tls_ca_key(),
+        serial: [0x80u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8],
+        validity: lt_tls_validity(),
+    })?
+}
+
+/// The client trust store for the loopback server.
+priv fn lt_tls_roots() -> std.sync.Shared<tls.TrustStore> fails { tls.CertWriteError, tls.Error } {
+    let root_pem = tls.cert_pem(lt_tls_root_der()?.view_of())
+    let store = tls.TrustStore.from_pem(root_pem.view_of())?
+    std.sync.Shared.new<tls.TrustStore>(store)
+}
+
+/// Builds the loopback TLS server for `host` from the test CA.
+priv fn lt_tls_server(host: str) -> tls.TlsServer fails { tls.CertWriteError, tls.ServerConfigError } {
+    let validity = lt_tls_validity()
+    let root = lt_tls_root_der()?
+    let leaf = tls.cert_leaf_p256(
+        host,
+        validity,
+        root.view_of(),
+        lt_tls_ca_key(),
+        lt_tls_leaf_key(),
+        [0x81u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8],
+    )?
+    let chain_pem = tls.cert_pem(leaf.view_of())
+    chain_pem.push_bytes(tls.cert_pem(root.view_of()).view_of())
+    let key_pem = tls.p256_pkcs8_pem(lt_tls_leaf_key())?
+    let identity = tls.ServerIdentity.from_pem(chain_pem.view_of(), key_pem.view_of(), [host.clone()])?
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [identity],
+        fallback: .Some(0u64),
+        alpn: ["http/1.1"],
+    })?
+}
+
+/// Whether `bytes` hold a complete HTTP request head plus its
+/// `Content-Length` body (the test server's read loop stop).
+priv fn lt_tls_request_complete(bytes: [u8]) -> bool {
+    match find_head_end_wire(bytes) {
+        .None => false,
+        .Some(at) => {
+            let head_text = std.text.from_utf8_lossy(bytes[0u64..at.0])
+            let mut_seen: u64 = 0u64
+            for line in head_text.split("\r\n") {
+                if line.lower().starts_with("content-length:") {
+                    let raw = line[15u64..].trim().clone()
+                    let n: u64 = try { std.num.parse_u64(raw)? } catch {
+                        std.Malformed { .. } | std.Overflow { .. } => return false,
+                    }
+                    return at.1 + n <= bytes.len()
+                }
+                mut_seen += 1u64
+            }
+            let _ = mut_seen
+            false
+        }
+    }
+}
+
+/// Sends all of `tx` on `fd` (test server side, best effort).
+priv fn lt_test_flush(fd: std.os.Fd, tx: std.bytes.Bytes) needs { std.sys.Net } {
+    if !tx.view_of().is_empty() {
+        let _sent: Option<()> = try { std.sys.Net.send(fd, tx.view_of())?; .Some(()) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+    }
+}
+
+/// The canned pipeline success body for the loopback server.
+priv fn lt_tls_pipeline_body() -> str {
+    "{\"baton\":null,\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":{\"cols\":[{\"name\":\"one\"}],\"rows\":[[{\"type\":\"integer\",\"value\":\"1\"}]],\"affected_row_count\":0,\"last_insert_rowid\":null}}},{\"type\":\"ok\",\"response\":{\"type\":\"close\"}}]}"
+}
+
+/// Serves one TLS client connection on `fd`: handshake, read
+/// one complete HTTP request, answer the canned pipeline
+/// success, close_notify. Returns 1 on success.
+priv fn lt_tls_serve_conn(move fd: std.os.Fd, server: tls.TlsServer) -> u64 needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let session_box: Option<tls.Session> = loop (hs: tls.ServerHandshake = server.handshake([9u8; 32])) {
+        let outcome: Result<tls.ServerProgress, tls.Error> = try { .Ok(hs.step(mut rx, mut tx)?) } catch { e => .Err(e) }
+        match outcome {
+            .Err(_) => break .None,
+            .Ok(.NeedMore { hs: next_hs }) => {
+                lt_test_flush(fd, tx)
+                tx = std.bytes.Bytes.new()
+                let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut rx, 65536u64)?) } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                match got {
+                    .Some(0u64) => {
+                        let _phase = next_hs.abort()
+                        break .None
+                    },
+                    .Some(_) => continue(next_hs),
+                    .None => {
+                        let _phase = next_hs.abort()
+                        break .None
+                    },
+                }
+            }
+            .Ok(.Established { session, .. }) => {
+                lt_test_flush(fd, tx)
+                tx = std.bytes.Bytes.new()
+                break .Some(session)
+            }
+        }
+    }
+    match session_box {
+        .None => {
+            std.sys.Net.close_quiet(move fd)
+            0u64
+        }
+        .Some(session) => {
+            let sess = session
+            let plain = std.bytes.Bytes.new()
+            let done = false
+            let broke = false
+            while !done && !broke {
+                let outcome: Result<tls.Opened, tls.Error> = try { .Ok(sess.open(mut rx, mut plain, mut tx)?) } catch { e => .Err(e) }
+                match outcome {
+                    .Err(_) => broke = true,
+                    .Ok(.PeerClosed) => done = true,
+                    .Ok(.Data) => {
+                        lt_test_flush(fd, tx)
+                        tx = std.bytes.Bytes.new()
+                        if lt_tls_request_complete(plain.view_of()) {
+                            done = true
+                        }
+                    }
+                    .Ok(.Handled) => {
+                        lt_test_flush(fd, tx)
+                        tx = std.bytes.Bytes.new()
+                    }
+                    .Ok(.NeedMore) => {
+                        lt_test_flush(fd, tx)
+                        tx = std.bytes.Bytes.new()
+                        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut rx, 65536u64)?) } catch {
+                            std.sys.IoError { .. } => .None,
+                        }
+                        match got {
+                            .Some(0u64) => broke = true,
+                            .Some(_) => (),
+                            .None => broke = true,
+                        }
+                    }
+                }
+            }
+            if broke {
+                sess.abort()
+                std.sys.Net.close_quiet(move fd)
+                return 0u64
+            }
+            let body = lt_tls_pipeline_body()
+            let wire = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+            let wire_bytes = std.bytes.of_str(wire)
+            tx.reserve(tls.sealed_len(wire_bytes.len()))
+            let seal_outcome: Result<(), tls.Error> = sess.seal(wire_bytes.view_of(), mut tx)
+            match seal_outcome {
+                .Ok(()) => (),
+                .Err(_) => {
+                    sess.abort()
+                    std.sys.Net.close_quiet(move fd)
+                    return 0u64
+                }
+            }
+            lt_test_flush(fd, tx)
+            tx = std.bytes.Bytes.new()
+            sess.close_notify_in_place(mut tx)
+            lt_test_flush(fd, tx)
+            sess.abort()
+            std.sys.Net.close_quiet(move fd)
+            1u64
+        }
+    }
+}
+
+/// Accepts one TLS connection on the raw listener and serves it.
+priv fn lt_tls_serve(host: str, raw_listener: i32) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let built: Result<tls.TlsServer, u64> = try { .Ok(lt_tls_server(host)?) } catch {
+        err => .Err(1u64),
+    }
+    let server: tls.TlsServer = match built {
+        .Ok(s) => s,
+        .Err(_) => return 0u64,
+    }
+    let attempts: u64 = 0u64
+    while attempts < 2500u64 && !std.tasks.scope_cancelled() {
+        attempts += 1u64
+        let lfd = std.os.from_raw(raw_listener)
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(lfd)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move lfd)
+        match next {
+            .Some(client_fd) => {
+                let _: Option<bool> = try {
+                    std.sys.Net.set_nonblocking(client_fd, false)?
+                    .Some(true)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                let served = lt_tls_serve_conn(move client_fd, server)
+                tls.TlsServer.close(move server)
+                return served
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(2)),
+        }
+    }
+    tls.TlsServer.close(move server)
+    0u64
+}
+
+test "libsql https loopback pipeline over tls 1.3" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert port != 0u16
+        let borrowed = listener.borrow()
+        let raw_listener = borrowed.raw_fd()
+        let ready: Option<bool> = try {
+            std.sys.Net.set_nonblocking(listener, true)?
+            .Some(true)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        assert ready.is_some()
+        let roots = lt_tls_roots()?
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let var_served_marker: u64 = 0u64
+        scope {
+            let tok = std.tasks.scope_token()
+            let server_task = fork { lt_tls_serve("localhost", raw_listener) }
+            let cfg = LibsqlConfig { host: "localhost", port: port.to_u64(), use_tls: true, base_path: "", auth_token: .None, timeout_ms: 10000u64, hrana_version: .V2 }
+            let owned = std.sync.Shared.share(roots)
+            let outcome: Result<PipelineResponse, LibsqlError> = try { .Ok(run_pipeline_with_roots(cfg, PipelineRequest.new([.Execute(Stmt.new("SELECT 1 AS one")), .Close]), owned)?) } catch { e => .Err(e.clone()) }
+            std.sync.Shared.release(move owned)
+            var_served_marker = server_task.join_ok()
+            tok.cancel()
+            match outcome {
+                .Ok(resp) => {
+                    assert resp.results.len() == 2u64
+                    let result = resp.first_execute()?
+                    assert result.rows.len() == 1u64
+                    assert result.rows[0u64].clone().get_i64("one")? == 1i64
+                }
+                .Err(err) => fail err.clone(),
+            }
+        }
+        assert var_served_marker == 1u64
+    }
 }
