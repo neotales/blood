@@ -1154,3 +1154,283 @@ test "token response rejects non-printable tokens and classifies oauth errors" {
     assert !fatal.is_retryable()
     assert AzureAuthError.MissingCredentials { message: "none" }.is_missing_credentials()
 }
+
+/// Validity window for the loopback TLS test certificates
+/// (2020-01-01 through 2030-01-01, covering the wall clock).
+priv fn azure_tls_validity() -> tls.CertValidity {
+    tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 1577836800000000000i64 },
+        not_after: std.time.Timestamp { ns: 1893456000000000000i64 },
+    }
+}
+
+/// The deterministic loopback test CA private key (test only).
+priv fn azure_tls_ca_key() -> [u8; 32] {
+    [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+}
+
+/// The deterministic loopback test leaf private key (test only).
+priv fn azure_tls_leaf_key() -> [u8; 32] {
+    [2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8]
+}
+
+/// The deterministic loopback test root CA certificate (DER).
+priv fn azure_tls_root_der() -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "neotales azure_tls test root",
+        key: azure_tls_ca_key(),
+        serial: [0x80u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8],
+        validity: azure_tls_validity(),
+    })?
+}
+
+/// The client trust store for the loopback server: the test
+/// root CA as PEM anchors, wrapped in a shared store.
+priv fn azure_tls_roots() -> std.sync.Shared<tls.TrustStore> fails { tls.CertWriteError, tls.Error } {
+    let root_pem = tls.cert_pem(azure_tls_root_der()?.view_of())
+    let store = tls.TrustStore.from_pem(root_pem.view_of())?
+    std.sync.Shared.new<tls.TrustStore>(store)
+}
+
+/// Builds the loopback TLS server for `host`.
+priv fn azure_tls_server(host: str) -> tls.TlsServer fails { tls.CertWriteError, tls.ServerConfigError } {
+    let validity = azure_tls_validity()
+    let root = azure_tls_root_der()?
+    let leaf = tls.cert_leaf_p256(
+        host,
+        validity,
+        root.view_of(),
+        azure_tls_ca_key(),
+        azure_tls_leaf_key(),
+        [0x81u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8],
+    )?
+    let chain_pem = tls.cert_pem(leaf.view_of())
+    chain_pem.push_bytes(tls.cert_pem(root.view_of()).view_of())
+    let key_pem = tls.p256_pkcs8_pem(azure_tls_leaf_key())?
+    let identity = tls.ServerIdentity.from_pem(chain_pem.view_of(), key_pem.view_of(), [host.clone()])?
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [identity],
+        fallback: .Some(0u64),
+        alpn: ["http/1.1"],
+    })?
+}
+
+/// Sends all of `tx` on a blocking socket (test server side).
+priv fn azure_tls_flush(fd: std.os.Fd, tx: std.bytes.Bytes) needs { std.sys.Net } {
+    if !tx.view_of().is_empty() {
+        let _sent: Option<()> = try { std.sys.Net.send(fd, tx.view_of())?; .Some(()) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+    }
+}
+
+/// Serves one TLS client connection on `fd`: handshake, read
+/// one complete HTTP request, answer a `200` text body,
+/// close_notify. Returns 1 on success.
+priv fn azure_tls_serve_conn(move fd: std.os.Fd, server: tls.TlsServer) -> u64 needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let session_box: Option<tls.Session> = loop (hs: tls.ServerHandshake = server.handshake([9u8; 32])) {
+        let outcome: Result<tls.ServerProgress, tls.Error> = try { .Ok(hs.step(mut rx, mut tx)?) } catch { e => .Err(e) }
+        match outcome {
+            .Err(_) => break .None,
+            .Ok(.NeedMore { hs: next_hs }) => {
+                azure_tls_flush(fd, tx)
+                tx = std.bytes.Bytes.new()
+                let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut rx, 65536u64)?) } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                match got {
+                    .Some(0u64) => {
+                        let _phase = next_hs.abort()
+                        break .None
+                    }
+                    .Some(_) => continue(next_hs),
+                    .None => {
+                        let _phase = next_hs.abort()
+                        break .None
+                    },
+                }
+            }
+            .Ok(.Established { session, .. }) => {
+                azure_tls_flush(fd, tx)
+                tx = std.bytes.Bytes.new()
+                break .Some(session)
+            }
+        }
+    }
+    match session_box {
+        .None => {
+            std.sys.Net.close_quiet(move fd)
+            0u64
+        }
+        .Some(session) => {
+            let sess = session
+            let plain = std.bytes.Bytes.new()
+            let done = false
+            let broke = false
+            while !done && !broke {
+                let outcome: Result<tls.Opened, tls.Error> = try { .Ok(sess.open(mut rx, mut plain, mut tx)?) } catch { e => .Err(e) }
+                match outcome {
+                    .Err(_) => broke = true,
+                    .Ok(.PeerClosed) => done = true,
+                    .Ok(.Data) => {
+                        azure_tls_flush(fd, tx)
+                        tx = std.bytes.Bytes.new()
+                        if request_complete(plain.view_of()) {
+                            done = true
+                        }
+                    }
+                    .Ok(.Handled) => {
+                        azure_tls_flush(fd, tx)
+                        tx = std.bytes.Bytes.new()
+                    }
+                    .Ok(.NeedMore) => {
+                        azure_tls_flush(fd, tx)
+                        tx = std.bytes.Bytes.new()
+                        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut rx, 65536u64)?) } catch {
+                            std.sys.IoError { .. } => .None,
+                        }
+                        match got {
+                            .Some(0u64) => broke = true,
+                            .Some(_) => (),
+                            .None => broke = true,
+                        }
+                    }
+                }
+            }
+            if broke {
+                sess.abort()
+                std.sys.Net.close_quiet(move fd)
+                return 0u64
+            }
+            let wire = std.bytes.Bytes.new()
+            wire.push_str("HTTP/1.1 200 OK\r\nContent-Length: ${std.bytes.of_str("azure-tls-ok").len()}\r\nConnection: close\r\n\r\n")
+            wire.push_str("azure-tls-ok")
+            tx.reserve(tls.sealed_len(wire.len()))
+            let seal_outcome: Result<(), tls.Error> = sess.seal(wire.view_of(), mut tx)
+            match seal_outcome {
+                .Ok(()) => (),
+                .Err(_) => {
+                    sess.abort()
+                    std.sys.Net.close_quiet(move fd)
+                    return 0u64
+                }
+            }
+            azure_tls_flush(fd, tx)
+            tx = std.bytes.Bytes.new()
+            sess.close_notify_in_place(mut tx)
+            azure_tls_flush(fd, tx)
+            sess.abort()
+            std.sys.Net.close_quiet(move fd)
+            1u64
+        }
+    }
+}
+
+/// Accepts TLS connections until the task scope is cancelled.
+priv fn azure_tls_serve(host: str, raw_listener: i32) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let built: Result<tls.TlsServer, u64> = try { .Ok(azure_tls_server(host)?) } catch {
+        err => .Err(1u64),
+    }
+    let server: tls.TlsServer = match built {
+        .Ok(s) => s,
+        .Err(_) => return 0u64,
+    }
+    let counter: u64 = 0u64
+    while !std.tasks.scope_cancelled() {
+        let lfd = std.os.from_raw(raw_listener)
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(lfd)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move lfd)
+        match next {
+            .Some(client_fd) => {
+                let _: Option<bool> = try {
+                    std.sys.Net.set_nonblocking(client_fd, false)?
+                    .Some(true)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                counter += azure_tls_serve_conn(move client_fd, server)
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(2)),
+        }
+    }
+    tls.TlsServer.close(move server)
+    counter
+}
+
+/// Client flows of the azure/auth TLS loopback scenario at `port`.
+priv fn azure_tls_work(port: u16, roots: std.sync.Shared<tls.TrustStore>) -> u64 needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { AzureAuthError } {
+    let endpoint = AzureEndpoint.parse("https://localhost:${port}")?
+    let req = AzureHttpRequest.get("/token")
+    let direct = http_round_trip_tls(endpoint, req, roots)?
+    assert direct.status == 200u64
+    assert direct.body_text().contains("azure-tls-ok")
+    let via = http_exchange_tls(endpoint, req, roots)?
+    assert via.status == 200u64
+    assert via.body_text().contains("azure-tls-ok")
+    1u64
+}
+
+test "live azure_tls tls loopback https exchange" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert port != 0u16
+        let borrowed = listener.borrow()
+        let raw_listener = borrowed.raw_fd()
+        let ready: Option<bool> = try {
+            std.sys.Net.set_nonblocking(listener, true)?
+            .Some(true)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        assert ready.is_some()
+        let roots = azure_tls_roots()?
+        scope {
+            let tok = std.tasks.scope_token()
+            let server_task = fork { azure_tls_serve("localhost", raw_listener) }
+            let outcome: Result<u64, AzureAuthError> = try { .Ok(azure_tls_work(port, roots)?) } catch { e => .Err(e) }
+            tok.cancel()
+            assert server_task.join().is_ok()
+            std.sync.Shared.release(move roots)
+            match outcome {
+                .Ok(_) => (),
+                .Err(err) => fail err.clone(),
+            }
+        }
+    }
+}
+
+test "token cache caps generations and last_errors at the entry cap" {
+    let cache = TokenCache.new()
+    defer TokenCache.close(move cache)
+    let i = 0u64
+    while i < MAX_TOKEN_CACHE_ENTRIES + 1u64 {
+        let scope = "scope-${i}"
+        let (kind, gen, _fresh) = cache.try_claim_refresh(scope, 0i64, true)
+        assert kind == 1u64
+        cache.finish_refresh_failure(scope, gen, AzureAuthError.Io { message: "boom" })
+        i += 1u64
+    }
+    // The oldest scope was evicted from both bookkeeping maps:
+    // its shared error is gone and its generation falls back to
+    // the cache-wide counter (the newest scope's generation).
+    let oldest = cache.refresh_snapshot("scope-0")
+    assert oldest.3.is_none()
+    let newest_scope = "scope-${MAX_TOKEN_CACHE_ENTRIES}"
+    let newest = cache.refresh_snapshot(newest_scope)
+    assert newest.3.is_some()
+    assert oldest.1 == newest.1
+    // Entries stay capped the same way.
+    let j = 0u64
+    while j < MAX_TOKEN_CACHE_ENTRIES + 1u64 {
+        cache.store("entry-${j}", AccessToken.new("tok", 9999999999i64))
+        j += 1u64
+    }
+    assert cache.get("entry-0").is_none()
+    assert cache.get("entry-${MAX_TOKEN_CACHE_ENTRIES}").is_some()
+}

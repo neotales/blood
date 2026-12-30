@@ -7,10 +7,13 @@ namespace neotales.aws.s3
 // bounded by one deadline (`timeout_ms`, connect + send + read;
 // `0` means 30000 ms, never unbounded) and reading stops as soon
 // as a complete response has arrived instead of waiting for EOF,
-// so keep-alive peers cannot hang the client. HTTPS endpoints
-// fail closed with `S3Error.TlsNotSupported`: Blood 0.0.19 has no
-// TLS transport, and downgrading would leak the SigV4
-// `Authorization` header in plaintext.
+// so keep-alive peers cannot hang the client. The plaintext
+// exchange fails closed on HTTPS endpoints with
+// `S3Error.TlsNotSupported` (downgrading would leak the SigV4
+// `Authorization` header in plaintext); HTTPS goes through
+// `tcp_exchange_tls`/`tcp_exchange_tls_system` (TLS 1.3 over
+// the sans-I/O `tls.Tls` engine, early pre-alpha and
+// unaudited).
 
 // The deadline loop is non-blocking socket + clock checks (the
 // `neotales.clickhouse` precedent) rather than `std.sys.Poll`, so
@@ -396,8 +399,9 @@ pub fn http_default_reason(status: u64) -> str {
 }
 
 /// Fails closed with `TlsNotSupported` when `endpoint` is HTTPS:
-/// Blood 0.0.19 has no TLS transport, and downgrading to plaintext
-/// would leak credentials.
+/// the plaintext exchange has no TLS transport, and downgrading
+/// to plaintext would leak credentials — use
+/// `tcp_exchange_tls`/`tcp_exchange_tls_system` for HTTPS.
 pub fn require_plain_http_s3(endpoint: neotales.aws.auth.AwsEndpoint) -> () fails { S3Error } {
     if endpoint.is_https() {
         fail S3Error.TlsNotSupported { message: "s3 endpoint uses https:// but blood has no TLS transport yet; refusing to downgrade to plaintext http" }
@@ -709,7 +713,7 @@ priv fn http_io_is_retryable(err: std.sys.IoError) -> bool {
 /// times out instead of hanging. Reading also stops early once a
 /// complete response (per its framing) has arrived. I/O failures
 /// map to `Io` with fixed messages (never an echoed request).
-pub fn tcp_exchange_configured(endpoint: neotales.aws.auth.AwsEndpoint, request: HttpRequest, timeout_ms: u64, trust: S3EndpointTrust) -> HttpResponse needs { std.sys.Net, std.sys.Dns } fails { S3Error } {
+pub fn tcp_exchange_configured(endpoint: neotales.aws.auth.AwsEndpoint, request: HttpRequest, timeout_ms: u64, trust: S3EndpointTrust) -> HttpResponse needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { S3Error } {
     require_plain_http_s3(endpoint)?
     http_validate_outbound(request)?
     let effective_host: str = if request.host.is_empty() { endpoint.host_header() } else { request.host.clone() }
@@ -723,7 +727,7 @@ pub fn tcp_exchange_configured(endpoint: neotales.aws.auth.AwsEndpoint, request:
         timeout_ms
     }
     let budget_ns = effective_ms * 1000000u64
-    let deadline_ns = std.perf.now_ns() + budget_ns
+    let deadline_ns = std.u64.saturating_add(std.perf.now_ns(), budget_ns)
     let addr = resolve_s3_socket_addr(endpoint, trust)?
     let fd = try { std.sys.Net.connect(addr, std.sys.poll_timespec(.Some(budget_ns)))? } catch {
         std.sys.IoError { .. } => fail S3Error.Io { message: "could not connect to s3 endpoint" },
@@ -740,6 +744,7 @@ pub fn tcp_exchange_configured(endpoint: neotales.aws.auth.AwsEndpoint, request:
         .Err(_) => fail S3Error.Io { message: "could not configure s3 socket" },
     }
     let tx = std.bytes.Bytes.from_vec(http_request_wire_bytes(request, endpoint))
+    defer tx.zeroize()
     let sent_at = 0u64
     while sent_at < tx.len() {
         if std.perf.now_ns() >= deadline_ns {
@@ -757,8 +762,9 @@ pub fn tcp_exchange_configured(endpoint: neotales.aws.auth.AwsEndpoint, request:
             },
         }
         match step {
+            .Some(0u64) => fail S3Error.Io { message: "could not send s3 request" },
             .Some(n) => sent_at = sent_at + n,
-            .None => (),
+            .None => std.sys.Clock.sleep(std.time.millis(1)),
         }
     }
     let buf = std.bytes.Bytes.new()
@@ -788,11 +794,337 @@ pub fn tcp_exchange_configured(endpoint: neotales.aws.auth.AwsEndpoint, request:
                     done = true
                 }
             }
-            .None => (),
+            .None => std.sys.Clock.sleep(std.time.millis(1)),
         }
     }
     parse_response_for_method(method, buf.view_of())?
 }
+
+
+/// Maximum ciphertext buffered from a TLS peer (16 MiB) in the
+/// sans-I/O `tls.Tls` transports below: a peer that streams more
+/// ciphertext than this without completing records fails with
+/// `Protocol` instead of buffering without bound.
+pub const MAX_TLS_RX_BYTES: u64 = 16777216u64
+
+/// Sends all of `tx` on `fd` (non-blocking, 1 ms would-block
+/// backoff) under the `deadline_ns` budget.
+priv fn tls_flush(fd: std.os.Fd, deadline_ns: u64, tx: std.bytes.Bytes) -> Result<(), S3Error> needs { std.sys.Net, std.sys.Clock } {
+    let sent_at = 0u64
+    while sent_at < tx.len() {
+        if std.perf.now_ns() >= deadline_ns {
+            return .Err(S3Error.Io { message: "s3 tls send timed out" })
+        }
+        let step: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.send_from(fd, tx, sent_at)?) } catch { e => .Err(e) }
+        match step {
+            .Ok(0u64) => return .Err(S3Error.Io { message: "could not send s3 request over tls" }),
+            .Ok(n) => sent_at += n,
+            .Err(err) => {
+                if http_io_is_retryable(err) {
+                    std.sys.Clock.sleep(std.time.millis(1))
+                } else {
+                    return .Err(S3Error.Io { message: "could not send s3 request over tls" })
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+/// Reads once from `fd` (1 ms would-block backoff under
+/// `deadline_ns`) and appends ciphertext to `rx`; `false`
+/// means the peer closed the transport (EOF).
+priv fn tls_recv_into(fd: std.os.Fd, deadline_ns: u64, mut rx: Vec<u8>) -> Result<bool, S3Error> needs { std.sys.Net, std.sys.Clock } {
+    let tmp = std.bytes.Bytes.new()
+    loop {
+        if std.perf.now_ns() >= deadline_ns {
+            return .Err(S3Error.Io { message: "s3 tls read timed out" })
+        }
+        let step: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut tmp, 65536u64)?) } catch { e => .Err(e) }
+        match step {
+            .Ok(0u64) => return .Ok(false),
+            .Ok(_) => {
+                if rx.len() > MAX_TLS_RX_BYTES || tmp.len() > MAX_TLS_RX_BYTES - rx.len() {
+                    return .Err(S3Error.Protocol { message: "s3 response exceeds maximum size" })
+                }
+                for b in tmp.view_of() {
+                    rx.push(b)
+                }
+                return .Ok(true)
+            }
+            .Err(err) => {
+                if http_io_is_retryable(err) {
+                    std.sys.Clock.sleep(std.time.millis(1))
+                } else {
+                    return .Err(S3Error.Io { message: "could not read s3 response over tls" })
+                }
+            },
+        }
+    }
+}
+
+/// Runs one TLS 1.3 exchange on an already-resolved `addr`:
+/// handshake against `server_name` verifying the peer against
+/// `roots`, seal `wire` (zeroized on every exit path — it may
+/// carry credentials), and read until the peer's authenticated
+/// `close_notify` (unauthenticated TCP EOF without it fails),
+/// returning the plaintext capped at `max_bytes` with the
+/// ciphertext buffer capped at `MAX_TLS_RX_BYTES`. The sans-I/O
+/// `tls.Tls` engine is driven with non-blocking socket I/O and
+/// 1 ms would-block backoff under one saturating deadline;
+/// fatal alerts queued by the engine are flushed best-effort,
+/// and every failure path releases the linear `tls.Conn`
+/// (or queues `close_notify` on success). Callers must
+/// `provide` a `tls.Tls` backend (`tls.Unaudited` in tests).
+priv fn tls_round_trip_core(addr: std.sys.SocketAddr, server_name: str, roots: std.sync.Shared<tls.TrustStore>, move wire: Vec<u8>, max_bytes: u64, budget_ns_in: u64, method: str) -> Vec<u8> needs { tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random } fails { S3Error } {
+    let wire_buf = std.bytes.Bytes.from_vec(move wire)
+    defer wire_buf.zeroize()
+    let name = try { tls.ServerName.parse(server_name)? } catch {
+        tls.BadServerName { .. } => fail S3Error.Protocol { message: "invalid s3 tls server name" },
+    }
+    let budget_ns = budget_ns_in
+    let deadline_ns = std.u64.saturating_add(std.perf.now_ns(), budget_ns)
+    let fd = try { std.sys.Net.connect(addr, std.sys.poll_timespec(.Some(budget_ns)))? } catch { std.sys.IoError { .. } => fail S3Error.Io { message: "could not connect to s3 endpoint" } }
+    defer std.sys.Net.close_quiet(move fd)
+    let configured: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    match configured {
+        .Some(_) => fail S3Error.Io { message: "could not configure s3 tcp socket" },
+        .None => (),
+    }
+    let seed_bytes = try { std.sys.Random.bytes(32u64)? } catch {
+        err => fail S3Error.Io { message: "could not seed s3 tls client" },
+    }
+    defer std.mem.volatile_zero_slice(mut seed_bytes)
+    let conn = try {
+        tls.Tls.open_client(name, roots, ["http/1.1"], [], tls.array32(seed_bytes.view_of()), std.sys.Clock.wall())?
+    } catch {
+        err => fail S3Error.Io { message: "could not start s3 tls handshake" },
+    }
+    let rx: Vec<u8> = []
+    let tx: Vec<u8> = []
+    let established = false
+    while !established {
+        if std.perf.now_ns() >= deadline_ns {
+            tls.Tls.close(move conn)
+            fail S3Error.Io { message: "s3 tls handshake timed out" }
+        }
+        let step_outcome: Result<tls.Step, tls.Error> = try { .Ok(tls.Tls.step(conn, mut rx, mut tx)?) } catch { e => .Err(e) }
+        match step_outcome {
+            .Err(_) => {
+                if !tx.is_empty() {
+                    let _ = tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move tx))
+                }
+                tls.Tls.close(move conn)
+                fail S3Error.Io { message: "s3 tls handshake failed" }
+            }
+            .Ok(.Established { .. }) => established = true,
+            .Ok(.NeedMore) => (),
+        }
+        if established {
+            if !tx.is_empty() {
+                let flushed: Result<(), S3Error> = tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move tx))
+                tx = []
+                match flushed {
+                    .Ok(()) => (),
+                    .Err(err) => {
+                        tls.Tls.close(move conn)
+                        fail err.clone()
+                    },
+                }
+            }
+            break
+        }
+        match tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move tx)) {
+            .Ok(()) => (),
+            .Err(err) => {
+                tls.Tls.close(move conn)
+                fail err.clone()
+            },
+        }
+        tx = []
+        match tls_recv_into(fd, deadline_ns, mut rx) {
+            .Ok(true) => (),
+            .Ok(false) => {
+                tls.Tls.close(move conn)
+                fail S3Error.Io { message: "s3 tls peer closed during handshake" }
+            }
+            .Err(err) => {
+                tls.Tls.close(move conn)
+                fail err.clone()
+            },
+        }
+    }
+    let seal_outcome: Result<(), tls.Error> = try {
+        tls.Tls.seal_pair(conn, wire_buf.view_of(), [], mut tx)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match seal_outcome {
+        .Err(_) => {
+            tls.Tls.close(move conn)
+            fail S3Error.Io { message: "could not seal s3 request over tls" }
+        }
+        .Ok(()) => (),
+    }
+    match tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move tx)) {
+        .Ok(()) => (),
+        .Err(err) => {
+            tls.Tls.close(move conn)
+            fail err.clone()
+        },
+    }
+    tx = []
+    let plain: Vec<u8> = []
+    let done = false
+    while !done {
+        if std.perf.now_ns() >= deadline_ns {
+            tls.Tls.close(move conn)
+            fail S3Error.Io { message: "s3 tls read timed out" }
+        }
+        let opened_outcome: Result<tls.Opened, tls.Error> = try { .Ok(tls.Tls.open_record(conn, mut rx, mut plain, mut tx)?) } catch { e => .Err(e) }
+        match opened_outcome {
+            .Err(_) => {
+                if !tx.is_empty() {
+                    let _ = tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move tx))
+                }
+                tls.Tls.close(move conn)
+                fail S3Error.Io { message: "s3 tls response failed" }
+            }
+            .Ok(.PeerClosed) => done = true,
+            .Ok(.Data) | .Ok(.Handled) => {
+                if !tx.is_empty() {
+                    match tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move tx)) {
+                        .Ok(()) => (),
+                        .Err(err) => {
+                            tls.Tls.close(move conn)
+                            fail err.clone()
+                        },
+                    }
+                    tx = []
+                }
+                if plain.len() > max_bytes {
+                    tls.Tls.close(move conn)
+                    fail S3Error.Protocol { message: "s3 response exceeds maximum size" }
+                }
+                if plain.len() > 65536u64 && find_head_end_s3(plain.view_of()).is_none() {
+                    tls.Tls.close(move conn)
+                    fail S3Error.Protocol { message: "s3 response head exceeds maximum size" }
+                }
+                if rx.len() > MAX_TLS_RX_BYTES {
+                    tls.Tls.close(move conn)
+                    fail S3Error.Protocol { message: "s3 response exceeds maximum size" }
+                }
+                if http_response_complete_s3(method, plain.view_of()) {
+                    done = true
+                } else if rx.is_empty() {
+                    match tls_recv_into(fd, deadline_ns, mut rx) {
+                        .Ok(true) => (),
+                        .Ok(false) => {
+                            tls.Tls.close(move conn)
+                            fail S3Error.Io { message: "s3 tls peer closed without close_notify" }
+                        }
+                        .Err(err) => {
+                            tls.Tls.close(move conn)
+                            fail err.clone()
+                        },
+                    }
+                }
+            }
+            .Ok(.NeedMore) => {
+                if rx.len() > MAX_TLS_RX_BYTES {
+                    tls.Tls.close(move conn)
+                    fail S3Error.Protocol { message: "s3 response exceeds maximum size" }
+                }
+                match tls_recv_into(fd, deadline_ns, mut rx) {
+                    .Ok(true) => (),
+                    .Ok(false) => {
+                        tls.Tls.close(move conn)
+                        fail S3Error.Io { message: "s3 tls peer closed without close_notify" }
+                    }
+                    .Err(err) => {
+                        tls.Tls.close(move conn)
+                        fail err.clone()
+                    },
+                }
+            }
+        }
+    }
+    if plain.len() > max_bytes {
+        tls.Tls.close(move conn)
+        fail S3Error.Protocol { message: "s3 response exceeds maximum size" }
+    }
+    let close_tx: Vec<u8> = []
+    let _queued = tls.Tls.close_notify(move conn, mut close_tx)
+    if !close_tx.is_empty() {
+        let _ = tls_flush(fd, deadline_ns, std.bytes.Bytes.from_vec(move close_tx))
+    }
+    plain
+}
+
+
+/// Runs one signed request against `endpoint` over TLS 1.3
+/// with an explicit overall deadline and SSRF policy (the
+/// configured TLS form of `tcp_exchange_configured`): the
+/// endpoint host resolves through the same SSRF policy as
+/// the plaintext path, the peer is verified against `roots`
+/// under the endpoint host as server name, and reading stops
+/// as soon as a complete response has arrived (or at the
+/// peer's authenticated `close_notify`). Requires an
+/// `https://` endpoint — never downgrades to plaintext.
+/// Callers must `provide` a `tls.Tls` backend; `roots` may
+/// be a system store or a custom/self-signed
+/// `tls.TrustStore`. The plaintext response cap is
+/// `MAX_HTTP_RESPONSE_BYTES`; the ciphertext buffer is
+/// capped at `MAX_TLS_RX_BYTES` (16 MiB).
+pub fn tcp_exchange_tls_configured(endpoint: neotales.aws.auth.AwsEndpoint, request: HttpRequest, timeout_ms: u64, trust: S3EndpointTrust, roots: std.sync.Shared<tls.TrustStore>) -> HttpResponse needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { S3Error } {
+    if !endpoint.is_https() {
+        fail S3Error.TlsNotSupported { message: "s3 tls exchange requires an https:// endpoint; refusing to downgrade to plaintext http" }
+    }
+    http_validate_outbound(request)?
+    let effective_host: str = if request.host.is_empty() { endpoint.host_header() } else { request.host.clone() }
+    http_validate_host_value(effective_host)?
+    let effective_ms: u64 = if timeout_ms == 0u64 {
+        DEFAULT_TIMEOUT_MS
+    } else if timeout_ms > 2147483647u64 {
+        2147483647u64
+    } else {
+        timeout_ms
+    }
+    let budget_ns = effective_ms * 1000000u64
+    let addr = resolve_s3_socket_addr(endpoint, trust)?
+    let method = request.method.clone()
+    let wire = http_request_wire_bytes(request, endpoint)
+    let plain = tls_round_trip_core(addr, endpoint.host, roots, move wire, MAX_HTTP_RESPONSE_BYTES, budget_ns, method)?
+    parse_response_for_method(method, plain.view_of())?
+}
+
+/// Dials `endpoint` over TLS 1.3 with the default 30000 ms
+/// deadline and `.Custom` SSRF trust (the TLS form of
+/// `tcp_exchange`); see `tcp_exchange_tls_configured`.
+pub fn tcp_exchange_tls(endpoint: neotales.aws.auth.AwsEndpoint, request: HttpRequest, roots: std.sync.Shared<tls.TrustStore>) -> HttpResponse needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { S3Error } {
+    tcp_exchange_tls_configured(endpoint, request, DEFAULT_TIMEOUT_MS, S3EndpointTrust.Custom, roots)?
+}
+
+/// Like `tcp_exchange_tls`, but the peer verifies against
+/// the system trust roots (`tls.TrustStore.system()`,
+/// needing `std.sys.TlsRoots`).
+pub fn tcp_exchange_tls_system(endpoint: neotales.aws.auth.AwsEndpoint, request: HttpRequest) -> HttpResponse needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { S3Error } {
+    let store = try { tls.TrustStore.system()? } catch {
+        err => fail S3Error.Io { message: "could not load system tls roots" },
+    }
+    let owned = std.sync.Shared.new<tls.TrustStore>(store)
+    let outcome: Result<HttpResponse, S3Error> = try { .Ok(tcp_exchange_tls(endpoint, request, owned)?) } catch { e => .Err(e) }
+    std.sync.Shared.release(move owned)
+    match outcome {
+        .Ok(resp) => resp,
+        .Err(err) => fail err.clone(),
+    }
+}
+
 
 /// The full wire bytes for `request` against `endpoint` (head
 /// with the endpoint's host as fallback, then the body — one
@@ -812,7 +1144,7 @@ priv fn http_request_wire_bytes(request: HttpRequest, endpoint: neotales.aws.aut
 /// explicitly given to this function. The exchange is bounded by
 /// a 30000 ms deadline. Prefer `tcp_exchange_configured` (via
 /// `S3Client`) when timeout/SSRF policy matters.
-pub fn tcp_exchange(endpoint: neotales.aws.auth.AwsEndpoint, request: HttpRequest) -> HttpResponse needs { std.sys.Net, std.sys.Dns } fails { S3Error } {
+pub fn tcp_exchange(endpoint: neotales.aws.auth.AwsEndpoint, request: HttpRequest) -> HttpResponse needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { S3Error } {
     tcp_exchange_configured(endpoint, request, DEFAULT_TIMEOUT_MS, S3EndpointTrust.Custom)?
 }
 
