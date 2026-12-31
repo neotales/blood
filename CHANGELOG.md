@@ -4,7 +4,17 @@ Changes to the `neotales/blood` workspace are recorded here, newest first. Blood
 
 ## [Unreleased]
 
+### Toolchain & Dependencies
+
+- Upgraded the workspace, `package.lock` (all 15 `anomalyco/blood` dependencies), `.github/workflows/ci.yml` (`BLOOD_VERSION: "0.0.29"` + SHA256 pin), `eng/cross-build-xplat-tests.sh`, and package docs from Blood `v0.0.28` to Blood `v0.0.29`.
+  - Updated all 14 client TLS drivers for `tls.Tls.open_client`'s new `groups: [tls.Group]` parameter (`[]` = backend default).
+  - Updated `neotales.auth` `verify_pkg_jwt` for `jwt.Validation.audience: .Any` (preserving caller-checked `aud` semantics) and `neotales.web` `WebMetrics` for `metrics.Registry.register`.
+  - Removed `pub` from `std.crypto.Wipe` `impl` methods in `neotales.crypto` and `neotales.x509` per Blood `0.0.29` `impl` visibility rules.
+  - Kept `neotales.crypto` pure-Blood P-256/P-384/P-521/RSA and `neotales.aws.auth` intact (upstream `crypto.Unaudited` returns `Error.Unsupported` for all 9 asymmetric ops; `neotales.crypto` provides pure-Blood ECDH, P-521, keygen, RFC 6979, prehash, compressed SEC 1, DER↔raw transcoding, RSA CRT, and `BigUint`).
+
 ### Breaking changes
+
+- **`neotales.amqp`, `neotales.ldap`, `neotales.mssql`, `neotales.mysql`, `neotales.nats`, `neotales.db.postgres`, `neotales.db.mysql`, `neotales.db.mssql`**: Blood `0.0.29` requires `needs { std.os.Libc }` on `std.os.from_raw`. These 8 packages now declare `ffi: Ffi {}` (`allow_ffi: true` on `db.mysql` → `mysql` and `db.mssql` → `mssql`) and require `std.os.Libc` at application roots (`provide { std.sys.Host, std.os.Libc }`). Test-only listeners in `aws/*`, `azure/auth`, `clickhouse`, `d1`, `gcp/auth`, `libsql`, `test_containers*`, and `vaults` were refactored to `accept_nonblocking_borrowed` so they remain FFI-free.
 
 - **`neotales.exec_script`**: aligned script syntax and runtime to the VaelShell (`vsh`) subset, removing legacy `.vrun` forms:
   - **Variables & env**: replaced bare `NAME=val` and `KEY=VAL cmd` with `let` (immutable), `var`/`:=` (mutable), `const`, `NAME = val`/`$NAME = val`, `export NAME = val`/`export NAME := val`, `unset NAME`, and quoted `"KEY=VAL" cmd` per-command overrides.
