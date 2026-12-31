@@ -79,7 +79,7 @@ bare `KEY=VAL cmd` form was removed:
 
 ```vsh
 export GREETING = "hello"
-let COLOR = "blue"
+var COLOR = "blue"
 COLOR = "red"
 "FOO=bar" echo $FOO
 unset GREETING
@@ -128,12 +128,17 @@ positional-argument list passed via `Runner.arg(...)`/`Runner.args(...)`
 ## Checked integer arithmetic
 
 Arithmetic uses the `$( expr )` form and expression position in
-declarations; `$((...))` was removed. Inside `$(...)`, an
-arithmetic-shaped content (`$(1 + 2 * 3)`, `$($x + 1)`,
-`$( (a + b) * 2 )`) is evaluated arithmetically, while `$(cmd args...)`
-runs command substitution as usual. Variables may be referenced as
-`$NAME`, `${NAME}`, or bare names; a missing name reads as zero and a
-set non-numeric value is an error. Operators, from lower to higher
+declarations; `$((...))` was removed and is rejected with a parse
+error rather than evaluated. Inside `$(...)`, content is arithmetic
+only when the whole content lexes as one arithmetic expression whose
+operands are integer literals, `$NAME` references, parenthesized
+sub-expressions, or known numeric variables (for example
+`$(1 + 2 * 3)`, `$($x + 1)`, `$( (a + b) * 2 )` with numeric `a`/`b`);
+shell forms such as `$(pwd | cat)`, `$(false || echo ok)`, and
+`$(true && echo yes)` run as ordinary command substitutions.
+Variables may be referenced as `$NAME`, `${NAME}`, or (in a
+validated arithmetic expression) bare names; a missing `$NAME`
+reads as zero and a set non-numeric value is an error. Operators, from lower to higher
 precedence, are:
 
 | Operators | Meaning |

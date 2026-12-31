@@ -69,7 +69,7 @@ let vars: Map<str, str> = [("count", "5")]
 assert neotales.exec_script.eval_arith("(count + 3) * 2", vars)? == 16i64
 ```
 
-Arithmetic is signed 64-bit with no wrapping: overflow, division by zero, and shifts outside `0..63` fail with `ScriptError.ArithmeticError`. Inside scripts, arithmetic uses the `$(expr)` form (`$(1 + 2 * 3)`, `$($x + 1)`) and expression position in declarations (`let y = 1 + 2`); `$((...))` was removed.
+Arithmetic is signed 64-bit with no wrapping: overflow, division by zero, and shifts outside `0..63` fail with `ScriptError.ArithmeticError`. Inside scripts, arithmetic uses the `$(expr)` form (`$(1 + 2 * 3)`, `$($x + 1)`) and expression position in declarations (`let y = 1 + 2`); `$((...))` was removed and is rejected rather than evaluated.
 
 ## Capability table
 
