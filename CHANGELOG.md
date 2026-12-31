@@ -4,6 +4,11 @@ Changes to the `neotales/blood` workspace are recorded here, newest first. Blood
 
 ## [Unreleased]
 
+### Toolchain & Dependencies
+
+- Upgraded the workspace, `package.lock` (all 15 `anomalyco/blood` packages including transitive `crypto` via `jwt`), `.github/workflows/ci.yml`, `eng/cross-build-xplat-tests.sh`, and package docs from Blood `v0.0.26` to Blood `v0.0.28` (covering both `v0.0.27` and `v0.0.28` migrations).
+- Added `source: .Blood` to root `workspace.blood` `Grant` entries (required by Blood `0.0.27+`).
+
 ### New packages
 
 - `neotales.cbor` (`lib/cbor`): strict deterministic CBOR (RFC 8949) encoder/decoder with bounded nesting, duplicate-key rejection, and trailing-byte checks, plus COSE_Key (RFC 9052/9053) decoding.
@@ -35,6 +40,8 @@ Changes to the `neotales/blood` workspace are recorded here, newest first. Blood
 
 ### Capability expansions
 
+- **`neotales.db.sqlite` & dependents (`audit`, `audit/web`, `auth`, `auth/web`, `d1`, `db/d1`, `vaults`, `tools/xplat_tests`)**: `bsqlite` gained `.Random` in Blood `0.0.27`; consumers of `neotales.db.sqlite` must update their root `workspace.blood` grant to `Grant { via: ["neotales.db.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }`.
+- **`neotales.auth`, `neotales.auth.oidc`, `neotales.auth.web`**: JWT signing/verification, OIDC provider/RP/logout helpers, and auth web guard/middleware/routes now require `needs { crypto.Crypto }` (direct `Dep { name: "crypto", source: .Blood }` added); applications and tests must provide a `crypto.Crypto` layer (e.g., `crypto.Unaudited` or `crypto.awslc`).
 - **`neotales.aws.auth`, `neotales.aws.s3`, `neotales.azure.auth`, `neotales.gcp.auth`**: added `Dep { name: "tls", source: .Blood, caps: [.Fs] }` for `tls.Tls` HTTPS transports and `std.sys.Clock` on plaintext HTTP transports (replacing `WouldBlock` busy-spins with 1 ms backoff).
 - **`neotales.vaults`**: `hashicorp`, `infisical`, and `vaultwarden` backends gained `needs { std.sys.Clock }`.
 - **`neotales.db.postgres`**: added `Dep { name: "tls", source: .Blood, caps: [.Fs] }` (`PgTlsClient`) and `needs { std.sys.Clock }` on `PgConnection`/`PgPool`/`PgDb`/`PgTxDb`.
