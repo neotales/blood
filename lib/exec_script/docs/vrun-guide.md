@@ -455,7 +455,8 @@ fails with a capture-limit `ExecError` (surfaced as
 source and 65,536-token caps during the scan; parsing caps nesting
 depth at 64 and the AST at 100,000 nodes; arithmetic nesting is
 likewise capped at 64; `rm`/`cp`/`glob` traversals examine at most
-100,000 entries, and glob patterns at most 4,096 bytes.
+100,000 entries, glob patterns at most 4,096 bytes, and `ls -R`/`grep -r`
+directory walks additionally cap recursion depth at 64.
 
 `Runner.output()` returns non-zero command status in
 `ScriptOutput.code`; `Runner.run()` fails instead. There is no
