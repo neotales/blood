@@ -100,11 +100,11 @@ pub const MAX_SCRIPT_READ_BYTES: u64 = 16777216u64
 /// A `.vrun` script runner: configuration plus `parse`/`output`/`run`.
 ///
 /// The runner owns the script's working directory, environment snapshot,
-/// and positional arguments. External commands are launched directly (no
-/// shell), and portable fallback utilities run in-process when no external
-/// executable is found. Read-only runtime facts are injected into script
-/// scope from the target platform: `$VAEL_OS`, `$VAEL_ARCH`,
-/// `$VAEL_OS_FAMILY`, `$VAEL_EXE_SUFFIX`, and `$VAEL_PATH_SEP`.
+/// and positional arguments (`$args`). External commands are launched
+/// directly (no shell), and portable fallback utilities run in-process
+/// when no external executable is found. Read-only host facts are
+/// exposed as `$host.OS`, `$host.ARCH`, `$host.OS_FAMILY`,
+/// `$host.EXE_SUFFIX`, and `$host.PATH_SEP`.
 pub struct Runner {
     priv cwd_dir: str,
     priv env_overrides: Vec<(str, str)>,
@@ -162,7 +162,7 @@ pub fn Runner.env_clear(move runner: Runner) -> Runner {
     runner
 }
 
-/// Appends one positional argument (`$1`, `$2`, ... in the script).
+/// Appends one positional argument (visible in the script as `$args`).
 pub fn Runner.arg(move runner: Runner, argument: str) -> Runner {
     runner.positional.push(argument.clone())
     runner
@@ -300,6 +300,17 @@ priv struct ExecCtx {
     deadline_ns: u64,
     fail_fast: bool,
     suppress_ff: u64,
+    /// Script locals: `(name, value, mutable)` from `let`/`var`/`const`/`:=`
+    /// declarations, loop variables, and catch bindings. Checked before
+    /// the environment on lookup (`$NAME` falls back to env, `$env.NAME`
+    /// never sees locals).
+    locals: Vec<(str, str, bool)>,
+    /// The active `try`/`catch` error fields (`$err.code`/`$err.message`,
+    /// or `$VAR.code` for a named catch variable).
+    err_code: str,
+    err_message: str,
+    err_var: str,
+    has_err: bool,
     out: Vec<u8>,
     err: Vec<u8>,
     /// Whether appending to `out` discarded bytes at `max_output_cap`.
@@ -390,6 +401,11 @@ priv fn build_context(runner: Runner) -> ExecCtx needs { std.sys.Env } fails { S
         deadline_ns: deadline_from_timeout(runner.timeout),
         fail_fast: false,
         suppress_ff: 0u64,
+        locals: [],
+        err_code: "",
+        err_message: "",
+        err_var: "",
+        has_err: false,
         out: [],
         err: [],
         out_truncated: false,
@@ -449,73 +465,182 @@ priv fn ascii_upper(text: str) -> str {
     out
 }
 
-/// The read-only runtime fact for `name`, when `name` is one.
-priv fn runtime_fact(name: str) -> Option<str> {
-    let key = if host_is_windows() { ascii_upper(name) } else { name.clone() }
-    match key.clone() {
-        "VAEL_OS" => .Some(match std.os.target() {
+/// The read-only host fact for a `$host.<PROP>` property, when one exists.
+priv fn host_fact(prop: str) -> Option<str> {
+    match prop.clone() {
+        "OS" => .Some(match std.os.target() {
             std.os.Os.Linux => "linux",
             std.os.Os.MacOs => "macos",
             std.os.Os.Windows => "windows",
             std.os.Os.Wasm => "wasm",
         }),
-        "VAEL_ARCH" => .Some(match std.os.host_cpu() {
+        "ARCH" => .Some(match std.os.host_cpu() {
             std.os.CpuArch.X86_64 => "x86_64",
             std.os.CpuArch.Aarch64 => "aarch64",
         }),
-        "VAEL_OS_FAMILY" => .Some(if host_is_windows() { "windows" } else { "unix" }),
-        "VAEL_EXE_SUFFIX" => .Some(if host_is_windows() { ".exe" } else { "" }),
-        "VAEL_PATH_SEP" => .Some(if host_is_windows() { "\\" } else { "/" }),
+        "OS_FAMILY" => .Some(if host_is_windows() { "windows" } else { "unix" }),
+        "EXE_SUFFIX" => .Some(if host_is_windows() { ".exe" } else { "" }),
+        "PATH_SEP" => .Some(if host_is_windows() { "\\" } else { "/" }),
         _ => .None,
     }
 }
 
-/// Whether `name` is a read-only runtime variable.
+/// Whether `name` is a read-only runtime/reserved variable name that
+/// scripts (and runner configuration) may not assign: the reserved
+/// globals `host`/`env`/`args`, the auto-updated `$LAST_EXIT_CODE`,
+/// `$PWD`/`$CWD`, and any dotted `$host.*`/`$env.*`/`$err.*` form.
 priv fn is_runtime_name(name: str) -> bool {
-    runtime_fact(name).is_some()
+    let platform = neotales.os.env.Platform.host()
+    if neotales.os.env.Platform.text_eq(platform, name, "host")
+        || neotales.os.env.Platform.text_eq(platform, name, "env")
+        || neotales.os.env.Platform.text_eq(platform, name, "args")
+        || neotales.os.env.Platform.text_eq(platform, name, "LAST_EXIT_CODE")
+        || neotales.os.env.Platform.text_eq(platform, name, "PWD")
+        || neotales.os.env.Platform.text_eq(platform, name, "CWD") {
+        return true
+    }
+    match find_byte_in(name, 46u8) {
+        .Some(dot) => {
+            let head = name[0..dot].clone()
+            neotales.os.env.Platform.text_eq(platform, head, "host")
+                || neotales.os.env.Platform.text_eq(platform, head, "env")
+                || neotales.os.env.Platform.text_eq(platform, head, "err")
+        }
+        .None => false,
+    }
 }
 
-/// Looks up a variable's script value: runtime facts first, then the
-/// script environment, then the `$?`/`$#`/positional/`$EXIT_CODE` facts.
-/// Returns `.None` when unset (positional misses count as unset).
-priv fn lookup_var(ctx: ExecCtx, name: str) -> Option<str> {
-    match runtime_fact(name) {
-        .Some(value) => return .Some(value),
-        .None => {}
+/// The current working directory text (`$PWD`/`$CWD`).
+priv fn cwd_text(ctx: ExecCtx) -> str {
+    if !ctx.cwd_dir.is_empty() {
+        return ctx.cwd_dir.clone()
     }
+    match lookup_env_entry(ctx, "PWD") {
+        .Some(value) => value,
+        .None => ".",
+    }
+}
+
+/// Looks up only the script environment (never locals or runtime facts).
+priv fn lookup_env_entry(ctx: ExecCtx, name: str) -> Option<str> {
     let platform = neotales.os.env.Platform.host()
-    for (key, value) in ctx.env_entries {
+    for (key, value) in ctx.env_entries.clone() {
         if neotales.os.env.Platform.text_eq(platform, key, name) {
             return .Some(value.clone())
         }
     }
-    match name.clone() {
-        "?" => .Some("${ctx.last_status}"),
-        "#" => .Some("${ctx.positional.len()}"),
-        "*" => .Some(std.text.join(ctx.positional, " ")),
-        "EXIT_CODE" => .Some("${ctx.last_status}"),
-        _ => {
-            if is_all_digits(name) {
-                match parse_u64_text(name) {
-                    .Some(0u64) => .Some("vrun"),
-                    .Some(n) => {
-                        if n >= 1u64 && n <= ctx.positional.len() {
-                            .Some(ctx.positional[n - 1u64].clone())
-                        } else {
-                            .None
-                        }
-                    }
-                    .None => .None,
-                }
+    .None
+}
+
+/// Looks up a script local binding by name (platform case rules).
+priv fn lookup_local(ctx: ExecCtx, name: str) -> Option<(str, bool)> {
+    let platform = neotales.os.env.Platform.host()
+    for (key, value, mutable) in ctx.locals.clone() {
+        if neotales.os.env.Platform.text_eq(platform, key, name) {
+            return .Some((value.clone(), mutable))
+        }
+    }
+    .None
+}
+
+/// Whether a script local binding exists for `name`.
+priv fn has_local(ctx: ExecCtx, name: str) -> bool {
+    lookup_local(ctx, name).is_some()
+}
+
+/// Drops any local binding for `name`.
+priv fn drop_local(mut ctx: ExecCtx, name: str) {
+    let platform = neotales.os.env.Platform.host()
+    let kept: Vec<(str, str, bool)> = []
+    for (key, value, mutable) in ctx.locals.clone() {
+        if !neotales.os.env.Platform.text_eq(platform, key, name) {
+            kept.push((key.clone(), value.clone(), mutable))
+        }
+    }
+    ctx.locals = kept
+}
+
+/// The positional argument at `index` for `$args[i]`, when in range.
+priv fn args_index_value(ctx: ExecCtx, index_text: str) -> Option<str> {
+    match parse_u64_text(index_text.trim()) {
+        .Some(n) => {
+            if n < ctx.positional.len() {
+                .Some(ctx.positional[n].clone())
             } else {
                 .None
             }
         }
+        .None => .None,
     }
 }
 
+/// Looks up a variable's script value for `$NAME`-style references.
+/// Order: dotted/indexed runtime forms (`$host.OS`, `$env.KEY`,
+/// `$err.code`, `$args`, `$args[i]`), then the auto-updated
+/// `$LAST_EXIT_CODE`/`$PWD`/`$CWD`, then script locals, then the
+/// script environment (the VaelShell auto-fallback). Legacy names
+/// (`$?`, `$EXIT_CODE`, `$0`..`$9`, `$#`, `$@`, `$*`, `$VAEL_*`) are
+/// unset and expand to empty. Returns `.None` when unset.
+priv fn lookup_var(ctx: ExecCtx, name: str) -> Option<str> {
+    // Dotted and indexed forms first.
+    if name.starts_with("host.") {
+        return host_fact(name[5..name.len()].clone())
+    }
+    if name.starts_with("env.") {
+        let key = name[4..name.len()].clone()
+        match key.clone() {
+            "LAST_EXIT_CODE" => return .Some("${ctx.last_status}"),
+            "PWD" => return .Some(cwd_text(ctx)),
+            "CWD" => return .Some(cwd_text(ctx)),
+            _ => return lookup_env_entry(ctx, key),
+        }
+    }
+    if name.starts_with("err.") {
+        if !ctx.has_err {
+            return .None
+        }
+        return match name[4..name.len()].clone() {
+            "code" => .Some(ctx.err_code.clone()),
+            "message" => .Some(ctx.err_message.clone()),
+            _ => .None,
+        }
+    }
+    if name == "args" {
+        return .Some(std.text.join(ctx.positional, " "))
+    }
+    if name.starts_with("args[") && name.ends_with("]") {
+        return args_index_value(ctx, name[5..name.len() - 1u64].clone())
+    }
+    if name.contains(".") {
+        // `$VAR.code` / `$VAR.message` for a named catch variable.
+        let dot = find_byte_in(name, 46u8) ?? name.len()
+        let head = name[0..dot].clone()
+        let prop = name[dot + 1u64..name.len()].clone()
+        if !ctx.err_var.is_empty() && head == ctx.err_var && ctx.has_err {
+            return match prop.clone() {
+                "code" => .Some(ctx.err_code.clone()),
+                "message" => .Some(ctx.err_message.clone()),
+                _ => .None,
+            }
+        }
+        return .None
+    }
+    match name.clone() {
+        "LAST_EXIT_CODE" => return .Some("${ctx.last_status}"),
+        "PWD" => return .Some(cwd_text(ctx)),
+        "CWD" => return .Some(cwd_text(ctx)),
+        _ => {}
+    }
+    match lookup_local(ctx, name) {
+        .Some((value, _mutable)) => return .Some(value),
+        .None => {}
+    }
+    lookup_env_entry(ctx, name)
+}
+
 /// Whether `text` is a non-empty run of ASCII digits.
-priv fn is_all_digits(text: str) -> bool {
+priv fn is_all_digits(name: str) -> bool {
+    let text = name.clone()
     if text.is_empty() {
         return false
     }
@@ -557,12 +682,100 @@ priv fn ctx_set_var(mut ctx: ExecCtx, name: str, value: str) -> () fails { Scrip
     ()
 }
 
-/// Unsets a script variable; fails for read-only runtime names.
+/// Unsets a script variable (environment entry and any local binding);
+/// fails for read-only runtime names.
 priv fn ctx_unset_var(mut ctx: ExecCtx, name: str) -> () fails { ScriptError } {
     if is_runtime_name(name) {
         fail ScriptError.RuntimeError { message: "cannot unset a read-only runtime variable" }
     }
     ctx.env_entries = entries_without_key(ctx.env_entries, name)
+    drop_local(mut ctx, name)
+    ()
+}
+
+/// Declares a new script local (`let`/`var`/`const`/`:=`). Fails when the
+/// name is reserved or already bound as a local.
+priv fn declare_local(mut ctx: ExecCtx, name: str, value: str, mutable: bool) -> () fails { ScriptError } {
+    if is_runtime_name(name) {
+        fail ScriptError.RuntimeError { message: "cannot declare a read-only runtime variable" }
+    }
+    if !valid_var_name(name) {
+        fail ScriptError.RuntimeError { message: "invalid variable name" }
+    }
+    if contains_nul(value) {
+        fail ScriptError.RuntimeError { message: "invalid variable value" }
+    }
+    if has_local(ctx, name) {
+        fail ScriptError.RuntimeError { message: "variable is already declared" }
+    }
+    ctx.locals.push((name.clone(), value.clone(), mutable))
+    ()
+}
+
+/// Reassigns an existing mutable variable (`NAME = expr` / `$NAME = expr`):
+/// a mutable local, or an existing environment entry. `$env.KEY = expr`
+/// assigns the environment directly. Fails for immutable locals, reserved
+/// names, and undeclared names.
+priv fn assign_var(mut ctx: ExecCtx, name: str, value: str) -> () fails { ScriptError } {
+    if name.starts_with("env.") {
+        let key = name[4..name.len()].clone()
+        if is_runtime_name(key) || key.contains(".") || key.contains("[") {
+            fail ScriptError.RuntimeError { message: "cannot assign to a read-only runtime variable" }
+        }
+        if !valid_var_name(key) {
+            fail ScriptError.RuntimeError { message: "invalid variable name" }
+        }
+        if contains_nul(value) {
+            fail ScriptError.RuntimeError { message: "invalid variable value" }
+        }
+        ctx.env_entries = entries_with(ctx.env_entries, key, value)
+        return ()
+    }
+    if is_runtime_name(name) || name.contains(".") || name.contains("[") {
+        fail ScriptError.RuntimeError { message: "cannot assign to a read-only runtime variable" }
+    }
+    if !valid_var_name(name) {
+        fail ScriptError.RuntimeError { message: "invalid variable name" }
+    }
+    if contains_nul(value) {
+        fail ScriptError.RuntimeError { message: "invalid variable value" }
+    }
+    let platform = neotales.os.env.Platform.host()
+    let i = 0u64
+    while i < ctx.locals.len() {
+        if neotales.os.env.Platform.text_eq(platform, ctx.locals[i].0.clone(), name) {
+            if !ctx.locals[i].2 {
+                fail ScriptError.RuntimeError { message: "cannot assign to an immutable variable" }
+            }
+            ctx.locals[i] = (ctx.locals[i].0.clone(), value.clone(), true)
+            return ()
+        }
+        i = i + 1u64
+    }
+    match lookup_env_entry(ctx, name) {
+        .Some(_) => {
+            ctx.env_entries = entries_with(ctx.env_entries, name, value)
+            ()
+        }
+        .None => fail ScriptError.RuntimeError { message: "cannot assign to an undeclared variable" },
+    }
+}
+
+/// Sets a process environment variable (`export NAME = expr`): writes the
+/// script environment and drops any shadowing local, so `$NAME` and
+/// `$env.NAME` both observe the exported value.
+priv fn export_env_var(mut ctx: ExecCtx, name: str, value: str) -> () fails { ScriptError } {
+    if is_runtime_name(name) {
+        fail ScriptError.RuntimeError { message: "cannot export a read-only runtime variable" }
+    }
+    if !valid_var_name(name) {
+        fail ScriptError.RuntimeError { message: "invalid variable name" }
+    }
+    if contains_nul(value) {
+        fail ScriptError.RuntimeError { message: "invalid variable value" }
+    }
+    ctx.env_entries = entries_with(ctx.env_entries, name, value)
+    drop_local(mut ctx, name)
     ()
 }
 
@@ -871,6 +1084,11 @@ priv fn copy_state_back(mut dst: ExecCtx, src: ExecCtx) {
     dst.loop_used = src.loop_used
     dst.fail_fast = src.fail_fast
     dst.suppress_ff = src.suppress_ff
+    dst.locals = src.locals.clone()
+    dst.err_code = src.err_code.clone()
+    dst.err_message = src.err_message.clone()
+    dst.err_var = src.err_var.clone()
+    dst.has_err = src.has_err
 }
 
 /// Charges one loop-body entry against the shared budget.
@@ -1140,6 +1358,27 @@ priv fn exec_stage_kind(kind: StageKind, mut ctx: ExecCtx, stdin: Vec<u8>) -> (i
         .While(expr) => exec_while(expr, mut ctx, stdin)?,
         .Switch(expr) => exec_switch(expr, mut ctx, stdin)?,
         .Try(expr) => exec_try(expr, mut ctx, stdin)?,
+        .Decl(expr) => {
+            let value = eval_expr_words(expr.value, mut ctx, stdin)?
+            let mutable = match expr.kind {
+                .Let => false,
+                .Var => true,
+                .Const => false,
+                .Walrus => true,
+            }
+            declare_local(mut ctx, expr.name, value, mutable)?
+            (0i32, .None)
+        }
+        .Assign(expr) => {
+            let value = eval_expr_words(expr.value, mut ctx, stdin)?
+            assign_var(mut ctx, expr.name, value)?
+            (0i32, .None)
+        }
+        .ExportAssign(expr) => {
+            let value = eval_expr_words(expr.value, mut ctx, stdin)?
+            export_env_var(mut ctx, expr.name, value)?
+            (0i32, .None)
+        }
         .Break => (0i32, .Break),
         .Continue => (0i32, .Continue),
         .Fallthrough => (ctx.last_status, .Fallthrough),
@@ -1186,9 +1425,10 @@ priv fn exec_if(expr: IfExpr, mut ctx: ExecCtx, stdin: Vec<u8>) -> (i32, Control
     (0i32, .None)
 }
 
-/// Executes a `for` loop.
+/// Executes a `for` loop over a VaelShell source. The loop variable
+/// (and index variable) are mutable locals, restored afterwards.
 priv fn exec_for(expr: ForExpr, mut ctx: ExecCtx, stdin: Vec<u8>) -> (i32, Control) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ScriptError } {
-    if is_runtime_name(expr.var) {
+    if is_runtime_name(expr.var) || (!expr.index_var.is_empty() && is_runtime_name(expr.index_var)) {
         fail ScriptError.RuntimeError { message: "cannot bind loop variable: read-only runtime variable" }
     }
     let (items, producer_failed) = for_items(expr.source, mut ctx, stdin)?
@@ -1196,15 +1436,20 @@ priv fn exec_for(expr: ForExpr, mut ctx: ExecCtx, stdin: Vec<u8>) -> (i32, Contr
         .Some(code) => return (code, .None),
         .None => {}
     }
-    let saved = lookup_var(ctx, expr.var)
-    let saved_present = has_env_entry(ctx, expr.var)
+    let saved_var = lookup_local(ctx, expr.var)
+    let saved_index: Option<(str, bool)> = if expr.index_var.is_empty() { .None } else { lookup_local(ctx, expr.index_var) }
     let code = 0i32
     let result_control = Control.None
     let body = expr.body.clone()
+    let index = 0u64
     for item in items {
         check_deadline(ctx)?
         bump_loop(mut ctx)?
-        ctx_set_var(mut ctx, expr.var, item)?
+        set_loop_local(mut ctx, expr.var, item)?
+        if !expr.index_var.is_empty() {
+            set_loop_local(mut ctx, expr.index_var, "${index}")?
+        }
+        index = index + 1u64
         let (body_code, control) = exec_statements(body, mut ctx, stdin, true)?
         code = body_code
         match control {
@@ -1216,50 +1461,66 @@ priv fn exec_for(expr: ForExpr, mut ctx: ExecCtx, stdin: Vec<u8>) -> (i32, Contr
                 break
             }
         }
+        if index > ctx.max_loop {
+            // Range/capped sources already bound this; keep the guard
+            // for unbounded producers.
+            break
+        }
     }
-    if saved_present {
-        ctx.env_entries = entries_with(ctx.env_entries.clone(), expr.var.clone(), saved ?? "")
-    } else {
-        ctx.env_entries = entries_without_key(ctx.env_entries, expr.var)
+    restore_loop_local(mut ctx, expr.var, saved_var)
+    if !expr.index_var.is_empty() {
+        restore_loop_local(mut ctx, expr.index_var, saved_index)
     }
     (code, result_control)
 }
 
-/// Whether the script environment itself (not facts) binds `name`.
-priv fn has_env_entry(ctx: ExecCtx, name: str) -> bool {
-    let platform = neotales.os.env.Platform.host()
-    for (key, _value) in ctx.env_entries {
-        if neotales.os.env.Platform.text_eq(platform, key, name) {
-            return true
-        }
+/// Sets (or replaces) a loop variable as a mutable local.
+priv fn set_loop_local(mut ctx: ExecCtx, name: str, value: str) -> () fails { ScriptError } {
+    if !valid_var_name(name) {
+        fail ScriptError.RuntimeError { message: "invalid loop variable name" }
     }
-    false
+    let platform = neotales.os.env.Platform.host()
+    let i = 0u64
+    while i < ctx.locals.len() {
+        if neotales.os.env.Platform.text_eq(platform, ctx.locals[i].0.clone(), name) {
+            ctx.locals[i] = (ctx.locals[i].0.clone(), value.clone(), true)
+            return ()
+        }
+        i = i + 1u64
+    }
+    ctx.locals.push((name.clone(), value.clone(), true))
+    ()
+}
+
+/// Restores a loop variable's prior local binding after the loop.
+priv fn restore_loop_local(mut ctx: ExecCtx, name: str, saved: Option<(str, bool)>) {
+    drop_local(mut ctx, name)
+    match saved {
+        .Some((value, mutable)) => {
+            ctx.locals.push((name.clone(), value.clone(), mutable))
+        }
+        .None => {}
+    }
 }
 
 /// Computes the items of a `for` source, plus a producer-failure status
-/// for `lines $(...)` when the substitution exits non-zero (the body is
-/// then skipped and that status becomes the loop's status).
+/// for `$(...)` when the substitution exits non-zero (the body is then
+/// skipped and that status becomes the loop's status).
 priv fn for_items(source: ForSource, mut ctx: ExecCtx, stdin: Vec<u8>) -> (Vec<str>, Option<i32>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ScriptError } {
     match source {
-        .Words(words) => {
-            let items: Vec<str> = []
-            for word in words {
-                for expanded in expand_word(word, mut ctx, stdin)? {
-                    items.push(expanded.clone())
-                }
-            }
-            (items, .None)
-        }
         .Range(word) => {
             let text = expand_to_string(word, mut ctx, stdin)?
             (range_items(text.trim(), ctx.max_loop)?, .None)
         }
-        .LinesFile(word) => {
-            let target = expand_to_string(word, mut ctx, stdin)?
-            let bytes = read_file_bytes(resolve_path(ctx, target))?
-            (split_text_lines(std.text.from_utf8_lossy(bytes)), .None)
+        .ListLiteral(words) => {
+            let items: Vec<str> = []
+            for item_word in list_literal_items(words) {
+                items.push(expand_to_string(item_word, mut ctx, stdin)?)
+            }
+            (items, .None)
         }
-        .LinesCmd(word) => {
+        .Args => (ctx.positional.clone(), .None),
+        .CmdLines(word) => {
             let text = expand_to_string(word, mut ctx, stdin)?
             // `run_cmdsub` records the producer's status in `last_status`.
             if ctx.last_status != 0 {
@@ -1268,11 +1529,68 @@ priv fn for_items(source: ForSource, mut ctx: ExecCtx, stdin: Vec<u8>) -> (Vec<s
                 (split_text_lines(text), .None)
             }
         }
-        .Glob(word) => {
-            let pattern = expand_to_string(word, mut ctx, stdin)?
-            (glob_items(pattern, ctx), .None)
+    }
+}
+
+/// Splits the fragment words of a list literal (`["a", "b"]`) into one
+/// item word per element: top-level commas separate items, and the
+/// surrounding `[`/`]` brackets are dropped. Quoted/bracketed segments
+/// stay intact as item parts.
+priv fn list_literal_items(words: Vec<Word>) -> Vec<Word> {
+    let items: Vec<Word> = []
+    let current: Vec<WordPart> = []
+    let active = false
+    let first_segment = true
+    for word in words {
+        for part in word.parts.clone() {
+            match part {
+                .Literal(text) => {
+                    let piece = text.clone()
+                    let run_start = 0u64
+                    let i = 0u64
+                    // Slice whole literal runs between the ASCII delimiter
+                    // bytes `[`, `,`, and `]`: each delimiter is a single
+                    // byte, so run boundaries always sit on UTF-8 char
+                    // boundaries even for non-ASCII items (`café`).
+                    while i < piece.len() {
+                        let ch = piece.byte(i)
+                        let leading_open = ch == 91u8 && first_segment && i == run_start && run_start == 0u64
+                        let trailing_close = ch == 93u8 && i + 1u64 == piece.len()
+                        if ch == 44u8 || leading_open || trailing_close {
+                            if i > run_start {
+                                current.push(.Literal(piece[run_start..i].clone()))
+                                active = true
+                            }
+                            if ch == 44u8 {
+                                if active || !current.is_empty() {
+                                    items.push(Word { parts: std.mem.take(mut current), plain: .None, quoted: true })
+                                    active = false
+                                }
+                            }
+                            i = i + 1u64
+                            run_start = i
+                            continue
+                        }
+                        i = i + 1u64
+                    }
+                    if piece.len() > run_start {
+                        current.push(.Literal(piece[run_start..piece.len()].clone()))
+                        active = true
+                    }
+                    first_segment = false
+                }
+                other => {
+                    current.push(other.clone())
+                    active = true
+                    first_segment = false
+                }
+            }
         }
     }
+    if active || !current.is_empty() {
+        items.push(Word { parts: current, plain: .None, quoted: true })
+    }
+    items
 }
 
 /// Parses `lo..hi` / `lo..=hi` and generates the (budget-capped) items.
@@ -1528,23 +1846,79 @@ priv fn exec_switch(expr: SwitchExpr, mut ctx: ExecCtx, stdin: Vec<u8>) -> (i32,
     (code, .None)
 }
 
-/// Executes a `try`/`catch` (scalar failures only; errors propagate).
+/// Executes `try { BODY } catch [(VAR)] { ... }`: the body stops at its
+/// first non-zero status (or runtime failure), and the first catch arm
+/// runs with `$err.code` (exit code as a string) and `$err.message`
+/// bound (also as `$VAR.code`/`$VAR.message` for a named variable).
 priv fn exec_try(expr: TryExpr, mut ctx: ExecCtx, stdin: Vec<u8>) -> (i32, Control) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ScriptError } {
     ctx.suppress_ff = ctx.suppress_ff + 1u64
-    let (code, control) = exec_statements_trap(expr.body, mut ctx, stdin)?
+    let outcome: Result<(i32, Control), ScriptError> = try {
+        .Ok(exec_statements_trap(expr.body, mut ctx, stdin)?)
+    } catch {
+        err => .Err(err),
+    }
     ctx.suppress_ff = ctx.suppress_ff - 1u64
-    if control != .None {
-        return (code, control)
-    }
-    if code == 0 {
-        return (0i32, .None)
-    }
-    for catch in expr.catches.clone() {
-        if catch.codes.is_empty() || catch.codes.contains(code.to_i64()) {
-            return exec_statements(catch.body, mut ctx, stdin, true)?
+    let (code, control, fail_message) = match outcome {
+        .Ok((body_code, body_control)) => {
+            if body_control != .None {
+                return (body_code, body_control)
+            }
+            if body_code == 0 {
+                return (0i32, .None)
+            }
+            (body_code, Control.None, "command exited with code ${body_code}")
+        }
+        .Err(err) => {
+            match err.clone() {
+                .LoopLimitExceeded => fail err,
+                .Timeout => fail err,
+                _ => {}
+            }
+            let message = err.describe()
+            (1i32, Control.None, message)
         }
     }
-    (code, .None)
+    let _ = control
+    let catch_arm = expr.catches[0u64].clone()
+    let saved_code = ctx.err_code.clone()
+    let saved_message = ctx.err_message.clone()
+    let saved_var = ctx.err_var.clone()
+    let saved_has = ctx.has_err
+    let bind_name = if catch_arm.var.is_empty() { "err" } else { catch_arm.var.clone() }
+    let saved_local = lookup_local(ctx, bind_name)
+    ctx.err_code = "${code}"
+    ctx.err_message = fail_message.clone()
+    ctx.err_var = bind_name.clone()
+    ctx.has_err = true
+    set_catch_local(mut ctx, bind_name, fail_message)
+    let catch_outcome: Result<(i32, Control), ScriptError> = try {
+        .Ok(exec_statements(catch_arm.body, mut ctx, stdin, true)?)
+    } catch {
+        err => .Err(err),
+    }
+    // Restore on both exits so a failing catch arm never leaks the
+    // inner error state (or its local) into an outer catch/script.
+    ctx.err_code = saved_code
+    ctx.err_message = saved_message
+    ctx.err_var = saved_var
+    ctx.has_err = saved_has
+    drop_local(mut ctx, bind_name)
+    match saved_local {
+        .Some((value, mutable)) => {
+            ctx.locals.push((bind_name.clone(), value.clone(), mutable))
+        }
+        .None => {}
+    }
+    match catch_outcome {
+        .Ok((catch_code, catch_control)) => (catch_code, catch_control),
+        .Err(err) => fail err,
+    }
+}
+
+/// Binds the catch variable (or the mutable err-field holder) as a local.
+priv fn set_catch_local(mut ctx: ExecCtx, name: str, message: str) {
+    drop_local(mut ctx, name)
+    ctx.locals.push((name.clone(), message.clone(), false))
 }
 
 /// Evaluates a condition to a boolean.
@@ -1645,17 +2019,38 @@ priv fn test_x_allows(path: str, is_file: bool, mode: u16, is_windows: bool) -> 
     mode == 0u16 || mode & 0o111u16 != 0u16
 }
 
-/// Evaluates a unary test operator against an expanded operand.
+/// Evaluates a unary test/predicate operator against an expanded
+/// operand. Short aliases (`-e`, `-f`, ...) and VaelShell predicate
+/// names (`path-exists`, `is-file`, ...) share one implementation.
 priv fn test_unary(op: str, operand: str, ctx: ExecCtx) -> bool needs { std.sys.Fs } {
+    // An empty path operand never stats the working directory.
+    if operand.is_empty()
+        && (op == "-f" || op == "is-file" || op == "-d" || op == "is-dir" || op == "-s"
+            || op == "-L" || op == "is-symlink" || op == "-x" || op == "is-executable"
+            || op == "-r" || op == "is-readable" || op == "-w" || op == "is-writable") {
+        return false
+    }
     match op.clone() {
         "-z" => operand.is_empty(),
+        "is-empty" => operand.is_empty(),
         "-n" => !operand.is_empty(),
-        "-e" => operand.is_empty() == false && (is_null_device(operand) || file_exists(resolve_path(ctx, operand))),
+        "is-not-empty" => !operand.is_empty(),
+        "-e" => operand.is_empty() == false && (is_null_device(operand) || lstat_of(resolve_path(ctx, operand)).is_some()),
+        "path-exists" => operand.is_empty() == false && (is_null_device(operand) || lstat_of(resolve_path(ctx, operand)).is_some()),
+        "exists" => operand.is_empty() == false && (is_null_device(operand) || lstat_of(resolve_path(ctx, operand)).is_some()),
         "-f" => match stat_of(resolve_path(ctx, operand)) {
             .Some(st) => st.kind is .File,
             .None => false,
         },
+        "is-file" => match stat_of(resolve_path(ctx, operand)) {
+            .Some(st) => st.kind is .File,
+            .None => false,
+        },
         "-d" => match stat_of(resolve_path(ctx, operand)) {
+            .Some(st) => st.kind is .Dir,
+            .None => false,
+        },
+        "is-dir" => match stat_of(resolve_path(ctx, operand)) {
             .Some(st) => st.kind is .Dir,
             .None => false,
         },
@@ -1667,8 +2062,32 @@ priv fn test_unary(op: str, operand: str, ctx: ExecCtx) -> bool needs { std.sys.
             .Some(st) => st.kind is .Symlink,
             .None => false,
         },
+        "is-symlink" => match lstat_of(resolve_path(ctx, operand)) {
+            .Some(st) => st.kind is .Symlink,
+            .None => false,
+        },
         "-x" => match stat_of(resolve_path(ctx, operand)) {
             .Some(st) => test_x_allows(operand, st.kind is .File, st.mode, host_is_windows()),
+            .None => false,
+        },
+        "is-executable" => match stat_of(resolve_path(ctx, operand)) {
+            .Some(st) => test_x_allows(operand, st.kind is .File, st.mode, host_is_windows()),
+            .None => false,
+        },
+        "-r" => match stat_of(resolve_path(ctx, operand)) {
+            .Some(st) => st.mode == 0u16 || st.mode & 0o444u16 != 0u16,
+            .None => false,
+        },
+        "is-readable" => match stat_of(resolve_path(ctx, operand)) {
+            .Some(st) => st.mode == 0u16 || st.mode & 0o444u16 != 0u16,
+            .None => false,
+        },
+        "-w" => match stat_of(resolve_path(ctx, operand)) {
+            .Some(st) => st.mode == 0u16 || st.mode & 0o222u16 != 0u16,
+            .None => false,
+        },
+        "is-writable" => match stat_of(resolve_path(ctx, operand)) {
+            .Some(st) => st.mode == 0u16 || st.mode & 0o222u16 != 0u16,
             .None => false,
         },
         _ => false,
@@ -1788,81 +2207,82 @@ priv fn compare_condition(a: str, op: str, b: str) -> bool {
     }
 }
 
-/// Executes a simple command (assignments and/or words).
+/// Executes a simple command. Leading quoted `"KEY=VALUE"` words are
+/// per-command environment overrides (VaelShell form): they apply only
+/// for this command (including argument expansion) and are restored
+/// afterwards. Bare `NAME=VALUE` prefixes are not overrides.
 priv fn exec_simple(command: SimpleCommand, mut ctx: ExecCtx, stdin: Vec<u8>) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ScriptError } {
-    let assignments = command.assignments.clone()
-    if command.words.is_empty() {
-        for (name, value_word) in assignments {
-            let value = expand_to_string(value_word, mut ctx, stdin)?
-            ctx_set_var(mut ctx, name, value)?
-        }
+    let words = command.words.clone()
+    if words.is_empty() {
         return 0i32
     }
-    let argv: Vec<str> = []
-    for word in command.words.clone() {
-        for piece in expand_word(word, mut ctx, stdin)? {
-            argv.push(piece.clone())
+    let overrides: Vec<(str, str)> = []
+    let prefix = 0u64
+    while prefix + 1u64 < words.len() {
+        let word = words[prefix].clone()
+        if !word.quoted {
+            break
         }
-    }
-    if argv.is_empty() {
-        return 127i32
-    }
-    // Command-scoped assignments: expand in the current scope, apply,
-    // run, then restore the enclosing environment. The enclosing
-    // environment is only cloned when assignments actually exist.
-    let has_assignments = !assignments.is_empty()
-    let saved_entries = if has_assignments { ctx.env_entries.clone() } else { [] }
-    for (name, value_word) in assignments {
-        let value = expand_to_string(value_word, mut ctx, stdin)?
-        ctx_set_var(mut ctx, name, value)?
-    }
-    let name = argv[0u64].clone()
-    let args = argv.slice(1u64, argv.len())
-    let code = dispatch_command(name, args, mut ctx, stdin)?
-    if has_assignments {
-        ctx.env_entries = saved_entries
-    }
-    code
-}
-
-/// Whether `word` is exactly `"$@"` (or bare `$@`), expanding to many args.
-priv fn is_at_word(word: Word) -> bool {
-    if word.parts.len() != 1u64 {
-        return false
-    }
-    match word.parts[0u64].clone() {
-        .Var { name, op: .None, .. } if name == "@" => true,
-        .DoubleQuoted(inner) => {
-            if inner.len() == 1u64 {
-                match inner[0u64].clone() {
-                    .Var { name, op: .None, .. } if name == "@" => true,
-                    _ => false,
+        let text = expand_to_string(word, mut ctx, stdin)?
+        match find_byte_in(text, 61u8) {
+            .Some(index) if index > 0u64 => {
+                let key = text[0..index].clone()
+                if !valid_var_name(key) {
+                    break
                 }
-            } else {
-                false
+                overrides.push((key.clone(), text[index + 1u64..text.len()].clone()))
+                prefix = prefix + 1u64
             }
+            _ => break,
         }
-        _ => false,
+    }
+    // Validate every override before mutating any script state, so a
+    // rejected later override cannot leak an earlier one.
+    for (key, value) in overrides.clone() {
+        if is_runtime_name(key) {
+            fail ScriptError.RuntimeError { message: "invalid per-command environment override" }
+        }
+        if contains_nul(value) {
+            fail ScriptError.RuntimeError { message: "invalid per-command environment override" }
+        }
+    }
+    let saved_entries = if overrides.is_empty() { [] } else { ctx.env_entries.clone() }
+    let saved_locals = if overrides.is_empty() { [] } else { ctx.locals.clone() }
+    for (key, value) in overrides.clone() {
+        ctx.env_entries = entries_with(ctx.env_entries, key, value)
+        drop_local(mut ctx, key)
+    }
+    let outcome: Result<i32, ScriptError> = try {
+        let argv: Vec<str> = []
+        let wi = prefix
+        while wi < words.len() {
+            argv.push(expand_to_string(words[wi].clone(), mut ctx, stdin)?)
+            wi = wi + 1u64
+        }
+        let code = if argv.is_empty() {
+            127i32
+        } else {
+            let name = argv[0u64].clone()
+            let args = argv.slice(1u64, argv.len())
+            dispatch_command(name, args, mut ctx, stdin)?
+        }
+        .Ok(code)
+    } catch {
+        err => .Err(err),
+    }
+    if !overrides.is_empty() {
+        ctx.env_entries = saved_entries
+        ctx.locals = saved_locals
+    }
+    match outcome {
+        .Ok(code) => code,
+        .Err(err) => fail err,
     }
 }
 
-/// Expands a word to zero or more arguments (`"$@"` yields positional args).
-priv fn expand_word(word: Word, mut ctx: ExecCtx, stdin: Vec<u8>) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ScriptError } {
-    if is_at_word(word) {
-        ctx.positional.clone()
-    } else {
-        let text = expand_parts(word.parts, mut ctx, stdin)?
-        [text]
-    }
-}
-
-/// Expands a word to exactly one string (embedded `$@` joins with spaces).
+/// Expands a word to exactly one string.
 priv fn expand_to_string(word: Word, mut ctx: ExecCtx, stdin: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ScriptError } {
-    if is_at_word(word) {
-        std.text.join(ctx.positional, " ")
-    } else {
-        expand_parts(word.parts, mut ctx, stdin)?
-    }
+    expand_parts(word.parts, mut ctx, stdin)?
 }
 
 /// Expands word parts to one string.
@@ -1881,11 +2301,6 @@ priv fn expand_parts(parts: Vec<WordPart>, mut ctx: ExecCtx, stdin: Vec<u8>) -> 
                 ctx.depth = ctx.depth - 1u64
                 out.push(text)
             }
-            .Arith(expr) => {
-                let vars = arith_vars(ctx)
-                let value = eval_arith_with(expr, vars)?
-                out.push("${value}")
-            }
             .CmdSub(source) => {
                 let text = run_cmdsub(source, mut ctx, stdin)?
                 out.push(text)
@@ -1901,38 +2316,77 @@ priv fn expand_parts(parts: Vec<WordPart>, mut ctx: ExecCtx, stdin: Vec<u8>) -> 
 
 /// Builds the variable snapshot for arithmetic evaluation. Keys are
 /// script/env-controlled, so the snapshot is a hash-flood-resistant
-/// `std.SecureMap`, never a plain `Map`.
+/// `std.SecureMap`, never a plain `Map`. Locals shadow environment
+/// entries; runtime facts (`LAST_EXIT_CODE`, `PWD`, `CWD`) are included.
 priv fn arith_vars(ctx: ExecCtx) -> std.SecureMap<str, str> {
     let vars = fresh_arith_vars()
     for (key, value) in ctx.env_entries.clone() {
         vars.insert(key.clone(), value.clone())
     }
-    for fact in ["VAEL_OS", "VAEL_ARCH", "VAEL_OS_FAMILY", "VAEL_EXE_SUFFIX", "VAEL_PATH_SEP"] {
-        match runtime_fact(fact) {
+    for (key, value, _mutable) in ctx.locals.clone() {
+        vars.insert(key.clone(), value.clone())
+    }
+    vars.insert("LAST_EXIT_CODE", "${ctx.last_status}")
+    vars.insert("PWD", cwd_text(ctx))
+    vars.insert("CWD", cwd_text(ctx))
+    for prop in ["OS", "ARCH", "OS_FAMILY", "EXE_SUFFIX", "PATH_SEP"] {
+        match host_fact(prop) {
             .Some(value) => {
-                vars.insert(fact.clone(), value.clone())
+                vars.insert("host.${prop}".clone(), value.clone())
             }
             .None => {}
         }
     }
-    vars.insert("?", "${ctx.last_status}")
-    vars.insert("EXIT_CODE", "${ctx.last_status}")
-    vars.insert("#", "${ctx.positional.len()}")
-    vars.insert("0", "vrun")
-    let i = 0u64
-    while i < ctx.positional.len() {
-        vars.insert("${i + 1u64}", ctx.positional[i].clone())
-        i = i + 1u64
+    if ctx.has_err {
+        vars.insert("err.code", ctx.err_code.clone())
+        vars.insert("err.message", ctx.err_message.clone())
     }
     vars
 }
 
+/// Fallback for a greedy dotted/indexed reference whose full form does
+/// not resolve (`$name.txt`, `$name[0]`): look up the plain head name
+/// and keep the suffix as literal text. Runtime roots (`host`/`env`/
+/// `err`/`args`) and the active catch variable never fall back, so
+/// `$host.OS`, `$env.KEY`, `$err.code`, `$<catch>.code`, and
+/// `$args[i]` keep their exact full-form semantics.
+priv fn dotted_suffix_fallback(ctx: ExecCtx, name: str) -> Option<str> {
+    if name.starts_with("host.") || name.starts_with("env.") || name.starts_with("err.") || name.starts_with("args[") {
+        return .None
+    }
+    let cut = match (find_byte_in(name, 46u8), find_byte_in(name, 91u8)) {
+        (.Some(d), .Some(b)) => if d < b { d } else { b },
+        (.Some(d), .None) => d,
+        (.None, .Some(b)) => b,
+        (.None, .None) => return .None,
+    }
+    if cut == 0u64 {
+        return .None
+    }
+    let head = name[0..cut].clone()
+    if head == "host" || head == "env" || head == "err" || head == "args" {
+        return .None
+    }
+    if !ctx.err_var.is_empty() && head == ctx.err_var {
+        return .None
+    }
+    match lookup_var(ctx, head) {
+        .Some(value) => {
+            let out = value.clone()
+            out.push(name[cut..name.len()].clone())
+            .Some(out)
+        }
+        .None => .None,
+    }
+}
+
 /// Expands one variable reference (with its operator, if any).
 priv fn expand_var(name: str, op: VarOp, operand: Vec<WordPart>, mut ctx: ExecCtx, stdin: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ScriptError } {
-    if name == "@" {
-        return std.text.join(ctx.positional, " ")
+    let value: Option<str> = match lookup_var(ctx, name) {
+        .Some(text) => Option.Some(text),
+        .None if op == .None => dotted_suffix_fallback(ctx, name),
+        .None => Option.None,
     }
-    let value = lookup_var(ctx, name)
     let present = value.is_some()
     let nonempty = match value.clone() {
         .Some(text) => !text.is_empty(),
@@ -1952,7 +2406,7 @@ priv fn expand_var(name: str, op: VarOp, operand: Vec<WordPart>, mut ctx: ExecCt
                 current
             } else {
                 let fallback = expand_operand(operand, mut ctx, stdin)?
-                ctx_set_var(mut ctx, name, fallback)?
+                assign_param_default(mut ctx, name, fallback)?
                 fallback
             }
         }
@@ -1961,7 +2415,7 @@ priv fn expand_var(name: str, op: VarOp, operand: Vec<WordPart>, mut ctx: ExecCt
                 current
             } else {
                 let fallback = expand_operand(operand, mut ctx, stdin)?
-                ctx_set_var(mut ctx, name, fallback)?
+                assign_param_default(mut ctx, name, fallback)?
                 fallback
             }
         }
@@ -2000,12 +2454,408 @@ priv fn expand_operand(operand: Vec<WordPart>, mut ctx: ExecCtx, stdin: Vec<u8>)
     text
 }
 
+/// Assigns a `${NAME:=word}` / `${NAME=word}` default: updates a mutable
+/// local when one exists, otherwise sets the environment entry (the
+/// historical parameter-expansion behaviour). Dotted/indexed names and
+/// immutable locals follow `assign_var` failure rules.
+priv fn assign_param_default(mut ctx: ExecCtx, name: str, value: str) -> () fails { ScriptError } {
+    if name.contains(".") || name.contains("[") {
+        assign_var(mut ctx, name, value)?
+        return ()
+    }
+    let mutable_local = match lookup_local(ctx, name) {
+        .Some((_v, mutable)) => mutable,
+        .None => true,
+    }
+    if has_local(ctx, name) && !mutable_local {
+        fail ScriptError.RuntimeError { message: "cannot assign to an immutable variable" }
+    }
+    if has_local(ctx, name) {
+        assign_var(mut ctx, name, value)?
+        return ()
+    }
+    ctx_set_var(mut ctx, name, value)?
+    ()
+}
+
+/// Evaluates a declaration/assignment right-hand side (words) to a string:
+/// call form (`name(args)`), arithmetic expressions (`1 + 2`, `$x + 1`,
+/// parenthesised forms), or plain expansion with space joining.
+/// Arithmetic is recognised from the *unquoted* source words only:
+/// a quoted word (`"1+2"`, `"2026/12/31"`, `"+"`) always stays a
+/// string, and `$var` values are strict-parsed and bound under
+/// generated placeholder names instead of being spliced into the
+/// arithmetic text.
+priv fn eval_expr_words(words: Vec<Word>, mut ctx: ExecCtx, stdin: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ScriptError } {
+    if words.is_empty() {
+        return ""
+    }
+    // Call form: `name "(" args... ")"` as the whole expression. The
+    // paren matching the opener must close exactly at the last word,
+    // so `f(a) + g(b)` is not one call across separate parens.
+    if words.len() >= 2u64 {
+        match words[0u64].plain.clone() {
+            .Some(name) if !words[0u64].quoted => {
+                if words[1u64].is_plain("(") && rhs_is_whole_call(words) {
+                    return eval_call_expr(name, words, mut ctx, stdin)?
+                }
+            }
+            _ => {}
+        }
+    }
+    // Any command substitution: expand and join (its own `$(expr)`
+    // arithmetic detection runs inside).
+    if words_have_cmdsub(words) {
+        let expanded_sub: Vec<str> = []
+        for word in words.clone() {
+            expanded_sub.push(expand_to_string(word, mut ctx, stdin)?)
+        }
+        return std.text.join(expanded_sub, " ")
+    }
+    // Arithmetic candidate from unquoted source words (skeleton tokens
+    // with `$var` parts replaced by placeholders, never raw values).
+    let has_quoted = words_have_quoted(words)
+    if !has_quoted {
+        match math_skeleton_tokens(words) {
+            .Some(tokens) => {
+                if rhs_is_arith_candidate(tokens) {
+                    let vars = arith_vars(ctx)
+                    match math_resolved_source(words, mut ctx, stdin, mut vars)? {
+                        .Some(source) => {
+                            let value = eval_arith_with(source, move vars)?
+                            return "${value}"
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    let expanded: Vec<str> = []
+    for word in words.clone() {
+        expanded.push(expand_to_string(word, mut ctx, stdin)?)
+    }
+    std.text.join(expanded, " ")
+}
+
+/// Whether the `(` at `words[1]` closes exactly at the final word.
+priv fn rhs_is_whole_call(words: Vec<Word>) -> bool {
+    let depth = 0u64
+    let i = 1u64
+    let last = words.len() - 1u64
+    while i < words.len() {
+        if words[i].is_plain("(") {
+            depth = depth + 1u64
+        } else if words[i].is_plain(")") {
+            if depth == 0u64 {
+                return false
+            }
+            depth = depth - 1u64
+            if depth == 0u64 && i != last {
+                return false
+            }
+        }
+        i = i + 1u64
+    }
+    depth == 0u64
+}
+
+/// Whether any RHS word is quoted (quoted words are never arithmetic).
+priv fn words_have_quoted(words: Vec<Word>) -> bool {
+    for word in words {
+        if word.quoted {
+            return true
+        }
+    }
+    false
+}
+
+/// Builds one skeleton token per word: literal text as written, with
+/// each `$var` part replaced by a generated `$__arith<N>` placeholder
+/// (counter restarts per rebuild, matching `math_resolved_source`).
+/// Returns `.None` for parts that cannot appear in arithmetic source.
+priv fn math_skeleton_tokens(words: Vec<Word>) -> Option<Vec<str>> {
+    let tokens: Vec<str> = []
+    let counter = 0u64
+    for word in words {
+        let token = ""
+        for part in word.parts {
+            match part {
+                .Literal(text) => token.push(text),
+                .Var { .. } => {
+                    token.push("$")
+                    token.push("__arith${counter}")
+                    counter = counter + 1u64
+                }
+                _ => return .None,
+            }
+        }
+        tokens.push(token.clone())
+    }
+    .Some(tokens)
+}
+
+/// Builds the resolved arithmetic source for skeleton-eligible words:
+/// literals as written, `$var` parts strict-parsed as `i64` and bound
+/// under the same `$__arith<N>` placeholders in `vars`.
+priv fn math_resolved_source(words: Vec<Word>, mut ctx: ExecCtx, stdin: Vec<u8>, mut vars: std.SecureMap<str, str>) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ScriptError } {
+    let out = ""
+    let counter = 0u64
+    let first_word = true
+    for word in words {
+        if !first_word {
+            out.push(" ")
+        }
+        first_word = false
+        for part in word.parts.clone() {
+            match part.clone() {
+                .Literal(text) => out.push(text),
+                .Var { .. } => {
+                    ctx.depth = ctx.depth + 1u64
+                    let expanded = expand_parts([part.clone()], mut ctx, stdin)?
+                    ctx.depth = ctx.depth - 1u64
+                    let value = strict_math_value(expanded)?
+                    let ph = "__arith${counter}"
+                    vars.insert(ph.clone(), "${value}")
+                    out.push("$")
+                    out.push(ph)
+                    counter = counter + 1u64
+                }
+                _ => return .None,
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// Whether skeleton tokens form an arithmetic RHS: a standalone
+/// unquoted operator token between operands, a joined digit/`(`
+/// led expression (`2 *x`), or a single digit/`(`/`$`-led token
+/// containing an operator (`1+2`, `$__arith0+1`).
+priv fn rhs_is_arith_candidate(tokens: Vec<str>) -> bool {
+    if tokens.is_empty() {
+        return false
+    }
+    if tokens.len() == 1u64 {
+        let token = tokens[0u64].clone()
+        if single_token_arith_candidate(token) {
+            return true
+        }
+        if !token.is_empty() && token.byte(0u64) == 36u8 && arith_charset_ok(token) {
+            let i = 0u64
+            while i < token.len() {
+                match token.byte(i) {
+                    43u8 | 42u8 | 47u8 | 37u8 | 60u8 | 62u8 | 61u8 | 38u8 | 124u8 | 94u8 => return true,
+                    _ => {}
+                }
+                i = i + 1u64
+            }
+        }
+        return false
+    }
+    if expanded_has_operator(tokens) && tokens_have_operand(tokens) {
+        return true
+    }
+    joined_arith_candidate(tokens)
+}
+
+/// Whether any token is a non-operator operand.
+priv fn tokens_have_operand(tokens: Vec<str>) -> bool {
+    for token in tokens {
+        if !is_arith_operator_token(token) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether any word (recursively) contains a command substitution.
+priv fn words_have_cmdsub(words: Vec<Word>) -> bool {
+    for word in words {
+        if expr_parts_have_cmdsub(word.parts) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `parts` (recursively) contain a command substitution.
+priv fn expr_parts_have_cmdsub(parts: Vec<WordPart>) -> bool {
+    for part in parts {
+        match part {
+            .CmdSub(_) => return true,
+            .DoubleQuoted(inner) => {
+                if expr_parts_have_cmdsub(inner) {
+                    return true
+                }
+            }
+            .Var { operand, .. } => {
+                if expr_parts_have_cmdsub(operand) {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `token` is a standalone arithmetic operator.
+priv fn is_arith_operator_token(token: str) -> bool {
+    match token.clone() {
+        "+" => true,
+        "-" => true,
+        "*" => true,
+        "/" => true,
+        "%" => true,
+        "==" => true,
+        "!=" => true,
+        "<" => true,
+        "<=" => true,
+        ">" => true,
+        ">=" => true,
+        "&&" => true,
+        "||" => true,
+        "&" => true,
+        "|" => true,
+        "^" => true,
+        "<<" => true,
+        ">>" => true,
+        "~" => true,
+        _ => false,
+    }
+}
+
+/// Whether any token is a standalone arithmetic operator.
+priv fn expanded_has_operator(tokens: Vec<str>) -> bool {
+    for token in tokens.clone() {
+        if is_arith_operator_token(token) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a single token is an arithmetic candidate (`1+2`,
+/// `(1+2)`, `2*3`, ...). Hyphenated plain names are excluded:
+/// subtraction needs whitespace, so `my-file` stays a plain string.
+priv fn single_token_arith_candidate(token: str) -> bool {
+    if token.is_empty() {
+        return false
+    }
+    let first = token.byte(0u64)
+    let digit_start = first >= 48u8 && first <= 57u8
+    let paren_start = first == 40u8
+    if !digit_start && !paren_start {
+        return false
+    }
+    let i = 0u64
+    while i < token.len() {
+        match token.byte(i) {
+            43u8 | 42u8 | 47u8 | 37u8 | 60u8 | 62u8 | 61u8 | 38u8 | 124u8 | 94u8 => return true,
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Whether multi-word source tokens joined together form an
+/// arithmetic candidate (`( 1+2 )`, `2 *x`): arithmetic charset, a
+/// digit/`(` start, and an operator character somewhere.
+priv fn joined_arith_candidate(tokens: Vec<str>) -> bool {
+    if tokens.is_empty() {
+        return false
+    }
+    let first = tokens[0u64].clone()
+    if first.is_empty() {
+        return false
+    }
+    let first_byte = first.byte(0u64)
+    if !((first_byte >= 48u8 && first_byte <= 57u8) || first_byte == 40u8) {
+        return false
+    }
+    let joined = std.text.join(tokens, " ")
+    if !arith_charset_ok(joined) {
+        return false
+    }
+    let i = 0u64
+    while i < joined.len() {
+        match joined.byte(i) {
+            43u8 | 42u8 | 47u8 | 37u8 | 60u8 | 62u8 | 61u8 | 38u8 | 124u8 | 94u8 => return true,
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Evaluates a whole-expression call `name(args...)`: predicates yield
+/// `"true"`/`"false"` from their status; other builtins yield their
+/// captured stdout (trailing newlines removed).
+priv fn eval_call_expr(name: str, words: Vec<Word>, mut ctx: ExecCtx, stdin: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ScriptError } {
+    let groups: Vec<Vec<Word>> = []
+    let current: Vec<Word> = []
+    let i = 2u64
+    while i + 1u64 < words.len() {
+        let word = words[i].clone()
+        match strip_trailing_comma(word) {
+            .Some((stripped, separator)) if separator => {
+                if !stripped.parts.is_empty() {
+                    current.push(stripped.clone())
+                }
+                groups.push(std.mem.take(mut current))
+            }
+            _ => {
+                if word.is_plain(",") {
+                    groups.push(std.mem.take(mut current))
+                } else {
+                    current.push(word.clone())
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if !current.is_empty() {
+        groups.push(current.clone())
+    }
+    let args: Vec<str> = []
+    for group in groups.clone() {
+        if group.is_empty() {
+            continue
+        }
+        let pieces: Vec<str> = []
+        for word in group.clone() {
+            pieces.push(expand_to_string(word, mut ctx, stdin)?)
+        }
+        args.push(std.text.join(pieces, " "))
+    }
+    let saved_out = std.mem.take(mut ctx.out)
+    let saved_truncated = ctx.out_truncated
+    ctx.out_truncated = false
+    let code = dispatch_command(name, args, mut ctx, stdin)?
+    let captured = std.mem.take(mut ctx.out)
+    let captured_truncated = ctx.out_truncated
+    ctx.out = saved_out
+    ctx.out_truncated = saved_truncated || captured_truncated
+    if is_predicate_name(name) || is_test_op(name) {
+        if code == 0 { return "true" }
+        return "false"
+    }
+    trim_trailing_newlines(std.text.from_utf8_lossy(captured))
+}
+
 /// Runs a command substitution: parses and runs the inner script in an
 /// isolated scope; returns its stdout (trailing newlines removed) as text;
 /// inner stderr goes to the active stderr route.
 priv fn run_cmdsub(source: str, mut ctx: ExecCtx, stdin: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ScriptError } {
     if ctx.depth >= 32u64 {
         fail ScriptError.RuntimeError { message: "command substitution nesting too deep" }
+    }
+    match try_cmdsub_arith(source, mut ctx, stdin)? {
+        .Some(text) => return text,
+        .None => {}
     }
     let script = parse_script(source)?
     let sub_ctx = isolated_ctx(ctx)
@@ -2017,6 +2867,336 @@ priv fn run_cmdsub(source: str, mut ctx: ExecCtx, stdin: Vec<u8>) -> str needs {
     ctx.last_status = code
     ctx_append_err_from(mut ctx, sub_ctx.err, sub_ctx.err_truncated)
     trim_trailing_newlines(std.text.from_utf8_lossy(sub_ctx.out.clone()))
+}
+
+/// The strict integer value of an expanded arithmetic operand: an
+/// empty expansion reads as `0`, trimmed decimal text parses as
+/// `i64`, and anything else (`"notanumber"`, `"b"`, `"2 + 3"`) fails
+/// with `ArithmeticError`. The value is never re-lexed as source, so
+/// there is no textual splicing or precedence injection.
+priv fn strict_math_value(expanded: str) -> i64 fails { ScriptError } {
+    let trimmed = expanded.trim()
+    if trimmed.is_empty() {
+        return 0i64
+    }
+    match parse_plain_i64(trimmed) {
+        .Some(value) => value,
+        .None => fail arith_fail("non-numeric variable value in arithmetic expression"),
+    }
+}
+
+/// Detects an arithmetic form inside `$( ... )` and evaluates it.
+/// The legacy `$(( ... ))` spelling (content wholly wrapped in one
+/// parenthesis pair) is rejected with a parse error. Arithmetic is
+/// recognised only when the whole content lexes cleanly as one
+/// arithmetic expression (see `cmdsub_arith_candidate`); shell forms
+/// (`pwd | cat`, `false || true`, redirects, bare command words)
+/// fall through to ordinary command substitution. Once recognised,
+/// arithmetic failures (division by zero, non-numeric operands,
+/// overflow) propagate as `ArithmeticError` instead of falling back
+/// to running the content as a command.
+priv fn try_cmdsub_arith(source: str, mut ctx: ExecCtx, stdin: Vec<u8>) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ScriptError } {
+    let text = source.trim()
+    if text.is_empty() || !arith_charset_ok(text) {
+        return .None
+    }
+    if text.byte(0u64) == 40u8 {
+        match matching_paren(text) {
+            .Some(close) if close + 1u64 == text.len() => {
+                let inner = text[1..text.len() - 1u64].clone()
+                if cmdsub_arith_candidate(inner, ctx) {
+                    fail parse_error("`$((...))` arithmetic form was removed; use `$(...)`")
+                }
+                return .None
+            }
+            _ => {}
+        }
+    }
+    if !cmdsub_arith_candidate(text, ctx) {
+        return .None
+    }
+    // Resolve `$var` references without splicing their raw values into
+    // the arithmetic source: each value is strict-parsed as `i64` and
+    // bound under a generated placeholder name in the vars snapshot.
+    let vars = arith_vars(ctx)
+    let counter = 0u64
+    let expanded_text = ""
+    let bytes = std.bytes.of_str(text)
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 36u8 && i + 1u64 < text.len() {
+            let next = text.byte(i + 1u64)
+            if next == 40u8 {
+                return .None
+            }
+            if is_name_start(next) || next == 123u8 {
+                let lx = Lexer { src: text.clone(), bytes: bytes.clone(), pos: i, line: 1u64, line_start: 0u64, tokens: [], pending: [], depth: 0u64 }
+                let part = parse_dollar(mut lx)?
+                let end = lx.pos
+                ctx.depth = ctx.depth + 1u64
+                let expanded = expand_parts([part], mut ctx, stdin)?
+                ctx.depth = ctx.depth - 1u64
+                let value = strict_math_value(expanded)?
+                let ph = "__arith${counter}"
+                vars.insert(ph.clone(), "${value}")
+                expanded_text.push("$")
+                expanded_text.push(ph)
+                counter = counter + 1u64
+                i = end
+                continue
+            }
+        }
+        expanded_text.push_scalar(b.to_u32())
+        i = i + 1u64
+    }
+    let value = eval_arith_with(expanded_text, move vars)?
+    ctx.last_status = 0
+    .Some("${value}")
+}
+
+/// Whether `text` uses only arithmetic-expression characters.
+priv fn arith_charset_ok(text: str) -> bool {
+    for c in text.chars() {
+        let ok = (c >= 48u32 && c <= 57u32)
+            || (c >= 65u32 && c <= 90u32)
+            || (c >= 97u32 && c <= 122u32)
+            || c == 95u32
+            || c == 36u32
+            || c == 46u32
+            || c == 91u32
+            || c == 93u32
+            || c == 40u32
+            || c == 41u32
+            || c == 123u32
+            || c == 125u32
+            || c == 32u32
+            || c == 9u32
+            || c == 10u32
+            || c == 13u32
+            || c == 43u32
+            || c == 45u32
+            || c == 42u32
+            || c == 47u32
+            || c == 37u32
+            || c == 60u32
+            || c == 62u32
+            || c == 61u32
+            || c == 33u32
+            || c == 38u32
+            || c == 124u32
+            || c == 94u32
+            || c == 126u32
+            || c == 58u32
+            || c == 63u32
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether the whole `text` lexes cleanly as a single arithmetic
+/// expression: every atom is an all-digit integer literal, a `$var`
+/// reference, a parenthesized sub-expression, or a bare name bound
+/// to a known numeric variable, and operators sit in operand/
+/// operator alternation. Bare command words (`pwd`, `false`,
+/// `echo`), digit-prefixed names (`7z`, `2to3`), floats, and shell
+/// pipelines/logical lists of commands therefore never qualify.
+priv fn cmdsub_arith_candidate(text: str, ctx: ExecCtx) -> bool {
+    let len = text.len()
+    let i = 0u64
+    let depth = 0u64
+    let expect_operand = true
+    let saw_atom = false
+    while i < len {
+        let b = text.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i = i + 1u64
+            continue
+        }
+        if b == 40u8 {
+            if !expect_operand {
+                return false
+            }
+            depth = depth + 1u64
+            i = i + 1u64
+            expect_operand = true
+            continue
+        }
+        if b == 41u8 {
+            if expect_operand || depth == 0u64 {
+                return false
+            }
+            depth = depth - 1u64
+            i = i + 1u64
+            expect_operand = false
+            saw_atom = true
+            continue
+        }
+        if b == 36u8 {
+            if !expect_operand || i + 1u64 >= len {
+                return false
+            }
+            let next = text.byte(i + 1u64)
+            if next == 40u8 {
+                return false
+            }
+            if next == 123u8 {
+                let j = i + 2u64
+                let closed = false
+                while j < len {
+                    if text.byte(j) == 125u8 {
+                        closed = true
+                        break
+                    }
+                    j = j + 1u64
+                }
+                if !closed {
+                    return false
+                }
+                i = j + 1u64
+            } else if is_name_start(next) {
+                i = i + 1u64
+                while i < len && is_name_char(text.byte(i)) {
+                    i = i + 1u64
+                }
+                while i + 1u64 < len && text.byte(i) == 46u8 && is_name_start(text.byte(i + 1u64)) {
+                    i = i + 1u64
+                    while i < len && is_name_char(text.byte(i)) {
+                        i = i + 1u64
+                    }
+                }
+                if i < len && text.byte(i) == 91u8 {
+                    let j = i
+                    let closed = false
+                    while j < len {
+                        if text.byte(j) == 93u8 {
+                            closed = true
+                            break
+                        }
+                        j = j + 1u64
+                    }
+                    if !closed {
+                        return false
+                    }
+                    i = j + 1u64
+                }
+            } else if next >= 48u8 && next <= 57u8 {
+                i = i + 1u64
+                while i < len && text.byte(i) >= 48u8 && text.byte(i) <= 57u8 {
+                    i = i + 1u64
+                }
+            } else {
+                return false
+            }
+            saw_atom = true
+            expect_operand = false
+            continue
+        }
+        if b >= 48u8 && b <= 57u8 {
+            if !expect_operand {
+                return false
+            }
+            while i < len && text.byte(i) >= 48u8 && text.byte(i) <= 57u8 {
+                i = i + 1u64
+            }
+            if i < len && (is_name_char(text.byte(i)) || text.byte(i) == 46u8) {
+                return false
+            }
+            saw_atom = true
+            expect_operand = false
+            continue
+        }
+        if is_name_start(b) {
+            if !expect_operand {
+                return false
+            }
+            let start = i
+            while i < len && is_name_char(text.byte(i)) {
+                i = i + 1u64
+            }
+            while i + 1u64 < len && text.byte(i) == 46u8 && is_name_start(text.byte(i + 1u64)) {
+                i = i + 1u64
+                while i < len && is_name_char(text.byte(i)) {
+                    i = i + 1u64
+                }
+            }
+            if i < len && text.byte(i) == 91u8 {
+                let j = i
+                let closed = false
+                while j < len {
+                    if text.byte(j) == 93u8 {
+                        closed = true
+                        break
+                    }
+                    j = j + 1u64
+                }
+                if !closed {
+                    return false
+                }
+                i = j + 1u64
+            }
+            let name = text[start..i].clone()
+            let known_numeric = match lookup_var(ctx, name) {
+                .Some(value) => parse_plain_i64(value.trim()).is_some(),
+                .None => false,
+            }
+            if !known_numeric {
+                return false
+            }
+            saw_atom = true
+            expect_operand = false
+            continue
+        }
+        let two = if i + 1u64 < len { text.byte(i + 1u64) } else { 0u8 }
+        let two_char = (b == 60u8 && (two == 60u8 || two == 61u8))
+            || (b == 62u8 && (two == 62u8 || two == 61u8))
+            || (b == 61u8 && two == 61u8)
+            || (b == 33u8 && two == 61u8)
+            || (b == 38u8 && two == 38u8)
+            || (b == 124u8 && two == 124u8)
+        let op_len = if two_char { 2u64 } else { 1u64 }
+        let is_op = b == 43u8 || b == 45u8 || b == 42u8 || b == 47u8 || b == 37u8
+            || b == 60u8 || b == 62u8 || b == 61u8 || b == 33u8 || b == 38u8
+            || b == 124u8 || b == 94u8 || b == 126u8
+        if !is_op {
+            return false
+        }
+        if op_len == 1u64 && b == 61u8 {
+            return false
+        }
+        if expect_operand {
+            let unary = op_len == 1u64 && (b == 43u8 || b == 45u8 || b == 33u8 || b == 126u8)
+            if !unary {
+                return false
+            }
+        } else if op_len == 1u64 && (b == 33u8 || b == 126u8) {
+            return false
+        }
+        i = i + op_len
+        expect_operand = true
+    }
+    !expect_operand && depth == 0u64 && saw_atom
+}
+
+/// The index of the `)` matching an initial `(`, if any.
+priv fn matching_paren(text: str) -> Option<u64> {
+    let depth = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 40u8 {
+            depth = depth + 1u64
+        } else if b == 41u8 {
+            depth = depth - 1u64
+            if depth == 0u64 {
+                return .Some(i)
+            }
+        }
+        i = i + 1u64
+    }
+    .None
 }
 
 /// Removes trailing `\n`s (and a `\r` before each) from `text`.
