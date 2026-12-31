@@ -43,6 +43,8 @@ assert script.statements().len() == 1u64
 
 **Bound loops and output.** 🎚️ `timeout_ms`, `max_output_bytes`, and `max_loop_iterations` keep a script from running away. `no_timeout()` removes the timeout explicitly. Details in [recipes](docs/recipes.md), [reference](docs/reference.md), and the [language guide](docs/vrun-guide.md).
 
+**Portable POSIX fallbacks.** 🧰 When no external executable resolves on the script `PATH`, 26 utilities run in-process: `echo`, `printf`, `cat`, `which`, `mkdir`, `rm`, `cp`, `mv`, `touch`, `sleep`, `ls`, `stat`, `head`, `tail`, `wc`, `grep`, `basename`, `dirname`, `tee`, `env`, `sort`, `join`, `tr`, `rmdir`, `ln`, and `nohup`. Their option sets follow `vaelshell.posix`; file reads are bounded by `MAX_SCRIPT_READ_BYTES` and output respects `max_output_bytes`. See the [language guide](docs/vrun-guide.md) for each utility's supported forms.
+
 ## Licence
 
 [MIT](../../LICENSE.md)

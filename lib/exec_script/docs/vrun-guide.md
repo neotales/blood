@@ -21,7 +21,9 @@ Commands resolve in this order:
    explicit relative/absolute path). It is launched directly, with the
    script's cwd/environment and optional timeout—not through a shell.
 3. An in-process portable fallback for `echo`, `printf`, `cat`,
-   `which`, `mkdir`, `rm`, `cp`, `mv`, `touch`, or `sleep`.
+   `which`, `mkdir`, `rm`, `cp`, `mv`, `touch`, `sleep`, `ls`, `stat`,
+   `head`, `tail`, `wc`, `grep`, `basename`, `dirname`, `tee`, `env`,
+   `sort`, `join`, `tr`, `rmdir`, `ln`, or `nohup` (26 utilities).
 4. Otherwise, status 127 and a `command not found` diagnostic.
 
 Therefore, an external `cat` found on `PATH` runs instead of the
@@ -411,6 +413,22 @@ limited; they are not promises of full GNU/BSD option compatibility.
 | `mv` | `[-f] [--] SRC ... DEST`; multiple sources require a directory destination; a directory destination is never removed, even with `-f` (only a regular file or symlink may be unlinked before a forced retry). Dangling-symlink sources move fine; operating through a symlink parent is refused. Unknown options fail with status 1. | `mv -f old new` |
 | `touch` | `[--] FILE ...`; creates empty missing files; existing regular files are left unchanged (timestamps are not updated); trailing separators and symlink parents are refused; unknown options fail. | `touch build/ready` |
 | `sleep` | One non-negative numeric operand in seconds, `s`, or `ms` (`ms` requires an unsigned integer; `inf`/overflow are rejected); validates only and does not suspend in the fallback implementation. | `sleep 250ms` |
+| `ls` | `[-a] [-A] [-l] [-1] [-R] [-d] [--] [OPERAND ...]` (default `.`); entries are sorted, one per line. `-a`/`-A` include dotfiles (no synthetic `.`/`..`); `-l` prints kind, permissions, size, and name (` -> target` for symlinks); `-d` lists operands themselves; `-R` recurses with `path:` headers. Unreadable operands set status 1 while other operands are still listed. | `ls -l build` |
+| `stat` | `[--] FILE ...`; prints `  File:`, `  Type:`, and (for regular files) `  Size:` lines from metadata (no contents are read). Missing operands set status 1 while later operands are still reported. | `stat build/out.txt` |
+| `head` | `[-n N \| -nN \| -N \| -c N \| -cN] [FILE ...]` (default 10 lines); `-n -N`/`-c -N` drop the last N lines/bytes. Multiple inputs get `==> FILE <==` headers. Reads stdin with no files or for `-`. | `head -c 200 access.log` |
+| `tail` | `[-n N \| -c N] [-N] [FILE ...]` (default 10 lines); `+N` (`-n +N`/`-c +N`) starts at line/byte N. Headers and stdin handling mirror `head`. | `tail -n +5 access.log` |
+| `wc` | `[-l] [-w] [-c] [-m] [--] [FILE ...]`; no flags prints lines, words, bytes (lines count newline bytes); flags print only the selected counts (`-m` counts characters). A single input prints just the counts; multiple files also print a `total` line. | `wc -l access.log` |
+| `grep` | `[-i] [-v] [-n] [-c] [-l] [-q] [-E \| -F] [-r] [-e PATTERN] [--] PATTERN [FILE ...]`; the default/`-F` pattern is a literal substring, `-E` is an extended regex (classes, `.`, quantifiers, anchors, alternation, groups). `-r` recurses into directory operands. Status 0 = selected line, 1 = none, 2 = error. | `grep -in error access.log` |
+| `basename` | `[-a] [-s SUFFIX] [--] PATH ...` (also the `PATH [SUFFIX]` form); `-a` processes every operand, `-s` strips the suffix when the basename is longer than it. | `basename -s .txt docs/a.txt` |
+| `dirname` | `[--] PATH ...`; prints the parent directory of each operand (`.` when there is none). | `dirname build/out/app` |
+| `tee` | `[-a] [--append] [--] [FILE ...]`; copies stdin to stdout and to each file (truncating, or appending with `-a`); `-` is stdout only. Operating through a symlink parent is refused. | `generate-report \| tee report.txt` |
+| `env` | `[-i] [-u NAME] [NAME=VALUE ...] [COMMAND [ARG ...]]`; with no command prints the (modified) environment as sorted `KEY=VALUE` lines, otherwise runs `COMMAND` (external or fallback) with the modified environment. Missing/denied commands use status 127/126; invalid options 125. | `env -i PATH=/bin greeting=hi printenv` |
+| `sort` | `[-r] [-n] [-u] [-f] [-k FIELD] [FILE ...]` (combined flags allowed, e.g. `-nru`); `-k` selects a whitespace-separated field. Status 2 on invalid options or unreadable inputs. | `sort -k 2 -n scores.txt` |
+| `join` | `[-t DELIM] [-1 FIELD] [-2 FIELD] [-i] [--] FILE1 FILE2` (exactly two files; `-` reads stdin); prints the join key, then the remaining fields of each file, joined by `DELIM` (space by default). | `join -t , ids.csv names.csv` |
+| `tr` | `[-c] [-d] [-s] SET1 [SET2]`; translates, deletes (`-d`), squeezes repeats (`-s`), and complements SET1 (`-c`). Sets support ranges (`a-z`), escapes (`\n`, `\t`, `\0NNN`, …), and `[:class:]` classes. Input is stdin. | `printf '%s' "$name" \| tr a-z A-Z` |
+| `rmdir` | `[-p] [--ignore-fail-on-non-empty] [--] DIR ...`; `-p` also removes parent directories that become empty. Non-empty or non-directory operands set status 1; roots and `.`/`..` operands are refused like `rm`. | `rmdir -p build/out` |
+| `ln` | `[-s] [-f] [--] TARGET [LINK]`; creates a hard link, or a symbolic link with `-s` (the link defaults to `basename(TARGET)`; a directory link operand means create inside it). `-f` replaces an existing file/symlink. | `ln -sf ../shared/lib.txt lib.txt` |
+| `nohup` | `[--] COMMAND [ARG ...]`; runs the command (external or fallback) with its combined stdout/stderr appended to `nohup.out` in the script cwd (nothing is written to the script's own stdout), returning the command's status. Missing operand uses status 125. | `nohup serve --port 8080` |
 
 ## Limits and errors
 
