@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cross-build tools/xplat_tests (Blood v0.0.28) from Linux, following
+# Cross-build tools/xplat_tests (Blood v0.0.29) from Linux, following
 # docs/cross-compilation.md strictly:
 #   * BLOOD_CPU=generic (no host-aggressive target-cpu in IR)
 #   * fail closed on `native-src:` in MANIFEST.txt (C FFI would be

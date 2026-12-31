@@ -1,6 +1,6 @@
 # neotales.test_containers_lite recipes
 
-Examples use Blood 0.0.28 and the exported API of `neotales.test_containers_lite`. This package shells out to the `docker` CLI through `neotales.exec` (no FFI). Tests live in `src/test_containers_tests.blood`.
+Examples use Blood 0.0.29 and the exported API of `neotales.test_containers_lite`. This package shells out to the `docker` CLI through `neotales.exec` (no FFI). Tests live in `src/test_containers_tests.blood`.
 
 ## Start a container and exec into it
 

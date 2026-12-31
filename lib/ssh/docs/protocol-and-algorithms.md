@@ -1,6 +1,6 @@
 # Protocol and algorithms
 
-This page records what `lib/ssh/src/` implements in Blood 0.0.28. Every row
+This page records what `lib/ssh/src/` implements in Blood 0.0.29. Every row
 below was checked against the source files named in the last column or in the
 preceding text. Blood and its crypto are pre-alpha and unaudited. Do not use
 this package in production or for secrets exposed to timing observers.
