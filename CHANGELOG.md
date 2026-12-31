@@ -2,7 +2,7 @@
 
 Changes to the `neotales/blood` workspace are recorded here, newest first. Blood is pre-alpha and has no backward compatibility before 1.0, so breaking changes can appear in any release.
 
-## [Unreleased]
+## v0.0.6
 
 ### Toolchain & Dependencies
 
@@ -16,7 +16,7 @@ Changes to the `neotales/blood` workspace are recorded here, newest first. Blood
 - `neotales.auth.webauthn` (`lib/auth/webauthn`): WebAuthn / Passkeys `authenticatorData` parser, `clientDataJSON` validation, attestation (`none`, `packed`, `fido-u2f`, `apple`), assertion signature verification, and `signCount` anti-cloning checks.
 - `neotales.xmldsig` (`lib/xmldsig`): Exclusive XML Canonicalization (`exc-c14n`), XMLDSig enveloped sign/verify (`ECDSA-SHA256/384`, `Ed25519`, `RSA-SHA256`), and XSW structural guards (unique IDs, DTD/XXE rejection, verified-subtree return).
 - `neotales.ldap` (`lib/ldap`): LDAPv3 BER wire client (RFC 4511) with `BindRequest`/`SearchRequest`, StartTLS (`LdapTlsClient`), RFC 4515 filter escaping, and RFC 4514 DN escaping.
-- Workspace expanded from 81 to 85 library packages.
+- Workspace expanded from 81 to 85 library packages; bumped all 85 library packages and `tools/xplat_tests` to `version: "0.0.6"`.
 
 ### Breaking changes
 
