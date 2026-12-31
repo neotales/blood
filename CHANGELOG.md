@@ -2,6 +2,22 @@
 
 Changes to the `neotales/blood` workspace are recorded here, newest first. Blood is pre-alpha and has no backward compatibility before 1.0, so breaking changes can appear in any release.
 
+## [Unreleased]
+
+### Breaking changes
+
+- **`neotales.exec_script`**: aligned script syntax and runtime to the VaelShell (`vsh`) subset, removing legacy `.vrun` forms:
+  - **Variables & env**: replaced bare `NAME=val` and `KEY=VAL cmd` with `let` (immutable), `var`/`:=` (mutable), `const`, `NAME = val`/`$NAME = val`, `export NAME = val`/`export NAME := val`, `unset NAME`, and quoted `"KEY=VAL" cmd` per-command overrides.
+  - **Runtime vars**: replaced `$?`/`$EXIT_CODE`, `$0`–`$9`/`$#`/`$@`/`$*`/`shift`, and `$VAEL_*` with `$LAST_EXIT_CODE` (`$env.LAST_EXIT_CODE`), `$PWD`/`$CWD`, `$host.{OS,ARCH,OS_FAMILY,EXE_SUFFIX,PATH_SEP}`, `$args` (`$args[i]`), and `$env.KEY`.
+  - **Control flow & arithmetic**: enforced strict `if ... { } else if ... { } else { }` (rejecting `elif`/`elseif`), replaced `$((...))` with `$(expr)` arithmetic (and RHS unquoted arithmetic), replaced `try { } catch N { }` and `set -e` with single-arm `try { } catch (err) { }` (`$err.code`, `$err.message`), and updated `for [i,] x in ...` to iterate ranges (`1..10`, `1..=10`), list literals (`["a", "b"]`), `$args`, and `$(...)` lines (including `$(read-file ...)` and `$(glob ...)`).
+  - **Builtins & predicates**: removed POSIX `test`, `[`, `set`, `shift`, and `:`; added VaelShell predicates (`path-exists`/`exists`, `is-file`, `is-dir`, `is-symlink`, `is-executable`, `is-readable`, `is-writable`, `is-empty`, `is-not-empty`) in both command and call (`is-file($p)`) forms alongside `-e`/`-f`/`-d`/`-L`/`-x`/`-r`/`-w`/`-s`/`-z`/`-n` condition aliases, plus core `print`, `println`, `eprint`, `eprintln`, `read-file`, and `glob`.
+
+### Highlights
+
+- **`neotales.exec_script`**:
+  - Added `//` line comments, `/* ... */` block comments, line-1 `#!` shebang, UTF-8 BOM skip, backtick interpolated strings (`` `...` ``), full VaelShell escapes (`\a \b \f \v \e \0 \` \xHH \uHHHH \u{...}`), and `<<-EOF` tab-stripping heredocs.
+  - Brought portable POSIX fallbacks to full 26-utility parity with `vaelshell.posix` by adding `ls`, `stat`, `head`, `tail`, `wc`, `grep` (bounded linear-time Thompson NFA), `basename`, `dirname`, `tee`, `env`, `sort`, `join` (`SecureMap`-indexed), `tr`, `rmdir`, `ln`, and `nohup` alongside the existing 10 (`echo`, `printf`, `cat`, `which`, `mkdir`, `rm`, `cp`, `mv`, `touch`, `sleep`), all honoring `MAX_SCRIPT_READ_BYTES`, `max_output_bytes`, symlink-traversal refusal, and recursion/walk depth caps.
+
 ## v0.0.6
 
 ### Toolchain & Dependencies
