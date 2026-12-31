@@ -21,7 +21,7 @@ let user = engine.register(tenant.id, "ada@example.com", "s3cret-password", 1_70
 In a running app, provide the store and hook at the root:
 
 ```blood
-provide { neotales.auth.MemoryAuthStore, neotales.auth.AuditHook.None, std.sys.Random.Live, std.sys.Clock.Live } {
+provide { neotales.auth.MemoryAuthStore, neotales.auth.AuditHook.None, std.sys.Random.Live, std.sys.Clock.Live, crypto.Unaudited } {
     let engine = neotales.auth.AuthEngine.new(digest_key, mfa_key, "mfa-key-2026-01")
 }
 ```

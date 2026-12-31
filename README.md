@@ -19,7 +19,7 @@ The `--name neotales.<...>` argument is required. Without it, Blood derives the 
 `neotales.db.sqlite` also requires a grant for its `bsqlite` dependency in the consuming project's root `workspace.blood`:
 
 ```blood
-Grant { via: ["neotales.db.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+Grant { via: ["neotales.db.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
 ```
 
 See [CHANGELOG.md](CHANGELOG.md) for release notes.

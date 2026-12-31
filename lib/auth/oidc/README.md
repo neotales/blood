@@ -26,7 +26,7 @@ The provider uses an `OidcStore` service and explicit Unix-second timestamps. Ke
 ```blood
 namespace app.main
 
-fn demo(digest_key: Vec<u8>, signing_key: neotales.auth.oidc.SigningKey) -> () needs { neotales.auth.oidc.OidcStore, std.sys.Random, std.sys.Clock } fails { neotales.auth.oidc.OidcError } {
+fn demo(digest_key: Vec<u8>, signing_key: neotales.auth.oidc.SigningKey) -> () needs { neotales.auth.oidc.OidcStore, std.sys.Random, std.sys.Clock, crypto.Crypto } fails { neotales.auth.oidc.OidcError } {
     let provider = neotales.auth.oidc.OidcProvider.new(
         "https://issuer.example.com", digest_key, signing_key)?
     let (_client, _secret) = provider.register_client(neotales.auth.oidc.ClientInput {
