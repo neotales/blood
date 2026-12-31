@@ -1,6 +1,6 @@
 # neotales.retry recipes
 
-Examples use Blood 0.0.26 and the exported API of `neotales.retry`. Tests live in `src/retry_tests.blood`.
+Examples use Blood 0.0.28 and the exported API of `neotales.retry`. Tests live in `src/retry_tests.blood`.
 
 ## Retry until it succeeds, recording every wait
 

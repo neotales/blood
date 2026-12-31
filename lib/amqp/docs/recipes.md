@@ -1,6 +1,6 @@
 # neotales.amqp recipes
 
-Examples use Blood 0.0.26 and the exported API of `neotales.amqp`. Live examples mirror `src/amqp_live_tests.blood` (package namespace there, so names are qualified here).
+Examples use Blood 0.0.28 and the exported API of `neotales.amqp`. Live examples mirror `src/amqp_live_tests.blood` (package namespace there, so names are qualified here).
 
 ## Parse a URL and tune the config
 

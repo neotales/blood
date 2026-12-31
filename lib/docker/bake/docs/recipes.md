@@ -1,6 +1,6 @@
 # neotales.docker.bake recipes
 
-Examples use Blood 0.0.26 and the exported API of `neotales.docker.bake`. Tests live in `src/bake_tests.blood`.
+Examples use Blood 0.0.28 and the exported API of `neotales.docker.bake`. Tests live in `src/bake_tests.blood`.
 
 ## Parse a document and resolve defaults
 

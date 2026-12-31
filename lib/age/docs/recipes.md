@@ -1,6 +1,6 @@
 # Recipes
 
-Pasteable Blood 0.0.26 snippets for `neotales.age`. Blood is pre-alpha and its crypto is unaudited; do not use this package to protect production secrets. Encryption needs `std.sys.Random`; the snippets use `std.sys.Random.Fixed` inside `test` blocks for determinism, and applications should provide `std.sys.Random.Live` instead. Errors are `AgeError`.
+Pasteable Blood 0.0.28 snippets for `neotales.age`. Blood is pre-alpha and its crypto is unaudited; do not use this package to protect production secrets. Encryption needs `std.sys.Random`; the snippets use `std.sys.Random.Fixed` inside `test` blocks for determinism, and applications should provide `std.sys.Random.Live` instead. Errors are `AgeError`.
 
 ## X25519 encrypt and decrypt
 

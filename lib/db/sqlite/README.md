@@ -15,10 +15,10 @@ blood pkg add github:neotales/blood@v0.0.3 --path lib/db/sqlite --name neotales.
 In the consuming project's root `workspace.blood`, grant the `bsqlite` dependency:
 
 ```blood
-Grant { via: ["neotales.db.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+Grant { source: .Blood, via: ["neotales.db.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Random, .Stdio] }
 ```
 
-The `bsqlite` dependency declares caps `[.Clock, .Fs, .Stdio]`. `WITH RECURSIVE` and `CREATE TEMP TABLE` are upstream `bsqlite` SQLite-subset limitations, not `neotales.db.sqlite` limitations. `SqliteConnection` wraps one connection, used from one place at a time. Values bind as typed parameters and never interpolate into SQL text.
+The `bsqlite` dependency declares caps `[.Clock, .Fs, .Random, .Stdio]` (the `.Random` cap seeds per-connection SQL `random()`/`randomblob()`; unseeded calls fail with `bsqlite.Error.UnseededRandom`, mapped to `neotales.db.DbError.Query`). `WITH RECURSIVE` and `CREATE TEMP TABLE` are upstream `bsqlite` SQLite-subset limitations, not `neotales.db.sqlite` limitations. `SqliteConnection` wraps one connection, used from one place at a time. Values bind as typed parameters and never interpolate into SQL text.
 
 ## What you can do
 
