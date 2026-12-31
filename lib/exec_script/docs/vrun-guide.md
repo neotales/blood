@@ -1,73 +1,96 @@
-# `.vrun` language guide
+# `exec_script` language guide (VaelShell-aligned)
 
-`.vrun` is a compact command-script language interpreted by Blood's
-`exec_script` package. It gives scripts a stable, portable core without
-requiring a POSIX shell. The examples below are script text; run them through
-`Runner.output(source)` or `Runner.run(source)` as shown in the package
-[README](../README.md).
+`exec_script` interprets a portable subset of the VaelShell (`vsh`)
+language. Every valid `exec_script` script is valid VaelShell syntax
+(plus the short condition aliases `-f`/`-d`/… listed below). The legacy
+`.vrun` spellings were removed: bare `NAME=value` assignments, `$?`,
+`$EXIT_CODE`, `$0`–`$9`, `$#`, `$@`, `$*`, `shift`, `$VAEL_OS` and
+friends, `$((...))`, `elif`/`elseif`, `set -e`/`set +e`, `test`, `[`,
+and `:`.
+
+Run scripts through `Runner.output(source)` or `Runner.run(source)` as
+shown in the package [README](../README.md).
 
 ## Model and portability
 
 Commands resolve in this order:
 
-1. Language builtins (such as `cd`, `export`, and `test`).
+1. Language builtins (such as `cd`, `print`, `read-file`, and the
+   `is-*` predicates).
 2. An external executable found on the script's effective `PATH` (or an
    explicit relative/absolute path). It is launched directly, with the
    script's cwd/environment and optional timeout—not through a shell.
-3. An in-process portable fallback for `echo`, `print`, `printf`, `cat`,
+3. An in-process portable fallback for `echo`, `printf`, `cat`,
    `which`, `mkdir`, `rm`, `cp`, `mv`, `touch`, or `sleep`.
 4. Otherwise, status 127 and a `command not found` diagnostic.
 
-Therefore, an external `cat` found on `PATH` runs instead of the fallback;
-clearing the environment can remove `PATH` and cause the fallback to be used.
-This helps on Windows and minimal containers but does not make arbitrary
-external commands portable. Builtin names always take precedence.
+Therefore, an external `cat` found on `PATH` runs instead of the
+fallback; clearing the environment can remove `PATH` and cause the
+fallback to be used. Builtin names always take precedence.
 
 ## Lexing, quoting, and separators
 
-Whitespace separates words. `;` and a newline separate statements. A `#`
-begins a comment at a token boundary and runs to the end of the line:
+An optional UTF-8 BOM (`0xEF 0xBB 0xBF`) at offset 0 and an optional
+`#!` shebang on line 1 are skipped. Whitespace separates words; `;` and
+a newline separate statements. `# ...` and `// ...` line comments (at a
+token boundary) and `/* ... */` block comments are supported; an
+unterminated block comment is a lex error:
 
-```sh
-# A comment
+```vsh
+#!/usr/bin/env vsh
+# A comment        // also a comment
+/* block
+   comment */
 echo first; echo second
-echo third # trailing comment
 ```
 
-Single quotes preserve their contents literally. Double quotes preserve a
-single argument while still expanding variables, arithmetic, and command
-substitutions. Within double quotes, `\"`, `\\`, and `\$` escape those
-characters; `\n`, `\t`, and `\r` produce corresponding characters. A
-backslash immediately followed by a newline joins physical lines:
+Single quotes preserve their contents literally. Double-quoted
+(`"..."`) and backtick (`` `...` ``) strings span lines and support
+interpolation plus the VaelShell escape set: `\n`, `\r`, `\t`, `\a`,
+`\b`, `\f`, `\v`, `\e` (ANSI ESC), `\0`, `\\`, `\"`, `\$`, `` \` ``,
+`\xHH`, `\uHHHH`, and `\u{...}`. A backslash immediately followed by a
+newline joins physical lines:
 
-```sh
-NAME='a $ stays literal'
+```vsh
+let NAME = 'a $ stays literal'
 echo "$NAME"
-echo "quote: \" and slash: \\"
+echo `hello $NAME`
+echo "tab\there hex\x41"
 echo one \
      two
 ```
 
-The last command receives `one` and `two` as separate words. A backslash
-newline inside double quotes is removed as well.
+## Variables, assignments, and environment
 
-## Variables and expansion
+VaelShell declarations replace bare shell assignments:
 
-An assignment at the start of a command word list sets a persistent script
-variable. A standalone assignment has status zero. `export NAME=value` also
-sets a variable; `unset NAME` removes it. `NAME=value command` applies the
-binding only while that command runs. Values are strings.
+| Form | Meaning |
+| --- | --- |
+| `let NAME = expr` | Immutable local; reassigning it is a `RuntimeError` |
+| `var NAME = expr` | Mutable local |
+| `const NAME = expr` | Immutable constant; reassigning it is a `RuntimeError` |
+| `NAME := expr` | Mutable local (shorthand declaration) |
+| `NAME = expr`, `$NAME = expr` | Reassign a mutable local (or an existing environment entry); undeclared/immutable is a `RuntimeError` |
+| `export NAME = expr`, `export NAME := expr` | Set a process environment variable |
+| `unset NAME` | Remove an environment variable (and any local shadow) |
 
-```sh
-COLOR=blue
-export GREETING="hello"
-echo "$GREETING $COLOR"
-TEMP=local echo "$TEMP"
-unset COLOR
+Per-command environment overrides use the quoted VaelShell form; the
+bare `KEY=VAL cmd` form was removed:
+
+```vsh
+export GREETING = "hello"
+let COLOR = "blue"
+COLOR = "red"
+"FOO=bar" echo $FOO
+unset GREETING
 ```
 
-Basic forms are `$NAME` and `${NAME}`. Unset variables expand to an empty
-string. Braced parameter operators distinguish unset from empty:
+Basic forms are `$NAME`, `${NAME}`, `$name.prop`, and `$args[i]`.
+Inside commands and double-quoted strings, `$NAME` resolves script
+locals first, then falls back to the process environment; `$env.NAME`
+reads only the environment. Unset variables expand to an empty string.
+Braced parameter operators (all eight POSIX forms) distinguish unset
+from empty and operate on the environment/`:=`-assignable names:
 
 | Form | Meaning |
 | --- | --- |
@@ -80,39 +103,38 @@ string. Braced parameter operators distinguish unset from empty:
 | `${V+word}` | `word` when V is set, including empty |
 | `${V:+word}` | `word` when V is set and non-empty |
 
-Operands can themselves contain expansions. For example:
+Operands can themselves contain expansions:
 
-```sh
+```vsh
 unset NAME
 echo "${NAME:-guest}"
-EMPTY=
+var EMPTY = ""
 echo "${EMPTY-default}|${EMPTY:-default}"
 echo "${NAME:=assigned}"
 echo "$NAME"
 ```
 
-Positional arguments are supplied by the host runner using `.arg()` or
-`.args()`. `$1` through `$9` select arguments, `$#` is their count, and
-standalone `"$@"` expands to one argument per positional value (including
-empty values and spaces). Embedded `$@` joins values with spaces. `$0` is the
-literal `vrun`. `shift [N]` drops N leading arguments (default 1); shifting
-past the available arguments fails with status 1.
-
-`$?` and `$EXIT_CODE` both expand to the most recent completed status
-(the spelling `$EXITCODE` without the underscore is not a variable).
-`$*` joins positional values with spaces. These are read-only runtime facts:
-`$VAEL_OS` (`linux`, `macos`, `windows`, or `wasm`), `$VAEL_ARCH`
-(`x86_64` or `aarch64`), `$VAEL_OS_FAMILY` (`unix` or `windows`),
-`$VAEL_EXE_SUFFIX` (empty except `.exe` on Windows), and `$VAEL_PATH_SEP`
-(`/` or `\`). Assigning or unsetting these runtime names is a
+Runtime variables: `$LAST_EXIT_CODE` (also `$env.LAST_EXIT_CODE`) is the
+most recent completed status; `$PWD` and `$CWD` are the script
+directory; `$host.OS` (`linux`, `macos`, `windows`, or `wasm`),
+`$host.ARCH` (`x86_64` or `aarch64`), `$host.OS_FAMILY` (`unix` or
+`windows`), `$host.EXE_SUFFIX` (empty except `.exe` on Windows), and
+`$host.PATH_SEP` (`/` or `\`) are read-only host facts. `$args` is the
+positional-argument list passed via `Runner.arg(...)`/`Runner.args(...)`
+(`$args[0]`, `for x in $args`). Assigning or declaring a reserved name
+(`host`, `env`, `args`, `LAST_EXIT_CODE`, `PWD`, `CWD`) is a
 `ScriptError.RuntimeError`.
 
 ## Checked integer arithmetic
 
-`$(( expression ))` evaluates signed 64-bit decimal integer arithmetic and
-expands to the decimal result. Variables may be referenced as `$NAME`,
-`${NAME}`, or bare names; a missing name reads as zero and a set non-numeric
-value is an error. Operators, from lower to higher precedence, are:
+Arithmetic uses the `$( expr )` form and expression position in
+declarations; `$((...))` was removed. Inside `$(...)`, an
+arithmetic-shaped content (`$(1 + 2 * 3)`, `$($x + 1)`,
+`$( (a + b) * 2 )`) is evaluated arithmetically, while `$(cmd args...)`
+runs command substitution as usual. Variables may be referenced as
+`$NAME`, `${NAME}`, or bare names; a missing name reads as zero and a
+set non-numeric value is an error. Operators, from lower to higher
+precedence, are:
 
 | Operators | Meaning |
 | --- | --- |
@@ -126,39 +148,55 @@ value is an error. Operators, from lower to higher precedence, are:
 | unary `+`, `-`, `!`, `~` | Sign, logical-not, bitwise-not |
 | `( ... )` | Grouping |
 
-Division truncates toward zero. Arithmetic overflow, invalid shift amounts
-(outside 0–63), and division or remainder by zero produce
+Division truncates toward zero. Arithmetic overflow, invalid shift
+amounts (outside 0–63), and division or remainder by zero produce
 `ScriptError.ArithmeticError`; no wrapping is performed.
 
-```sh
-count=5
-echo $(( (count + 3) * 2 ))
-echo $(( 10 / 3 )) $(( 10 % 3 ))
-echo $(( 1 << 4 )) $(( 255 & 15 ))
-echo $(( 2 < 3 && 4 != 0 ))
+```vsh
+var count = 5
+echo $( (count + 3) * 2 )
+echo $(10 / 3) $(10 % 3)
+let doubled = $count * 2
+echo $(1 << 4) $(255 & 15)
+echo $(2 < 3 && 4 != 0)
 ```
 
 ## Conditions and control flow
 
-Blocks use braces. Conditions can be `true`/`false`, `!`, parenthesized
-conditions, `&&`/`||`, a supported unary test, a word comparison, or a
-pipeline whose status is zero. Word comparisons support `==`, `!=`, `<`,
-`<=`, `>`, and `>=`; numeric integer/decimal operands compare numerically,
-otherwise operands compare lexicographically by UTF-8 bytes.
+Blocks use braces. Conditions can be `true`/`false`, `!`,
+parenthesized conditions, `&&`/`||`, a supported predicate or unary
+test, a word comparison, or a pipeline whose status is zero. Word
+comparisons support `==`, `!=`, `<`, `<=`, `>`, and `>=`; numeric
+integer/decimal operands compare numerically, otherwise operands
+compare lexicographically by UTF-8 bytes.
 
-Unary condition tests are `-e` (exists), `-f` (regular file), `-d`
-(directory), `-s` (non-empty file), `-z` (empty string), `-n` (non-empty
-string), `-x` (executable file), and `-L` (symlink).
+Predicates work in conditions in both command form (`is-file $p`) and
+call form (`is-file($p)`), and as standalone builtins returning exit
+0/1:
 
-### `if`, `elseif`, and `else`
+| Predicate | Meaning | Short alias (conditions) |
+| --- | --- | --- |
+| `path-exists`, `exists` | Path exists (including a dangling symlink) | `-e` |
+| `is-file` | Regular file | `-f` |
+| `is-dir` | Directory | `-d` |
+| `is-symlink` | Symbolic link (not followed) | `-L` |
+| `is-executable` | Existing executable file | `-x` |
+| `is-readable` | Existing and readable | `-r` |
+| `is-writable` | Existing and writable | `-w` |
+| `is-empty` | Empty string | `-z` |
+| `is-not-empty` | Non-empty string | `-n` |
+| (non-empty file) | Regular file with size > 0 | `-s` |
 
-The exact keyword is `elseif` (also accepted: `elif` and `else if`).
+### `if`, `else if`, and `else` (strict)
 
-```sh
-mode=fast
-if $mode == safe {
+Only `if`, `else if`, and `else` are valid; `elif` and `elseif` are
+rejected with a parse error suggesting `else if`:
+
+```vsh
+var mode = "fast"
+if $mode == "safe" {
   echo safe
-} elseif $mode == fast {
+} else if $mode == "fast" {
   echo fast
 } else {
   echo other
@@ -167,59 +205,59 @@ if $mode == safe {
 
 ### `for`
 
-`for NAME in ... { ... }` accepts a whitespace-separated word list,
-half-open `start..end` and inclusive `start..=end` integer ranges (ranges
-also count downward), standalone `"$@"`, and these special sources:
-`lines < FILE`, `lines $(command)`, and `glob PATTERN`. `glob` supports `*`
-and `?` per path component, omits dot-prefixed entries, and does not support
-recursive `**`. A loop variable is restored (or removed if previously
-unset) after the loop.
+`for NAME in SOURCE { ... }` and `for INDEX , NAME in SOURCE { ... }`
+iterate VaelShell sources: integer ranges (`1..10`, `1..=10`, including
+downward ranges), list literals (`["a", "b", "c"]`), `$args`, and
+command substitutions `$(...)` (their output lines are the items,
+which covers `$(read-file FILE)` and `$(glob PATTERN)`). The loop
+variables are mutable locals restored after the loop.
 
-```sh
-for name in Ada Lin {
+```vsh
+for name in ["Ada", "Lin"] {
   echo "$name"
 }
 for n in 1..=3 { echo "$n" }
-for arg in "$@" { echo "arg=[$arg]" }
-for line in lines < input.txt { echo "$line" }
-for line in lines $(cat input.txt) { echo "$line" }
-for path in glob "src/*.blood" { echo "$path" }
+for i, arg in $args { echo "$i: $arg" }
+for line in $(read-file input.txt) { echo "$line" }
+for path in $(glob "src/*.blood") { echo "$path" }
 ```
 
 ### `while`, `break`, and `continue`
 
-`while CONDITION { ... }` reevaluates the condition before each iteration.
-`break` exits the nearest loop (or switch); `continue` advances the nearest
-loop. Every loop-body entry consumes the runner's shared loop budget.
+`while CONDITION { ... }` reevaluates the condition before each
+iteration. `break` exits the nearest loop (or switch); `continue`
+advances the nearest loop. Every loop-body entry consumes the runner's
+shared loop budget.
 
-```sh
-i=0
+```vsh
+var i = 0
 while $i < 5 {
-  i=$(($i + 1))
+  i = $i + 1
   if $i == 2 { continue }
   if $i == 4 { break }
   echo "$i"
 }
 ```
 
-`Runner.max_loop_iterations(n)` sets the total body-entry budget for one
-execution (default 100,000). Exceeding it fails with
+`Runner.max_loop_iterations(n)` sets the total body-entry budget for
+one execution (default 100,000). Exceeding it fails with
 `ScriptError.LoopLimitExceeded`; this also bounds loops across nested
 constructs and command substitutions.
 
 ### `switch`, `case`, and `default`
 
-The subject can be bare or parenthesized. Labels are exact string matches;
-comma-separated labels are accepted. Arms use either `case label:`
-followed by statements, or `case label { ... }`. `default:` and
-`default { ... }` are both supported, must appear at most once, and no
-`case` arm may follow it. A matching arm stops unless it executes
-`fallthrough` or `break`. `fallthrough` is only allowed as the last
-statement of an arm that is not the last arm; it proceeds to the next arm
-(including `default`) regardless of the arm's status, which is preserved
-until the next arm produces its own.
+The subject can be bare or parenthesized. Labels are expressions
+(strings or words), matched exactly; comma-separated labels are
+accepted. Arms use either `case label:` followed by statements, or
+`case label { ... }`. `default:` and `default { ... }` are both
+supported, must appear at most once, and no `case` arm may follow it. A
+matching arm stops unless it executes `fallthrough` or `break`.
+`fallthrough` is only allowed as the last statement of an arm that is
+not the last arm; it proceeds to the next arm (including `default`)
+regardless of the arm's status, which is preserved until the next arm
+produces its own.
 
-```sh
+```vsh
 switch (kind) {
 case source, script:
   echo code
@@ -231,87 +269,86 @@ default { echo other }
 
 ### `try`, `catch`, `return`, and `exit`
 
-`try` catches non-zero command-list statuses, not parser/runtime errors.
-`catch N` matches one or more integer statuses (comma-separated); a bare
-`catch` matches any status and must be the last arm. The catch body runs as
-ordinary script code.
+`try { ... } catch (err) { ... }` binds any failure inside the body—the
+first non-zero command status, or a runtime failure—with `$err.code`
+(the exit code as a string) and `$err.message`. `catch err { ... }`
+and bare `catch { ... }` are also accepted (bare `catch` still binds
+`$err`). The body stops at its first failure.
 
-```sh
+```vsh
 try {
   false
-} catch 2, 3 {
-  echo status-two-or-three
-} catch {
-  echo any-other-failure
+} catch (err) {
+  echo "failed ($err.code): $err.message"
 }
 ```
 
-`return [code]` and `exit [code]` stop the current script scope with the
-given expanded integer code; with no argument they use the last status.
-Non-numeric code text is a `ScriptError.RuntimeError`, not a silent
-code 1. `exit` ends the script, while `return`
-ends its current group/scope.
+`return [code]` and `exit [code]` stop the current script scope with
+the given expanded integer code; with no argument they use the last
+status. Non-numeric code text is a `ScriptError.RuntimeError`, not a
+silent code 1. `exit` ends the script, while `return` ends its current
+group/scope.
 
-```sh
+```vsh
 echo before
 exit 7
 echo not-run
 ```
 
-`return` is useful when a script is being used as a scoped script body:
-
-```sh
-echo before
-return 4
-echo not-run
-```
-
 ## Lists, logical operators, pipelines, and substitution
 
-`&&` runs its right pipeline only after status zero; `||` runs it only after
-non-zero. They short-circuit and can chain (`a && b || c`). A leading `!`
-negates a pipeline status. Statements are separated by newline or `;`.
+`&&` runs its right pipeline only after status zero; `||` runs it only
+after non-zero. They short-circuit and can chain (`a && b || c`). A
+leading `!` negates a pipeline status. Statements are separated by
+newline or `;`.
 
-```sh
+```vsh
 false && echo not-run || echo recovered
 ! false && echo negation-works
 ```
 
-`a | b | c` passes each stage's captured stdout as the next stage's stdin.
-Stages execute in order, not concurrently, and the pipeline status is the
-last stage's status. Each stage receives an isolated environment/cwd/
-positional state: changes such as `export X=inner` do not leak to the
-enclosing script. Output from the final stage is returned to the outer
-capture; stage stderr is retained.
+`a | b | c` passes each stage's captured stdout as the next stage's
+stdin. Stages execute in order, not concurrently, and the pipeline
+status is the last stage's status. Each stage receives an isolated
+environment/cwd/positional state: changes such as `export X = inner` do
+not leak to the enclosing script. Output from the final stage is
+returned to the outer capture; stage stderr is retained.
 
-`$(script)` parses and runs a nested script in an isolated scope, inserting
-its stdout with trailing newline(s) removed. Its stderr remains on the
+`$(script)` parses and runs a nested script in an isolated scope,
+inserting its stdout with trailing newline(s) removed (unless the
+content is an arithmetic expression, above). Its stderr remains on the
 active stderr route. It is not an external shell substitution.
 
-```sh
-VALUE=$(echo result)
+```vsh
+var VALUE = $(echo result)
 echo "captured: $VALUE"
 echo hello | cat | cat
 ```
 
+Commands also accept the call form `name(arg, ...)` (no space before
+`(`), identical to the command form—this is how predicate and builtin
+calls such as `is-file($p)` and `read-file($f)` are written.
+
 ## Redirection and here-documents
 
-Supported redirects are `>` (truncate stdout), `>>` (append stdout), `<`
-(read stdin from file), `2>` and `2>>` (stderr truncate/append), `&>` and
-`&>>` (both streams truncate/append), `2>&1` (send stderr to current stdout
-destination), and `1>&2` (send stdout to current stderr destination).
-Redirections apply in source order. `/dev/null` is treated portably as a
-discard/empty input target.
+Supported redirects are `>` (truncate stdout), `>>` (append stdout),
+`<` (read stdin from file), `2>` and `2>>` (stderr truncate/append),
+`&>` and `&>>` (both streams truncate/append), `2>&1` (send stderr to
+current stdout destination), and `1>&2` (send stdout to current stderr
+destination). Redirections apply in source order. `/dev/null` is
+treated portably as a discard/empty input target.
 
 `<<< WORD` supplies the expanded word and a newline as stdin. `<<EOF`
-collects lines through an exact delimiter line and expands `$` references in
-the body — variables, `$((...))` arithmetic, and `$(...)` command
-substitutions alike. A quoted delimiter (`<<'EOF'` or `<<"EOF"`, including
-mixed forms like `<<E'O'F`) disables body
-expansion. Here-documents are collected after the command line's newline;
-their terminating delimiter must occupy a line by itself.
+collects lines through an exact delimiter line and expands `$`
+references in the body—variables and `$(...)` substitutions alike. A
+quoted delimiter (`<<'EOF'` or `<<"EOF"`, including mixed forms like
+`<<E'O'F`) disables body expansion. `<<-EOF` strips leading tabs from
+each body line and from the closing delimiter line. Here-documents are
+collected after the command line's newline; their terminating
+delimiter must occupy a line by itself (after tab stripping for
+`<<-`).
 
-```sh
+```vsh
 echo message > output.txt
 echo more >> output.txt
 cat < output.txt
@@ -319,16 +356,21 @@ unknown-command 2> errors.txt
 echo both &> combined.txt
 cat <<< "one line"
 cat <<EOF | cat
-platform=$VAEL_OS
+platform=$host.OS
 EOF
 cat <<'RAW'
 $HOME stays literal
 RAW
+cat <<-EOF
+	body with a leading tab
+	EOF
 ```
 
 ## Builtins
 
-Builtins always resolve before external programs and fallback utilities.
+Builtins always resolve before external programs and fallback
+utilities. Both command form (`name arg ...`) and call form
+(`name(arg, ...)`) work for builtins.
 
 | Builtin | Supported form and behavior |
 | --- | --- |
@@ -336,39 +378,25 @@ Builtins always resolve before external programs and fallback utilities.
 | `pwd`, `cwd` | Print the runner's current directory (`.` when unset). |
 | `pushd` | `pushd DIR`; pushes the current directory onto a stack, changes directory, and prints the new path. |
 | `popd` | Pops the directory stack and returns to it; prints it. Fails with status 1 when the stack is empty. |
-| `export` | `export NAME[=VALUE] ...`; `-n` unsets subsequent names; `-p` is accepted and ignored; unknown options fail with status 1. |
-| `unset` | `unset NAME ...`; `--` ends option processing; unknown options and invalid names fail with status 1. |
-| `true`, `false`, `:` | Return status 0, 1, and 0 respectively. |
-| `set` | `set -e` enables fail-fast; `set +e` disables it. Unknown option letters fail with status 1. `--` ends option processing. |
-| `shift` | `shift [N]`, default 1; invalid/excess count returns status 1. |
-| `dotenv` | `dotenv [FILE ...]`; loads valid entries from the workspace dotenv format, default `.env`. Missing, oversized, or syntactically invalid files (and invalid/read-only entries) report an error/status 1 without echoing file contents. Runtime facts cannot be overwritten. |
-| `test`, `[` | `test EXPR` / `[ EXPR ]` (closing `]` required). See tests below. |
-
-The `test` builtin supports a single non-empty string, unary `!`, `-e`,
-`-f`, `-d`, `-s`, `-z`, `-n`, `-x`, `-L`, string comparisons (`=`, `==`,
-`!=`, `<`, `>`, `<=`, `>=`), numeric comparisons (`-eq`, `-ne`, `-lt`,
-`-le`, `-gt`, `-ge`), and `-a`/`-o` conjunction/disjunction.
-
-```sh
-if -f input.txt && -n "$MODE" {
-  echo ready
-}
-```
-
-Blocks are brace-delimited; `then`/`fi` are not syntax. The `test` and `[`
-builtins are standalone commands, and can be used in command lists such as
-`test -f input.txt && echo ready`.
+| `export` | Statement: `export NAME = expr` / `export NAME := expr` (sets the process environment). Command form `export NAME[=VALUE] ...` is also accepted; `-n` unsets. |
+| `unset` | `unset NAME ...`; removes environment variables. |
+| `true`, `false` | Return status 0 and 1 respectively. |
+| `dotenv` | `dotenv [FILE ...]`; loads valid entries from the workspace dotenv format, default `.env`. Missing, oversized, or syntactically invalid files (and invalid/reserved entries) report an error/status 1 without echoing file contents. |
+| `print`, `println` | Write space-joined arguments to stdout; `print` adds no newline, `println` appends `\n`. |
+| `eprint`, `eprintln` | Same to stderr (no newline / with `\n`). |
+| `path-exists` / `exists`, `is-file`, `is-dir`, `is-symlink`, `is-executable`, `is-readable`, `is-writable`, `is-empty`, `is-not-empty` | Predicates (see the table above); exit 0 when true, 1 otherwise. Short aliases `-e -f -d -L -x -r -w -z -n -s` work as conditions and standalone. |
+| `read-file` | `read-file FILE`: prints the bounded file contents (raw bytes) to stdout; status 1 when unreadable. |
+| `glob` | `glob PATTERN`: prints matching paths (relative to the script cwd, one per line, sorted); no matches still succeeds. |
 
 ## Portable fallback utilities
 
-Fallbacks are used only after external lookup fails and only for the utility
-names listed here. Their implementations are deliberately limited; they are
-not promises of full GNU/BSD option compatibility.
+Fallbacks are used only after external lookup fails and only for the
+utility names listed here. Their implementations are deliberately
+limited; they are not promises of full GNU/BSD option compatibility.
 
 | Utility | Supported options / behavior | Example |
 | --- | --- | --- |
 | `echo` | Combined `-n`, `-e`, `-E` flags before operands; escapes are interpreted only with `-e` (`\n`, `\t`, `\r`, `\\`, `\a`, `\b`, `\f`, `\v`, `\e`, `\0`, `\xHH`). Default adds newline. | `echo -ne 'a\nb'` |
-| `print` | Combined `-n`, `-r`, and `--`; interprets escapes unless `-r`; default adds newline. | `print -r 'raw\ntext'` |
 | `printf` | `printf FORMAT [ARG ...]`; supports `%%`, `%s`, `%b`, `%c`, `%d`/`%i`, `%u`, `%x`/`%X`, `%o`, `%f`/`%F`, `%e`/`%E`, `%g`/`%G`, flags `-+ #0`, width and precision (including `*` taken from an argument), and format reuse while values remain. Width/precision are capped at 65,536; format escapes are interpreted in a single pass; invalid numeric operands format as 0 with exit status 1. `#` adds `0x`/`0X` for non-zero hex and a leading `0` for octal. | `printf '%04d %s\n' 7 item` |
 | `cat` | `[-n|-b] [-s] [-E] [--] [FILE ...]`; accepts combined `-n`, `-b`, `-s`, `-E` only (unknown options fail). Without formatting flags it emits operand bytes verbatim, binary-safe. `-E` marks lines that end in a newline with `$`. Reads stdin with no file or for `-`, consuming it at most once. | `cat -n input.txt` |
 | `which` | `[-a] [-s] [--] NAME ...`; searches script `PATH`; `-a` prints all matches, `-s` suppresses output (and the not-found diagnostic). Unknown options fail with status 1. | `which -a tool` |
@@ -381,59 +409,59 @@ not promises of full GNU/BSD option compatibility.
 
 ## Limits and errors
 
-`Runner.new()` defaults to a 100,000 total loop-body-entry budget, unlimited
-captured output, and a 300,000 ms (5 minute, `DEFAULT_TIMEOUT_MS`)
-script-wide monotonic deadline: the budget runs from the start of
-`output`/`run`, is checked between statements, loop iterations, and
-pipeline stages, and each external command receives at most the remaining
-time. Set limits with
-`.max_loop_iterations(n)`, `.max_output_bytes(n)`, and `.timeout_ms(ms)`;
-zero output cap and zero timeout mean unlimited/no bound. Output caps apply
-independently to captured stdout and stderr and are enforced at append
-time in every capture buffer, so loops and external commands (which get
-the same bound via `Command.max_output_bytes`) cannot buffer unbounded
-output before truncation; buffers later routed to files or pipeline
-stages are therefore capped too. `stdout_truncated` and
-`stderr_truncated` report discarded bytes. External commands are the
-exception on overflow: a child whose captured stdout or stderr exceeds
-the cap fails with a capture-limit `ExecError` (surfaced as
+`Runner.new()` defaults to a 100,000 total loop-body-entry budget,
+unlimited captured output, and a 300,000 ms (5 minute,
+`DEFAULT_TIMEOUT_MS`) script-wide monotonic deadline: the budget runs
+from the start of `output`/`run`, is checked between statements, loop
+iterations, and pipeline stages, and each external command receives at
+most the remaining time. Set limits with
+`.max_loop_iterations(n)`, `.max_output_bytes(n)`, and
+`.timeout_ms(ms)`; zero output cap and zero timeout mean
+unlimited/no bound. Output caps apply independently to captured stdout
+and stderr and are enforced at append time in every capture buffer, so
+loops and external commands (which get the same bound via
+`Command.max_output_bytes`) cannot buffer unbounded output before
+truncation; buffers later routed to files or pipeline stages are
+therefore capped too. `stdout_truncated` and `stderr_truncated`
+report discarded bytes. External commands are the exception on
+overflow: a child whose captured stdout or stderr exceeds the cap
+fails with a capture-limit `ExecError` (surfaced as
 `ScriptError.Exec`) rather than being silently truncated, so the
 `*_truncated` flags describe only the runner's own capture buffers
-(builtins, fallbacks, and pipeline stages). Lexing enforces the 1 MiB source and
-65,536-token caps during the scan; parsing caps nesting depth at 64 and the
-AST at 100,000 nodes; arithmetic nesting is likewise capped at 64;
-`rm`/`cp`/`glob` traversals examine at most 100,000 entries, and glob
-patterns at most 4,096 bytes.
+(builtins, fallbacks, and pipeline stages). Lexing enforces the 1 MiB
+source and 65,536-token caps during the scan; parsing caps nesting
+depth at 64 and the AST at 100,000 nodes; arithmetic nesting is
+likewise capped at 64; `rm`/`cp`/`glob` traversals examine at most
+100,000 entries, and glob patterns at most 4,096 bytes.
 
-`Runner.output()` returns non-zero command status in `ScriptOutput.code`;
-`Runner.run()` fails instead. `set -e` can stop execution on an unhandled
-non-zero statement, with condition/`&&`/`||` handling suppressing fail-fast
-for the tested branch. Catchable statuses in `try` are distinct from thrown
-errors: a `catch` does not swallow parser, arithmetic, timeout, I/O, or other
-`ScriptError` failures.
+`Runner.output()` returns non-zero command status in
+`ScriptOutput.code`; `Runner.run()` fails instead. There is no
+`set -e` fail-fast mode: use `try { ... } catch (err) { ... }` to
+handle failures, and `&&`/`||` chaining for inline recovery. A `catch`
+does not swallow loop-limit, timeout, or other fatal failures.
 
 The public `ScriptError` variants are:
 
 | Variant | Typical cause |
 | --- | --- |
-| `LexError { message, line, column }` | Unterminated quote/substitution/heredoc, oversized source, or unsupported bare `&`. |
-| `ParseError { message, line, column }` | Malformed grammar or `break`/`continue`/`fallthrough` outside a valid construct. Parser positions are currently zero. |
+| `LexError { message, line, column }` | Unterminated quote/substitution/heredoc/block comment, oversized source, or unsupported bare `&`. |
+| `ParseError { message, line, column }` | Malformed grammar, `elif`/`elseif`, or `break`/`continue`/`fallthrough` outside a valid construct. Parser positions are currently zero. |
 | `ArithmeticError { message }` | Invalid arithmetic, overflow, invalid shift, or division/remainder by zero. |
 | `LoopLimitExceeded` | Shared loop-body budget exhausted. |
 | `Timeout` | An external command exceeded the configured timeout. |
-| `RuntimeError { message }` | Expansion error, invalid/read-only assignment, invalid range, or `run()` receiving a non-zero script status. |
+| `RuntimeError { message }` | Expansion error, immutable/undeclared/reserved assignment, invalid range, immutable redeclaration, or `run()` receiving a non-zero script status. |
 | `IoError { message }` | A script redirection could not read/write its file. |
 | `Exec(neotales.exec.ExecError)` | Other external process launch/exec failures. |
 
-The lexer limits source to 1 MiB and 65,536 tokens. Expansion nesting is
-bounded (including command substitution); an excessive nesting depth is a
-`RuntimeError`.
+The lexer limits source to 1 MiB and 65,536 tokens. Expansion nesting
+is bounded (including command substitution); an excessive nesting
+depth is a `RuntimeError`.
 
 ## Deliberate omissions
 
-`.vrun` intentionally has no user-defined shell functions, `eval`, general
-subshells, or REPL. Parenthesized groups `( ... )` are a parser-supported
-execution scope, not an OS subshell; their state is isolated. Process
-substitution and background jobs are also unsupported. Use the Blood host
-API for composition that needs those facilities rather than assuming a
-system shell is present.
+This subset intentionally has no user-defined functions, `eval`,
+general subshells, or REPL. Parenthesized groups `( ... )` are a
+parser-supported execution scope, not an OS subshell; their state is
+isolated. Process substitution and background jobs are also
+unsupported. Use the Blood host API for composition that needs those
+facilities rather than assuming a system shell is present.
