@@ -7,10 +7,10 @@ Back to the [README](../README.md). See also the [reference](reference.md).
 In the consuming project's root `workspace.blood`:
 
 ```blood
-Grant { via: ["neotales.db.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+Grant { source: .Blood, via: ["neotales.db.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Random, .Stdio] }
 ```
 
-Without this grant the `bsqlite` dependency cannot run. The engine caps are `[.Clock, .Fs, .Stdio]`, which is why the connection methods need `std.sys.Fs` and `std.sys.Clock` but never network access.
+Without this grant the `bsqlite` dependency cannot run. The engine caps are `[.Clock, .Fs, .Random, .Stdio]`; the connection methods need `std.sys.Fs` and `std.sys.Clock` but never network access. SQL `random()`/`randomblob()` fail with `bsqlite.Error.UnseededRandom`, mapped to `neotales.db.DbError.Query`: `neotales.db.sqlite` currently does not expose a `seed_random` method on `SqliteConnection`, so there is no seeding call to make and those SQL functions always fail.
 
 ## Configure a database
 

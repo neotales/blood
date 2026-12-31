@@ -32,7 +32,8 @@ provide {
     neotales.web.EventSink.None,
     neotales.web.AuditEventHook.None,
     neotales.auth.DbAuthStore,
-    neotales.auth.AuditHook.None
+    neotales.auth.AuditHook.None,
+    crypto.Unaudited
 } {
     neotales.web.serve_web(8080)?
 }

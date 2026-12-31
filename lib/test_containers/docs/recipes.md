@@ -1,6 +1,6 @@
 # neotales.test_containers recipes
 
-Examples use Blood 0.0.26 and the exported API of `neotales.test_containers`. `start` needs a `neotales.docker.DockerTransport` (plus `std.sys.Net` and `std.sys.Clock`); the live tests provide `DockerTransport.Unix` from `DOCKER_HOST` resolution. Tests live in `src/test_containers_tests.blood` and `src/test_containers_live_tests.blood`.
+Examples use Blood 0.0.28 and the exported API of `neotales.test_containers`. `start` needs a `neotales.docker.DockerTransport` (plus `std.sys.Net` and `std.sys.Clock`); the live tests provide `DockerTransport.Unix` from `DOCKER_HOST` resolution. Tests live in `src/test_containers_tests.blood` and `src/test_containers_live_tests.blood`.
 
 ## Start an Alpine container and exec into it
 

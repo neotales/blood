@@ -1,6 +1,6 @@
 # neotales.docker.buildkit recipes
 
-Examples use Blood 0.0.26 and the exported API of `neotales.docker.buildkit`. Tests live in `src/buildkit_tests.blood`.
+Examples use Blood 0.0.28 and the exported API of `neotales.docker.buildkit`. Tests live in `src/buildkit_tests.blood`.
 
 ## Parse a builder endpoint
 
