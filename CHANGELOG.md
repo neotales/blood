@@ -8,6 +8,7 @@ Changes to the `neotales/blood` workspace are recorded here, newest first. Blood
 
 - Upgraded the workspace, `package.lock` (all 15 `anomalyco/blood` packages including transitive `crypto` via `jwt`), `.github/workflows/ci.yml`, `eng/cross-build-xplat-tests.sh`, and package docs from Blood `v0.0.26` to Blood `v0.0.28` (covering both `v0.0.27` and `v0.0.28` migrations).
 - Added `source: .Blood` to root `workspace.blood` `Grant` entries (required by Blood `0.0.27+`).
+- Added SHA-pinned GitHub CodeQL workflow (`.github/workflows/codeql.yml`) scanning `actions` and the Unix/stub C FFI shims (`c-cpp`).
 
 ### New packages
 
@@ -50,6 +51,7 @@ Changes to the `neotales/blood` workspace are recorded here, newest first. Blood
 ### Highlights
 
 - **Crypto, Auth & PKI (`neotales.crypto`, `aesgcm`, `aescbc`, `x509`, `auth`, `auth.oidc`, `age`, `keepass`, `vaults`)**:
+  - Added `SecretGenerator` chainable builder, `CHARSET_*` constants, and `PasswordPolicy` fluent builders in `neotales.crypto` (`pwgen.blood`), plus general-purpose `PasswordHasher` (`password_hash.blood`) supporting Argon2id (OWASP default), scrypt, PBKDF2-SHA256/384/512, and `$2b$`/`$2a$`/`$2y$` bcrypt with `VerifyLimits` DoS caps, `verify_status`/`needs_rehash`, constant-time comparisons, and volatile zeroization.
   - Added HChaCha20 + XChaCha20-Poly1305, AES-256-CTR+HMAC-SHA256 EtM (streaming HMAC), unbiased rejection-sampled `pwgen`, `ShamirShare.{to_text,from_text}`, ECDSA DER/raw transcoding, webhook HMAC-SHA256 hex helpers, and RSA-PSS-SHA384/SHA512 (`sign_pss_sha384/512`, `verify_pss_sha384/512`).
   - Promoted versioned `seal_secret`/`open_secret` into `neotales.crypto.aesgcm` and added `AuthEngine.mfa_prev_keys` retired-key ring for zero-downtime TOTP key rotation.
   - Added `JwtVerifier` RS256/RS384/PS256 verification, RFC 7638 JWK thumbprints, DPoP (RFC 9449) proof signer/verifier, and OIDC Back-Channel Logout token builder/verifier.
