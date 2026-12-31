@@ -72,6 +72,68 @@ let derived = neotales.crypto.bcrypt_pbkdf(b"correct horse", salt.clone(), 16u32
 assert derived.len() == 32u64
 ```
 
+## Secret and password generation
+
+```blood
+provide { std.sys.Random.Live } {
+    let pw = neotales.crypto.SecretGenerator.defaults().generate(20u64)?
+    assert pw.len() == 20u64
+    let gen = neotales.crypto.SecretGenerator.new()
+        .add(neotales.crypto.CHARSET_UPPER)
+        .add(neotales.crypto.CHARSET_LOWER)
+        .add(neotales.crypto.CHARSET_DIGITS)
+        .exclude_ambiguous()
+    let token = gen.generate_validated(24u64, { s => s.contains("X") })?
+    assert token.len() == 24u64 && token.contains("X")
+    let raw = neotales.crypto.SecretGenerator.new().add(neotales.crypto.CHARSET_LOWER).generate_bytes(16u64)?
+    assert raw.len() == 16u64
+}
+```
+
+`generate` enforces the default validator when `with_default_validator()` (or `SecretGenerator.defaults()`) was used; call `without_validator()` to disable it. `generate_validated` redraws rejected candidates (volatile-zeroized) up to `SECRET_GENERATOR_MAX_ATTEMPTS` (1024) times, then fails with `PolicyUnsatisfiable`.
+
+```blood
+provide { std.sys.Random.Live } {
+    let policy = neotales.crypto.PasswordPolicy.default()
+        .with_length(16u64)
+        .with_exclude_ambiguous(true)
+        .with_require_each_class(true)
+    let pw = policy.generate()?
+    assert pw.len() == 16u64
+}
+```
+
+## Password hashing
+
+```blood
+provide { std.sys.Random.Live } {
+    let hasher = neotales.crypto.PasswordHasher.default()
+    let encoded = hasher.hash_str("correct horse")?
+    assert encoded.starts_with("$$argon2id$$v=19$$m=19456,t=2,p=1$$")
+    assert hasher.verify_str("correct horse", encoded)?
+    assert !hasher.verify_str("wrong horse", encoded)?
+    assert !hasher.needs_rehash(encoded)
+    let fast = neotales.crypto.PasswordHasher.fast_for_tests()
+    assert hasher.verify_status(b"correct horse", fast.hash_str("correct horse")?)? == .ValidNeedsRehash
+}
+```
+
+Pick an algorithm preset (`PasswordHasher.scrypt()`, `.pbkdf2_sha256()`, `.pbkdf2_sha384()`, `.pbkdf2_sha512()`, `.bcrypt()`) and tune costs with the `with_*` builders, for example `PasswordHasher.bcrypt().with_bcrypt_cost(12u32)` or `PasswordHasher.scrypt().with_scrypt_params(15u8, 8u32, 1u32)`. Verification follows the parameters stored in the encoded string, rejecting stored parameters above the hasher's caps with `ParameterLimitExceeded` before deriving.
+
+```blood
+provide { std.sys.Random.Live } {
+    let bcrypt = neotales.crypto.PasswordHasher.bcrypt()
+    let encoded = bcrypt.hash_str("hello")?
+    assert encoded.len() == 60u64 && encoded.starts_with("$$2b$$12$$")
+    assert bcrypt.verify_str("hello", encoded)?
+    // Legacy $2a$ hashes verify (Openwall test vector for "") but need a rehash.
+    assert bcrypt.verify_str("", "$$2a$$06$$DCq7YPn5Rq63x1Lad4cll.TV4S6ytwfsfvkgY8jIucDrjc8deX1s.")?
+    assert bcrypt.needs_rehash("$$2a$$06$$DCq7YPn5Rq63x1Lad4cll.TV4S6ytwfsfvkgY8jIucDrjc8deX1s.")
+}
+```
+
+bcrypt passwords are limited to 72 bytes (`PasswordTooLong` above that); generation emits `$2b$`, and `$2a$` / `$2b$` / `$2y$` encodings all verify.
+
 ## ECDSA signing and ECDH on P-256, P-384, and P-521
 
 ```blood

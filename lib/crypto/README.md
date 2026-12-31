@@ -1,6 +1,6 @@
 # neotales.crypto
 
-Pure Blood AES (including AES-KW and AES-KWP key wrapping), PBKDF2, scrypt, bcrypt_pbkdf, SHAKE, ECDSA and ECDH on P-256, P-384, and P-521, RSA, ML-DSA, ML-KEM-512, ML-KEM-768, and ML-KEM-1024, X-Wing, HPKE, Shamir, and HOTP/TOTP primitives built only on Blood `std`.
+Pure Blood AES (including AES-KW and AES-KWP key wrapping), PBKDF2, scrypt, bcrypt_pbkdf, SHAKE, ECDSA and ECDH on P-256, P-384, and P-521, RSA, ML-DSA, ML-KEM-512, ML-KEM-768, and ML-KEM-1024, X-Wing, HPKE, Shamir, and HOTP/TOTP primitives built only on Blood `std`, plus PHC password hashing (Argon2id, scrypt, PBKDF2, bcrypt) and unbiased secret generation.
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/blood)
 
@@ -125,6 +125,39 @@ provide { std.sys.Random.Live } {
 let params = neotales.crypto.ScryptParams.new(14u8, 8u32, 1u32)?
 let derived = neotales.crypto.scrypt(b"correct horse", b"random salt", params, 32u64)?
 assert derived.len() == 32u64
+```
+
+**Generate a secret with a builder.** 🎲 `SecretGenerator` draws every character with unbiased rejection sampling (`random_uniform_u64`); `defaults()` adds upper/lower/digits/special-safe with the default complexity validator, and `generate_validated` redraws rejected candidates (capped, then `PolicyUnsatisfiable`) instead of looping forever.
+
+```blood
+provide { std.sys.Random.Live } {
+    let pw = neotales.crypto.SecretGenerator.defaults().generate(20u64)?
+    assert pw.len() == 20u64
+    let token = neotales.crypto.SecretGenerator.new()
+        .add(neotales.crypto.CHARSET_LOWER)
+        .add(neotales.crypto.CHARSET_DIGITS)
+        .exclude_ambiguous()
+        .generate(24u64)?
+    assert token.len() == 24u64
+    let policy_pw = neotales.crypto.PasswordPolicy.default().with_length(16u64).with_exclude_ambiguous(true).generate()?
+    assert policy_pw.len() == 16u64
+}
+```
+
+**Hash a password in PHC format.** 🔐 `PasswordHasher.default()` is Argon2id with OWASP parameters; presets cover scrypt, PBKDF2-HMAC-SHA256/384/512, and bcrypt (`$2b$` generation, `$2a$`/`$2b$`/`$2y$` verification). Verification follows the stored parameters but rejects them with `ParameterLimitExceeded` when they exceed the hasher's DoS-safe caps, before deriving anything.
+
+```blood
+provide { std.sys.Random.Live } {
+    let hasher = neotales.crypto.PasswordHasher.default()
+    let encoded = hasher.hash_str("correct horse")?
+    assert hasher.verify_str("correct horse", encoded)?
+    assert !hasher.verify_str("wrong horse", encoded)?
+    assert !hasher.needs_rehash(encoded)
+    let bcrypt = neotales.crypto.PasswordHasher.bcrypt().with_bcrypt_cost(12u32)
+    let bcrypt_encoded = bcrypt.hash_str("correct horse")?
+    assert bcrypt_encoded.len() == 60u64
+    assert bcrypt.verify_str("correct horse", bcrypt_encoded)?
+}
 ```
 
 **Split a secret with Shamir's secret sharing.** 🧩 `shamir_split` splits a secret into `total` shares and any `threshold` of them recombine with `shamir_combine`. The GF(256) arithmetic is constant-time.
