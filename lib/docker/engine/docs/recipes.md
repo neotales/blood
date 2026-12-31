@@ -1,6 +1,6 @@
 # neotales.docker recipes
 
-Examples use Blood 0.0.28 and the exported API of `neotales.docker` (package at `lib/docker/engine`). Method-style calls such as `client.ping()?` match the tests in `src/docker_tests.blood`.
+Examples use Blood 0.0.29 and the exported API of `neotales.docker` (package at `lib/docker/engine`). Method-style calls such as `client.ping()?` match the tests in `src/docker_tests.blood`.
 
 ## Ping, read version and info
 

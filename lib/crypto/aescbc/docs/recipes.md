@@ -1,6 +1,6 @@
 # Recipes
 
-Pasteable Blood 0.0.28 snippets for `neotales.crypto.aescbc`. Blood and this package are pre-alpha and unaudited; do not use them in production. Prefer `neotales.crypto.aesgcm` for new payloads. The wire layout behind these calls is specified in [Wire format](wire-format.md).
+Pasteable Blood 0.0.29 snippets for `neotales.crypto.aescbc`. Blood and this package are pre-alpha and unaudited; do not use them in production. Prefer `neotales.crypto.aesgcm` for new payloads. The wire layout behind these calls is specified in [Wire format](wire-format.md).
 
 ## Encrypt with authenticated metadata
 

@@ -1,6 +1,6 @@
 # Recipes
 
-Concrete Blood 0.0.28 code for the client, server and file transfer paths in
+Concrete Blood 0.0.29 code for the client, server and file transfer paths in
 `lib/ssh`. Names below are the real exported names from
 `blood map --sig --in lib/ssh`. Blood and its crypto are pre-alpha and
 unaudited. Do not use this package in production.
