@@ -35,6 +35,33 @@ There is no `Aes192` block type and no AES-192 CBC or CTR helper. The 192-bit si
 
 Hash functions and HMAC themselves come from `std.crypto` (for example `std.crypto.sha256`, `std.crypto.HmacSha256`), not from this package.
 
+## Password generation
+
+| API | Notes |
+| --- | --- |
+| `SecretGenerator.new()`, `SecretGenerator.defaults()` | Chainable builder. `new()` starts with an empty charset and no validator; `defaults()` is `new().add_defaults().with_default_validator()`. |
+| `SecretGenerator.add(chars)`, `add_char(cp)`, `add_defaults()`, `exclude_ambiguous()`, `with_default_validator()`, `without_validator()` | Builders consume and return the generator. `add` appends deduplicated Unicode scalars in first-occurrence order; `add_char` ignores surrogates and values above U+10FFFF; `add_defaults` adds upper, lower, digits, and special-safe; `exclude_ambiguous` drops `l`, `I`, `1`, `O`, `0`. Fields `chars` and `use_default_validator` are public; `charset()` and `charset_len()` inspect the result. |
+| `SecretGenerator.generate(length)`, `generate_bytes(length)`, `generate_validated(length, validator)` | Every draw uses `random_uniform_u64` (strict rejection sampling, no modulo bias) and rejected candidates are volatile-zeroized. `generate` enforces the default validator when enabled (length >= 8 plus lower-case, upper-case, digit, and special); `generate_validated` redraws until the caller's validator accepts, capped at `SECRET_GENERATOR_MAX_ATTEMPTS` (1024) attempts before failing `PolicyUnsatisfiable`. `generate_bytes` returns the UTF-8 bytes and does not apply the validator. Lengths `0` and `> 4096` fail `InvalidLength`; an empty charset fails `EmptyCharset`. |
+| Character-set constants | `CHARSET_UPPER`, `CHARSET_LOWER`, `CHARSET_DIGITS`, `CHARSET_HYPHEN`, `CHARSET_UNDERSCORE`, `CHARSET_BRACKETS`, `CHARSET_SPECIAL_SAFE`, `CHARSET_SPECIAL`, `CHARSET_SPACE`. |
+| `PasswordPolicy` builders | `with_length`, `with_lower`, `with_upper`, `with_digits`, `with_symbols`, `with_exclude_ambiguous`, `with_require_each_class` return modified copies; `PasswordPolicy.generate()` delegates to `generate_password_with_policy`. |
+
+## Password hashing
+
+`PasswordHasher` is a general-purpose password hasher emitting PHC / modular-crypt strings. It draws a fresh salt per hash, derives with the configured algorithm, and compares in constant time with `std.crypto.ct_eq`; salt and derived buffers are volatile-zeroized. Encoded inputs longer than `MAX_PASSWORD_HASH_BYTES` (512) fail with `ParameterLimitExceeded` before parsing.
+
+| Algorithm (`PasswordHashAlgorithm`) | Preset | Encoded form |
+| --- | --- | --- |
+| `Argon2id` (default) | `PasswordHasher.default()` / `argon2id()`: `m=19456 KiB, t=2, p=1` (OWASP), 16-byte salt, 32-byte hash, via `std.crypto.argon2id` | `$argon2id$v=19$m=19456,t=2,p=1$<b64_nopad_salt>$<b64_nopad_hash>` |
+| `Scrypt` | `PasswordHasher.scrypt()`: `ln=15, r=8, p=1` (RFC 7914 / OWASP), via this package's `scrypt` | `$scrypt$ln=15,r=8,p=1$<salt>$<hash>` |
+| `Pbkdf2Sha256` | `PasswordHasher.pbkdf2_sha256()`: 600,000 iterations | `$pbkdf2-sha256$i=600000$<salt>$<hash>` |
+| `Pbkdf2Sha384` | `PasswordHasher.pbkdf2_sha384()`: 400,000 iterations | `$pbkdf2-sha384$i=400000$<salt>$<hash>` |
+| `Pbkdf2Sha512` | `PasswordHasher.pbkdf2_sha512()`: 210,000 iterations | `$pbkdf2-sha512$i=210000$<salt>$<hash>` |
+| `Bcrypt` | `PasswordHasher.bcrypt()`: cost 12, `$2b$` generation | `$2b$12$<22-char salt><31-char hash>` (60 chars) over this package's EksBlowfish |
+
+Operations: `hash` / `hash_str` (need `std.sys.Random`), `verify` / `verify_str`, `verify_status` (returns `VerifyStatus.Valid`, `.ValidNeedsRehash`, or `.Invalid`), and `needs_rehash`. Fluent builders: `with_algorithm`, `with_argon2_params`, `with_scrypt_params`, `with_pbkdf2_iterations`, `with_bcrypt_cost`, `with_salt_len`, `with_hash_len`, `with_max_verify_limits`; `fast_for_tests()` is a low-cost Argon2id (`m=4096, t=1, p=1`) for unit tests only. Verification follows the stored algorithm and parameters, but only after they pass the hasher's caps (`max_argon2_memory_kib: 262144`, `max_argon2_iterations: 100`, `max_argon2_parallelism: 16`, `max_scrypt_ln: 20`, `max_scrypt_r: 32`, `max_scrypt_p: 16`, `max_pbkdf2_iterations: 2000000`, `max_bcrypt_cost: 16`); stored parameters above a cap fail with `ParameterLimitExceeded` before any derivation, intrinsically invalid parameters (zero iterations, Argon2 memory below `8 * parallelism`, bcrypt cost outside `4..=31`) fail with `InvalidParams`, malformed strings with `InvalidFormat`, and unknown algorithms (including Argon2 versions other than 19) with `UnsupportedAlgorithm`.
+
+bcrypt details: the key is `password || 0x00` per the OpenBSD `$2b$` spec, passwords over 72 bytes fail with `PasswordTooLong` (exactly 72 bytes is accepted), derivation is EksBlowfish setup plus `2^cost` alternating expansions and 64 ECB encryptions of `OrpheanBeholderScryDoubt` truncated to 23 bytes, encoded with the bcrypt base64 alphabet (`./A-Za-z0-9`). Generation always emits `$2b$` with a fresh 16-byte salt; verification accepts `$2a$`, `$2b$`, and `$2y$` (legacy variants report `ValidNeedsRehash` under a `$2b$` policy). The implementation matches the published Openwall/OpenBSD test vectors (for example password `""` at `$2a$06$DCq7YPn5Rq63x1Lad4cll.TV4S6ytwfsfvkgY8jIucDrjc8deX1s.`).
+
 ## Elliptic curves: ECDSA and ECDH
 
 | Curve | API | Notes |
@@ -105,7 +132,7 @@ HPKE is implemented in base mode only (RFC 9180). The exported suites are:
 | --- | --- |
 | AES-128 and AES-256 block, CBC (PKCS#7), and CTR | AES-192 block type, CBC, or CTR (192-bit exists only for AES-KW and AES-KWP) |
 | AES-KW and AES-KWP for 128, 192, and 256-bit keys | Authenticated envelope formats (use `neotales.crypto.aesgcm` or `neotales.crypto.aescbc`) |
-| PBKDF2-HMAC-SHA256, SHA384, and SHA512 | Argon2 (the KDFs here are PBKDF2, scrypt, and bcrypt_pbkdf) |
+| PBKDF2-HMAC-SHA256, SHA384, and SHA512; password hashing (Argon2id, scrypt, PBKDF2, bcrypt `$2b$`) via `PasswordHasher`; secret generation via `SecretGenerator` | Argon2 as a standalone general-purpose KDF (Argon2id is exposed through `PasswordHasher` and `std.crypto`) |
 | scrypt with and without an explicit memory cap | Ed25519 and X25519 primitives as standalone types in this package (Ed25519 keys appear through `neotales.x509` and `neotales.age`) |
 | bcrypt_pbkdf | HPKE auth mode and PSK mode (base mode only) |
 | SHAKE128 and SHAKE256, streaming and one-shot | HPKE with HKDF-SHA384 or HKDF-SHA512, and HPKE KEMs other than `DhkemX25519HkdfSha256` and `XWing` |
