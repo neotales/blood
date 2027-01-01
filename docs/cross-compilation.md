@@ -159,7 +159,75 @@ non-empty `target datalayout` lines across shards agree.
   directory are on different filesystems (e.g. root disk vs `/tmp` tmpfs), pass
   `--copy` to `xwin splat` to avoid `EXDEV` (`os error 18`).
 
-## 5. Prebuilt E2E Binaries & Compiler-Free Target Runners
+## 5. AWS-LC TLS & Crypto via `neotales.tls.awslc` / `neotales.crypto.awslc` (`v0.0.29`)
+
+Blood `v0.0.29` ships opt-in AWS-LC backends (adapted here as
+`neotales.tls.awslc` in `lib/tls/awslc/` and `neotales.crypto.awslc` in
+`lib/crypto/awslc/`, both `version: "0.0.6"`), backed by the pinned,
+symbol-prefixed (`anomaly_awslc_*` / `anomaly_argon2_*`) static archives from
+[`neotales/awslc`](https://github.com/neotales/awslc) `v5.19.0-1`. The C shims
+(`tls_shim.c`, `crypto_shim.c`, `crypto_asym_shim.c`) live in each package root
+(not under `c/`), matching upstream, so the header-less `cc -c` loop over
+`lib/**/c/*.c` in `.github/workflows/codeql.yml` never tries to compile them
+without the AWS-LC headers. Both packages pin the exact same 11 archive
+digests, so they share one `<pkg_cache>/native/<sha256>/` cache entry and link
+cleanly into the same binary; Blood downloads only the archive for the target
+being built and verifies its SHA-256 before unpacking.
+
+```sh
+blood pkg add github:neotales/blood@v0.0.7 --path lib/tls/awslc --name neotales.tls.awslc --allow-ffi --caps Fs,Random
+blood pkg add github:neotales/blood@v0.0.7 --path lib/crypto/awslc --name neotales.crypto.awslc --allow-ffi --caps Random
+```
+
+```blood
+provide { neotales.tls.awslc.Sys, neotales.tls.awslc.Live } { /* tls.Tls operations */ }
+provide { neotales.crypto.awslc.Sys, neotales.crypto.awslc.Live } { /* crypto.Crypto operations */ }
+```
+
+There is no default TLS/Crypto layer and no silent fallback to the unaudited
+pure-Blood implementations; FFI must be opted into explicitly
+(`allow_ffi: true`) and both `Sys` and `Live` wired at an authorized root.
+AWS-LC itself is an audited upstream library, but these Blood bindings and
+shims remain unaudited and make no FIPS validation claim.
+
+### The 11 `neotales/awslc@v5.19.0-1` targets
+
+| `Ffi.archives` target | Release asset | Baseline / ABI |
+| --- | --- | --- |
+| `linux-x64` | `awslc-5.19.0-1-linux-x64.tar.gz` | glibc 2.35, baseline x86-64 (see caveat below) |
+| `linux-arm64` | `awslc-5.19.0-1-linux-arm64.tar.gz` | glibc 2.35, aarch64 (see caveat below) |
+| `x86_64-unknown-linux-musl` | `awslc-5.19.0-1-linux-x64-musl.tar.gz` | musl libc, baseline x86-64; built natively in Alpine 3.21 |
+| `aarch64-unknown-linux-musl` | `awslc-5.19.0-1-linux-arm64-musl.tar.gz` | musl libc, aarch64; built natively in Alpine 3.21 |
+| `macos-arm64` | `awslc-5.19.0-1-macos-arm64.tar.gz` | `MACOSX_DEPLOYMENT_TARGET=14.4` |
+| `macos-x64` | `awslc-5.19.0-1-macos-x64.tar.gz` | `MACOSX_DEPLOYMENT_TARGET=14.4`, cross-compiled |
+| `windows-x64` | `awslc-5.19.0-1-windows-x64.zip` | MSVC dynamic CRT (`/MD`) |
+| `windows-arm64` | `awslc-5.19.0-1-windows-arm64.zip` | `arm64-pc-windows-msvc`, MSVC ARM64 SDK, `/MD`; new in `neotales/awslc` |
+| `ios-arm64` | `awslc-5.19.0-1-ios-arm64.tar.gz` | `iphoneos` SDK, iOS 17.4 |
+| `ios-sim-arm64` | `awslc-5.19.0-1-ios-arm64-sim.tar.gz` | `iphonesimulator` SDK, iOS 17.4 |
+| `android-arm64` | `awslc-5.19.0-1-android-arm64.tar.gz` | Android NDK `arm64-v8a`, API 28 |
+
+- **glibc 2.35 baseline caveat:** the `linux-x64` / `linux-arm64` archives are
+  built on Ubuntu 22.04 against glibc 2.35, so binaries linking them require
+  glibc `>= 2.35` at runtime. Prefer the musl archives (below) when targeting
+  older or unknown glibc floors, or follow Section 4's explicit glibc-floor
+  linking pattern for the Blood shards themselves and check for `GLIBC_*`
+  symbols above the chosen floor.
+- **Alpine / musl static builds:** the `x86_64-unknown-linux-musl` and
+  `aarch64-unknown-linux-musl` archives are built natively inside Alpine 3.21
+  and audited for glibc-only ABI symbols, so they link into the static musl
+  binaries described in Section 4 (no `gcompat` / `libc6-compat`, runs in
+  `alpine:*` and `scratch` images). Use `BLOOD_CPU=generic` plus a musl
+  static link for portable Alpine/distroless builds.
+- **`windows-arm64`:** cross-compiled with `clang-cl` targeting
+  `arm64-pc-windows-msvc` (AWS-LC emits GAS-syntax assembly that `armasm64`
+  cannot assemble), so compile the shim and shards with the MSVC ARM64 SDK
+  (Section 4's `xwin` pattern with `--arch arm64`) and verify the PE machine
+  header is `0xAA64`.
+- **SHA-256 verification:** every archive in both `package.blood` manifests
+  pins the exact digest published in `neotales/awslc` `v5.19.0-1`
+  (`SHA256SUMS.txt`); Blood refuses to unpack a digest mismatch.
+
+## 6. Prebuilt E2E Binaries & Compiler-Free Target Runners
 
 `blood test` (`v0.0.19`) does not provide `--no-run` or `--target` to
 cross-compile a standalone test runner binary.
@@ -180,7 +248,7 @@ cross-compile a standalone test runner binary.
    tempdir, crypto/RNG, env/UTF-8, and path behavior).
 4. **Release:** Publish the exact archives whose binaries passed E2E.
 
-## 6. Toolchain Version Pinning
+## 7. Toolchain Version Pinning
 
 Always pin exact versions and verify checksums in CI:
 - Blood version + installer commit SHA

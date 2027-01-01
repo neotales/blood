@@ -18,7 +18,7 @@ Replace `lib/args` with the path in the table. Packages that use FFI require `al
 
 ## What you can do
 
-**Choose a package.** Browse the 85 linked READMEs to find its API and a package-specific example. 🧭
+**Choose a package.** Browse the 87 linked READMEs to find its API and a package-specific example. 🧭
 
 ```sh
 blood pkg add github:neotales/blood@v0.0.3 --path lib/os/env --name neotales.os.env
@@ -48,6 +48,7 @@ blood pkg add github:neotales/blood@v0.0.3 --path lib/os/env --name neotales.os.
 | [`neotales.crypto`](crypto/README.md) | `crypto` | AES, PBKDF2, scrypt, ECDSA, RSA, ML-DSA, ML-KEM, X-Wing, HPKE, Shamir, and HOTP/TOTP |
 | [`neotales.crypto.aescbc`](crypto/aescbc/README.md) | `crypto/aescbc` | Single-shot PBKDF2 plus AES-CBC and encrypt-then-MAC binary envelopes, wire compatible with dn-crypto and js-crypto |
 | [`neotales.crypto.aesgcm`](crypto/aesgcm/README.md) | `crypto/aesgcm` | Single-shot PBKDF2 plus AES-GCM binary envelopes, wire compatible with dn-crypto and js-crypto |
+| [`neotales.crypto.awslc`](crypto/awslc/README.md) | `crypto/awslc` | Opt-in AWS-LC + Argon2 backend for `crypto.Crypto` (all 19 operations) over pinned `neotales/awslc@v5.19.0-1` archives (11 targets incl. musl and `windows-arm64`) |
 | [`neotales.d1`](d1/README.md) | `d1` | Standalone Cloudflare D1 HTTP API v4 client and codec |
 | [`neotales.darwin.keychain`](darwin/keychain/README.md) | `darwin/keychain` | macOS Keychain access |
 | [`neotales.darwin.launchd`](darwin/launchd/README.md) | `darwin/launchd` | Build and inspect launchd service definitions on macOS |
@@ -101,6 +102,7 @@ blood pkg add github:neotales/blood@v0.0.3 --path lib/os/env --name neotales.os.
 | [`neotales.ssh`](ssh/README.md) | `ssh` | SSH-2, channels, SFTP, and SCP |
 | [`neotales.test_containers`](test_containers/README.md) | `test_containers` | Docker-backed integration test containers |
 | [`neotales.test_containers_lite`](test_containers_lite/README.md) | `test_containers_lite` | Lightweight Docker CLI integration-test containers |
+| [`neotales.tls.awslc`](tls/awslc/README.md) | `tls/awslc` | Opt-in AWS-LC TLS 1.3 client/server backend for `tls.Tls` over pinned `neotales/awslc@v5.19.0-1` archives (11 targets incl. musl and `windows-arm64`) |
 | [`neotales.uuid`](uuid/README.md) | `uuid` | UUID generation and parsing |
 | [`neotales.vaults`](vaults/README.md) | `vaults` | Unified secrets API over twelve backends (age/KeePass/local files, OS keyring, and AWS/Azure/GCP/Vault managers) |
 | [`neotales.web`](web/README.md) | `web` | Blood-idiomatic web framework over `http.Exchange` with middleware, sessions/CSRF, static/SPA, health/metrics, and Inertia.js v1/v2 |

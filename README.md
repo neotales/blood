@@ -1,6 +1,6 @@
 # neotales/blood
 
-A Blood workspace containing 85 libraries for databases, operating systems, cloud services, and developer tools.
+A Blood workspace containing 87 libraries for databases, operating systems, cloud services, and developer tools.
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/blood)
 
@@ -35,7 +35,7 @@ blood lint
 
 ## Packages
 
-All 85 workspace packages are listed below. Each package name links to its README.
+All 87 workspace packages are listed below. Each package name links to its README.
 
 | Package | Path | Description |
 | --- | --- | --- |
@@ -59,6 +59,7 @@ All 85 workspace packages are listed below. Each package name links to its READM
 | [`neotales.crypto`](lib/crypto/README.md) | [`crypto`](lib/crypto/README.md) | AES, PBKDF2, scrypt, ECDSA, RSA, ML-DSA, ML-KEM, X-Wing, HPKE, Shamir, and HOTP/TOTP |
 | [`neotales.crypto.aescbc`](lib/crypto/aescbc/README.md) | [`crypto/aescbc`](lib/crypto/aescbc/README.md) | Single-shot PBKDF2 plus AES-CBC and encrypt-then-MAC binary envelopes, wire compatible with dn-crypto and js-crypto |
 | [`neotales.crypto.aesgcm`](lib/crypto/aesgcm/README.md) | [`crypto/aesgcm`](lib/crypto/aesgcm/README.md) | Single-shot PBKDF2 plus AES-GCM binary envelopes, wire compatible with dn-crypto and js-crypto |
+| [`neotales.crypto.awslc`](lib/crypto/awslc/README.md) | [`crypto/awslc`](lib/crypto/awslc/README.md) | Opt-in AWS-LC + Argon2 backend for `crypto.Crypto` (all 19 operations) over pinned `neotales/awslc@v5.19.0-1` archives (11 targets incl. musl and `windows-arm64`) |
 | [`neotales.d1`](lib/d1/README.md) | [`d1`](lib/d1/README.md) | Standalone Cloudflare D1 HTTP API v4 client and codec |
 | [`neotales.darwin.keychain`](lib/darwin/keychain/README.md) | [`darwin/keychain`](lib/darwin/keychain/README.md) | macOS Keychain access |
 | [`neotales.darwin.launchd`](lib/darwin/launchd/README.md) | [`darwin/launchd`](lib/darwin/launchd/README.md) | Build and inspect launchd service definitions on macOS |
@@ -112,6 +113,7 @@ All 85 workspace packages are listed below. Each package name links to its READM
 | [`neotales.ssh`](lib/ssh/README.md) | [`ssh`](lib/ssh/README.md) | SSH-2, channels, SFTP, and SCP |
 | [`neotales.test_containers`](lib/test_containers/README.md) | [`test_containers`](lib/test_containers/README.md) | Docker-backed integration test containers |
 | [`neotales.test_containers_lite`](lib/test_containers_lite/README.md) | [`test_containers_lite`](lib/test_containers_lite/README.md) | Lightweight Docker CLI integration-test containers |
+| [`neotales.tls.awslc`](lib/tls/awslc/README.md) | [`tls/awslc`](lib/tls/awslc/README.md) | Opt-in AWS-LC TLS 1.3 client/server backend for `tls.Tls` over pinned `neotales/awslc@v5.19.0-1` archives (11 targets incl. musl and `windows-arm64`) |
 | [`neotales.uuid`](lib/uuid/README.md) | [`uuid`](lib/uuid/README.md) | UUID generation and parsing |
 | [`neotales.vaults`](lib/vaults/README.md) | [`vaults`](lib/vaults/README.md) | Unified secrets API over twelve backends (age/KeePass/local files, OS keyring, and AWS/Azure/GCP/Vault managers) |
 | [`neotales.web`](lib/web/README.md) | [`web`](lib/web/README.md) | Blood-idiomatic web framework over `http.Exchange` with middleware, sessions/CSRF, static/SPA, health/metrics, and Inertia.js v1/v2 |
