@@ -1,6 +1,6 @@
 # Recipes
 
-Pasteable Blood 0.0.29 snippets for `neotales.x509`. Blood crypto and TLS packages are unaudited; do not use this package in production. Key generation and issuance need `std.sys.Random`; the snippets use `std.sys.Random.Fixed` inside `test` blocks for determinism, and applications should provide `std.sys.Random.Live` instead. Validity windows below use 2026-01-01 to 2030-01-01 and the Unix instant 1800000000 (2027-01-15) as "now".
+Pasteable Blood 0.0.30 snippets for `neotales.x509`. Blood crypto and TLS packages are unaudited; do not use this package in production. Key generation and issuance need `std.sys.Random`; the snippets use `std.sys.Random.Fixed` inside `test` blocks for determinism, and applications should provide `std.sys.Random.Live` instead. Validity windows below use 2026-01-01 to 2030-01-01 and the Unix instant 1800000000 (2027-01-15) as "now".
 
 ## Generate a key and sign a message
 

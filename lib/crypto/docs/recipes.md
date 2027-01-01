@@ -1,6 +1,6 @@
 # Recipes
 
-Pasteable Blood 0.0.29 snippets for `neotales.crypto`. Each snippet shows the import-free qualified call (the package namespace is `neotales.crypto`) and the `provide` layer where randomness is needed. Blood and this package are pre-alpha and unaudited; do not use them in production.
+Pasteable Blood 0.0.30 snippets for `neotales.crypto`. Each snippet shows the import-free qualified call (the package namespace is `neotales.crypto`) and the `provide` layer where randomness is needed. Blood and this package are pre-alpha and unaudited; do not use them in production.
 
 ## AES block, CBC, and CTR
 

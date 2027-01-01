@@ -1,6 +1,6 @@
 # Recipes
 
-Pasteable Blood 0.0.29 snippets for `neotales.keepass`. Blood and its crypto are pre-alpha and unaudited; do not use this package to protect production credentials. Saving needs `std.sys.Random`; the snippets use `std.sys.Random.Fixed` inside `provide` blocks for determinism, and applications should provide `std.sys.Random.Live` instead. File functions need `std.sys.Fs`.
+Pasteable Blood 0.0.30 snippets for `neotales.keepass`. Blood and its crypto are pre-alpha and unaudited; do not use this package to protect production credentials. Saving needs `std.sys.Random`; the snippets use `std.sys.Random.Fixed` inside `provide` blocks for determinism, and applications should provide `std.sys.Random.Live` instead. File functions need `std.sys.Fs`.
 
 ## Open a database and look up an entry
 
