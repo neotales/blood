@@ -18,7 +18,7 @@ with `anomaly_awslc_`, `phc-winner-argon2` `20190702` prefixed with `anomaly_arg
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.6 --path lib/crypto/awslc --name neotales.crypto.awslc --allow-ffi --caps Random
+blood pkg add github:neotales/blood@v0.0.7 --path lib/crypto/awslc --name neotales.crypto.awslc --allow-ffi --caps Random
 ```
 
 ## Platforms and native dependency

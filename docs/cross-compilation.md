@@ -159,7 +159,7 @@ non-empty `target datalayout` lines across shards agree.
   directory are on different filesystems (e.g. root disk vs `/tmp` tmpfs), pass
   `--copy` to `xwin splat` to avoid `EXDEV` (`os error 18`).
 
-## 5. Audited TLS & Crypto via `neotales.tls.awslc` / `neotales.crypto.awslc` (`v0.0.29`)
+## 5. AWS-LC TLS & Crypto via `neotales.tls.awslc` / `neotales.crypto.awslc` (`v0.0.29`)
 
 Blood `v0.0.29` ships opt-in AWS-LC backends (adapted here as
 `neotales.tls.awslc` in `lib/tls/awslc/` and `neotales.crypto.awslc` in
@@ -175,8 +175,8 @@ cleanly into the same binary; Blood downloads only the archive for the target
 being built and verifies its SHA-256 before unpacking.
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.6 --path lib/tls/awslc --name neotales.tls.awslc --allow-ffi --caps Fs,Random
-blood pkg add github:neotales/blood@v0.0.6 --path lib/crypto/awslc --name neotales.crypto.awslc --allow-ffi --caps Random
+blood pkg add github:neotales/blood@v0.0.7 --path lib/tls/awslc --name neotales.tls.awslc --allow-ffi --caps Fs,Random
+blood pkg add github:neotales/blood@v0.0.7 --path lib/crypto/awslc --name neotales.crypto.awslc --allow-ffi --caps Random
 ```
 
 ```blood

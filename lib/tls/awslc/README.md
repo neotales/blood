@@ -11,7 +11,7 @@ memory-BIO shim (`tls_shim.c`).
 ## Install
 
 ```sh
-blood pkg add github:neotales/blood@v0.0.6 --path lib/tls/awslc --name neotales.tls.awslc --allow-ffi --caps Fs,Random
+blood pkg add github:neotales/blood@v0.0.7 --path lib/tls/awslc --name neotales.tls.awslc --allow-ffi --caps Fs,Random
 ```
 
 ## Platform and native dependency
@@ -56,7 +56,7 @@ provide { neotales.tls.awslc.Sys, neotales.tls.awslc.Live } {
   deferred close, and context teardown).
 - **`caps: [.Fs, .Random]`:** `.Fs` is forwarded solely to satisfy
   `Dep { name: "tls", source: .Blood, caps: [.Fs] }` (used by `TrustStore.system()`); `neotales.tls.awslc` never requests
-  `std.sys.Fs` and never reads `openssl.cnf` or default CA files. `.Random` declares OpenSSL's
+  `std.sys.Fs` and never reads `openssl.cnf` or default CA files. `.Random` declares AWS-LC's
   OS-seeded DRBG.
 
 ## Behavior and limits
@@ -74,9 +74,9 @@ provide { neotales.tls.awslc.Sys, neotales.tls.awslc.Live } {
 - **Idle records and queued `KeyUpdate` records:** like `tls.Unaudited`, `Live` rejects more than
   32 consecutive inbound records or post-handshake messages delivering no application data
   (`Rule.UnexpectedMessage` at `Phase.Connected`, reset on non-empty inbound data or non-empty
-  `seal_pair`; shim-enforced rejections send no fatal alert). As tested on OpenSSL 3.0.13, OpenSSL
+  `seal_pair`; shim-enforced rejections send no fatal alert). AWS-LC
   also enforces stricter caps of 4 consecutive warning alerts and 32 consecutive empty inbound
-  records (neither reset by `seal_pair`). Because AWS-LC does not emit `SSL3_RT_INNER_CONTENT_TYPE`, unpadded empty application-data records (17-byte TLS 1.3 ciphertext) report `Data` with 0 bytes, while zero-padded empty application-data records report `Handled` (and still count toward the 32-record idle cap). Because OpenSSL 3.0.13 provides no public API to clear a
+  records (neither reset by `seal_pair`). Because AWS-LC does not emit `SSL3_RT_INNER_CONTENT_TYPE`, unpadded empty application-data records (17-byte TLS 1.3 ciphertext) report `Data` with 0 bytes, while zero-padded empty application-data records report `Handled` (and still count toward the 32-record idle cap). Because AWS-LC provides no public API to clear a
   pending `KeyUpdate` and flushes it before reading another post-handshake handshake record, `Live`
   flushes each `KeyUpdate(update_not_requested)` reply immediately and bounds the undrained
   `KeyUpdate` tail of `tx` to 32 records (864 B) rather than coalescing replies to 1 like
@@ -105,7 +105,7 @@ provide { neotales.tls.awslc.Sys, neotales.tls.awslc.Live } {
   certificate in `SSL_get0_verified_chain` (leaf through anchor) with `TrustStore.is_denied` before
   draining the outbound BIO. On a match, unsent bytes (including the client `Finished` flight) are
   discarded with no fatal alert sent, the connection is marked failed, and `step` fails with
-  `Error.Cert { fault: .UnknownIssuer, depth }`. OpenSSL does not backtrack to an alternate chain
+  `Error.Cert { fault: .UnknownIssuer, depth }`. AWS-LC does not backtrack to an alternate chain
   when the selected verified chain contains a denied certificate; it fails closed instead.
 - **Peer certificate framing:** every received TLS 1.3 `Certificate` entry (including unused extras)
   is checked for strict DER outer framing, `signatureAlgorithm` TLVs, and `BIT STRING` unused bits
