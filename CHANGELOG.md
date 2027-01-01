@@ -2,6 +2,12 @@
 
 Changes to the `neotales/blood` workspace are recorded here, newest first. Blood is pre-alpha and has no backward compatibility before 1.0, so breaking changes can appear in any release.
 
+## [Unreleased]
+
+### Toolchain & Dependencies
+
+- Upgraded the workspace, `package.lock` (all 15 `anomalyco/blood` dependencies), `.github/workflows/ci.yml` (`BLOOD_VERSION: "0.0.30"` + SHA256 pin), `eng/cross-build-xplat-tests.sh`, and package docs from Blood `v0.0.29` to Blood `v0.0.30` (zero public `std/`/`pkg/` API changes; added root `blood-lint.json` marking `neotales.tls.awslc.OwnedCtx` as affine).
+
 ## v0.0.7
 
 ### Toolchain & Dependencies
