@@ -12,6 +12,10 @@ Changes to the `neotales/blood` workspace are recorded here, newest first. Blood
   - Removed `pub` from `std.crypto.Wipe` `impl` methods in `neotales.crypto` and `neotales.x509` per Blood `0.0.29` `impl` visibility rules.
   - Kept `neotales.crypto` pure-Blood P-256/P-384/P-521/RSA and `neotales.aws.auth` intact (upstream `crypto.Unaudited` returns `Error.Unsupported` for all 9 asymmetric ops; `neotales.crypto` provides pure-Blood ECDH, P-521, keygen, RFC 6979, prehash, compressed SEC 1, DER↔raw transcoding, RSA CRT, and `BigUint`).
 
+### New packages
+
+- **`neotales.tls.awslc`** (`lib/tls/awslc/`) and **`neotales.crypto.awslc`** (`lib/crypto/awslc/`): opt-in AWS-LC backends adapted from upstream Blood `v0.0.29` (`tls.awslc` / `crypto.awslc`), backed by pinned `neotales/awslc@v5.19.0-1` archives across all 11 targets (including `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, and `windows-arm64`). Workspace expanded from 85 to 87 library packages. See `docs/cross-compilation.md` Section 5.
+
 ### Breaking changes
 
 - **`neotales.amqp`, `neotales.ldap`, `neotales.mssql`, `neotales.mysql`, `neotales.nats`, `neotales.db.postgres`, `neotales.db.mysql`, `neotales.db.mssql`**: Blood `0.0.29` requires `needs { std.os.Libc }` on `std.os.from_raw`. These 8 packages now declare `ffi: Ffi {}` (`allow_ffi: true` on `db.mysql` → `mysql` and `db.mssql` → `mssql`) and require `std.os.Libc` at application roots (`provide { std.sys.Host, std.os.Libc }`). Test-only listeners in `aws/*`, `azure/auth`, `clickhouse`, `d1`, `gcp/auth`, `libsql`, `test_containers*`, and `vaults` were refactored to `accept_nonblocking_borrowed` so they remain FFI-free.

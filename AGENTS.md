@@ -57,6 +57,7 @@ packages nested under their platform group:
 | `lib/crypto/` | `neotales.crypto` |
 | `lib/crypto/aescbc/` | `neotales.crypto.aescbc` |
 | `lib/crypto/aesgcm/` | `neotales.crypto.aesgcm` |
+| `lib/crypto/awslc/` | `neotales.crypto.awslc` |
 | `lib/db/api/` | `neotales.db` |
 | `lib/db/postgres/` | `neotales.db.postgres` |
 | `lib/db/sqlite/` | `neotales.db.sqlite` |
@@ -86,6 +87,7 @@ packages nested under their platform group:
 | `lib/sprig/` | `neotales.sprig` |
 | `lib/ssh/` | `neotales.ssh` |
 | `lib/test_containers_lite/` | `neotales.test_containers_lite` |
+| `lib/tls/awslc/` | `neotales.tls.awslc` |
 | `lib/vaults/` | `neotales.vaults` |
 | `lib/web/` | `neotales.web` |
 | `lib/x509/` | `neotales.x509` |

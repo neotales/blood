@@ -1,0 +1,463 @@
+/// EARLY PRE-ALPHA and UNAUDITED bindings. Do not treat as audited or FIPS-validated.
+/// APIs will change. Upstream AWS-LC and reference Argon2 are maintained separately; these Blood
+/// bindings, `crypto_shim.c`, and `crypto_asym_shim.c` are unaudited.
+///
+/// AWS-LC + Argon2 `crypto.Crypto` layer (`Live`) backed by `Sys`.
+namespace neotales.crypto.awslc
+
+// AWS-LC's `PKCS5_PBKDF2_HMAC` rejects `iterations > INT_MAX` (32-bit `INT_MAX`, checked by
+// `_Static_assert` in `crypto_shim.c`).
+priv const AWSLC_PBKDF2_MAX_ITERATIONS: u32 = 2_147_483_647
+
+@inline
+priv fn check_pbkdf2_args(iterations: u32, out_len: u64) fails { crypto.Error } {
+    if iterations == 0 || iterations > AWSLC_PBKDF2_MAX_ITERATIONS {
+        fail crypto.Error.InvalidParams
+    }
+    if out_len == 0 || out_len > std.crypto.PBKDF2_SHA256_MAX_LEN {
+        fail crypto.Error.InvalidOutputLength
+    }
+}
+
+@inline
+priv fn check_argon2_args(
+    pass_len: u64,
+    salt_len: u64,
+    params: crypto.argon2.Params,
+    out_len: u64,
+) fails { crypto.Error } {
+    if params.parallelism < std.crypto.ARGON2_MIN_PARALLELISM
+        || params.parallelism > std.crypto.ARGON2_MAX_PARALLELISM
+    {
+        fail crypto.Error.InvalidParams
+    }
+    if params.iterations < std.crypto.ARGON2_MIN_ITERATIONS {
+        fail crypto.Error.InvalidParams
+    }
+    let min_mem: u64 = 8u64 * params.parallelism.to_u64()
+    if params.mem_kib.to_u64() < min_mem {
+        fail crypto.Error.InvalidParams
+    }
+    if pass_len > std.crypto.ARGON2_MAX_INPUT_LEN {
+        fail crypto.Error.InputTooLong
+    }
+    if salt_len < std.crypto.ARGON2_MIN_SALT_LEN {
+        fail crypto.Error.InvalidParams
+    }
+    if salt_len > std.crypto.ARGON2_MAX_INPUT_LEN {
+        fail crypto.Error.InputTooLong
+    }
+    if out_len < std.crypto.ARGON2_MIN_TAG_LEN || out_len > std.crypto.ARGON2_MAX_TAG_LEN {
+        fail crypto.Error.InvalidOutputLength
+    }
+}
+
+@inline
+priv fn argon2_variant_code(variant: crypto.argon2.Variant) -> u32 {
+    match variant {
+        .Argon2d => ARGON2_D,
+        .Argon2i => ARGON2_I,
+        .Argon2id => ARGON2_ID,
+    }
+}
+
+priv fn run_hmac(
+    alg: u32,
+    key: [u8],
+    data: [u8],
+    mut out: [u8],
+) needs { Sys } fails { crypto.Error } {
+    if Sys.hmac(alg, key, data, mut out) != STATUS_OK {
+        std.mem.volatile_zero(mut out)
+        fail crypto.Error.Backend
+    }
+}
+
+@inline
+priv fn check_aes_key(key: [u8]) fails { crypto.Error } {
+    let n = key.len()
+    if n != std.crypto.AES128_KEY_LEN && n != std.crypto.AES256_KEY_LEN {
+        fail crypto.Error.InvalidKeyLength
+    }
+}
+
+@inline
+priv fn map_aes_gcm_error(rc: i32, is_open: bool) -> crypto.Error {
+    if is_open && rc == STATUS_AUTH_FAILED {
+        crypto.Error.AuthFailed
+    } else {
+        crypto.Error.Backend
+    }
+}
+
+// Writes `add` bytes produced by `op` onto `out` without changing `out`'s length, contents, or
+// capacity on error. Caller must have checked `out.len() + add` does not overflow `u64`.
+priv fn write_aes_gcm_out(
+    mut out: Vec<u8>,
+    add: u64,
+    is_open: bool,
+    op: |mut [u8]| -> i32,
+) needs { Sys } fails { crypto.Error } {
+    if add == 0 {
+        let empty: [u8; 0] = []
+        let rc = op(mut empty)
+        if rc != STATUS_OK {
+            fail map_aes_gcm_error(rc, is_open)
+        }
+        return
+    }
+    let orig_len = out.len()
+    let total = orig_len + add
+    if out.cap() >= total {
+        std.Vec.resize_u8(mut out, total, 0u8)
+        let rc = {
+            let dst: [u8] = Vec.slice_mut<u8>(mut out, orig_len, total)
+            op(mut dst)
+        }
+        if rc != STATUS_OK {
+            std.Vec.truncate_zeroize(mut out, orig_len)
+            fail map_aes_gcm_error(rc, is_open)
+        }
+        return
+    }
+    let tmp = std.Vec.zeroed_u8(add)
+    let rc = {
+        let dst: [u8] = Vec.slice_mut<u8>(mut tmp, 0, add)
+        op(mut dst)
+    }
+    if rc != STATUS_OK {
+        std.crypto.Wipe.wipe_in_place(mut tmp)
+        fail map_aes_gcm_error(rc, is_open)
+    }
+    if orig_len == 0 && out.cap() == 0 {
+        out = move tmp
+    } else {
+        std.Vec.push_bytes(mut out, tmp.view_of())
+        std.crypto.Wipe.wipe_in_place(mut tmp)
+    }
+}
+
+priv fn run_aes_gcm_seal(
+    key: [u8],
+    nonce: [u8; 12],
+    aad: [u8],
+    plain: [u8],
+    mut out: Vec<u8>,
+) needs { Sys } fails { crypto.Error } {
+    check_aes_key(key)?
+    if aad.len() > std.crypto.AES_GCM_MAX_AAD || plain.len() > std.crypto.AES_GCM_MAX_LEN {
+        fail crypto.Error.InputTooLong
+    }
+    let add = plain.len() + std.crypto.AEAD_TAG_LEN
+    if add > std.u64.MAX - out.len() {
+        fail crypto.Error.InputTooLong
+    }
+    write_aes_gcm_out(mut out, add, false, { mut dst: [u8] =>
+        Sys.aes_gcm_seal(key, nonce, aad, plain, mut dst)
+    })?
+}
+
+priv fn run_aes_gcm_open(
+    key: [u8],
+    nonce: [u8; 12],
+    aad: [u8],
+    sealed: [u8],
+    mut out: Vec<u8>,
+) needs { Sys } fails { crypto.Error } {
+    check_aes_key(key)?
+    if aad.len() > std.crypto.AES_GCM_MAX_AAD {
+        fail crypto.Error.InputTooLong
+    }
+    if sealed.len() < std.crypto.AEAD_TAG_LEN {
+        fail crypto.Error.AuthFailed
+    }
+    let ct_len = sealed.len() - std.crypto.AEAD_TAG_LEN
+    if ct_len > std.crypto.AES_GCM_MAX_LEN {
+        fail crypto.Error.InputTooLong
+    }
+    if ct_len > std.u64.MAX - out.len() {
+        fail crypto.Error.InputTooLong
+    }
+    let ct = sealed[0..ct_len]
+    let tag = sealed[ct_len..sealed.len()]
+    write_aes_gcm_out(mut out, ct_len, true, { mut dst: [u8] =>
+        Sys.aes_gcm_open(key, nonce, aad, ct, tag, mut dst)
+    })?
+}
+
+/// AWS-LC + reference Argon2 layer implementing all 19 `crypto.Crypto` operations.
+///
+/// Wire explicitly at a root with `provide { neotales.crypto.awslc.Sys, neotales.crypto.awslc.Live }`. There is no
+/// `default` layer and no fallback to `crypto.Unaudited`. Makes no FIPS validation claim.
+///
+/// - **Stateless and thread-safe:** AWS-LC requires no `OSSL_LIB_CTX`, provider loading, or
+///   config-file suppression. Every operation uses per-call AWS-LC state (or per-call Argon2
+///   working memory) and clears `ERR_clear_error()` on entry and exit.
+/// - **Randomness:** ECDSA nonces, RSA-PSS salt, and RSA blinding use AWS-LC's own OS-seeded DRBG
+///   (reflected by `caps: [.Random]` in `package.blood`); `Live` does not add `std.sys.Random` to
+///   `needs` and does not obey a mocked `std.sys.Random`.
+/// - **PBKDF2 limit:** AWS-LC's `PKCS5_PBKDF2_HMAC` rejects `iterations > INT_MAX`
+///   (`2_147_483_647`), which `Live` maps to `crypto.Error.InvalidParams`. Password, salt, and
+///   output lengths use `size_t` (up to `std.crypto.PBKDF2_SHA256_MAX_LEN`).
+/// - **Argon2:** implements Argon2d, Argon2i, and Argon2id (version `0x13`) via
+///   `libanomaly_argon2` (`argon2_ctx`) with `lanes = parallelism` and `threads = 1` so no OS
+///   threads are spawned inside a `caps: []` call.
+/// - **Ed25519 strictness:** `ed25519_verify` checks `std.crypto.ed25519_public_key_valid` before
+///   delegating to AWS-LC's `ED25519_verify`, matching `crypto.Unaudited` on public-key strictness.
+pub layer Live: crypto.Crypto needs { Sys } {
+    fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] fails { crypto.Error } {
+        let out: [u8; 32] = [0u8; 32]
+        run_hmac(HMAC_SHA256, key, data, mut out)?
+        out
+    }
+
+    fn hmac_sha384(key: [u8], data: [u8]) -> [u8; 48] fails { crypto.Error } {
+        let out: [u8; 48] = [0u8; 48]
+        run_hmac(HMAC_SHA384, key, data, mut out)?
+        out
+    }
+
+    fn hmac_sha512(key: [u8], data: [u8]) -> [u8; 64] fails { crypto.Error } {
+        let out: [u8; 64] = [0u8; 64]
+        run_hmac(HMAC_SHA512, key, data, mut out)?
+        out
+    }
+
+    fn pbkdf2_sha256_into(
+        password: [u8],
+        salt: [u8],
+        iterations: u32,
+        mut out: [u8],
+    ) fails { crypto.Error } {
+        check_pbkdf2_args(iterations, out.len())?
+        if Sys.pbkdf2_sha256(password, salt, iterations, mut out) != STATUS_OK {
+            std.mem.volatile_zero(mut out)
+            fail crypto.Error.Backend
+        }
+    }
+
+    fn argon2_hash_into(
+        password: [u8],
+        salt: [u8],
+        params: crypto.argon2.Params,
+        mut out: [u8],
+    ) fails { crypto.Error } {
+        check_argon2_args(password.len(), salt.len(), params, out.len())?
+        let code = argon2_variant_code(params.variant)
+        if Sys.argon2(code, params.mem_kib, params.iterations, params.parallelism, password, salt, mut out) != STATUS_OK {
+            std.mem.volatile_zero(mut out)
+            fail crypto.Error.Backend
+        }
+    }
+
+    fn ed25519_public_key(seed: [u8]) -> [u8; 32] fails { crypto.Error } {
+        if seed.len() != 32 { fail crypto.Error.InvalidKeyLength }
+        let out: [u8; 32] = [0u8; 32]
+        if Sys.ed25519_public_key(seed, mut out) != STATUS_OK {
+            std.mem.volatile_zero(mut out)
+            fail crypto.Error.Backend
+        }
+        out
+    }
+
+    fn ed25519_sign(seed: [u8], message: [u8]) -> [u8; 64] fails { crypto.Error } {
+        if seed.len() != 32 { fail crypto.Error.InvalidKeyLength }
+        let out: [u8; 64] = [0u8; 64]
+        if Sys.ed25519_sign(seed, message, mut out) != STATUS_OK {
+            std.mem.volatile_zero(mut out)
+            fail crypto.Error.Backend
+        }
+        out
+    }
+
+    fn ed25519_verify(public_key: [u8; 32], message: [u8], signature: [u8; 64]) -> bool {
+        if !std.crypto.ed25519_public_key_valid(public_key) { return false }
+        Sys.ed25519_verify(public_key, message, signature) == 1
+    }
+
+    fn aes_gcm_seal_into(
+        key: [u8],
+        nonce: [u8; 12],
+        aad: [u8],
+        plain: [u8],
+        mut out: Vec<u8>,
+    ) fails { crypto.Error } {
+        run_aes_gcm_seal(key, nonce, aad, plain, mut out)?
+    }
+
+    fn aes_gcm_open_into(
+        key: [u8],
+        nonce: [u8; 12],
+        aad: [u8],
+        sealed: [u8],
+        mut out: Vec<u8>,
+    ) fails { crypto.Error } {
+        run_aes_gcm_open(key, nonce, aad, sealed, mut out)?
+    }
+
+    fn rsa_verify(
+        modulus: [u8],
+        exponent: [u8],
+        padding: crypto.rsa.Padding,
+        digest: crypto.rsa.Digest,
+        message: [u8],
+        signature: [u8],
+    ) -> bool fails { crypto.Error } {
+        let rc = Sys.rsa_verify(
+            modulus,
+            exponent,
+            rsa_padding_code(padding),
+            rsa_digest_code(digest),
+            message,
+            signature,
+        )
+        map_verify_result(rc)?
+    }
+
+    fn rsa_sign(
+        pkcs8_der: [u8],
+        padding: crypto.rsa.Padding,
+        digest: crypto.rsa.Digest,
+        message: [u8],
+    ) -> Vec<u8> fails { crypto.Error } {
+        if pkcs8_der.is_empty() || pkcs8_der.len() > RSA_MAX_PKCS8_BYTES {
+            fail crypto.Error.InvalidKey
+        }
+        let out = std.Vec.zeroed_u8(RSA_MAX_MODULUS_BYTES)
+        let rc = {
+            let dst: [u8] = Vec.slice_mut<u8>(mut out, 0, RSA_MAX_MODULUS_BYTES)
+            Sys.rsa_sign(
+                pkcs8_der,
+                rsa_padding_code(padding),
+                rsa_digest_code(digest),
+                message,
+                mut dst,
+            )
+        }
+        if rc <= 0 || rc.to_u64() > RSA_MAX_MODULUS_BYTES {
+            std.crypto.Wipe.wipe_in_place(mut out)
+            fail map_asym_error(rc)
+        }
+        std.Vec.truncate_zeroize(mut out, rc.to_u64())
+        out
+    }
+
+    fn rsa_public_key(pkcs8_der: [u8]) -> (Vec<u8>, Vec<u8>) fails { crypto.Error } {
+        if pkcs8_der.is_empty() || pkcs8_der.len() > RSA_MAX_PKCS8_BYTES {
+            fail crypto.Error.InvalidKey
+        }
+        let out_n = std.Vec.zeroed_u8(RSA_MAX_MODULUS_BYTES)
+        let out_e = std.Vec.zeroed_u8(RSA_MAX_EXPONENT_BYTES)
+        let lens = RawRsaPubLens { n_len: 0, e_len: 0 }
+        let rc = {
+            let dn: [u8] = Vec.slice_mut<u8>(mut out_n, 0, RSA_MAX_MODULUS_BYTES)
+            let de: [u8] = Vec.slice_mut<u8>(mut out_e, 0, RSA_MAX_EXPONENT_BYTES)
+            Sys.rsa_public_key(pkcs8_der, mut dn, mut de, mut lens)
+        }
+        let n_len = lens.n_len.to_u64()
+        let e_len = lens.e_len.to_u64()
+        if rc != STATUS_OK || n_len == 0 || n_len > RSA_MAX_MODULUS_BYTES
+            || e_len == 0 || e_len > RSA_MAX_EXPONENT_BYTES
+        {
+            std.crypto.Wipe.wipe_in_place(mut out_n)
+            std.crypto.Wipe.wipe_in_place(mut out_e)
+            fail map_asym_error(rc)
+        }
+        std.Vec.truncate_zeroize(mut out_n, n_len)
+        std.Vec.truncate_zeroize(mut out_e, e_len)
+        (out_n, out_e)
+    }
+
+    fn p256_public_key(scalar: [u8]) -> [u8; 64] fails { crypto.Error } {
+        if scalar.len() != 32 { fail crypto.Error.InvalidKeyLength }
+        let out: [u8; 64] = [0u8; 64]
+        let rc = Sys.ecdsa_public_key(CURVE_P256, scalar, mut out)
+        if rc != STATUS_OK {
+            std.mem.volatile_zero(mut out)
+            fail map_asym_error(rc)
+        }
+        out
+    }
+
+    fn p256_sign(scalar: [u8], message: [u8]) -> [u8; 64] fails { crypto.Error } {
+        if scalar.len() != 32 { fail crypto.Error.InvalidKeyLength }
+        let out: [u8; 64] = [0u8; 64]
+        let rc = Sys.ecdsa_sign(CURVE_P256, scalar, message, mut out)
+        if rc != STATUS_OK {
+            std.mem.volatile_zero(mut out)
+            fail map_asym_error(rc)
+        }
+        out
+    }
+
+    fn p256_verify(public_xy: [u8; 64], message: [u8], signature: [u8; 64]) -> bool fails { crypto.Error } {
+        map_verify_result(Sys.ecdsa_verify(CURVE_P256, public_xy, message, signature))?
+    }
+
+    fn p384_public_key(scalar: [u8]) -> [u8; 96] fails { crypto.Error } {
+        if scalar.len() != 48 { fail crypto.Error.InvalidKeyLength }
+        let out: [u8; 96] = [0u8; 96]
+        let rc = Sys.ecdsa_public_key(CURVE_P384, scalar, mut out)
+        if rc != STATUS_OK {
+            std.mem.volatile_zero(mut out)
+            fail map_asym_error(rc)
+        }
+        out
+    }
+
+    fn p384_sign(scalar: [u8], message: [u8]) -> [u8; 96] fails { crypto.Error } {
+        if scalar.len() != 48 { fail crypto.Error.InvalidKeyLength }
+        let out: [u8; 96] = [0u8; 96]
+        let rc = Sys.ecdsa_sign(CURVE_P384, scalar, message, mut out)
+        if rc != STATUS_OK {
+            std.mem.volatile_zero(mut out)
+            fail map_asym_error(rc)
+        }
+        out
+    }
+
+    fn p384_verify(public_xy: [u8; 96], message: [u8], signature: [u8; 96]) -> bool fails { crypto.Error } {
+        map_verify_result(Sys.ecdsa_verify(CURVE_P384, public_xy, message, signature))?
+    }
+}
+
+priv const RSA_MAX_MODULUS_BYTES: u64 = 1024
+priv const RSA_MAX_EXPONENT_BYTES: u64 = 5
+priv const RSA_MAX_PKCS8_BYTES: u64 = 16_384
+
+@inline
+priv fn rsa_padding_code(padding: crypto.rsa.Padding) -> u32 {
+    match padding {
+        .Pkcs1v15 => RSA_PAD_PKCS1V15,
+        .Pss => RSA_PAD_PSS,
+    }
+}
+
+@inline
+priv fn rsa_digest_code(digest: crypto.rsa.Digest) -> u32 {
+    match digest {
+        .Sha256 => DIGEST_SHA256,
+        .Sha384 => DIGEST_SHA384,
+        .Sha512 => DIGEST_SHA512,
+    }
+}
+
+@inline
+priv fn map_asym_error(rc: i32) -> crypto.Error {
+    if rc == STATUS_INVALID_KEY {
+        crypto.Error.InvalidKey
+    } else {
+        crypto.Error.Backend
+    }
+}
+
+@inline
+priv fn map_verify_result(rc: i32) -> bool fails { crypto.Error } {
+    if rc == 1 {
+        true
+    } else if rc == 0 {
+        false
+    } else {
+        fail map_asym_error(rc)
+    }
+}
