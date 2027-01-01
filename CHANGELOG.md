@@ -2,7 +2,7 @@
 
 Changes to the `neotales/blood` workspace are recorded here, newest first. Blood is pre-alpha and has no backward compatibility before 1.0, so breaking changes can appear in any release.
 
-## [Unreleased]
+## v0.0.7
 
 ### Toolchain & Dependencies
 
@@ -14,7 +14,7 @@ Changes to the `neotales/blood` workspace are recorded here, newest first. Blood
 
 ### New packages
 
-- **`neotales.tls.awslc`** (`lib/tls/awslc/`) and **`neotales.crypto.awslc`** (`lib/crypto/awslc/`): opt-in AWS-LC backends adapted from upstream Blood `v0.0.29` (`tls.awslc` / `crypto.awslc`), backed by pinned `neotales/awslc@v5.19.0-1` archives across all 11 targets (including `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, and `windows-arm64`). Workspace expanded from 85 to 87 library packages. See `docs/cross-compilation.md` Section 5.
+- **`neotales.tls.awslc`** (`lib/tls/awslc/`) and **`neotales.crypto.awslc`** (`lib/crypto/awslc/`): opt-in AWS-LC backends adapted from upstream Blood `v0.0.29` (`tls.awslc` / `crypto.awslc`), backed by pinned `neotales/awslc@v5.19.0-1` archives across all 11 targets (including `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, and `windows-arm64`). Workspace expanded from 85 to 87 library packages; bumped all 87 library packages and `tools/xplat_tests` to `version: "0.0.7"`. See `docs/cross-compilation.md` Section 5.
 
 ### Breaking changes
 

@@ -163,7 +163,7 @@ non-empty `target datalayout` lines across shards agree.
 
 Blood `v0.0.29` ships opt-in AWS-LC backends (adapted here as
 `neotales.tls.awslc` in `lib/tls/awslc/` and `neotales.crypto.awslc` in
-`lib/crypto/awslc/`, both `version: "0.0.6"`), backed by the pinned,
+`lib/crypto/awslc/`, both `version: "0.0.7"`), backed by the pinned,
 symbol-prefixed (`anomaly_awslc_*` / `anomaly_argon2_*`) static archives from
 [`neotales/awslc`](https://github.com/neotales/awslc) `v5.19.0-1`. The C shims
 (`tls_shim.c`, `crypto_shim.c`, `crypto_asym_shim.c`) live in each package root
