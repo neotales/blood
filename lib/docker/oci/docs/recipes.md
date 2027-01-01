@@ -1,6 +1,6 @@
 # neotales.docker.oci recipes
 
-Examples use Blood 0.0.29 and the exported API of `neotales.docker.oci`. Tests live in `src/oci_tests.blood`.
+Examples use Blood 0.0.30 and the exported API of `neotales.docker.oci`. Tests live in `src/oci_tests.blood`.
 
 ## Parse and normalize image references
 

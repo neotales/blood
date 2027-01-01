@@ -1,6 +1,6 @@
 # neotales.notifications recipes
 
-Examples use Blood 0.0.29 and the exported API of `neotales.notifications`. Dispatch needs `http.Client`, `std.Log`, and an `EmailTransport` at the root. Tests live in `src/notifications_tests.blood` and run entirely against the HTTP stub and in-memory transports.
+Examples use Blood 0.0.30 and the exported API of `neotales.notifications`. Dispatch needs `http.Client`, `std.Log`, and an `EmailTransport` at the root. Tests live in `src/notifications_tests.blood` and run entirely against the HTTP stub and in-memory transports.
 
 ## Wire the root for tests
 

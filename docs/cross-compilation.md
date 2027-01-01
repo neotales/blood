@@ -159,9 +159,9 @@ non-empty `target datalayout` lines across shards agree.
   directory are on different filesystems (e.g. root disk vs `/tmp` tmpfs), pass
   `--copy` to `xwin splat` to avoid `EXDEV` (`os error 18`).
 
-## 5. AWS-LC TLS & Crypto via `neotales.tls.awslc` / `neotales.crypto.awslc` (`v0.0.29`)
+## 5. AWS-LC TLS & Crypto via `neotales.tls.awslc` / `neotales.crypto.awslc` (`v0.0.30`)
 
-Blood `v0.0.29` ships opt-in AWS-LC backends (adapted here as
+Blood `v0.0.30` ships opt-in AWS-LC backends (adapted here as
 `neotales.tls.awslc` in `lib/tls/awslc/` and `neotales.crypto.awslc` in
 `lib/crypto/awslc/`, both `version: "0.0.7"`), backed by the pinned,
 symbol-prefixed (`anomaly_awslc_*` / `anomaly_argon2_*`) static archives from

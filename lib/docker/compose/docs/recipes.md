@@ -1,6 +1,6 @@
 # neotales.docker.compose recipes
 
-Examples use Blood 0.0.29 and the exported API of `neotales.docker.compose`. Tests live in `src/compose_tests.blood`.
+Examples use Blood 0.0.30 and the exported API of `neotales.docker.compose`. Tests live in `src/compose_tests.blood`.
 
 ## Parse a YAML document
 
